@@ -1,20 +1,81 @@
-- Support for MHD at the CXL topology level, Redfish modeling is pretty much done - some missing links.
-- Support for SSL (https://...)
-- Support GFD
-- Support BG commands/context
-- Users of cxl-fmd (authentication)
-- State for mock topologies.
-- Testing, testing, testing.
+What cxl-fmd does not do yet. docs/Redfish-API.md "Known Gaps" says
+exactly what is missing and why; this is the list of work.
+
+Deferred by the maintainer
+- TLS (https://), authentication, authorization and the listen address:
+  cxl-fmd listens on every interface with plain HTTP. Decide the frontend
+  first (standalone, or behind bmcweb) as it decides where these live.
+
+Mock and testing
+- Fault injection in the mock language: a topology names a command
+  (opcode, occurrence, page) and what goes wrong (return code, a reply
+  lost after the device acted, transport error, short payload, delay, a
+  read that fails), in place of the per-feature knobs (bind_result,
+  unbind_result, host_response). Design under way.
+- A mock that is a device: the JSON describes device state and a CCI
+  responder behind libcxlmi's mock transport answers the commands, so
+  mock mode runs the hardware code paths (needs a per-request callback
+  in libcxlmi's mock). Then a timeline (steps at a tick or after a
+  command, replacing the SIGUSR1/SIGUSR2 lists), a device reset, device
+  state kept across a daemon restart, and a second CCI per device.
+- The QEMU test (scripts/qemu, tests/qemu) checks discovery of two SLDs
+  by ioctl. Left: run the MCTP variant (needs a QEMU with i2c_mctp_cxl),
+  and bind/unbind, LD allocation and event records through the real
+  libcxlmi transport.
+- A hardware pilot: one switch, one writer, one SLD/MLD. Check 5200h,
+  5201h and 5202h state, 5400h, 5401h and 5402h totals and any reset they
+  need, and 5603h and 5608h against what the hosts see through an add, a
+  partial acceptance and a release.
+
+Hardware behaviour cxl-fmd assumes
+- Multi-Headed DCD: the Host ID of 56xxh is taken to be the pool LD-ID,
+  unverified. Qualify it on two heads that share a head-local LD-ID.
+- MLD/MHD Set LD Allocations is served as active at once. Read the CEL on
+  the MLD and LD Pool CCIs and serve an allocation that waits for a reset
+  as staged, once a device that does so is known.
+- Discovery retries: real return codes and how long Retry Required and
+  Busy last.
+
+Host and fabric
+- Managed hot-removal of an MLD (Section 7.6.6.7): the per-host sequence
+  and the unbind of each LD.
+- Host acceptance: a host's MemoryDomains say HostState NotObserved. A
+  host agent (decoders, memory online/offline, DAX, DMA users) would let
+  an add or a release end when the host can use, or has let go of, the
+  memory.
+- One writer per fabric: the lock file fences only one host. Fencing
+  across hosts and other Fabric Managers is not done.
+- Switches with more than 8 active VCSs or 32 vPPBs in a VCS are read as
+  incomplete, and binding writes on them refused. Size the tables from
+  5100h and 5200h.
+
+Devices and commands
+- Multi-Headed devices: event logs are not read, and security actions on
+  pool LDs answer 501. The pool LD to head-local LD-ID map is unknown.
+- GFD / G-FAM and PBR switches.
+- Background commands beyond bind/unbind and Dynamic Capacity: Scan Media
+  is sent but not followed as a Task; Sanitize and firmware transfer are
+  not served.
 - ioctl memdevs (/dev/cxl/memN): untunnelled 5500h/5400h/5600h are
   still sent to the primary mailbox (incl. the 5500h of
   discover_known_endpoint() for a memN already found by MCTP); 4101h,
   4304h and 45xx are offered though the kernel EPERMs them; a failed Get
   Security State reads as 0.
+
+Redfish
 - OpenBMC integration: bmcweb is the only Redfish service on an OpenBMC
   BMC, so a second service root on another port is not reachable from
   it. Export the topology and DCD state as D-Bus objects (interfaces
   proposed to phosphor-dbus-interfaces, Add/Release Capacity as methods,
   PropertiesChanged on extent updates) and add bmcweb handlers that
-  render them. Until then cxl-fmd stays self-contained; bmcweb Redfish
-  aggregation (one satellite, prefixed IDs) is the interim option:
+  render them. Some rules (the chunk checks, the MCTP restriction) live
+  in the Redfish handlers and would move into the model first. Until
+  then cxl-fmd stays self-contained; bmcweb Redfish aggregation (one
+  satellite, prefixed IDs) is the interim option:
   https://github.com/openbmc/bmcweb/blob/master/docs/AGGREGATION.md
+- Retry-After on 503.
+- The Oem identifier "Cxl" is neither a domain name nor an IANA EID_
+  (DSP0266 Section 9.8.3); kept for now.
+- Submit the DMTF questions: the unit of DynamicCapacityAdd/Release
+  Length, extents below 1 MiB, where Dynamic Capacity tag state belongs,
+  and DSP0288's missing 55h/56h mappings.
