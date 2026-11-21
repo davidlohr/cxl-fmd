@@ -391,7 +391,8 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_docs.py` | What the docs must keep saying, the libcxlmi pin, `schema/dmtf/json-schema`, and this table against collection | 10 |
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
-| **Total** | | **1000** |
+| `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu (skipped without a guest) | 7 |
+| **Total** | | **1007** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails
@@ -528,11 +529,29 @@ Security and robustness testing:
 
 QEMU testing validates cxl-fmd against emulated CXL hardware without requiring physical devices.
 
+The guest only starts cxl-fmd. The tests, `tests/qemu/test_qemu.py`, run on
+the host with pytest, against the guest's port 8080, which QEMU's user
+network forwards to a free port on 127.0.0.1. They check the devices QEMU was
+told to emulate (their serial numbers, capacities, the switch and its
+downstream ports), that every link from the service root resolves, and run
+the DMTF Redfish Service Validator. When they are over, the host tells the
+guest, on its second serial port, to stop cxl-fmd: a cxl-fmd that crashed or
+did not shut down cleanly fails the run even if every test passed. Under
+`meson test`, with no guest, these tests are skipped.
+
+What the tests expect of each script is `TOPOLOGIES` in
+`tests/qemu/test_qemu.py`: a change to a script's QEMU devices changes it.
+
+On a failure the work directory, with the guest's console (`serial.log`) and
+QEMU's output (`qemu.log`), is kept and named; `KEEP_WORKDIR=1` keeps it
+always.
+
 ### Prerequisites
 
-- QEMU with CXL support (cxl-type3 device)
-- Linux kernel with CXL support
+- QEMU with CXL support (cxl-type3 device) and user networking
+- Linux kernel with CXL support and `CONFIG_VIRTIO_NET=y`
 - KVM enabled
+- python3 with pytest and requests on the host (`tests/requirements-test.txt`)
 
 ### ioctl Transport Test
 
@@ -545,13 +564,13 @@ Tests cxl-fmd's ioctl-based discovery against QEMU CXL Type3 devices.
 #### What It Does
 
 1. Builds cxl-fmd
-2. Creates minimal initramfs with cxl-fmd and test tools
+2. Creates minimal initramfs with cxl-fmd
 3. Boots QEMU with:
    - Two CXL Type3 memory devices (256MB + 512MB)
    - CXL host bridge and root ports
-4. Runs cxl-fmd with `--ioctl` discovery
-5. Executes Redfish API tests
-6. Reports PASS/FAIL
+4. Waits for both memory devices, then runs cxl-fmd with `--ioctl` discovery
+5. Runs `tests/qemu` on the host (topology `ioctl`)
+6. Stops cxl-fmd, and reports PASS when the tests passed and cxl-fmd exited 0
 
 #### Options
 
@@ -559,7 +578,7 @@ Tests cxl-fmd's ioctl-based discovery against QEMU CXL Type3 devices.
 |--------|-------------|
 | `--kernel, -k` | Path to kernel bzImage (required) |
 | `--qemu, -q` | Path to QEMU binary |
-| `--timeout, -t` | Test timeout in seconds (default: 120) |
+| `--timeout, -t` | Seconds for cxl-fmd to be ready (default: 120) |
 | `--verbose, -v` | Verbose output |
 
 #### QEMU Topology
@@ -603,8 +622,8 @@ Tests cxl-fmd's MCTP-based discovery against QEMU CXL switch topology with I2C M
    - I2C MCTP transport via aspeed-i2c
 4. Configures MCTP network and endpoint IDs
 5. Runs cxl-fmd with `--mctp` discovery
-6. Executes Redfish API tests
-7. Reports PASS/FAIL
+6. Runs `tests/qemu` on the host (topology `mctp`)
+7. Stops cxl-fmd, and reports PASS when the tests passed and cxl-fmd exited 0
 
 #### QEMU Topology
 
@@ -764,6 +783,9 @@ zcat /proc/config.gz | grep CXL
 
 # Run with verbose output
 ./scripts/qemu/qemu-cxl-test.sh --kernel /boot/vmlinuz -v
+
+# The guest's console, cxl-fmd's log in it, of the failed run
+less /tmp/cxl-fmd-qemu-test.*/serial.log
 ```
 
 ### Validator Reports Failures

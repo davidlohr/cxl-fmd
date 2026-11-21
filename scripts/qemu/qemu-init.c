@@ -2,9 +2,14 @@
 /*
  * Minimal init for QEMU CXL Redfish testing
  *
+ * It brings the devices up, starts cxl-fmd and waits. The tests run on the
+ * host, against the guest's port 8080 forwarded by QEMU: the guest only says
+ * when cxl-fmd is ready (CXL_FMD_READY), and when told to stop on its second
+ * serial port, stops it and says how it exited (CXL_FMD_STATUS=n).
+ *
  * Supports two modes:
- * - ioctl mode (default): Tests via /dev/cxl/memX devices
- * - MCTP mode (MCTP_TEST defined): Tests via MCTP over I2C
+ * - ioctl mode (default): cxl-fmd reaches the devices through /dev/cxl/memX
+ * - MCTP mode (MCTP_TEST defined): cxl-fmd reaches them by MCTP over I2C
  */
 
 #include <stdio.h>
@@ -14,7 +19,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <termios.h>
 #include <sys/mount.h>
 #include <sys/wait.h>
 #include <sys/reboot.h>
@@ -28,14 +35,23 @@
 
 #define CXL_DEV_PATH "/dev/cxl"
 #define CXL_FMD_BIN "/bin/cxl-fmd"
-#define CURL_BIN "/bin/curl"
-#define JQ_BIN "/bin/jq"
 #define MAX_WAIT_SECS 30
 #define REDFISH_PORT 8080
 #define CMDLINE_PATH "/proc/cmdline"
+/* the host's control channel: the second serial port */
+#define CONTROL_TTY "/dev/ttyS1"
+/* QEMU's user network forwards the host port to this address */
+#define GUEST_ADDR "10.0.2.15"
+#define GUEST_MASK "255.255.255.0"
+/* how long cxl-fmd has to exit after SIGTERM, as the pytest fixture allows */
+#define STOP_WAIT_SECS 10
 
 static int verbose = 0;
 static pid_t fmd_pid = 0;
+/* cxl-fmd's wait status, once it has exited */
+static int fmd_status = 0;
+/* the number of /dev/cxl/mem devices the host started (ioctl mode) */
+static int expected_devices = 1;
 
 #ifdef MCTP_TEST
 static int mctp_mode = 0;
@@ -61,23 +77,85 @@ static int mount_filesystems(void)
 	return 0;
 }
 
-static void setup_loopback(void)
+static int set_addr(int fd, const char *ifname, unsigned long req, const char *addr)
 {
-	/* Bring up loopback interface for localhost communication */
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd >= 0) {
-		struct ifreq ifr;
-		memset(&ifr, 0, sizeof(ifr));
-		strncpy(ifr.ifr_name, "lo", IFNAMSIZ - 1);
-		if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
-			ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
-			ioctl(fd, SIOCSIFFLAGS, &ifr);
-		}
-		close(fd);
-	}
+	struct ifreq ifr;
+	struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+
+	memset(&ifr, 0, sizeof(ifr));
+	strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+	sin->sin_family = AF_INET;
+	if (inet_pton(AF_INET, addr, &sin->sin_addr) != 1)
+		return -1;
+	return ioctl(fd, req, &ifr);
 }
 
-#ifdef MCTP_TEST
+static int link_up(int fd, const char *ifname)
+{
+	struct ifreq ifr;
+
+	memset(&ifr, 0, sizeof(ifr));
+	strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+	if (ioctl(fd, SIOCGIFFLAGS, &ifr) < 0)
+		return -1;
+	ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+	return ioctl(fd, SIOCSIFFLAGS, &ifr);
+}
+
+/*
+ * Loopback, and the first Ethernet interface at the address QEMU's user
+ * network forwards the host's port to. An MCTP interface has no ARP type of
+ * Ethernet (1), and is left to the MCTP setup.
+ */
+static int setup_network(void)
+{
+	char path[300], type[16];
+	struct dirent *entry;
+	int fd, rc = -1;
+	DIR *dir;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		perror("socket");
+		return -1;
+	}
+	if (link_up(fd, "lo") < 0)
+		perror("lo");
+
+	dir = opendir("/sys/class/net");
+	while (dir && (entry = readdir(dir)) != NULL) {
+		FILE *f;
+
+		if (entry->d_name[0] == '.' || strcmp(entry->d_name, "lo") == 0)
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/net/%s/type", entry->d_name);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (!fgets(type, sizeof(type), f) || atoi(type) != 1) {
+			fclose(f);
+			continue;
+		}
+		fclose(f);
+
+		if (set_addr(fd, entry->d_name, SIOCSIFADDR, GUEST_ADDR) < 0 ||
+		    set_addr(fd, entry->d_name, SIOCSIFNETMASK, GUEST_MASK) < 0 ||
+		    link_up(fd, entry->d_name) < 0) {
+			perror(entry->d_name);
+			break;
+		}
+		printf("Network: %s at %s\n", entry->d_name, GUEST_ADDR);
+		rc = 0;
+		break;
+	}
+	if (dir)
+		closedir(dir);
+	close(fd);
+	if (rc < 0)
+		printf("No Ethernet interface (is CONFIG_VIRTIO_NET built in?)\n");
+	return rc;
+}
+
 static int parse_int_param(const char *buf, const char *param, int min, int max)
 {
 	const char *p = strstr(buf, param);
@@ -96,15 +174,12 @@ static int parse_int_param(const char *buf, const char *param, int min, int max)
 
 	return (int)val;
 }
-#endif
 
 static void parse_cmdline(void)
 {
 	FILE *f;
 	char buf[2048];
-#ifdef MCTP_TEST
 	int val;
-#endif
 
 	f = fopen(CMDLINE_PATH, "r");
 	if (!f)
@@ -113,6 +188,8 @@ static void parse_cmdline(void)
 	if (fgets(buf, sizeof(buf), f)) {
 		if (strstr(buf, "cxlfmd_test.verbose=1"))
 			verbose = 1;
+		if ((val = parse_int_param(buf, "cxlfmd_test.devices=", 1, 64)) > 0)
+			expected_devices = val;
 #ifdef MCTP_TEST
 		if (strstr(buf, "cxlfmd_test.mctp=1"))
 			mctp_mode = 1;
@@ -135,13 +212,17 @@ static void parse_cmdline(void)
 	fclose(f);
 }
 
+/*
+ * Wait for every memory device the host started: cxl-fmd discovers once, at
+ * start, and one that probes late would be missing from it.
+ */
 static int wait_for_cxl_devices(void)
 {
 	DIR *dir;
 	struct dirent *entry;
 	int count = 0;
 
-	printf("Waiting for CXL devices...\n");
+	printf("Waiting for %d CXL device(s)...\n", expected_devices);
 
 	for (int i = 0; i < MAX_WAIT_SECS * 10; i++) {
 		dir = opendir(CXL_DEV_PATH);
@@ -152,13 +233,14 @@ static int wait_for_cxl_devices(void)
 					count++;
 			}
 			closedir(dir);
-			if (count > 0) {
+			if (count >= expected_devices) {
 				printf("Found %d CXL device(s)\n", count);
 				return count;
 			}
 		}
 		usleep(100000);
 	}
+	printf("Found %d CXL device(s) of %d\n", count, expected_devices);
 	return 0;
 }
 
@@ -354,6 +436,9 @@ static int start_cxl_fmd(void)
 
 	/* where cxl-fmd makes /run/cxl-fmd for its lock file */
 	mkdir("/run", 0755);
+	/* and /var/lib/cxl-fmd for its operation journal, by default */
+	mkdir("/var", 0755);
+	mkdir("/var/lib", 0755);
 
 	fmd_pid = fork();
 	if (fmd_pid < 0) {
@@ -385,27 +470,68 @@ static int start_cxl_fmd(void)
 	return 0;
 }
 
-static void stop_cxl_fmd(void)
+/*
+ * Whether cxl-fmd has exited; its status is then in *status. Only cxl-fmd
+ * is waited for: a handler reaping every child would take the status of a
+ * command run_cmd() waits for, and of cxl-fmd.
+ */
+static int fmd_exited(int *status)
 {
-	if (fmd_pid > 0) {
-		kill(fmd_pid, SIGTERM);
-		waitpid(fmd_pid, NULL, 0);
+	if (fmd_pid > 0 && waitpid(fmd_pid, &fmd_status, WNOHANG) == fmd_pid)
 		fmd_pid = 0;
-	}
+	*status = fmd_status;
+	return fmd_pid <= 0;
 }
 
+/* cxl-fmd's exit as a shell would give it: its code, or 128 + its signal */
+static int exit_code(int status)
+{
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	if (WIFSIGNALED(status))
+		return 128 + WTERMSIG(status);
+	return 255;
+}
+
+/* SIGTERM, as the pytest fixture stops cxl-fmd, then SIGKILL */
+static int stop_cxl_fmd(void)
+{
+	int status = 0;
+
+	if (fmd_exited(&status))
+		return exit_code(status);
+
+	kill(fmd_pid, SIGTERM);
+	for (int i = 0; i < STOP_WAIT_SECS * 10; i++) {
+		if (fmd_exited(&status))
+			return exit_code(status);
+		usleep(100000);
+	}
+	printf("cxl-fmd did not exit within %d seconds of SIGTERM\n", STOP_WAIT_SECS);
+	kill(fmd_pid, SIGKILL);
+	waitpid(fmd_pid, NULL, 0);
+	fmd_pid = 0;
+	return 255;
+}
+
+/*
+ * cxl-fmd discovers before it listens: a connection taken on the Redfish
+ * port means discovery is over.
+ */
 static int wait_for_redfish(void)
 {
 	struct sockaddr_in addr;
-	int sock;
-	int connected = 0;
+	int status, sock;
 
 	printf("Waiting for Redfish service...\n");
 
-	/* Give cxl-fmd a moment to start HTTP server */
-	sleep(2);
-
 	for (int i = 0; i < MAX_WAIT_SECS * 10; i++) {
+		if (fmd_exited(&status)) {
+			printf("cxl-fmd exited before it listened (status %d)\n",
+			       exit_code(status));
+			return -1;
+		}
+
 		sock = socket(AF_INET, SOCK_STREAM, 0);
 		if (sock < 0) {
 			usleep(100000);
@@ -418,222 +544,71 @@ static int wait_for_redfish(void)
 		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
 		if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-			connected = 1;
 			close(sock);
 			printf("Redfish service ready on port %d\n", REDFISH_PORT);
-			usleep(500000);
 			return 0;
 		}
 		close(sock);
 		usleep(100000);
 	}
 
-	if (!connected)
-		printf("Timeout waiting for Redfish service (could not connect to port %d)\n", REDFISH_PORT);
+	printf("Timeout waiting for Redfish service (could not connect to port %d)\n",
+	       REDFISH_PORT);
 	return -1;
 }
 
-static int run_curl(const char *url, const char *expected)
+/*
+ * Wait for the host to finish its tests: a line "stop" on the control
+ * port. Returns -1 when cxl-fmd exits first, with its status in *status,
+ * and -2 when there is no control port to wait on.
+ */
+static int wait_for_stop(int *status)
 {
-	char cmd[512];
-	char output_file[] = "/tmp/curl_output.XXXXXX";
-	int fd, rc;
-	FILE *f;
-	char buf[4096];
+	char buf[64];
+	size_t len = 0;
+	struct termios t;
+	int fd;
 
-	fd = mkstemp(output_file);
-	if (fd < 0)
-		return -1;
+	fd = open(CONTROL_TTY, O_RDWR | O_NOCTTY);
+	if (fd < 0) {
+		perror(CONTROL_TTY);
+		return -2;
+	}
+	if (tcgetattr(fd, &t) == 0) {
+		cfmakeraw(&t);
+		tcsetattr(fd, TCSANOW, &t);
+	}
+
+	for (;;) {
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		ssize_t n;
+
+		if (fmd_exited(status)) {
+			close(fd);
+			return -1;
+		}
+		if (poll(&pfd, 1, 200) <= 0)
+			continue;
+		n = read(fd, buf + len, sizeof(buf) - 1 - len);
+		if (n <= 0)
+			continue;
+		len += n;
+		buf[len] = '\0';
+		if (strstr(buf, "stop"))
+			break;
+		if (len == sizeof(buf) - 1)
+			len = 0;
+	}
 	close(fd);
-
-	snprintf(cmd, sizeof(cmd),
-		 "%s -s -o %s -w '%%{http_code}' http://127.0.0.1:%d%s 2>/dev/null",
-		 CURL_BIN, output_file, REDFISH_PORT, url);
-
-	if (verbose)
-		printf("  curl %s\n", url);
-
-	f = popen(cmd, "r");
-	if (!f) {
-		unlink(output_file);
-		return -1;
-	}
-
-	buf[0] = '\0';
-	if (fgets(buf, sizeof(buf), f) == NULL)
-		buf[0] = '\0';
-	pclose(f);
-
-	/* Check HTTP status code (ignore curl exit status if we got 200) */
-	if (strncmp(buf, "200", 3) != 0) {
-		printf("  [FAIL] %s - HTTP %s\n", url, buf[0] ? buf : "error");
-		unlink(output_file);
-		return 1;
-	}
-
-	/* Check for expected content if specified */
-	if (expected) {
-		f = fopen(output_file, "r");
-		if (f) {
-			int found = 0;
-			while (fgets(buf, sizeof(buf), f)) {
-				if (strstr(buf, expected)) {
-					found = 1;
-					break;
-				}
-			}
-			fclose(f);
-			if (!found) {
-				printf("  [FAIL] %s - missing '%s'\n", url, expected);
-				unlink(output_file);
-				return 1;
-			}
-		}
-	}
-
-	printf("  [PASS] %s\n", url);
-	unlink(output_file);
 	return 0;
-}
-
-static int run_redfish_tests(void)
-{
-	int pass = 0, fail = 0;
-
-	printf("\n=== Redfish API Tests ===\n\n");
-
-	/* ServiceRoot */
-	if (run_curl("/redfish/v1", "RedfishVersion") == 0)
-		pass++;
-	else
-		fail++;
-
-	/* Chassis Collection */
-	if (run_curl("/redfish/v1/Chassis", "Members") == 0)
-		pass++;
-	else
-		fail++;
-
-	/* Fabrics Collection */
-	if (run_curl("/redfish/v1/Fabrics", "Members") == 0)
-		pass++;
-	else
-		fail++;
-
-	/* CXL Fabric */
-	if (run_curl("/redfish/v1/Fabrics/CXL", "FabricType") == 0)
-		pass++;
-	else
-		fail++;
-
-#ifdef MCTP_TEST
-	if (mctp_mode) {
-		/* MCTP mode: test switch endpoints */
-		if (run_curl("/redfish/v1/Fabrics/CXL/Switches", "Members") == 0)
-			pass++;
-		else
-			fail++;
-
-		/* Test MCTP-discovered switch */
-		if (run_curl("/redfish/v1/Fabrics/CXL/Switches/cxl_00000000000004d2", "SwitchType") == 0)
-			pass++;
-		else
-			fail++;
-
-		/* Test MCTP-discovered Type3 devices */
-		if (run_curl("/redfish/v1/Chassis/cxl_0000000000000003", "@odata.type") == 0)
-			pass++;
-		else
-			fail++;
-		if (run_curl("/redfish/v1/Chassis/cxl_0000000000000004", "@odata.type") == 0)
-			pass++;
-		else
-			fail++;
-	} else
-#endif
-	{
-		/* ioctl mode: Test discovered devices via /dev/cxl */
-		DIR *dir = opendir(CXL_DEV_PATH);
-		if (dir) {
-			struct dirent *entry;
-			char url[256];
-
-			while ((entry = readdir(dir)) != NULL) {
-				if (strncmp(entry->d_name, "mem", 3) != 0)
-					continue;
-				if (strlen(entry->d_name) > 32)
-					continue;
-
-				/* Chassis for this device */
-				snprintf(url, sizeof(url), "/redfish/v1/Chassis/%s",
-					 entry->d_name);
-				if (run_curl(url, "@odata.type") == 0)
-					pass++;
-				else
-					fail++;
-
-				/* PCIeDevices collection */
-				snprintf(url, sizeof(url),
-					 "/redfish/v1/Chassis/%s/PCIeDevices",
-					 entry->d_name);
-				if (run_curl(url, "Members") == 0)
-					pass++;
-				else
-					fail++;
-
-				/* PCIeDevice */
-				snprintf(url, sizeof(url),
-					 "/redfish/v1/Chassis/%s/PCIeDevices/%s",
-					 entry->d_name, entry->d_name);
-				if (run_curl(url, "PCIeDevice") == 0)
-					pass++;
-				else
-					fail++;
-
-				/* Memory */
-				snprintf(url, sizeof(url),
-					 "/redfish/v1/Chassis/%s/Memory/%s",
-					 entry->d_name, entry->d_name);
-				if (run_curl(url, "CapacityMiB") == 0)
-					pass++;
-				else
-					fail++;
-
-				/* MemoryDomains */
-				snprintf(url, sizeof(url),
-					 "/redfish/v1/Chassis/%s/MemoryDomains",
-					 entry->d_name);
-				if (run_curl(url, "Members") == 0)
-					pass++;
-				else
-					fail++;
-			}
-			closedir(dir);
-		}
-	}
-
-	printf("\n========================================\n");
-	printf("  Results: %d passed, %d failed\n", pass, fail);
-	printf("========================================\n\n");
-
-	return fail == 0 ? 0 : 1;
-}
-
-/* SIGCHLD handler to reap zombie child processes */
-static void sigchld_handler(int sig __attribute__((unused)))
-{
-	int saved_errno = errno;
-
-	while (waitpid(-1, NULL, WNOHANG) > 0)
-		;
-
-	errno = saved_errno;
 }
 
 int main(void)
 {
-	struct sigaction sa;
-	int rc = 1;
+	int status = 0, rc;
+
+	/* the host reads the console as it goes: nothing waits in a buffer */
+	setvbuf(stdout, NULL, _IONBF, 0);
 
 	printf("\n========================================\n");
 #ifdef MCTP_TEST
@@ -644,18 +619,9 @@ int main(void)
 	printf("========================================\n\n");
 
 	if (mount_filesystems() < 0) {
-		printf("TEST_RESULT=FAIL\n");
+		printf("CXL_FMD_SETUP_FAILED mount\n");
 		goto out;
 	}
-
-	/* Bring up loopback interface for localhost HTTP */
-	setup_loopback();
-
-	/* Install SIGCHLD handler */
-	sa.sa_handler = sigchld_handler;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
-	sigaction(SIGCHLD, &sa, NULL);
 
 	parse_cmdline();
 	if (verbose)
@@ -666,10 +632,8 @@ int main(void)
 #endif
 	printf("\n");
 
-	/* Check for curl */
-	if (access(CURL_BIN, X_OK) != 0) {
-		printf("[FAIL] curl not found in initramfs\n");
-		printf("TEST_RESULT=FAIL\n");
+	if (setup_network() < 0) {
+		printf("CXL_FMD_SETUP_FAILED network\n");
 		goto out;
 	}
 
@@ -677,14 +641,12 @@ int main(void)
 	if (mctp_mode) {
 		/* MCTP mode: wait for MCTP I2C and setup network */
 		if (wait_for_mctp_i2c() < 0) {
-			printf("[FAIL] No MCTP I2C device found\n");
-			printf("TEST_RESULT=FAIL\n");
+			printf("CXL_FMD_SETUP_FAILED no MCTP I2C device\n");
 			goto out;
 		}
 
 		if (setup_mctp_network() < 0) {
-			printf("[FAIL] Failed to setup MCTP network\n");
-			printf("TEST_RESULT=FAIL\n");
+			printf("CXL_FMD_SETUP_FAILED MCTP network\n");
 			goto out;
 		}
 	} else
@@ -692,32 +654,36 @@ int main(void)
 	{
 		/* ioctl mode: wait for CXL devices */
 		if (wait_for_cxl_devices() == 0) {
-			printf("[FAIL] No CXL devices found\n");
-			printf("TEST_RESULT=FAIL\n");
+			printf("CXL_FMD_SETUP_FAILED CXL devices missing\n");
 			goto out;
 		}
 	}
 
-	/* Start cxl-fmd */
 	if (start_cxl_fmd() < 0) {
-		printf("[FAIL] Failed to start cxl-fmd\n");
-		printf("TEST_RESULT=FAIL\n");
+		printf("CXL_FMD_SETUP_FAILED fork\n");
 		goto out;
 	}
 
-	/* Wait for Redfish service */
 	if (wait_for_redfish() < 0) {
-		printf("[FAIL] Redfish service not available\n");
-		printf("TEST_RESULT=FAIL\n");
-		goto cleanup;
+		printf("CXL_FMD_SETUP_FAILED Redfish service not available\n");
+		goto stop;
 	}
 
-	/* Run tests */
-	rc = run_redfish_tests();
-	printf("TEST_RESULT=%s\n", rc == 0 ? "PASS" : "FAIL");
+	printf("CXL_FMD_READY\n");
 
-cleanup:
-	stop_cxl_fmd();
+	rc = wait_for_stop(&status);
+	if (rc == -2) {
+		printf("CXL_FMD_SETUP_FAILED no control port\n");
+		goto stop;
+	}
+	if (rc < 0) {
+		printf("CXL_FMD_EXITED\n");
+		printf("CXL_FMD_STATUS=%d\n", exit_code(status));
+		goto out;
+	}
+
+stop:
+	printf("CXL_FMD_STATUS=%d\n", stop_cxl_fmd());
 
 out:
 	sync();

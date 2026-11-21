@@ -261,7 +261,8 @@ def test_testing_md_counts_match_collection():
     table = section((DOCS / "testing.md").read_text(), "### Test Files")
     rows = dict(re.findall(r"^\| `(test_\w+\.py)` \|.*\| (\d+) \|$", table, re.M))
     rows = {name: int(n) for name, n in rows.items()}
-    files = {p.name for p in tests.glob("test_*.py")}
+    # pytest collects tests/qemu/ too
+    files = {p.name for p in tests.rglob("test_*.py")}
     assert sorted(files - set(rows)) == [], "modules with no row"
     assert sorted(set(rows) - files) == [], "rows of no module"
     wrong = {name: (rows[name], collected.get(name, 0))

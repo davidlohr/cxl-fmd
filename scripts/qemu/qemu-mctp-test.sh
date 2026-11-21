@@ -3,8 +3,9 @@
 #
 # QEMU CXL MCTP Redfish Test Script
 #
-# Builds cxl-fmd and a minimal initramfs, then runs Redfish API tests
-# against QEMU-emulated CXL devices using MCTP over I2C transport.
+# Builds cxl-fmd and a minimal initramfs, boots QEMU with a CXL switch and
+# two Type3 devices, and runs tests/qemu on the host against cxl-fmd in the
+# guest, which reaches them by MCTP over I2C (common.sh says how).
 #
 # This script creates a CXL switch topology with:
 # - CXL switch with mailbox CCI exposed via i2c_mctp_cxl
@@ -29,6 +30,8 @@ TIMEOUT=120
 VERBOSE=""
 WORKDIR=""
 
+. "$SCRIPT_DIR/common.sh"
+
 # MCTP configuration
 MCTP_NET=11
 MCTP_LOCAL_EID=50
@@ -48,14 +51,19 @@ Required:
 
 Options:
   -q, --qemu <path>       Path to QEMU binary (default: qemu-system-x86_64)
-  -t, --timeout <secs>    Test timeout in seconds (default: 120)
+  -t, --timeout <secs>    Seconds for cxl-fmd to be ready (default: 120)
   -v, --verbose           Verbose output
   -h, --help              Show this help
 
 Environment:
   QEMU_BIN                Alternative way to specify QEMU path
+  KEEP_WORKDIR=1          Keep the logs when the tests pass too
+
+Host Requirements:
+  python3 with pytest and requests (tests/requirements-test.txt)
 
 Kernel Requirements:
+  CONFIG_VIRTIO_NET=y
   CONFIG_MCTP=y
   CONFIG_MCTP_TRANSPORT_I2C=y
   CONFIG_I2C_ASPEED=y (may require patches for ACPI support)
@@ -72,14 +80,6 @@ EOF
     exit "${1:-1}"
 }
 
-cleanup() {
-    [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ] && rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-
-log() { echo "[*] $*"; }
-die() { echo "[ERROR] $*" >&2; exit 1; }
-
 check_requirements() {
     command -v "$QEMU_BIN" &>/dev/null || die "QEMU not found: $QEMU_BIN"
     command -v meson &>/dev/null || die "meson not found"
@@ -87,6 +87,7 @@ check_requirements() {
     "$QEMU_BIN" -device help 2>&1 | grep -q "cxl-type3" || die "QEMU lacks CXL support"
     "$QEMU_BIN" -device help 2>&1 | grep -q "cxl-upstream" || die "QEMU lacks CXL switch support"
     "$QEMU_BIN" -device help 2>&1 | grep -q "i2c_mctp_cxl" || die "QEMU lacks i2c_mctp_cxl device (required for MCTP testing)"
+    check_host_requirements
 }
 
 build_cxl_fmd() {
@@ -97,17 +98,6 @@ build_cxl_fmd() {
         > "$WORKDIR/meson.log" 2>&1 || { cat "$WORKDIR/meson.log"; die "Meson setup failed"; }
     meson compile -C "$WORKDIR/build" \
         >> "$WORKDIR/meson.log" 2>&1 || { cat "$WORKDIR/meson.log"; die "Build failed"; }
-}
-
-copy_binary_with_libs() {
-    local binary="$1" destdir="$2" destbin="$3"
-    cp "$binary" "$destdir/$destbin"
-    chmod +x "$destdir/$destbin"
-    ldd "$binary" 2>/dev/null | grep -oP '/[^ ]+' | while read -r lib; do
-        [ -f "$lib" ] || continue
-        mkdir -p "$destdir$(dirname "$lib")"
-        [ -f "$destdir$lib" ] || cp "$lib" "$destdir$lib"
-    done
 }
 
 create_initramfs() {
@@ -124,16 +114,6 @@ create_initramfs() {
     local libcxlmi="$WORKDIR/build/subprojects/libcxlmi/src/libcxlmi.so"
     if [ -f "$libcxlmi" ]; then
         cp "$libcxlmi" "$initramfs_dir/lib/"
-    fi
-
-    # Copy curl for API testing
-    if command -v curl &>/dev/null; then
-        copy_binary_with_libs "$(command -v curl)" "$initramfs_dir" "bin/curl"
-    fi
-
-    # Copy jq for JSON parsing (optional)
-    if command -v jq &>/dev/null; then
-        copy_binary_with_libs "$(command -v jq)" "$initramfs_dir" "bin/jq"
     fi
 
     # Copy mctp tools and dbus
@@ -226,7 +206,6 @@ run_qemu() {
     truncate -s 256M "$WORKDIR/cxl-mem1.raw"
     truncate -s 512M "$WORKDIR/cxl-mem2.raw"
 
-    local serial_log="$WORKDIR/serial.log"
     local append_opts="console=ttyS0 panic=-1 rdinit=/init cxlfmd_test.mctp=1"
     [ -n "$VERBOSE" ] && append_opts="$append_opts cxlfmd_test.verbose=1"
 
@@ -239,25 +218,20 @@ run_qemu() {
     append_opts="$append_opts cxlfmd_test.type3_1_i2c_addr=$TYPE3_1_I2C_ADDR"
     append_opts="$append_opts cxlfmd_test.type3_2_i2c_addr=$TYPE3_2_I2C_ADDR"
 
-    set +e
-    set -o pipefail
-
-    # QEMU topology:
+    # QEMU topology, which tests/qemu/test_qemu.py expects as "mctp":
     # - pxb-cxl (CXL host bridge)
     #   - cxl-rp (root port)
-    #     - cxl-upstream (switch upstream port)
-    #       - cxl-downstream port 0 -> cxl-type3 (cxl-pmem1)
+    #     - cxl-upstream (switch upstream port, sn 1234)
+    #       - cxl-downstream port 0 -> cxl-type3 (cxl-pmem1, sn 3, 256M)
     #       - cxl-downstream port 1 -> virtio-rng (placeholder)
-    #       - cxl-downstream port 2 -> cxl-type3 (cxl-pmem2)
+    #       - cxl-downstream port 2 -> cxl-type3 (cxl-pmem2, sn 4, 512M)
     # - aspeed.i2c.bus.0 (I2C bus for MCTP transport)
     #   - i2c_mctp_cxl devices for switch and Type3 devices
 
-    timeout --foreground "$TIMEOUT" stdbuf -oL "$QEMU_BIN" \
+    run_qemu_and_test mctp "$append_opts" \
         -machine q35,accel=kvm,cxl=on -m 2G -smp 4 -cpu host \
-        -nographic -no-reboot -monitor none \
         -kernel "$KERNEL" \
         -initrd "$WORKDIR/initramfs.cpio.gz" \
-        -append "$append_opts" \
         -object memory-backend-file,id=cxl-mem1,mem-path="$WORKDIR/cxl-mem1.raw",size=256M \
         -object memory-backend-file,id=cxl-mem2,mem-path="$WORKDIR/cxl-mem2.raw",size=512M \
         -object memory-backend-file,id=cxl-lsa1,mem-path="$WORKDIR/cxl-lsa1.raw",size=1M \
@@ -275,22 +249,7 @@ run_qemu() {
         -machine cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G,cxl-fmw.0.interleave-granularity=1k \
         -device i2c_mctp_cxl,bus=aspeed.i2c.bus.0,address=$SWITCH_I2C_ADDR,target=us0 \
         -device i2c_mctp_cxl,bus=aspeed.i2c.bus.0,address=$TYPE3_1_I2C_ADDR,target=cxl-pmem1 \
-        -device i2c_mctp_cxl,bus=aspeed.i2c.bus.0,address=$TYPE3_2_I2C_ADDR,target=cxl-pmem2 \
-        -serial stdio 2>&1 | stdbuf -oL tee "$serial_log"
-    local rc=${PIPESTATUS[0]}
-    set +o pipefail
-    set -e
-
-    [ $rc -eq 124 ] && log "QEMU timed out after ${TIMEOUT}s"
-    echo ""
-
-    if grep -q "TEST_RESULT=PASS" "$serial_log" 2>/dev/null; then
-        log "=== TESTS PASSED ==="; return 0
-    elif grep -q "TEST_RESULT=FAIL" "$serial_log" 2>/dev/null; then
-        log "=== TESTS FAILED ==="; return 1
-    else
-        log "=== TESTS INCONCLUSIVE ==="; return 1
-    fi
+        -device i2c_mctp_cxl,bus=aspeed.i2c.bus.0,address=$TYPE3_2_I2C_ADDR,target=cxl-pmem2
 }
 
 # Parse arguments

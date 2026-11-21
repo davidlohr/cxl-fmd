@@ -3,8 +3,9 @@
 #
 # QEMU CXL Redfish Test Script
 #
-# Builds cxl-fmd and a minimal initramfs, then runs Redfish API tests
-# against QEMU-emulated CXL Type3 devices using ioctl transport.
+# Builds cxl-fmd and a minimal initramfs, boots QEMU with two CXL Type3
+# devices, and runs tests/qemu on the host against cxl-fmd in the guest,
+# which reaches the devices by ioctl (common.sh says how).
 
 set -e
 
@@ -16,6 +17,8 @@ TIMEOUT=120
 VERBOSE=""
 WORKDIR=""
 
+. "$SCRIPT_DIR/common.sh"
+
 usage() {
     cat <<EOF
 Usage: $0 --kernel <bzImage> [options]
@@ -25,12 +28,19 @@ Required:
 
 Options:
   -q, --qemu <path>       Path to QEMU binary (default: qemu-system-x86_64)
-  -t, --timeout <secs>    Test timeout in seconds (default: 120)
+  -t, --timeout <secs>    Seconds for cxl-fmd to be ready (default: 120)
   -v, --verbose           Verbose output
   -h, --help              Show this help
 
 Environment:
   QEMU_BIN                Alternative way to specify QEMU path
+  KEEP_WORKDIR=1          Keep the logs when the tests pass too
+
+Kernel Requirements:
+  CXL (CONFIG_CXL_BUS, _PCI, _ACPI, _MEM, _PORT) and CONFIG_VIRTIO_NET built in
+
+Host Requirements:
+  python3 with pytest and requests (tests/requirements-test.txt)
 
 Example:
   $0 --kernel /boot/vmlinuz-\$(uname -r)
@@ -39,19 +49,12 @@ EOF
     exit "${1:-1}"
 }
 
-cleanup() {
-    [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ] && rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-
-log() { echo "[*] $*"; }
-die() { echo "[ERROR] $*" >&2; exit 1; }
-
 check_requirements() {
     command -v "$QEMU_BIN" &>/dev/null || die "QEMU not found: $QEMU_BIN"
     command -v meson &>/dev/null || die "meson not found"
     [ -f "$KERNEL" ] || die "Kernel not found: $KERNEL"
     "$QEMU_BIN" -device help 2>&1 | grep -q "cxl-type3" || die "QEMU lacks CXL support"
+    check_host_requirements
 }
 
 build_cxl_fmd() {
@@ -63,17 +66,6 @@ build_cxl_fmd() {
         >> "$WORKDIR/meson.log" 2>&1 || { cat "$WORKDIR/meson.log"; die "Build failed"; }
 }
 
-copy_binary_with_libs() {
-    local binary="$1" destdir="$2" destbin="$3"
-    cp "$binary" "$destdir/$destbin"
-    chmod +x "$destdir/$destbin"
-    ldd "$binary" 2>/dev/null | grep -oP '/[^ ]+' | while read -r lib; do
-        [ -f "$lib" ] || continue
-        mkdir -p "$destdir$(dirname "$lib")"
-        [ -f "$destdir$lib" ] || cp "$lib" "$destdir$lib"
-    done
-}
-
 create_initramfs() {
     log "Creating initramfs..."
     local initramfs_dir="$WORKDIR/initramfs"
@@ -83,21 +75,6 @@ create_initramfs() {
     gcc -O2 -Wall "$SCRIPT_DIR/qemu-init.c" -o "$WORKDIR/init" || die "Failed to compile init"
     copy_binary_with_libs "$WORKDIR/init" "$initramfs_dir" "init"
     copy_binary_with_libs "$WORKDIR/build/cxl-fmd" "$initramfs_dir" "bin/cxl-fmd"
-
-    # Copy curl for API testing (if available)
-    if command -v curl &>/dev/null; then
-        copy_binary_with_libs "$(command -v curl)" "$initramfs_dir" "bin/curl"
-    else
-        log "Warning: curl not found, using wget"
-        if command -v wget &>/dev/null; then
-            copy_binary_with_libs "$(command -v wget)" "$initramfs_dir" "bin/wget"
-        fi
-    fi
-
-    # Copy jq for JSON parsing (optional but helpful)
-    if command -v jq &>/dev/null; then
-        copy_binary_with_libs "$(command -v jq)" "$initramfs_dir" "bin/jq"
-    fi
 
     # Copy libcxlmi from build directory (ldd may not find it via RPATH)
     local libcxlmi="$WORKDIR/build/subprojects/libcxlmi/src/libcxlmi.so"
@@ -116,21 +93,15 @@ create_initramfs() {
         gzip -9 > "$WORKDIR/initramfs.cpio.gz"
 }
 
+# The devices tests/qemu/test_qemu.py expects of the "ioctl" topology
 run_qemu() {
-    log "Starting QEMU..."
+    local append="console=ttyS0 panic=-1 rdinit=/init cxlfmd_test.devices=2"
+    [ -n "$VERBOSE" ] && append="$append cxlfmd_test.verbose=1"
 
-    local serial_log="$WORKDIR/serial.log"
-    local append_opts="console=ttyS0 panic=-1 rdinit=/init"
-    [ -n "$VERBOSE" ] && append_opts="$append_opts cxlfmd_test.verbose=1"
-
-    set +e
-    set -o pipefail
-    timeout --foreground "$TIMEOUT" stdbuf -oL "$QEMU_BIN" \
+    run_qemu_and_test ioctl "$append" \
         -machine q35,accel=kvm,cxl=on -m 2G -smp 2 -cpu host \
-        -nographic -no-reboot -monitor none \
         -kernel "$KERNEL" \
         -initrd "$WORKDIR/initramfs.cpio.gz" \
-        -append "$append_opts" \
         -object memory-backend-ram,id=cxl-vmem1,size=256M \
         -object memory-backend-ram,id=cxl-vmem2,size=512M \
         -device pxb-cxl,bus_nr=12,bus=pcie.0,id=cxl.1 \
@@ -138,22 +109,7 @@ run_qemu() {
         -device cxl-rp,port=1,bus=cxl.1,id=root_port1,chassis=0,slot=3 \
         -device cxl-type3,bus=root_port0,volatile-memdev=cxl-vmem1,id=cxl-vmem0,sn=0xDEADBEEF \
         -device cxl-type3,bus=root_port1,volatile-memdev=cxl-vmem2,id=cxl-vmem1,sn=0xCAFEBABE \
-        -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G \
-        -serial stdio 2>&1 | stdbuf -oL tee "$serial_log"
-    local rc=${PIPESTATUS[0]}
-    set +o pipefail
-    set -e
-
-    [ $rc -eq 124 ] && log "QEMU timed out after ${TIMEOUT}s"
-    echo ""
-
-    if grep -q "TEST_RESULT=PASS" "$serial_log" 2>/dev/null; then
-        log "=== TESTS PASSED ==="; return 0
-    elif grep -q "TEST_RESULT=FAIL" "$serial_log" 2>/dev/null; then
-        log "=== TESTS FAILED ==="; return 1
-    else
-        log "=== TESTS INCONCLUSIVE ==="; return 1
-    fi
+        -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G
 }
 
 # Parse arguments
