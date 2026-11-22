@@ -149,6 +149,20 @@ A check for a known defect is written with `XFAIL()`. It is reported as
 which does fail, so that the check is turned into a `CHECK()`. The `xfail`
 lines are therefore the list of discovery defects the tests currently pin down.
 
+An endpoint is taken as opened through the kernel's mailbox (`/dev/cxl`)
+when the test says so with `fmd_endpoint_attach_ioctl()`, before
+`fmd_discover()`, naming the node and its sysfs directory: the scan of
+`/dev/cxl` (`scan_ioctl_nodes()`, which has `/dev/cxl` written in) is not
+run, and sysfs is a directory the test makes (`sysfs_tree_new()`), with
+the files the kernel has for a memory device and its PCI function.
+`ctx->config.sysfs_root` (NULL: `/sys`, and no option sets it) is where
+the scan looks for `<root>/dev/char`; the tests call
+`fmd_sysfs_char_dir()` with a root of their own instead. A memory
+device's tests queue an Identify and a Get Response Message Limit that
+would make it a switch of another serial number and a limit of 2^8
+(`answer_poisoned()`). Identify being sent shows in each; Get Response
+Message Limit only in those that expect a limit above 2^8.
+
 Limits, from the libcxlmi mock endpoint:
 
 - It matches a command by opcode only, so the tunnel a command is sent through

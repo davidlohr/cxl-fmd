@@ -48,6 +48,7 @@ src = files(
     'src/main.c',
     'src/log.c',
     'src/discovery.c',
+    'src/sysfs.c',
     'src/topology.c',
     'src/conn_view.c',
     'src/mock.c',

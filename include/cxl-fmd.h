@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <pthread.h>
 #include <time.h>
+#include <limits.h>
+#include <sys/types.h>
 
 #include <libcxlmi.h>
 #include <microhttpd.h>
@@ -1619,6 +1621,16 @@ struct fmd_redfish {
 };
 
 
+/* src/sysfs.c: what the kernel says of a /dev/cxl node, read from sysfs */
+enum fmd_sysfs_kind {
+	/* a Type 3 memory device: Identify is not sent */
+	FMD_SYSFS_TYPE3,
+	/* of class 0C0B00h, or with no sysfs not named memN: it is sent */
+	FMD_SYSFS_IDENTIFY,
+	/* anything else: not discovered */
+	FMD_SYSFS_SKIP,
+};
+
 struct fmd_ctx {
 	/* libcxlmi context */
 	struct cxlmi_ctx *cxlmi;
@@ -1665,6 +1677,20 @@ struct fmd_ctx {
 	 */
 	struct cxlmi_endpoint **ioctl_eps;
 	int nioctl_eps;
+	/*
+	 * The /dev/cxl node each of them was opened from, and its device in
+	 * sysfs, where what Identify would say of a memory device is read
+	 * (see fmd_sysfs_identify()), once, when it is opened
+	 */
+	struct fmd_ioctl_node {
+		struct cxlmi_endpoint *ep;
+		char name[NAME_MAX + 1];	/* under /dev/cxl */
+		dev_t rdev;
+		char *sysfs_dir;		/* NULL if not found */
+		enum fmd_sysfs_kind kind;
+		struct cxlmi_cmd_identify_rsp identify;	/* FMD_SYSFS_TYPE3 */
+	} *ioctl_nodes;
+	int nioctl_nodes;
 	/*
 	 * Serializes DCD state changes (refresh, event drain, add/release)
 	 * across the event loop and the Redfish threads. The topology rwlock
@@ -1716,6 +1742,11 @@ struct fmd_ctx {
 		unsigned int http_threads;	/* threads serving requests */
 		char *mock_topology_path;
 		char *state_dir;		/* --state-dir: the journal's */
+		/*
+		 * Where sysfs is, NULL for /sys. No option sets it: it is
+		 * for the tests, which make one of their own.
+		 */
+		const char *sysfs_root;
 	} config;
 };
 
@@ -2524,6 +2555,35 @@ int fmd_refresh_health(struct fmd_ctx *ctx, struct fmd_component *dev);
  * host's: records cleared there would be taken from the kernel's driver.
  */
 bool fmd_endpoint_owns_events(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);
+
+/*
+ * Record @ep as opened through the kernel's mailbox, from /dev/cxl/@name,
+ * a character device numbered @rdev whose device is at @sysfs_dir in sysfs
+ * (NULL if not found; copied), and what it is, read from there
+ * (fmd_sysfs_identify()). Returns 0, or -1 if out of memory, with nothing
+ * recorded.
+ */
+int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			      const char *name, dev_t rdev, const char *sysfs_dir);
+
+/*
+ * What @n is, and for FMD_SYSFS_TYPE3, what Identify would say of it in
+ * @id. Sends no command.
+ */
+enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
+				       struct cxlmi_cmd_identify_rsp *id);
+
+/*
+ * The sysfs directory of the character device @rdev under @root (NULL for
+ * /sys): <root>/dev/char/MAJ:MIN resolved. Allocated; NULL if not found.
+ */
+char *fmd_sysfs_char_dir(const char *root, dev_t rdev);
+
+/*
+ * A number as sysfs prints it, in @s: decimal, or hexadecimal after 0x,
+ * then a newline or nothing. Returns 0, or -1 if @s is not one.
+ */
+int fmd_sysfs_parse_u64(const char *s, uint64_t *v);
 
 /* One switch: some of its ports, or all of it. fabric_lock held exclusively */
 int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,

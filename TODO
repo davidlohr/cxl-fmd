@@ -5,6 +5,11 @@
 - Users of cxl-fmd (authentication)
 - State for mock topologies.
 - Testing, testing, testing.
+- ioctl memdevs (/dev/cxl/memN): untunnelled 5500h/5400h/5600h are
+  still sent to the primary mailbox (incl. the 5500h of
+  discover_known_endpoint() for a memN already found by MCTP); 4101h,
+  4304h and 45xx are offered though the kernel EPERMs them; a failed Get
+  Security State reads as 0.
 - OpenBMC integration: bmcweb is the only Redfish service on an OpenBMC
   BMC, so a second service root on another port is not reachable from
   it. Export the topology and DCD state as D-Bus objects (interfaces

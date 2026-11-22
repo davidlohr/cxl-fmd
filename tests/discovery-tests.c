@@ -19,6 +19,7 @@
  * the defect is fixed it reports XPASS, which does, so that the check gets
  * turned into a CHECK().
  */
+#define _GNU_SOURCE	/* nftw() */
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -31,6 +32,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <ftw.h>
+#include <limits.h>
+
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -16627,6 +16633,664 @@ out:
 	report("a command whose journal record cannot be synced is not sent", before);
 }
 
+/*
+ * A sysfs of the tests' own, under a directory made for it: a PCI function
+ * at devices/pci with a memory device at devices/pci/mem0, as the kernel
+ * makes them, and dev/char for the character devices.
+ */
+struct sysfs_tree {
+	char root[64];
+	char pci[128];
+	char mem[PATH_MAX];
+};
+
+static void sysfs_mkdir(const char *dir)
+{
+	if (mkdir(dir, 0755) && errno != EEXIST) {
+		printf("FAIL  cannot make %s: %s\n", dir, strerror(errno));
+		exit(1);
+	}
+}
+
+static void sysfs_tree_new(struct sysfs_tree *t)
+{
+	char dir[PATH_MAX];
+
+	(void)snprintf(t->root, sizeof(t->root), "/tmp/cxl-fmd-sysfs-XXXXXX");
+	if (!mkdtemp(t->root)) {
+		printf("FAIL  cannot make a sysfs tree: %s\n", strerror(errno));
+		exit(1);
+	}
+	(void)snprintf(dir, sizeof(dir), "%s/devices", t->root);
+	sysfs_mkdir(dir);
+	(void)snprintf(t->pci, sizeof(t->pci), "%s/devices/pci", t->root);
+	sysfs_mkdir(t->pci);
+	(void)snprintf(t->mem, sizeof(t->mem), "%s/mem0", t->pci);
+	sysfs_mkdir(t->mem);
+	(void)snprintf(dir, sizeof(dir), "%s/dev", t->root);
+	sysfs_mkdir(dir);
+	(void)snprintf(dir, sizeof(dir), "%s/dev/char", t->root);
+	sysfs_mkdir(dir);
+}
+
+/* @dir/@file holds @text; NULL @text removes it */
+static void sysfs_put(const char *dir, const char *file, const char *text)
+{
+	char path[PATH_MAX];
+	FILE *f;
+
+	(void)snprintf(path, sizeof(path), "%s/%s", dir, file);
+	if (!text) {
+		(void)unlink(path);
+		return;
+	}
+	f = fopen(path, "w");
+	if (!f) {
+		printf("FAIL  cannot write %s: %s\n", path, strerror(errno));
+		exit(1);
+	}
+	fputs(text, f);
+	fclose(f);
+}
+
+static int sysfs_rm(const char *path, const struct stat *st, int flag,
+		    struct FTW *ftw)
+{
+	(void)st; (void)flag; (void)ftw;
+	return remove(path);
+}
+
+static void sysfs_tree_free(struct sysfs_tree *t)
+{
+	(void)nftw(t->root, sysfs_rm, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+/*
+ * The PCI function of a memory device as QEMU's Type 3 device has it
+ * (class 0x050210, Intel 0x0d93), of class @class; and its memory device
+ * of @serial and @payload_max, as the kernel prints them. NULL leaves a
+ * file out.
+ */
+static void sysfs_memdev(struct sysfs_tree *t, const char *class,
+			 const char *serial, const char *payload_max)
+{
+	sysfs_put(t->pci, "class", class);
+	sysfs_put(t->pci, "vendor", "0x8086\n");
+	sysfs_put(t->pci, "device", "0x0d93\n");
+	sysfs_put(t->pci, "subsystem_vendor", "0x1af4\n");
+	sysfs_put(t->pci, "subsystem_device", "0x1100\n");
+	sysfs_put(t->mem, "serial", serial);
+	sysfs_put(t->mem, "payload_max", payload_max);
+}
+
+/*
+ * Put @ep among the endpoints opened through the kernel's mailbox, as the
+ * scan of /dev/cxl does, from /dev/cxl/@name whose device is at @dir in
+ * sysfs (NULL: not found). Before fmd_discover(), so that it is discovered
+ * as such.
+ */
+static void ioctl_node_at(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			  const char *name, const char *dir)
+{
+	if (fmd_endpoint_attach_ioctl(ctx, ep, name, makedev(250, 0), dir)) {
+		printf("FAIL  out of memory\n");
+		exit(1);
+	}
+}
+
+/*
+ * What would tell that Identify (0001h) or Get Response Message Limit
+ * (0003h) was sent to @ep: a switch of serial 0x1111, and a limit of 2^8.
+ */
+static void answer_poisoned(struct cxlmi_endpoint *ep)
+{
+	answer_identify(ep, 0x1111, 0x00);
+	answer(ep, 0x0003, (uint8_t[1]){ 8 }, 1);
+}
+
+/*
+ * A memory device opened through the kernel (/dev/cxl/mem0). Identify and
+ * Get Response Message Limit are "PMB = Prohibited on the primary and
+ * secondary mailboxes" (Table 8-215), and QEMU answers neither: what they
+ * would say is read from sysfs, and they are not sent.
+ */
+static void test_ioctl_memdev_no_identify(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sysfs_tree t;
+	int before = failures;
+	struct fmd_sld *sld;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0xdeadbeef\n", "2048\n");
+	ioctl_node_at(ctx, ep, "mem0", t.mem);
+	answer_poisoned(ep);
+	answer_memdev_identify(ep, 64, 64, 0);
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xdeadbeef);
+	sld = fmd_topology_find_sld(&ctx->topology, id);
+	CHECK(sld, "no SLD %s", id);
+	if (sld) {
+		CHECK(sld->base.ep == ep, "SLD is not on its endpoint");
+		CHECK(sld->identify.serial_num == 0xdeadbeef, "serial %" PRIx64,
+		      (uint64_t)sld->identify.serial_num);
+		CHECK(sld->identify.vendor_id == 0x8086 &&
+		      sld->identify.device_id == 0x0d93, "%04x:%04x",
+		      sld->identify.vendor_id, sld->identify.device_id);
+		CHECK(sld->identify.subsys_vendor_id == 0x1af4 &&
+		      sld->identify.subsys_id == 0x1100, "subsystem %04x:%04x",
+		      sld->identify.subsys_vendor_id, sld->identify.subsys_id);
+		CHECK(sld->identify.component_type == 0x03, "component type %d",
+		      sld->identify.component_type);
+		CHECK(sld->base.msg_limit == 1024, "msg_limit %u",
+		      sld->base.msg_limit);
+		CHECK(sld->memory_size == 64ULL << 28, "total capacity %" PRIu64,
+		      sld->memory_size);
+	}
+	CHECK(ctx->topology.root->device_count == 1, "%d devices",
+	      ctx->topology.root->device_count);
+	CHECK(ctx->topology.root->switch_count == 0, "%d switches",
+	      ctx->topology.root->switch_count);
+	device_id(id, sizeof(id), 0x1111);
+	CHECK(!fmd_topology_find(&ctx->topology, id), "%s: Identify was sent", id);
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("ioctl memory device: no Identify", before);
+}
+
+/*
+ * The Maximum Supported Message Size read from payload_max is 2^8 to 2^10
+ * (Table 8-216): what is more is held to 2^10, and what is not a number is
+ * 2^8, as is no payload_max at all.
+ */
+static void test_ioctl_memdev_payload_max(void)
+{
+	static const struct {
+		const char *payload_max;
+		uint16_t msg_limit;
+	} cases[] = {
+		{ "512\n", 512 },
+		{ "4096\n", 1024 },
+		{ "1048576\n", 1024 },
+		{ "garbage\n", 256 },
+		{ "128\n", 256 },
+		{ NULL, 256 },
+	};
+	int before = failures;
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sysfs_tree t;
+		struct fmd_sld *sld;
+		char id[FMD_MAX_ID_LEN];
+
+		sysfs_tree_new(&t);
+		sysfs_memdev(&t, "0x050210\n", "0xdeadbeef\n", cases[i].payload_max);
+		ioctl_node_at(ctx, ep, "mem0", t.mem);
+		answer_poisoned(ep);
+		answer_memdev_identify(ep, 64, 64, 0);
+
+		fmd_discover(ctx);
+
+		device_id(id, sizeof(id), 0xdeadbeef);
+		sld = fmd_topology_find_sld(&ctx->topology, id);
+		CHECK(sld && sld->base.msg_limit == cases[i].msg_limit,
+		      "payload_max %s: msg_limit %u, not %u",
+		      cases[i].payload_max ? cases[i].payload_max : "(none)",
+		      sld ? sld->base.msg_limit : 0, cases[i].msg_limit);
+
+		fmd_ctx_free(ctx);
+		sysfs_tree_free(&t);
+	}
+	report("ioctl memory device: message size from payload_max", before);
+}
+
+/*
+ * A memory device of no Device Serial Number (QEMU's, without sn=): the
+ * kernel prints "0x0", which identifies nothing. It is named after its
+ * endpoint, as one that said so in Identify is.
+ */
+static void test_ioctl_memdev_serial_zero(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sysfs_tree t;
+	int before = failures;
+	struct fmd_sld *sld;
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0x0\n", "2048\n");
+	ioctl_node_at(ctx, ep, "mem0", t.mem);
+	answer_poisoned(ep);
+	answer_memdev_identify(ep, 64, 64, 0);
+
+	fmd_discover(ctx);
+
+	sld = fmd_topology_find_sld(&ctx->topology, "cxl_ep0");
+	CHECK(sld, "no SLD cxl_ep0");
+	if (sld) {
+		CHECK(sld->identify.serial_num == 0, "serial %" PRIx64,
+		      (uint64_t)sld->identify.serial_num);
+		CHECK(sld->identify.vendor_id == 0x8086, "vendor %04x",
+		      sld->identify.vendor_id);
+		CHECK(sld->base.msg_limit == 1024, "msg_limit %u",
+		      sld->base.msg_limit);
+	}
+	CHECK(ctx->topology.root->device_count == 1 &&
+	      ctx->topology.root->switch_count == 0, "%d devices, %d switches",
+	      ctx->topology.root->device_count, ctx->topology.root->switch_count);
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("ioctl memory device: serial 0x0", before);
+}
+
+/*
+ * cxl_test: the memory device's parent is a platform device, with no PCI
+ * files, and it has a serial, which only a Type 3 memory device has. A
+ * Type 3 device, of no PCI IDs.
+ */
+static void test_ioctl_memdev_cxl_test(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	static const char *const pci_files[] = {
+		"class", "vendor", "device", "subsystem_vendor", "subsystem_device",
+	};
+	struct sysfs_tree t;
+	int before = failures;
+	struct fmd_sld *sld;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, NULL, "0x8a34567890abcdef\n", "4096\n");
+	for (size_t i = 0; i < sizeof(pci_files) / sizeof(pci_files[0]); i++)
+		sysfs_put(t.pci, pci_files[i], NULL);
+	ioctl_node_at(ctx, ep, "mem0", t.mem);
+	answer_poisoned(ep);
+	answer_memdev_identify(ep, 64, 64, 0);
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0x8a34567890abcdefULL);
+	sld = fmd_topology_find_sld(&ctx->topology, id);
+	CHECK(sld, "no SLD %s", id);
+	if (sld) {
+		CHECK(!sld->identify.vendor_id && !sld->identify.device_id &&
+		      !sld->identify.subsys_vendor_id && !sld->identify.subsys_id,
+		      "IDs %04x:%04x %04x:%04x", sld->identify.vendor_id,
+		      sld->identify.device_id, sld->identify.subsys_vendor_id,
+		      sld->identify.subsys_id);
+		CHECK(sld->identify.component_type == 0x03, "component type %d",
+		      sld->identify.component_type);
+	}
+	CHECK(ctx->topology.root->device_count == 1, "%d devices",
+	      ctx->topology.root->device_count);
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("ioctl memory device under cxl_test", before);
+}
+
+/*
+ * A /dev/cxl node of a memory device that is not a Type 3 one: a Type 2
+ * device's (of the class of what it is, a NIC's here), or of no class at
+ * all, and with no serial, which only a Type 3 memory device has. It is
+ * not discovered, is sent nothing, and is not looked at again.
+ */
+static void test_ioctl_memdev_not_type3(void)
+{
+	static const char *const classes[] = { NULL, "0x020000\n" };
+	int before = failures;
+
+	for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sysfs_tree t;
+		unsigned int sent;
+
+		sysfs_tree_new(&t);
+		sysfs_memdev(&t, classes[i], NULL, NULL);
+		ioctl_node_at(ctx, ep, "mem0", t.mem);
+		answer_poisoned(ep);
+		answer_memdev_identify(ep, 64, 64, 0);
+
+		fmd_discover(ctx);
+		sent = commands_sent(ep);
+		CHECK(sent == 0, "class %s: %u commands sent",
+		      classes[i] ? classes[i] : "(none)", sent);
+		CHECK(ctx->topology.root->device_count == 0 &&
+		      ctx->topology.root->switch_count == 0,
+		      "%d devices, %d switches", ctx->topology.root->device_count,
+		      ctx->topology.root->switch_count);
+		CHECK(ctx->nknown_eps == 1 && ctx->nretry_eps == 0,
+		      "%d known, %d to retry", ctx->nknown_eps, ctx->nretry_eps);
+
+		fmd_rescan(ctx);
+		sent = commands_sent(ep);
+		CHECK(sent == 0, "after a re-scan: %u commands sent", sent);
+		CHECK(ctx->topology.root->device_count == 0, "after a re-scan: "
+		      "%d devices", ctx->topology.root->device_count);
+
+		fmd_ctx_free(ctx);
+		sysfs_tree_free(&t);
+	}
+	report("ioctl memory device that is not Type 3", before);
+}
+
+/*
+ * A /dev/cxl node whose PCI function is a "CXL Fabric Management Host
+ * Interface controller" (Section 8.1.13.1), a switch's mailbox CCI, where
+ * Identify is not prohibited: it is sent, as is Get Response Message
+ * Limit, and the switch is discovered. A serial file, which a memory
+ * device has, does not make it one.
+ */
+static void test_ioctl_switch_cci(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, 0x5005);
+	struct sysfs_tree t;
+	int before = failures;
+	struct fmd_switch *sw;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x0c0b00\n", "0x5005\n", NULL);
+	ioctl_node_at(ctx, ep, "switch0", t.mem);
+	/* not Identify's 2^9: a limit of 2^8 tells that it was sent */
+	answer(ep, 0x0003, (uint8_t[1]){ 8 }, 1);	/* Response Message Limit */
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0x5005);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sw, "no switch %s", id);
+	if (sw) {
+		CHECK(sw->base.ep == ep, "switch is not on its endpoint");
+		/* Identify said 2^9, Get Response Message Limit 2^8 */
+		CHECK(sw->base.msg_limit == 256, "msg_limit %u: Get Response "
+		      "Message Limit was not sent", sw->base.msg_limit);
+	}
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("ioctl switch mailbox CCI: Identify", before);
+}
+
+/*
+ * A memory device that could not be discovered for the moment (Get LD
+ * Info Retry Required), and whose sysfs has gone by the time it is tried
+ * again (unbound): what it is was read when it was opened, and it is
+ * discovered as that, not taken for one that is not a Type 3 device.
+ */
+static void test_ioctl_memdev_retry(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sysfs_tree t;
+	int before = failures, added;
+	struct fmd_sld *sld;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0xdeadbeef\n", "2048\n");
+	ioctl_node_at(ctx, ep, "mem0", t.mem);
+	answer_rc(ep, 0x5400, CXLMI_RET_RETRY);
+
+	fmd_discover(ctx);
+	CHECK(ctx->topology.root->device_count == 0, "%d devices",
+	      ctx->topology.root->device_count);
+	CHECK(ctx->nretry_eps == 1 && ctx->nknown_eps == 0,
+	      "%d to retry, %d known", ctx->nretry_eps, ctx->nknown_eps);
+
+	sysfs_tree_free(&t);
+	cxlmi_mock_clear_responses(ep);
+	answer_poisoned(ep);
+	answer_memdev_identify(ep, 64, 64, 0);
+
+	added = fmd_rescan(ctx);
+	CHECK(added == 1, "a re-scan added %d", added);
+	device_id(id, sizeof(id), 0xdeadbeef);
+	sld = fmd_topology_find_sld(&ctx->topology, id);
+	CHECK(sld, "no SLD %s", id);
+	if (sld)
+		CHECK(sld->base.msg_limit == 1024, "msg_limit %u",
+		      sld->base.msg_limit);
+	CHECK(ctx->nretry_eps == 0 && ctx->nknown_eps == 1,
+	      "%d to retry, %d known", ctx->nretry_eps, ctx->nknown_eps);
+
+	fmd_ctx_free(ctx);
+	report("ioctl memory device retried after its sysfs has gone", before);
+}
+
+/*
+ * No sysfs (not mounted, or the node's device not in it): a node the
+ * kernel names as a memory device (mem<N>) is a Type 3 device of which
+ * nothing more is known, named after its endpoint, and not asked again;
+ * any other is sent Identify.
+ */
+static void test_ioctl_no_sysfs(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *mem = new_device(ctx);
+	struct cxlmi_endpoint *sw_ep = new_switch(ctx, 0x5006);
+	int before = failures, added;
+	struct fmd_sld *sld;
+	char id[FMD_MAX_ID_LEN];
+
+	ioctl_node_at(ctx, mem, "mem0", NULL);
+	answer_poisoned(mem);
+	answer_memdev_identify(mem, 64, 64, 0);
+	ioctl_node_at(ctx, sw_ep, "switch0", NULL);
+
+	fmd_discover(ctx);
+
+	/* the switch is discovered first: the memory device is endpoint 1 */
+	sld = fmd_topology_find_sld(&ctx->topology, "cxl_ep1");
+	CHECK(sld, "no SLD cxl_ep1");
+	if (sld) {
+		CHECK(sld->base.ep == mem, "SLD is not on its endpoint");
+		CHECK(sld->identify.serial_num == 0 &&
+		      sld->identify.vendor_id == 0, "serial %" PRIx64
+		      ", vendor %04x", (uint64_t)sld->identify.serial_num,
+		      sld->identify.vendor_id);
+		CHECK(sld->base.msg_limit == 256, "msg_limit %u",
+		      sld->base.msg_limit);
+	}
+	device_id(id, sizeof(id), 0x1111);
+	CHECK(!fmd_topology_find(&ctx->topology, id), "%s: Identify was sent", id);
+	device_id(id, sizeof(id), 0x5006);
+	CHECK(fmd_topology_find_switch(&ctx->topology, id),
+	      "no switch %s: Identify was not sent", id);
+	CHECK(ctx->nretry_eps == 0, "%d endpoints to retry", ctx->nretry_eps);
+
+	added = fmd_rescan(ctx);
+	CHECK(added == 0, "a re-scan added %d", added);
+
+	fmd_ctx_free(ctx);
+	report("ioctl nodes with no sysfs", before);
+}
+
+/*
+ * A memory device reached by MCTP and through the kernel, whose serial is
+ * the same in Identify on the one and in sysfs on the other: one device,
+ * on its MCTP endpoint. The kernel's is opened after it, and libcxlmi
+ * lists it before (an endpoint is added at the head): it is discovered
+ * after it all the same, as when its Identify failed, so that the device
+ * is held where its event logs are the FM's (fmd_endpoint_owns_events()).
+ */
+static void test_ioctl_memdev_and_mctp(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *mctp = new_device(ctx);
+	struct cxlmi_endpoint *ioctl = new_device(ctx);
+	struct sysfs_tree t;
+	int before = failures;
+	struct fmd_sld *sld;
+	char id[FMD_MAX_ID_LEN];
+
+	answer_identify(mctp, 0xdeadbeef, 0x03);
+	answer_memdev_identify(mctp, 64, 64, 0);
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0xdeadbeef\n", "2048\n");
+	ioctl_node_at(ctx, ioctl, "mem0", t.mem);
+	answer_poisoned(ioctl);
+	answer_memdev_identify(ioctl, 64, 64, 0);
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xdeadbeef);
+	sld = fmd_topology_find_sld(&ctx->topology, id);
+	CHECK(sld, "no SLD %s", id);
+	if (sld)
+		CHECK(sld->base.ep == mctp, "SLD is on the kernel's mailbox, "
+		      "not on MCTP");
+	CHECK(ctx->topology.root->device_count == 1 &&
+	      ctx->topology.root->switch_count == 0, "%d devices, %d switches",
+	      ctx->topology.root->device_count, ctx->topology.root->switch_count);
+	device_id(id, sizeof(id), 0x1111);
+	CHECK(!fmd_topology_find(&ctx->topology, id), "%s: Identify was sent", id);
+	CHECK(ctx->nknown_eps == 2, "%d endpoints known", ctx->nknown_eps);
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("memory device on MCTP and through the kernel", before);
+}
+
+/*
+ * As test_ioctl_memdev_and_mctp(), of an MLD, one of whose LDs is this
+ * host's /dev/cxl/mem0, with the MLD's serial: the MLD is discovered on
+ * MCTP, with its LDs. On the kernel's mailbox Get LD Info (5400h) is not
+ * answered, where it would be an SLD.
+ */
+static void test_ioctl_ld_and_mctp_mld(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *mctp = new_mld(ctx, 0xfeed, 2, 0, 4);
+	struct cxlmi_endpoint *ioctl = new_device(ctx);
+	struct sysfs_tree t;
+	int before = failures;
+	struct fmd_mld *mld;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0xfeed\n", "2048\n");
+	ioctl_node_at(ctx, ioctl, "mem0", t.mem);
+	answer_poisoned(ioctl);
+	answer_memdev_identify(ioctl, 8, 8, 0);
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xfeed);
+	mld = fmd_topology_find_mld(&ctx->topology, id);
+	CHECK(mld, "no MLD %s", id);
+	if (mld) {
+		CHECK(mld->base.ep == mctp, "MLD is not on MCTP");
+		CHECK(mld->ld_count == 2, "%d LDs", mld->ld_count);
+	}
+	CHECK(!fmd_topology_find_sld(&ctx->topology, id), "%s is an SLD", id);
+	CHECK(fmd_topology_find_ld(&ctx->topology, id, 0) &&
+	      fmd_topology_find_ld(&ctx->topology, id, 1), "LDs not discovered");
+	CHECK(ctx->nknown_eps == 2, "%d endpoints known", ctx->nknown_eps);
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("LD through the kernel of an MLD on MCTP", before);
+}
+
+/* A number as sysfs prints it, and what is not one */
+static void test_sysfs_parse(void)
+{
+	static const struct {
+		const char *s;
+		int rc;
+		uint64_t v;
+	} cases[] = {
+		{ "0x0\n", 0, 0 },
+		{ "0xdeadbeef\n", 0, 0xdeadbeef },
+		{ "0x8a34567890abcdef\n", 0, 0x8a34567890abcdefULL },
+		{ "2048\n", 0, 2048 },
+		{ "2048", 0, 2048 },
+		{ "0x050210\n", 0, 0x050210 },
+		{ "", -1, 0 },
+		{ "\n", -1, 0 },
+		{ " 1\n", -1, 0 },
+		{ "-1\n", -1, 0 },
+		{ "0x\n", -1, 0 },
+		{ "12x\n", -1, 0 },
+		{ "1\n\n", -1, 0 },
+		{ "1 \n", -1, 0 },
+		{ "0x10000000000000000\n", -1, 0 },
+	};
+	int before = failures;
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint64_t v = 0x5a5a;
+		int rc = fmd_sysfs_parse_u64(cases[i].s, &v);
+
+		CHECK(rc == cases[i].rc, "\"%s\": %d", cases[i].s, rc);
+		if (!rc && !cases[i].rc)
+			CHECK(v == cases[i].v, "\"%s\": %" PRIx64, cases[i].s, v);
+		if (rc)
+			CHECK(v == 0x5a5a, "\"%s\": set on failure", cases[i].s);
+	}
+	CHECK(fmd_sysfs_parse_u64(NULL, &(uint64_t){ 0 }) == -1, "NULL");
+	report("sysfs numbers", before);
+}
+
+/*
+ * A character device's directory in sysfs: the link <root>/dev/char/M:m,
+ * resolved, if the device's dev file is that number, or it has none.
+ */
+static void test_sysfs_char_dir(void)
+{
+	struct sysfs_tree t;
+	char link[PATH_MAX], *dir, *want;
+	int before = failures;
+
+	sysfs_tree_new(&t);
+	want = realpath(t.mem, NULL);
+	(void)snprintf(link, sizeof(link), "%s/dev/char/250:0", t.root);
+	if (!want || symlink("../../devices/pci/mem0", link)) {
+		printf("FAIL  cannot make %s\n", link);
+		exit(1);
+	}
+
+	/* no dev file */
+	dir = fmd_sysfs_char_dir(t.root, makedev(250, 0));
+	CHECK(dir && !strcmp(dir, want), "250:0: %s, not %s", dir ? dir : "(none)",
+	      want);
+	free(dir);
+
+	sysfs_put(t.mem, "dev", "250:0\n");
+	dir = fmd_sysfs_char_dir(t.root, makedev(250, 0));
+	CHECK(dir && !strcmp(dir, want), "250:0 with its dev file: %s",
+	      dir ? dir : "(none)");
+	free(dir);
+
+	/* the link is not to this device: the number of another */
+	sysfs_put(t.mem, "dev", "250:1\n");
+	dir = fmd_sysfs_char_dir(t.root, makedev(250, 0));
+	CHECK(!dir, "250:0 of a device that is 250:1: %s", dir);
+	free(dir);
+
+	/* no link */
+	dir = fmd_sysfs_char_dir(t.root, makedev(250, 7));
+	CHECK(!dir, "250:7: %s", dir);
+	free(dir);
+
+	free(want);
+	sysfs_tree_free(&t);
+	report("sysfs directory of a character device", before);
+}
+
 int main(void)
 {
 	test_sld();
@@ -16788,6 +17452,18 @@ int main(void)
 	test_journal_file();
 	test_journal_fail_closed();
 	test_journal_boot_id();
+	test_ioctl_memdev_no_identify();
+	test_ioctl_memdev_payload_max();
+	test_ioctl_memdev_serial_zero();
+	test_ioctl_memdev_cxl_test();
+	test_ioctl_memdev_not_type3();
+	test_ioctl_switch_cci();
+	test_ioctl_memdev_retry();
+	test_ioctl_no_sysfs();
+	test_ioctl_memdev_and_mctp();
+	test_ioctl_ld_and_mctp_mld();
+	test_sysfs_parse();
+	test_sysfs_char_dir();
 
 	printf("%d checks, %d failed, %d expected failures\n", checks,
 	       failures, xfails);

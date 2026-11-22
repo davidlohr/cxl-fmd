@@ -3,7 +3,9 @@
  * CXL Fabric Manager Daemon - Device Discovery
  *
  * Discovery Algorithm:
- * 1. For each MCTP endpoint, send Identify (0001h)
+ * 1. For each MCTP endpoint, send Identify (0001h); for a memory device
+ *    opened through the kernel (/dev/cxl), read what it would say from
+ *    sysfs (src/sysfs.c)
  * 2. Check component_type:
  *    - TYPE3: Send Get LD Info (5400h) to determine SLD vs MLD
  *    - SWITCH: Get Physical Port State (5100h), recurse into each port
@@ -20,6 +22,11 @@
 #include <string.h>
 #include <inttypes.h>
 #include <errno.h>
+#include <dirent.h>
+#include <limits.h>
+
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #include "cxl-fmd.h"
 #include "mock.h"  /* For FMD_CMD_* definitions */
@@ -2061,14 +2068,23 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
  * of what it accepts in a request, from Identify, and what it sends in a
  * response, from Get Response Message Limit (0003h). A component that will
  * not say is held to the 256 bytes all of them support.
+ *
+ * @from_sysfs: @identify was read from sysfs, for a memory device's
+ * mailbox, where Get Response Message Limit is "PMB = Prohibited on the
+ * primary and secondary mailboxes" (Table 8-215) and is not sent. The
+ * kernel holds a mailbox's requests and responses to the one payload size
+ * (cxl-fmd's reading), which @identify has.
  */
 static uint16_t endpoint_msg_limit(struct cxlmi_endpoint *ep,
-				   const struct cxlmi_cmd_identify_rsp *identify)
+				   const struct cxlmi_cmd_identify_rsp *identify,
+				   bool from_sysfs)
 {
 	struct cxlmi_cmd_get_response_msg_limit_rsp rsp = { 0 };
 	unsigned int req_n = identify->max_msg_size, rsp_n = 8;
 
-	if (cxlmi_cmd_get_response_msg_limit(ep, NULL, &rsp) == 0)
+	if (from_sysfs)
+		rsp_n = req_n;
+	else if (cxlmi_cmd_get_response_msg_limit(ep, NULL, &rsp) == 0)
 		rsp_n = rsp.limit;
 
 	if (req_n < 8 || req_n > 10)	/* 2^8 to 2^10; anything else is not a size */
@@ -2137,7 +2153,8 @@ static int discover_new_mhd(struct fmd_ctx *ctx, const char *dev_id,
  */
 static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *known,
 				   struct cxlmi_endpoint *ep,
-				   const struct cxlmi_cmd_identify_rsp *identify)
+				   const struct cxlmi_cmd_identify_rsp *identify,
+				   bool from_sysfs)
 {
 	struct cxlmi_cmd_fmapi_get_multiheaded_info_req mh_req = {
 		.start_ld_id = 0,
@@ -2196,7 +2213,8 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 		snprintf(dev_id, sizeof(dev_id), "%s", known->id);
 
 		rc = discover_new_mhd(ctx, dev_id, ep, identify,
-				      endpoint_msg_limit(ep, identify), known);
+				      endpoint_msg_limit(ep, identify, from_sysfs),
+				      known);
 		if (rc < 0)
 			return rc;
 		/* @known is gone; the device is the MHD now */
@@ -2220,19 +2238,21 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 			role = FMD_CCI_HEAD_FMLD;
 	}
 	mhd_route_found(ctx, fmd_to_mhd(known), ep, CXLMI_NO_TUNNEL, role,
-			endpoint_msg_limit(ep, identify), NULL);
+			endpoint_msg_limit(ep, identify, from_sysfs), NULL);
 	return 1;
 }
 
 /*
- * Discover the component on an endpoint that has answered Identify.
+ * Discover the component on an endpoint that has answered Identify, or
+ * whose Identify was read from sysfs (@from_sysfs: see fmd_sysfs_identify()).
  * Returns 0 if it was added, 1 if it is one that is already known, -EAGAIN
  * if it could not be discovered for the moment (nothing is added: it is to
  * be tried again), and another negative value or a CCI return code if it
  * could not be discovered, or not whole.
  */
 static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
-			     const struct cxlmi_cmd_identify_rsp *id, int index)
+			     const struct cxlmi_cmd_identify_rsp *id, int index,
+			     bool from_sysfs)
 {
 	struct cxlmi_cmd_identify_rsp identify = *id;
 	char dev_id[FMD_MAX_ID_LEN];
@@ -2256,12 +2276,13 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		struct fmd_component *known = fmd_topology_find(&ctx->topology, dev_id);
 
 		if (known)
-			return discover_known_endpoint(ctx, known, ep, &identify);
+			return discover_known_endpoint(ctx, known, ep, &identify,
+						       from_sysfs);
 	} else {
 		(void)snprintf(dev_id, sizeof(dev_id), "cxl_ep%d", index);
 	}
 
-	msg_limit = endpoint_msg_limit(ep, &identify);
+	msg_limit = endpoint_msg_limit(ep, &identify, from_sysfs);
 
 	fmd_info(ctx, "Discovered endpoint %s: vendor=%04x device=%04x type=%d",
 		 dev_id, identify.vendor_id, identify.device_id,
@@ -2428,15 +2449,62 @@ static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	ctx->known_eps[ctx->nknown_eps++] = ep;
 }
 
-static void endpoint_mark_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+static int endpoint_mark_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
 	struct cxlmi_endpoint **tmp = realloc(ctx->ioctl_eps,
 			(ctx->nioctl_eps + 1) * sizeof(*tmp));
 
 	if (!tmp)
-		return;
+		return -1;
 	ctx->ioctl_eps = tmp;
 	ctx->ioctl_eps[ctx->nioctl_eps++] = ep;
+	return 0;
+}
+
+int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			      const char *name, dev_t rdev, const char *sysfs_dir)
+{
+	struct fmd_ioctl_node *tmp = realloc(ctx->ioctl_nodes,
+			(ctx->nioctl_nodes + 1) * sizeof(*tmp));
+	struct fmd_ioctl_node *n;
+
+	if (!tmp)
+		return -1;
+	ctx->ioctl_nodes = tmp;
+	n = &tmp[ctx->nioctl_nodes];
+	*n = (struct fmd_ioctl_node){ .ep = ep, .rdev = rdev };
+	(void)snprintf(n->name, sizeof(n->name), "%s", name);
+	if (sysfs_dir) {
+		n->sysfs_dir = strdup(sysfs_dir);
+		if (!n->sysfs_dir)
+			return -1;
+	}
+	/*
+	 * Read once: what a node is does not change while it is open, and
+	 * sysfs may have gone by the time it is asked again (unbound).
+	 */
+	n->kind = fmd_sysfs_identify(n, &n->identify);
+	/*
+	 * A node not in ioctl_eps would have its event logs taken for the
+	 * FM's (fmd_endpoint_owns_events()): recorded in both, or neither
+	 */
+	if (endpoint_mark_ioctl(ctx, ep)) {
+		free(n->sysfs_dir);
+		return -1;
+	}
+	ctx->nioctl_nodes++;
+	return 0;
+}
+
+/* The /dev/cxl node @ep was opened from; NULL if it was not */
+static const struct fmd_ioctl_node *ioctl_node(struct fmd_ctx *ctx,
+					       struct cxlmi_endpoint *ep)
+{
+	for (int i = 0; i < ctx->nioctl_nodes; i++) {
+		if (ctx->ioctl_nodes[i].ep == ep)
+			return &ctx->ioctl_nodes[i];
+	}
+	return NULL;
 }
 
 bool fmd_endpoint_owns_events(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
@@ -2511,7 +2579,80 @@ bool fmd_mctp_restricted_allowed(struct fmd_ctx *ctx,
 	return false;
 }
 
-/* Look for endpoints. libcxlmi does not open one that is open already */
+/* Whether /dev/cxl/@name has been opened */
+static bool ioctl_node_open(struct fmd_ctx *ctx, const char *name)
+{
+	for (int i = 0; i < ctx->nioctl_nodes; i++) {
+		if (!strcmp(ctx->ioctl_nodes[i].name, name))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Open what has appeared in /dev/cxl: every character device there, as
+ * libcxlmi's cxlmi_scan() would, each with the device sysfs has for its
+ * number (fmd_sysfs_char_dir()), so that what it is can be read there.
+ */
+static void scan_ioctl_nodes(struct fmd_ctx *ctx)
+{
+	struct dirent *de;
+	DIR *dir;
+	int nopen = 0;
+
+	dir = opendir("/dev/cxl");
+	if (!dir) {
+		if (errno != ENOENT)
+			fmd_warn(ctx, "ioctl scan failed: /dev/cxl: %s",
+				 strerror(errno));
+		return;
+	}
+	while ((de = readdir(dir)) != NULL) {
+		struct cxlmi_endpoint *ep;
+		char path[PATH_MAX], *sysfs_dir;
+		struct stat st;
+
+		if (de->d_name[0] == '.')
+			continue;
+		(void)snprintf(path, sizeof(path), "/dev/cxl/%s", de->d_name);
+		if (stat(path, &st) || !S_ISCHR(st.st_mode))
+			continue;
+		if (ioctl_node_open(ctx, de->d_name))
+			continue;
+
+		/*
+		 * libcxlmi opens the node by its name again: one that is
+		 * replaced in between (removed, and another given its name)
+		 * is opened with the identity in sysfs of the one stat()
+		 * saw. That cannot be told without the descriptor, which
+		 * libcxlmi does not give, for an fstat().
+		 */
+		ep = cxlmi_open(ctx->cxlmi, de->d_name);
+		if (!ep) {
+			fmd_dbg(ctx, "%s could not be opened", path);
+			continue;
+		}
+		sysfs_dir = fmd_sysfs_char_dir(ctx->config.sysfs_root, st.st_rdev);
+		if (!sysfs_dir)
+			fmd_warn(ctx, "%s: no device in sysfs for %u:%u (is sysfs "
+				 "mounted?): a memory device is named after its "
+				 "endpoint, and the journal does not know it again",
+				 path, major(st.st_rdev), minor(st.st_rdev));
+		if (fmd_endpoint_attach_ioctl(ctx, ep, de->d_name, st.st_rdev,
+					      sysfs_dir)) {
+			/* not known as the kernel's: not kept, opened again later */
+			fmd_err(ctx, "%s: out of memory", path);
+			cxlmi_close(ep);
+		} else {
+			nopen++;
+		}
+		free(sysfs_dir);
+	}
+	closedir(dir);
+	fmd_dbg(ctx, "ioctl scan found %d endpoint(s)", nopen);
+}
+
+/* Look for endpoints that have not been opened */
 static void scan_endpoints(struct fmd_ctx *ctx)
 {
 	int rc;
@@ -2529,36 +2670,8 @@ static void scan_endpoints(struct fmd_ctx *ctx)
 
 	/* Scan for ioctl endpoints */
 	if (ctx->config.scan_ioctl) {
-		struct cxlmi_endpoint *ep, **before = NULL;
-		int nbefore = 0;
-
-		/* what was open before: the rest is what the scan opened */
-		cxlmi_for_each_endpoint(ctx->cxlmi, ep)
-			nbefore++;
-		before = calloc(nbefore ? nbefore : 1, sizeof(*before));
-		nbefore = 0;
-		if (before) {
-			cxlmi_for_each_endpoint(ctx->cxlmi, ep)
-				before[nbefore++] = ep;
-		}
-
 		fmd_dbg(ctx, "Scanning /dev/cxl/ for CXL devices...");
-		rc = cxlmi_scan(ctx->cxlmi);
-		if (rc < 0) {
-			fmd_warn(ctx, "ioctl scan failed");
-		} else {
-			fmd_dbg(ctx, "ioctl scan found %d endpoint(s)", rc);
-		}
-
-		cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
-			bool old = false;
-
-			for (int i = 0; i < nbefore && !old; i++)
-				old = before[i] == ep;
-			if (!old)
-				endpoint_mark_ioctl(ctx, ep);
-		}
-		free(before);
+		scan_ioctl_nodes(ctx);
 	}
 }
 
@@ -2598,7 +2711,9 @@ static void endpoint_retry_drop(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
  * is how a component says it is not ready yet. So does one whose device
  * could not be discovered for the moment (discover_endpoint() -EAGAIN),
  * with backoff and up to a cap (struct fmd_retry): nothing of it is added
- * until it is.
+ * until it is. A memory device opened through the kernel is not sent
+ * Identify: what it would say was read from sysfs when it was opened,
+ * which does not fail.
  */
 static int discover_new_endpoints(struct fmd_ctx *ctx)
 {
@@ -2606,6 +2721,7 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 		struct cxlmi_endpoint *ep;
 		struct cxlmi_cmd_identify_rsp identify;
 		int rc;
+		bool from_sysfs;
 	} *found;
 	struct cxlmi_endpoint *ep;
 	int nfound = 0;
@@ -2617,6 +2733,24 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 	 * anything else: a switch says what is on its ports, and a device
 	 * found there is placed in the fabric, which the same device seen on
 	 * an endpoint of its own is not.
+	 *
+	 * Identify is "PMB = Prohibited on the primary and secondary
+	 * mailboxes" of a Type 1/2/3 device (Table 8-215), which is what the
+	 * kernel's /dev/cxl/memN is. Of an endpoint opened there, what it is
+	 * is read from sysfs (fmd_sysfs_identify()):
+	 *
+	 *  - A Type 3 memory device is not sent Identify, nor Get Response
+	 *    Message Limit (0003h), which is PMB as well: sysfs has what
+	 *    they would say.
+	 *  - A node whose PCI function is of class 0C0B00h, a "CXL Fabric
+	 *    Management Host Interface controller" such as a switch's
+	 *    mailbox CCI, where Identify is not prohibited, is sent it; so
+	 *    is one with no sysfs that is not named as a memory device is.
+	 *  - Anything else, such as a Type 2 device's memory device, is not
+	 *    discovered (cxl-fmd's choice), and not looked at again.
+	 *
+	 * An MCTP endpoint is sent Identify, which is "MO = Mandatory for
+	 * components that implement an MCTP-based CCI".
 	 */
 	cxlmi_for_each_endpoint(ctx->cxlmi, ep)
 		nfound++;
@@ -2626,6 +2760,8 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 
 	nfound = 0;
 	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
+		const struct fmd_ioctl_node *n;
+		enum fmd_sysfs_kind kind;
 		struct fmd_retry *retry;
 
 		if (endpoint_known(ctx, ep))
@@ -2633,23 +2769,51 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 		retry = endpoint_retry(ctx, ep, false);
 		if (retry && !fmd_retry_due(retry))
 			continue;
+		n = ioctl_node(ctx, ep);
+		kind = n ? n->kind : FMD_SYSFS_IDENTIFY;
+		if (kind == FMD_SYSFS_SKIP) {
+			fmd_warn(ctx, "/dev/cxl/%s is not a CXL Type 3 memory "
+				 "device, nor of class 0C0B00h: not discovered",
+				 n->name);
+			endpoint_mark_known(ctx, ep);
+			continue;
+		}
 		found[nfound].ep = ep;
-		found[nfound].rc = cxlmi_cmd_identify(ep, NULL, &found[nfound].identify);
-		if (found[nfound].rc)
-			fmd_err(ctx, "Identify command failed: %d", found[nfound].rc);
+		if (kind == FMD_SYSFS_TYPE3) {
+			found[nfound].identify = n->identify;
+			found[nfound].rc = 0;
+			found[nfound].from_sysfs = true;
+		} else {
+			found[nfound].rc = cxlmi_cmd_identify(ep, NULL,
+							      &found[nfound].identify);
+			if (found[nfound].rc)
+				fmd_err(ctx, "Identify command failed: %d",
+					found[nfound].rc);
+		}
 		nfound++;
 	}
 
-	for (int pass = 0; pass < 2; pass++) {
+	/*
+	 * Switches, then the endpoints that answered Identify, then the
+	 * memory devices read from sysfs: of a device reached by MCTP as
+	 * well, with the same serial, the first way stands, and that is to
+	 * be MCTP, where its event logs are the FM's
+	 * (fmd_endpoint_owns_events()) and an MLD answers Get LD Info
+	 * (5400h). Not left to the order libcxlmi lists them in, which puts
+	 * the endpoint opened last first.
+	 */
+	for (int pass = 0; pass < 3; pass++) {
 		for (int i = 0; i < nfound; i++) {
 			bool is_switch = found[i].identify.component_type ==
 					 CXL_COMPONENT_SWITCH;
+			int want = is_switch ? 0 : found[i].from_sysfs ? 2 : 1;
 
-			if (found[i].rc || is_switch != (pass == 0))
+			if (found[i].rc || want != pass)
 				continue;
 			/* numbered in the order they are discovered */
 			rc = discover_endpoint(ctx, found[i].ep,
-					       &found[i].identify, ctx->nknown_eps);
+					       &found[i].identify, ctx->nknown_eps,
+					       found[i].from_sysfs);
 			if (rc == -EAGAIN) {
 				struct fmd_retry *retry =
 					endpoint_retry(ctx, found[i].ep, true);

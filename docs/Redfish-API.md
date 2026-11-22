@@ -1670,9 +1670,17 @@ head whose presentation is not known stays so until cxl-fmd is restarted.
 
 **One device on several CCIs:** a device can answer on more than one CCI,
 and the serial number of Identify is the "unique identifier for this
-device" (Table 8-216). A Multi-Headed device's "LD Pool CCI may be exposed
-as an MCTP-based CCI or can be accessed via the Tunnel Management Command
-command through a head's Mailbox CCI", and "The FMLD within each head of an
+device" (Table 8-216). Of a memory device opened through the kernel
+(`/dev/cxl/memN`), where Identify is "PMB = Prohibited on the primary and
+secondary mailboxes" (Table 8-215) and is not sent, it is the one the
+kernel shows in sysfs (`serial`), which is the same Device Serial Number,
+so that the device reached by MCTP as well is one device, on its MCTP
+endpoint: the kernel's is discovered after it. One whose serial cannot be
+read there (sysfs not mounted) or is 0 is named after its endpoint, and
+is a device of its own besides the one MCTP reaches. A Multi-Headed
+device's "LD Pool CCI may be exposed as an MCTP-based CCI or can be
+accessed via the Tunnel Management Command command through a head's
+Mailbox CCI", and "The FMLD within each head of an
 MH-MLD shall expose and manage only the LDs that are mapped to that head"
 (Sections 2.5 and 2.5.1). cxl-fmd keeps a Multi-Headed device as one
 device, with each CCI it was found on as a route of a role (cxl-fmd's
@@ -2256,7 +2264,9 @@ require a task to outlive a restart.
   the start keeps its hold until it is found, or until that `DELETE`; so
   does an LD or SLD record, until a later start finds its device. A device
   whose serial number is 0 is named after its endpoint, which need not be
-  the same device after a restart: it is taken as not found.
+  the same device after a restart: it is taken as not found. So is a
+  memory device opened through the kernel when sysfs is not mounted,
+  which is where its serial number is read.
 - The journal is written again with only the records not ended at each
   start, and when it grows past 1 MiB. A last line a crash cut short is
   left out, with a warning; a journal of another version, or with a line
@@ -3109,7 +3119,15 @@ Mock topologies, discovery and start-up:
   Memory Device (4000h) of an SLD, and the tunnelled Identify of an MLD
   on a switch port; the others (Get Head Info, QoS, Get Partition Info,
   Get Health Info, the CEL, per-LD commands) do not keep a device from
-  being added. Get DCD Info (5600h) is read the same way, but the device
+  being added. A memory device opened through the kernel is not sent
+  Identify, nor Get Response Message Limit: what they would say is read
+  from sysfs when it is opened, which is not asked again, and what is
+  not there (a payload_max, PCI IDs) is taken as nothing (2^8 bytes, 0),
+  not as a device that is not ready. A node there whose PCI function is
+  of class 0C0B00h (a switch's mailbox CCI) is sent Identify, as is one
+  not named `memN` when there is no sysfs; any other that is not a Type
+  3 memory device (no serial file, and not of class 050210h) is not
+  discovered. Get DCD Info (5600h) is read the same way, but the device
   is added without it: whether it is a DCD is asked again on the same
   terms, on the `--rescan` timer only (with `--rescan 0`, not at all).
 

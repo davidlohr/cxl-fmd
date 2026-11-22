@@ -3346,8 +3346,10 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 		json_object_set_new(result, "FirmwareVersion", json_string(fw_str));
 
 	/*
-	 * SerialNumber is the device's, from Identify (Table 8-216), written
-	 * as it is on the Chassis. 0 is no serial number.
+	 * SerialNumber is the device's, from Identify (Table 8-216), or from
+	 * sysfs for a memory device opened through the kernel, where Identify
+	 * is not sent (fmd_sysfs_identify()). Written as it is on the
+	 * Chassis. 0 is no serial number.
 	 */
 	if (serial) {
 		char serial_str[32];

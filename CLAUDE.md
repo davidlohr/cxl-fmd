@@ -150,9 +150,22 @@ GET /redfish/v1/Systems                                      Systems Collection 
 ## Discovery Flow
 
 1. `cxlmi_scan_mctp()` - Find MCTP endpoints (requires mctpd)
-2. `cxlmi_scan()` - Find ioctl endpoints (/dev/cxl/*)
+2. Find ioctl endpoints: every character device in /dev/cxl is opened with
+   `cxlmi_open()`, and its device found in sysfs by its number
+   (`/sys/dev/char/MAJ:MIN`, `fmd_sysfs_char_dir()` in src/sysfs.c)
 3. For each endpoint:
-   - `cxlmi_cmd_identify()` (0x0001) - Get device type
+   - `cxlmi_cmd_identify()` (0x0001) - Get device type. Not for a Type 3
+     memory device opened through the kernel (/dev/cxl/memN): Identify and
+     Get Response Message Limit (0x0003) are "PMB = Prohibited on the
+     primary and secondary mailboxes" (Table 8-215), so what Identify would
+     say is read from sysfs (`fmd_sysfs_identify()`: the PCI function's
+     class and IDs, the memdev's serial and payload_max), once, when the
+     node is opened. A node whose PCI function is of class 0x0c0b00 (FM
+     Host Interface, e.g. a switch mailbox CCI), or one with no sysfs that
+     is not named memN, is sent Identify; any other (e.g. a Type 2
+     device's memdev) is not discovered. Switches are discovered first,
+     then endpoints that answered Identify, then the sysfs ones, so a
+     device also reached by MCTP stays on its MCTP endpoint
    - For Type 3 devices:
      - `cxlmi_cmd_fmapi_get_multiheaded_info()` (0x5500) - MHD detection
      - `cxlmi_cmd_fmapi_get_ld_info()` (0x5400) - MLD detection: a device

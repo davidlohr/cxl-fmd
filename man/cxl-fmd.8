@@ -83,9 +83,26 @@ is given.
 .BR \-i ", " \-\-ioctl
 Look for devices through the kernel's CXL mailbox character devices in
 .IR /dev/cxl .
+A memory device there is not sent Identify, which is prohibited on its
+mailbox: what it is, its serial number, its PCI IDs and its mailbox's
+payload size are read from
+.IR /sys ,
+which must be mounted.
+Without it, a memory device is discovered with no serial number, named
+after its endpoint, and not known again after a restart.
+A node whose PCI function is a CXL Fabric Management Host Interface
+controller (class 0C0B00h), such as a switch's mailbox, is sent Identify,
+as is one that is not named as a memory device when there is no
+.IR /sys ;
+any other node that is not a Type 3 memory device is not discovered.
 May be combined with
 .BR \-m ;
-a device reached both ways is one component.
+a device reached both ways, whose serial number is known both ways, is one
+component, on its MCTP endpoint.
+A memory device of no serial number, or whose serial number cannot be read
+from
+.IR /sys ,
+is a component of its own, besides the one MCTP reaches.
 .TP
 .BI \-M\  file \fR,\ \fB\-\-mock\  file
 Serve the fabric described in the JSON topology
