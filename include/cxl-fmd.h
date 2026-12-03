@@ -1631,7 +1631,6 @@ struct fmd_ctx {
 	struct fmd_mock_fabric *mock_fabric;
 
 	/* Runtime state */
-	bool running;
 	enum fmd_log_level log_level;
 
 	/* AF_MCTP listeners for Event Notification: CXL CCI, FM-API (-1 if unbound) */

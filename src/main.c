@@ -223,7 +223,6 @@ struct fmd_ctx *fmd_ctx_new(void)
 	ctx->config.scan_mctp = true;
 	ctx->config.scan_ioctl = false;
 	ctx->log_level = FMD_LOG_INFO;
-	ctx->running = true;
 	ctx->notify_sd[0] = ctx->notify_sd[1] = -1;
 	pthread_mutex_init(&ctx->dcd_lock, NULL);
 	{
@@ -577,7 +576,7 @@ int main(int argc, char *argv[])
 		signal(SIGUSR2, external_handler);
 	}
 
-	while (atomic_load(&g_running) && ctx->running) {
+	while (atomic_load(&g_running)) {
 		static unsigned int unplugged, externals;
 
 		fmd_events_poll(ctx, fmd_tasks_running(ctx) ? 100 : 1000);
