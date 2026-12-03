@@ -837,7 +837,9 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	struct cxlmi_cmd_fmapi_get_multiheaded_info_rsp *mh_rsp = NULL;
 	struct cxlmi_cmd_fmapi_get_head_info_req head_req = {0};
 	struct cxlmi_cmd_fmapi_get_head_info_rsp *head_rsp = NULL;
-	struct cxlmi_endpoint *ep;
+	struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = { 0 };
+	struct cxlmi_endpoint *ep, *pool_ep;
+	struct cxlmi_tunnel_info *ti;
 	size_t mh_rsp_size;
 	size_t head_rsp_size;
 	uint8_t head_port[FMD_MAX_HEADS];	/* Port Number of each head */
@@ -912,21 +914,15 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	 * as large as the allocations of its pool LDs, which is no more than
 	 * what it has (cxl-fmd's choice).
 	 */
-	{
-		struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = { 0 };
-		struct cxlmi_tunnel_info *ti;
-		struct cxlmi_endpoint *pool_ep;
-
-		if (!fmd_mhd_pool_route(mhd, &pool_ep, &ti) &&
-		    !cxlmi_cmd_fmapi_get_ld_info(pool_ep, ti, &ld_info) &&
-		    ld_info.memory_size) {
-			mhd->pool_capacity = ld_info.memory_size;
-			mhd->pool_capacity_valid = true;
-		} else {
-			fmd_warn(ctx, "%s: no Memory Size from Get LD Info on the "
-				 "LD Pool CCI: the domain is the pool LDs' "
-				 "allocations", mhd->base.id);
-		}
+	if (!fmd_mhd_pool_route(mhd, &pool_ep, &ti) &&
+	    !cxlmi_cmd_fmapi_get_ld_info(pool_ep, ti, &ld_info) &&
+	    ld_info.memory_size) {
+		mhd->pool_capacity = ld_info.memory_size;
+		mhd->pool_capacity_valid = true;
+	} else {
+		fmd_warn(ctx, "%s: no Memory Size from Get LD Info on the "
+			 "LD Pool CCI: the domain is the pool LDs' "
+			 "allocations", mhd->base.id);
 	}
 
 	mhd->num_heads = mh_rsp->num_heads;
