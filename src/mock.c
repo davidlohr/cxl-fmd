@@ -1254,7 +1254,8 @@ static bool parse_mock_answer(json_t *v, bool add, enum fmd_dc_mock_answer *out)
 static void parse_host_response(struct fmd_component *dev, struct fmd_dcd_info *dcd,
 				json_t *obj)
 {
-	json_t *ticks;
+	json_t *ticks, *v;
+	const char *key;
 
 	if (!obj)
 		return;
@@ -1277,15 +1278,10 @@ static void parse_host_response(struct fmd_component *dev, struct fmd_dcd_info *
 			       &dcd->mock_host.release))
 		load_error("%s: dcd host_response release is not all, part or never",
 			   dev->id);
-	{
-		const char *key;
-		json_t *v;
-
-		json_object_foreach(obj, key, v) {
-			if (strcmp(key, "after_ticks") && strcmp(key, "add") &&
-			    strcmp(key, "release") && strcmp(key, "_comment"))
-				load_error("%s: dcd host_response has no '%s'", dev->id, key);
-		}
+	json_object_foreach(obj, key, v) {
+		if (strcmp(key, "after_ticks") && strcmp(key, "add") &&
+		    strcmp(key, "release") && strcmp(key, "_comment"))
+			load_error("%s: dcd host_response has no '%s'", dev->id, key);
 	}
 }
 
@@ -1904,6 +1900,8 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 	} else {
 		/* MLD */
 		struct fmd_mld *mld = parse_mld(jdev, id);
+		struct fmd_component *child;
+
 		if (!mld)
 			return -1;
 
@@ -1990,12 +1988,8 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 		}
 
 		/* an LD's commands are its MLD's cel_commands */
-		{
-			struct fmd_component *child;
-
-			fmd_for_each_child_type(&mld->base, child, FMD_COMPONENT_LD)
-				fmd_to_ld(child)->supported_cmds = mld->supported_cmds;
-		}
+		fmd_for_each_child_type(&mld->base, child, FMD_COMPONENT_LD)
+			fmd_to_ld(child)->supported_cmds = mld->supported_cmds;
 
 		if (fmd_create_mld_memory_resources(ctx, mld))
 			load_error("%s: its memory domain could not be made", id);
