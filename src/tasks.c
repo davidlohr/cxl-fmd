@@ -278,8 +278,6 @@ bool fmd_task_cancellable(const struct fmd_task *task)
 	       task->dc->unknown_send;
 }
 
-static void task_drop_op(struct fmd_ctx *ctx, struct fmd_task *task);
-
 void fmd_task_remove(struct fmd_ctx *ctx, struct fmd_task *task)
 {
 	struct fmd_task **pp;
