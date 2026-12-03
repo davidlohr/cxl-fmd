@@ -168,6 +168,7 @@ static long strip_suffix(char *s, const char *tag, long max)
 int fmd_conn_id_parse(const char *id, struct fmd_bind_key *key)
 {
 	char buf[FMD_CONN_ID_LEN], again[FMD_CONN_ID_LEN];
+	char probe[FMD_CONN_ID_LEN];
 	struct fmd_bind_key k = { 0 };
 	long v;
 
@@ -177,15 +178,11 @@ int fmd_conn_id_parse(const char *id, struct fmd_bind_key *key)
 
 	/* from the right: "_ld{L}" if it is there, then "_p", "_vppb", "_vcs" */
 	k.ld_id = FMD_LD_NONE;
-	{
-		char probe[FMD_CONN_ID_LEN];
-
-		strcpy(probe, buf);
-		v = strip_suffix(probe, "_ld", 0xFFFE);
-		if (v >= 0 && strip_suffix(probe, "_p", 0xFF) >= 0) {
-			k.ld_id = (uint16_t)v;
-			strip_suffix(buf, "_ld", 0xFFFE);
-		}
+	strcpy(probe, buf);
+	v = strip_suffix(probe, "_ld", 0xFFFE);
+	if (v >= 0 && strip_suffix(probe, "_p", 0xFF) >= 0) {
+		k.ld_id = (uint16_t)v;
+		strip_suffix(buf, "_ld", 0xFFFE);
 	}
 	if ((v = strip_suffix(buf, "_p", 0xFF)) < 0)
 		return -EINVAL;
