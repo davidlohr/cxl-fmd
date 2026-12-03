@@ -8707,6 +8707,7 @@ static void test_staged_chunk_resets(void)
 		char chunk_id[FMD_MAX_ID_LEN];
 		struct fmd_sld *sld;
 		json_t *rsp = NULL, *j;
+		unsigned int sent;
 		int rc;
 
 		if (cases[c].effect != -2)
@@ -8776,15 +8777,12 @@ static void test_staged_chunk_resets(void)
 		for (int log = 0; log < 4; log++)
 			answer_no_events(ep, false);
 		answer_partition(ep, 28, 36, 0, 0);
-		{
-			unsigned int sent = commands_sent(ep);
-
-			fmd_switch_events_poll(ctx);
-			CHECK(commands_sent(ep) == sent + 4 && last_opcode(ep) == 0x0100 &&
-			      fmd_topology_find_chunk(&ctx->topology, chunk_id)->staged,
-			      "empty logs: %u sent, last %04xh",
-			      commands_sent(ep) - sent, last_opcode(ep));
-		}
+		sent = commands_sent(ep);
+		fmd_switch_events_poll(ctx);
+		CHECK(commands_sent(ep) == sent + 4 && last_opcode(ep) == 0x0100 &&
+		      fmd_topology_find_chunk(&ctx->topology, chunk_id)->staged,
+		      "empty logs: %u sent, last %04xh",
+		      commands_sent(ep) - sent, last_opcode(ep));
 
 		/* an overflow, and the reset has come: Enabled, no Oem */
 		cxlmi_mock_clear_responses(ep);
@@ -9202,6 +9200,7 @@ static void test_sld_partition_lost(void)
 	struct cxlmi_endpoint *ep;
 	char id[FMD_MAX_ID_LEN], dom[FMD_MAX_ID_LEN + 16], a[64], b[64];
 	struct fmd_sld *sld = sld_partitionable(ctx, &ep, 0x5b01, id, dom);
+	struct fmd_component *c;
 	struct fmd_mem_chunk *ca;
 	unsigned int sent;
 	int before = failures, rc;
@@ -9252,14 +9251,10 @@ static void test_sld_partition_lost(void)
 	answer_4101_lost(ep);
 	answer_rc(ep, 0x4100, CXLMI_RET_INTERNAL);
 	rc = sld_vol_post(ctx, id, dom, a, sizeof(a));
-	{
-		/* a 500 has no Id: the domain's one chunk */
-		struct fmd_component *c = fmd_first_child_type(
-			&fmd_topology_find_domain(&ctx->topology, dom)->base,
-			FMD_COMPONENT_CHUNK);
-
-		ca = c ? fmd_to_chunk(c) : NULL;
-	}
+	/* a 500 has no Id: the domain's one chunk */
+	c = fmd_first_child_type(&fmd_topology_find_domain(&ctx->topology, dom)->base,
+				 FMD_COMPONENT_CHUNK);
+	ca = c ? fmd_to_chunk(c) : NULL;
 	CHECK(rc == -19 && ca && ca->staged && ca->staged_vmem == 20 &&
 	      sld->partition_unknown,
 	      "read back failed: %d, chunk %s, unknown %d", rc, ca ? "kept" : "gone",
@@ -9966,6 +9961,7 @@ static void test_lost_task_frees_op(void)
 	struct fmd_task *task;
 	struct fmd_host *host;
 	json_t *resp = NULL;
+	unsigned int taken, then;
 	int before = failures, rc;
 
 	fmd_discover(ctx);
@@ -10023,23 +10019,19 @@ static void test_lost_task_frees_op(void)
 	 * of the DELETE and of the unbind, 5202h, and the read after it that
 	 * shows the vPPB unbound, are taken.
 	 */
-	{
-		unsigned int taken, then;
-
-		cxlmi_mock_get_stats(ep, NULL, &then);
-		for (int i = 0; i < 2; i++) {
-			answer_vcs(ep, 0, 0, port2, unbound);
-			answer_vcs(ep, 2, 1, ld1, unbound);
-		}
-		answer_rc(ep, 0x5202, CXLMI_RET_SUCCESS);
+	cxlmi_mock_get_stats(ep, NULL, &then);
+	for (int i = 0; i < 2; i++) {
 		answer_vcs(ep, 0, 0, port2, unbound);
-		answer_vcs(ep, 2, 1, unbound, unbound);
-		rc = fmd_redfish_delete_connection(ctx, "CXL", conn_id, &resp);
-		cxlmi_mock_get_stats(ep, NULL, &taken);
-		CHECK(rc == 0 && taken - then == 7 && !ops_count(ctx),
-		      "DELETE after the task was lost: %d, %u responses taken",
-		      rc, taken - then);
+		answer_vcs(ep, 2, 1, ld1, unbound);
 	}
+	answer_rc(ep, 0x5202, CXLMI_RET_SUCCESS);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	rc = fmd_redfish_delete_connection(ctx, "CXL", conn_id, &resp);
+	cxlmi_mock_get_stats(ep, NULL, &taken);
+	CHECK(rc == 0 && taken - then == 7 && !ops_count(ctx),
+	      "DELETE after the task was lost: %d, %u responses taken",
+	      rc, taken - then);
 	json_decref(resp);
 	resp = NULL;
 
@@ -10381,6 +10373,39 @@ static struct fmd_task *task_interrupted(struct fmd_ctx *ctx,
 	return task;
 }
 
+/* the switch is gone: what it did is not known */
+static void task_monitor_as_sync_switch_gone(int unbind, const char *what)
+{
+	uint64_t serial = 0x5f60 + unbind;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, serial);
+	char cid[FMD_CONN_ID_LEN], loc[128];
+	struct fmd_switch *sw;
+	struct fmd_task *task;
+	json_t *resp = NULL;
+	const char *msg;
+	int status;
+
+	task = task_on(ctx, ep, serial, unbind, cid, &sw);
+	CHECK(task, "%s: no task", what);
+	if (task) {
+		snprintf(task->switch_id, sizeof(task->switch_id),
+			 "no_such_switch");
+		fmd_tasks_poll(ctx);
+		status = fmd_redfish_task_monitor(ctx, task->id, &resp,
+						  loc, sizeof(loc));
+		msg = json_string_value(json_object_get(
+			json_object_get(resp, "error"), "message"));
+		CHECK(task->state == FMD_TASK_EXCEPTION &&
+		      task->outcome == FMD_TASK_UNKNOWN && status == 500 &&
+		      msg && !strncmp(msg, "Outcome unknown: ", 17),
+		      "%s whose switch is gone: %d, %s", what, status,
+		      msg ? msg : "(no message)");
+		json_decref(resp);
+	}
+	fmd_ctx_free(ctx);
+}
+
 /*
  * A task's monitor answers, once the task is over, "The headers and
  * response body of the initial operation, as if it had completed
@@ -10449,37 +10474,7 @@ static void test_task_monitor_as_sync(void)
 			fmd_ctx_free(ctx);
 		}
 
-		/* the switch is gone: what it did is not known */
-		{
-			uint64_t serial = 0x5f60 + unbind;
-			struct fmd_ctx *ctx = new_ctx();
-			struct cxlmi_endpoint *ep = new_switch(ctx, serial);
-			char cid[FMD_CONN_ID_LEN], loc[128];
-			struct fmd_switch *sw;
-			struct fmd_task *task;
-			json_t *resp = NULL;
-			const char *msg;
-			int status;
-
-			task = task_on(ctx, ep, serial, unbind, cid, &sw);
-			CHECK(task, "%s: no task", what);
-			if (task) {
-				snprintf(task->switch_id, sizeof(task->switch_id),
-					 "no_such_switch");
-				fmd_tasks_poll(ctx);
-				status = fmd_redfish_task_monitor(ctx, task->id, &resp,
-								  loc, sizeof(loc));
-				msg = json_string_value(json_object_get(
-					json_object_get(resp, "error"), "message"));
-				CHECK(task->state == FMD_TASK_EXCEPTION &&
-				      task->outcome == FMD_TASK_UNKNOWN && status == 500 &&
-				      msg && !strncmp(msg, "Outcome unknown: ", 17),
-				      "%s whose switch is gone: %d, %s", what, status,
-				      msg ? msg : "(no message)");
-				json_decref(resp);
-			}
-			fmd_ctx_free(ctx);
-		}
+		task_monitor_as_sync_switch_gone(unbind, what);
 	}
 	report("a task monitor answers as the request would have at once", before);
 }
@@ -10713,7 +10708,7 @@ static void lose_task(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 
 static void test_task_before_state(void)
 {
-	char sw_id[FMD_MAX_ID_LEN], body[512], cid[FMD_CONN_ID_LEN];
+	char sw_id[FMD_MAX_ID_LEN], body[512], cid[FMD_CONN_ID_LEN], loc[128];
 	struct cxlmi_endpoint *ep;
 	struct fmd_bind_key key;
 	struct fmd_switch *sw;
@@ -10721,6 +10716,7 @@ static void test_task_before_state(void)
 	struct fmd_task *task;
 	struct fmd_ctx *ctx;
 	json_t *resp = NULL;
+	const char *msg;
 	int before = failures, rc;
 
 	/* POST: the vPPB, read unbound, is recorded before 5201h is sent */
@@ -10809,22 +10805,18 @@ static void test_task_before_state(void)
 	      !fmd_binding_mark_find(ctx, &key),
 	      "a lost bind of a vPPB bound before: task %d (%s)", task->state,
 	      task->message);
-	/* its monitor: 500, "Outcome unknown" */
-	{
-		char loc[128];
-		const char *msg;
 
-		rc = fmd_redfish_task_monitor(ctx, task->id, &resp, loc, sizeof(loc));
-		msg = json_string_value(json_object_get(json_object_get(resp, "error"),
-							"message"));
-		CHECK(rc == 500 && msg &&
-		      !strncmp(msg, "Outcome unknown: The vPPB is bound", 34) &&
-		      !strstr(msg, "before it went"),
-		      "the monitor of a bind not shown done: %d, %s", rc,
-		      msg ? msg : "(no message)");
-		json_decref(resp);
-		resp = NULL;
-	}
+	/* its monitor: 500, "Outcome unknown" */
+	rc = fmd_redfish_task_monitor(ctx, task->id, &resp, loc, sizeof(loc));
+	msg = json_string_value(json_object_get(json_object_get(resp, "error"),
+						"message"));
+	CHECK(rc == 500 && msg &&
+	      !strncmp(msg, "Outcome unknown: The vPPB is bound", 34) &&
+	      !strstr(msg, "before it went"),
+	      "the monitor of a bind not shown done: %d, %s", rc,
+	      msg ? msg : "(no message)");
+	json_decref(resp);
+	resp = NULL;
 
 	/* an unbind of a vPPB that read unbound before it, likewise */
 	read_vppb1(ctx, ep, sw, unbound);
@@ -11510,6 +11502,13 @@ out:
  */
 static void test_conn_view_unresolved_mh_mld(void)
 {
+	static const char *const bodies[] = {
+		"mhd_head0\"}]}}",
+		"mhd_ld0\"}]}}",
+		("mhd\"}]}, \"MemoryChunkInfo\": [{\"MemoryChunk\": "
+		 "{\"@odata.id\": \"/redfish/v1/Chassis/mhd/MemoryDomains/"
+		 "mhd_domain0/MemoryChunks/mhd_ld1_chunk\"}}]}"),
+	};
 	struct fmd_ctx *ctx = new_ctx();
 	struct fmd_switch *sw = fmd_switch_create("sw_mh");
 	struct fmd_port *p4, *p5, *p3;
@@ -11521,8 +11520,9 @@ static void test_conn_view_unresolved_mh_mld(void)
 	struct fmd_host *host;
 	struct fmd_conn_view v;
 	struct conn_list l;
+	json_t *c, *st, *t, *resp = NULL;
 	int before = failures, rc;
-	char id[FMD_MAX_ID_LEN];
+	char id[FMD_MAX_ID_LEN], body[512];
 
 	fmd_topology_add(&ctx->topology, &sw->base, NULL);
 	add_port(ctx, sw, 0, FMD_PORT_USP);
@@ -11630,62 +11630,47 @@ static void test_conn_view_unresolved_mh_mld(void)
 	      "heads and LDs");
 
 	/* served: Enabled, Health Warning, its target the head's Endpoint */
-	{
-		json_t *c = fmd_redfish_connection(ctx, "CXL", "sw_mh_vcs0_vppb1_p4_ld1");
-		json_t *st = json_object_get(c, "Status");
-		json_t *t = json_object_get(json_object_get(c, "Links"), "TargetEndpoints");
-
-		CHECK(c && !strcmp(json_string_value(json_object_get(st, "State")), "Enabled") &&
-		      !strcmp(json_string_value(json_object_get(st, "Health")), "Warning") &&
-		      json_array_size(t) == 1 &&
-		      strstr(json_string_value(json_object_get(json_array_get(t, 0),
-							       "@odata.id")), "/mhd_head0") &&
-		      !json_object_get(c, "MemoryChunkInfo"),
-		      "the unresolved Connection as served");
-		json_decref(c);
-	}
+	c = fmd_redfish_connection(ctx, "CXL", "sw_mh_vcs0_vppb1_p4_ld1");
+	st = json_object_get(c, "Status");
+	t = json_object_get(json_object_get(c, "Links"), "TargetEndpoints");
+	CHECK(c && !strcmp(json_string_value(json_object_get(st, "State")), "Enabled") &&
+	      !strcmp(json_string_value(json_object_get(st, "Health")), "Warning") &&
+	      json_array_size(t) == 1 &&
+	      strstr(json_string_value(json_object_get(json_array_get(t, 0),
+						       "@odata.id")), "/mhd_head0") &&
+	      !json_object_get(c, "MemoryChunkInfo"),
+	      "the unresolved Connection as served");
+	json_decref(c);
 
 	/*
 	 * POST to a head that presents an MLD, as its Endpoint, as a pool LD
 	 * mapped to it, or as the device with a chunk of one: 400, and
 	 * nothing is bound. The head that presents an SLD has its Connection.
 	 */
-	{
-		static const char *const bodies[] = {
-			"mhd_head0\"}]}}",
-			"mhd_ld0\"}]}}",
-			("mhd\"}]}, \"MemoryChunkInfo\": [{\"MemoryChunk\": "
-			 "{\"@odata.id\": \"/redfish/v1/Chassis/mhd/MemoryDomains/"
-			 "mhd_domain0/MemoryChunks/mhd_ld1_chunk\"}}]}"),
-		};
-		char body[512];
-		json_t *resp = NULL;
-
-		for (size_t i = 0; i < 3; i++) {
-			snprintf(body, sizeof(body),
-				 "{\"Links\": {\"InitiatorEndpoints\": [{\"@odata.id\": "
-				 "\"/redfish/v1/Fabrics/CXL/Endpoints/sw_mh_host0\"}], \"TargetEndpoints\": [{\"@odata.id\": "
-				 "\"/redfish/v1/Fabrics/CXL/Endpoints/%s", bodies[i]);
-			rc = fmd_redfish_post_connection(ctx, "CXL", body, strlen(body), &resp);
-			CHECK(rc == -14 && !resp, "POST %zu to a head that presents an MLD: %d",
-			      i, rc);
-			json_decref(resp);
-			resp = NULL;
-		}
-		CHECK(sw->vcs[0].vppbs[4].binding_status == FMD_VPPB_UNBOUND &&
-		      !ctx->binding_ops, "something was bound for an MLD-presenting head");
-
+	for (size_t i = 0; i < 3; i++) {
 		snprintf(body, sizeof(body),
 			 "{\"Links\": {\"InitiatorEndpoints\": [{\"@odata.id\": "
 			 "\"/redfish/v1/Fabrics/CXL/Endpoints/sw_mh_host0\"}], \"TargetEndpoints\": [{\"@odata.id\": "
-			 "\"/redfish/v1/Fabrics/CXL/Endpoints/mhd_ld2\"}]}}");
+			 "\"/redfish/v1/Fabrics/CXL/Endpoints/%s", bodies[i]);
 		rc = fmd_redfish_post_connection(ctx, "CXL", body, strlen(body), &resp);
-		CHECK(rc == FMD_CONN_EXISTS &&
-		      !strcmp(json_string_value(json_object_get(resp, "Id")),
-			      "sw_mh_vcs0_vppb2_p5"),
-		      "POST of the SLD-presenting head's pool LD: %d", rc);
+		CHECK(rc == -14 && !resp, "POST %zu to a head that presents an MLD: %d",
+		      i, rc);
 		json_decref(resp);
+		resp = NULL;
 	}
+	CHECK(sw->vcs[0].vppbs[4].binding_status == FMD_VPPB_UNBOUND &&
+	      !ctx->binding_ops, "something was bound for an MLD-presenting head");
+
+	snprintf(body, sizeof(body),
+		 "{\"Links\": {\"InitiatorEndpoints\": [{\"@odata.id\": "
+		 "\"/redfish/v1/Fabrics/CXL/Endpoints/sw_mh_host0\"}], \"TargetEndpoints\": [{\"@odata.id\": "
+		 "\"/redfish/v1/Fabrics/CXL/Endpoints/mhd_ld2\"}]}}");
+	rc = fmd_redfish_post_connection(ctx, "CXL", body, strlen(body), &resp);
+	CHECK(rc == FMD_CONN_EXISTS &&
+	      !strcmp(json_string_value(json_object_get(resp, "Id")),
+		      "sw_mh_vcs0_vppb2_p5"),
+	      "POST of the SLD-presenting head's pool LD: %d", rc);
+	json_decref(resp);
 
 	/*
 	 * Which LD-ID of head 0 pool LD 0 or 1 is, is not known: each is
@@ -12197,14 +12182,17 @@ static void test_chunk_plan(void)
 	/* 2 x 1 GiB, of 10 GiB */
 	struct cxlmi_endpoint *ep = new_mld_sized(ctx, 0xf02, 2, 0, 4, 10ULL << 30);
 	char id[FMD_MAX_ID_LEN], dom[FMD_MAX_ID_LEN + 16], body[1024], uri[256];
-	char chunk_id[FMD_MAX_ID_LEN];
+	char chunk_id[FMD_MAX_ID_LEN], c0[FMD_MAX_ID_LEN + 16];
 	struct fmd_mem_domain *domain;
+	struct fmd_mem_chunk *c;
 	struct fmd_ld *ld0, *ld1;
 	uint8_t pl[64];
 	int before = failures, rc, chunks;
 	uint64_t rem0;
 	unsigned int sent;
-	json_t *resp = NULL, *j;
+	json_t *resp = NULL, *j, *m;
+	bool found = false;
+	size_t k;
 	uint16_t op;
 
 	fmd_discover(ctx);
@@ -12289,16 +12277,10 @@ static void test_chunk_plan(void)
 	json_decref(resp);
 	resp = fmd_redfish_cxl_logical_device(ctx, id, id, "1");
 	j = json_object_get(json_object_get(resp, "Links"), "MemoryChunks");
-	{
-		bool found = false;
-		size_t k;
-		json_t *m;
-
-		json_array_foreach(j, k, m)
-			found |= strstr(json_string_value(json_object_get(m, "@odata.id")),
-					chunk_id) != NULL;
-		CHECK(found, "LD 1 does not link %s", chunk_id);
-	}
+	json_array_foreach(j, k, m)
+		found |= strstr(json_string_value(json_object_get(m, "@odata.id")),
+				chunk_id) != NULL;
+	CHECK(found, "LD 1 does not link %s", chunk_id);
 	json_decref(resp);
 	resp = NULL;
 
@@ -12312,24 +12294,19 @@ static void test_chunk_plan(void)
 	      pl[1], get64(pl + 4));
 
 	/* a chunk of an MLD with no LD gives nothing back: refused, kept */
-	{
-		char c0[FMD_MAX_ID_LEN + 16];
-		struct fmd_mem_chunk *c;
-
-		snprintf(c0, sizeof(c0), "%s_ld0_chunk", id);
-		c = fmd_topology_find_chunk(&ctx->topology, c0);
-		CHECK(c, "no chunk %s", c0);
-		if (c) {
-			c->backing_ld = -1;
-			rem0 = domain->remaining;
-			sent = commands_sent(ep);
-			rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, c0);
-			CHECK(rc == -6 && commands_sent(ep) == sent &&
-			      fmd_topology_find_chunk(&ctx->topology, c0) &&
-			      domain->remaining == rem0,
-			      "DELETE of a chunk with no LD: %d, %u sent", rc,
-			      commands_sent(ep) - sent);
-		}
+	snprintf(c0, sizeof(c0), "%s_ld0_chunk", id);
+	c = fmd_topology_find_chunk(&ctx->topology, c0);
+	CHECK(c, "no chunk %s", c0);
+	if (c) {
+		c->backing_ld = -1;
+		rem0 = domain->remaining;
+		sent = commands_sent(ep);
+		rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, c0);
+		CHECK(rc == -6 && commands_sent(ep) == sent &&
+		      fmd_topology_find_chunk(&ctx->topology, c0) &&
+		      domain->remaining == rem0,
+		      "DELETE of a chunk with no LD: %d, %u sent", rc,
+		      commands_sent(ep) - sent);
 	}
 out:
 	fmd_ctx_free(ctx);
@@ -13163,7 +13140,10 @@ static struct fmd_mem_domain *dev_domain(struct fmd_ctx *ctx, uint64_t serial,
 static void test_pool_capacity(void)
 {
 	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep;
 	struct fmd_mem_domain *d;
+	struct fmd_ld *ld;
+	char id[FMD_MAX_ID_LEN];
 	int before = failures, chunks;
 	uint8_t pl[4 + 2 * 16] = { 2, 2, 0, 1 };
 
@@ -13210,33 +13190,28 @@ static void test_pool_capacity(void)
 	 * LD 1 of 2^34 + 1 units of 1 GB. Each wrapped to 1 GiB.
 	 */
 	ctx = new_ctx();
-	{
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_ld *ld;
-		char id[FMD_MAX_ID_LEN];
-
-		answer_identify(ep, 0xf06, 0x03);
-		answer_ld_info(ep, 128ULL << 30, 2);
-		answer_ld_info(ep, 128ULL << 30, 2);
-		put64(pl + 4, UINT64_MAX);
-		put64(pl + 12, 2);
-		answer(ep, 0x5401, pl, 4 + 16);
-		pl[2] = 1;
-		put64(pl + 4, (1ULL << 34) + 1);
-		put64(pl + 12, 0);
-		answer(ep, 0x5401, pl, 4 + 16);
-		fmd_discover(ctx);
-		device_id(id, sizeof(id), 0xf06);
-		for (int i = 0; i < 2; i++) {
-			ld = fmd_topology_find_ld(&ctx->topology, id, i);
-			CHECK(ld && ld->memory_size == 0, "LD %d past 64 bits: %" PRIu64
-			      " bytes", i, ld ? ld->memory_size : 0);
-		}
-		d = dev_domain(ctx, 0xf06, &chunks);
-		CHECK(d && d->remaining == 128ULL << 30 && chunks == 0,
-		      "domain of LDs past 64 bits: remaining %" PRIu64 " MiB, %d chunks",
-		      d ? d->remaining >> 20 : 0, chunks);
+	ep = new_device(ctx);
+	answer_identify(ep, 0xf06, 0x03);
+	answer_ld_info(ep, 128ULL << 30, 2);
+	answer_ld_info(ep, 128ULL << 30, 2);
+	put64(pl + 4, UINT64_MAX);
+	put64(pl + 12, 2);
+	answer(ep, 0x5401, pl, 4 + 16);
+	pl[2] = 1;
+	put64(pl + 4, (1ULL << 34) + 1);
+	put64(pl + 12, 0);
+	answer(ep, 0x5401, pl, 4 + 16);
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0xf06);
+	for (int i = 0; i < 2; i++) {
+		ld = fmd_topology_find_ld(&ctx->topology, id, i);
+		CHECK(ld && ld->memory_size == 0, "LD %d past 64 bits: %" PRIu64
+		      " bytes", i, ld ? ld->memory_size : 0);
 	}
+	d = dev_domain(ctx, 0xf06, &chunks);
+	CHECK(d && d->remaining == 128ULL << 30 && chunks == 0,
+	      "domain of LDs past 64 bits: remaining %" PRIu64 " MiB, %d chunks",
+	      d ? d->remaining >> 20 : 0, chunks);
 	fmd_ctx_free(ctx);
 	report("a domain is the device's Memory Size, less what its LDs have", before);
 }
@@ -14740,6 +14715,27 @@ static const char *r6_resolution(enum fmd_task_kind kind, int err,
 		"Resolution"));
 }
 
+/* fmd_vppb_bind() itself: -EREMOTEIO, not -EIO */
+static void r6_vppb_bind_lost(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, 0x5f85);
+	char sw_id[FMD_MAX_ID_LEN];
+	struct fmd_switch *sw;
+	struct fmd_host *host;
+	int rc;
+
+	sw = w1_setup(ctx, ep, 0x5f85, sw_id, &host);
+	if (sw) {
+		answer_vcs(ep, 0, 0, port2, unbound);
+		answer_vcs(ep, 2, 1, unbound, unbound);
+		answer(ep, 0x5201, (void *)r6_lost, sizeof(r6_lost));
+		rc = fmd_vppb_bind(ctx, sw, 2, 1, 5, 1);
+		CHECK(rc == -EREMOTEIO, "fmd_vppb_bind, 5201h lost: %d", rc);
+	}
+	fmd_ctx_free(ctx);
+}
+
 static void test_r6_switch_lost_reply(void)
 {
 	int before = failures;
@@ -14752,26 +14748,7 @@ static void test_r6_switch_lost_reply(void)
 	r6_unbind_lost(0x5f82, false, unbound);
 	r6_unbind_lost(0x5f83, false, vppb_ld1);
 	r6_unbind_lost(0x5f84, true, unbound);
-
-	/* fmd_vppb_bind() itself: -EREMOTEIO, not -EIO */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_switch(ctx, 0x5f85);
-		char sw_id[FMD_MAX_ID_LEN];
-		struct fmd_switch *sw;
-		struct fmd_host *host;
-		int rc;
-
-		sw = w1_setup(ctx, ep, 0x5f85, sw_id, &host);
-		if (sw) {
-			answer_vcs(ep, 0, 0, port2, unbound);
-			answer_vcs(ep, 2, 1, unbound, unbound);
-			answer(ep, 0x5201, (void *)r6_lost, sizeof(r6_lost));
-			rc = fmd_vppb_bind(ctx, sw, 2, 1, 5, 1);
-			CHECK(rc == -EREMOTEIO, "fmd_vppb_bind, 5201h lost: %d", rc);
-		}
-		fmd_ctx_free(ctx);
-	}
+	r6_vppb_bind_lost();
 
 	/* only a switch's return code is answered as the device failing */
 	res = r6_resolution(FMD_TASK_BIND, -EREMOTEIO, &st, &body);
@@ -14949,6 +14926,8 @@ static void test_r6_dc_lost_reply(void)
 	device_id(id, sizeof(id), 0xf7);
 	t = dev ? r6_lost_add(ctx, ep, id) : NULL;
 	if (t) {
+		const char *m, *again;
+		char loc[256];
 		int monitor;
 		json_t *v;
 
@@ -14968,19 +14947,14 @@ static void test_r6_dc_lost_reply(void)
 		CHECK(monitor == 500, "the monitor of an add that ended unobserved: %d",
 		      monitor);
 		json_decref(v);
-		{
-			char loc[256];
-			const char *m, *again;
-
-			v = NULL;
-			fmd_redfish_task_monitor(ctx, tid, &v, loc, sizeof(loc));
-			m = json_string_value(json_object_get(json_object_get(v, "error"),
-							      "message"));
-			again = m ? strstr(m, "Outcome unknown") : NULL;
-			CHECK(again && !strstr(again + 1, "Outcome unknown"),
-			      "the monitor's message: %s", m ? m : "(none)");
-			json_decref(v);
-		}
+		v = NULL;
+		fmd_redfish_task_monitor(ctx, tid, &v, loc, sizeof(loc));
+		m = json_string_value(json_object_get(json_object_get(v, "error"),
+						      "message"));
+		again = m ? strstr(m, "Outcome unknown") : NULL;
+		CHECK(again && !strstr(again + 1, "Outcome unknown"),
+		      "the monitor's message: %s", m ? m : "(none)");
+		json_decref(v);
 		CHECK(fmd_redfish_task_monitor_delete(ctx, tid) == 405,
 		      "a DELETE of the monitor of an ended task");
 		/* the hold is gone: the add is sent again */
@@ -15355,6 +15329,7 @@ static void test_d8_dc_device_ceiling(void)
 	struct fmd_component *devs[D8_NDEV];
 	unsigned int sent[D8_NDEV];
 	char id[FMD_MAX_ID_LEN];
+	struct fmd_task *t;
 	int before = failures;
 
 	for (int i = 0; i < D8_NDEV; i++) {
@@ -15427,23 +15402,20 @@ static void test_d8_dc_device_ceiling(void)
 	 * a DC task on host 1 of device 63, the one left out, nothing stale:
 	 * that host is read on the tick
 	 */
-	{
-		struct fmd_task *t = fmd_dc_task_new(ctx, FMD_TASK_DC_ADD);
-
-		CHECK(t, "no task");
-		if (t) {
-			device_id(id, sizeof(id), 0xd8000 + 63);
-			snprintf(t->dc->dev_id, sizeof(t->dc->dev_id), "%s", id);
-			t->dc->host_id = 1;
-			fmd_dc_task_list(ctx, t);
-			answer_rc(eps[63], 0x5601, CXLMI_RET_RETRY);
-			answer_rc(eps[63], 0x5601, CXLMI_RET_RETRY);
-			sent[63] = commands_sent(eps[63]);
-			fmd_dcd_retry_stale(ctx);
-			CHECK(commands_sent(eps[63]) != sent[63],
-			      "the host of the DC task on device 63 was not read on the tick: %u sent, last %04xh",
-			      commands_sent(eps[63]) - sent[63], last_opcode(eps[63]));
-		}
+	t = fmd_dc_task_new(ctx, FMD_TASK_DC_ADD);
+	CHECK(t, "no task");
+	if (t) {
+		device_id(id, sizeof(id), 0xd8000 + 63);
+		snprintf(t->dc->dev_id, sizeof(t->dc->dev_id), "%s", id);
+		t->dc->host_id = 1;
+		fmd_dc_task_list(ctx, t);
+		answer_rc(eps[63], 0x5601, CXLMI_RET_RETRY);
+		answer_rc(eps[63], 0x5601, CXLMI_RET_RETRY);
+		sent[63] = commands_sent(eps[63]);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(commands_sent(eps[63]) != sent[63],
+		      "the host of the DC task on device 63 was not read on the tick: %u sent, last %04xh",
+		      commands_sent(eps[63]) - sent[63], last_opcode(eps[63]));
 	}
 out:
 	fmd_ctx_free(ctx);
@@ -15488,6 +15460,8 @@ static void test_m7_head_presentation(int mode)
 	char id[FMD_MAX_ID_LEN];
 	struct fmd_component *child;
 	struct fmd_mhd *mhd;
+	json_t *j, *c;
+	const char *dc;
 	int invalid;
 
 	answer_identify(ep, 0x77 + mode, 0x03);
@@ -15573,20 +15547,17 @@ static void test_m7_head_presentation(int mode)
 			      fmd_head_presentation_name(h->presentation), w->ld_id);
 	}
 
-	{
-		json_t *j = fmd_redfish_pcie_device(ctx, id, id);
-		json_t *c = j ? json_object_get(j, "CXLDevice") : NULL;
-		const char *dc = json_string_value(json_object_get(c, "DeviceClass"));
-
-		CHECK(c, "no CXLDevice");
-		if (mode == 0 || mode == 3)
-			CHECK(dc && !strcmp(dc, "MH_MLD"), "DeviceClass %s",
-			      dc ? dc : "(none)");
-		else
-			CHECK(!dc, "DeviceClass %s with no head's presentation "
-			      "known", dc);
-		json_decref(j);
-	}
+	j = fmd_redfish_pcie_device(ctx, id, id);
+	c = j ? json_object_get(j, "CXLDevice") : NULL;
+	dc = json_string_value(json_object_get(c, "DeviceClass"));
+	CHECK(c, "no CXLDevice");
+	if (mode == 0 || mode == 3)
+		CHECK(dc && !strcmp(dc, "MH_MLD"), "DeviceClass %s",
+		      dc ? dc : "(none)");
+	else
+		CHECK(!dc, "DeviceClass %s with no head's presentation "
+		      "known", dc);
+	json_decref(j);
 
 	/* the device is blamed only for what it reported */
 	invalid = fmd_topology_validate(ctx);
@@ -16379,8 +16350,11 @@ static int j_sync_counts(int fd)
 
 static void test_journal_file(void)
 {
-	char dir[64], text[8192];
-	struct fmd_ctx *ctx;
+	char dir[64], text[8192], id[FMD_TASK_ID_LEN];
+	struct fmd_ctx *ctx, *other;
+	struct fmd_mld *mld;
+	struct fmd_ld *ld;
+	bool grew = false, synced = true;
 	int before = failures, rc;
 	long size;
 
@@ -16409,13 +16383,10 @@ static void test_journal_file(void)
 	CHECK(rc == 0 && fmd_journal_open_ops(ctx) == 1, "read again: %d, %d open", rc,
 	      fmd_journal_open_ops(ctx));
 	/* a second cxl-fmd on the state directory is refused */
-	{
-		struct fmd_ctx *other = new_ctx();
-
-		rc = fmd_journal_open(other, dir);
-		CHECK(rc == -EBUSY && !other->journal, "a second one: %d", rc);
-		fmd_ctx_free(other);
-	}
+	other = new_ctx();
+	rc = fmd_journal_open(other, dir);
+	CHECK(rc == -EBUSY && !other->journal, "a second one: %d", rc);
+	fmd_ctx_free(other);
 	fmd_ctx_free(ctx);
 	journal_rmdir(dir);
 
@@ -16438,37 +16409,32 @@ static void test_journal_file(void)
 	journal_tmpdir(dir, sizeof(dir));
 	ctx = journal_ctx(dir);
 	fmd_journal_sync = j_sync_counts;
-	{
-		struct fmd_mld *mld = fmd_mld_create("cxl_00000000000000fd");
-		struct fmd_ld *ld = fmd_ld_create("cxl_00000000000000fd_ld0", 0);
-		char id[FMD_TASK_ID_LEN];
-		bool grew = false, synced = true;
-
-		rc = 0;
-		for (int i = 0; mld && ld && i < 20000; i++) {
-			fmd_op_id(ctx, id, sizeof(id));
-			j_sync_calls = 0;
-			rc = fmd_journal_ld_alloc(ctx, id, &mld->base, ld, 0, 1, "c");
-			synced &= j_sync_calls >= 1;
-			if (rc)
-				break;
-			fmd_journal_end(ctx, id, "Completed");
-			size = journal_size(dir, text, sizeof(text));
-			if (size > FMD_JOURNAL_COMPACT_BYTES)
-				grew = true;
-			if (grew && size < 4096)
-				break;
-		}
+	mld = fmd_mld_create("cxl_00000000000000fd");
+	ld = fmd_ld_create("cxl_00000000000000fd_ld0", 0);
+	rc = 0;
+	for (int i = 0; mld && ld && i < 20000; i++) {
+		fmd_op_id(ctx, id, sizeof(id));
+		j_sync_calls = 0;
+		rc = fmd_journal_ld_alloc(ctx, id, &mld->base, ld, 0, 1, "c");
+		synced &= j_sync_calls >= 1;
+		if (rc)
+			break;
+		fmd_journal_end(ctx, id, "Completed");
 		size = journal_size(dir, text, sizeof(text));
-		CHECK(rc == 0 && synced, "a record not written, or not synced: %d", rc);
-		CHECK(grew && size < 4096 && !fmd_journal_open_ops(ctx),
-		      "compacted past %d bytes: %ld bytes now", FMD_JOURNAL_COMPACT_BYTES,
-		      size);
-		if (ld)
-			fmd_component_free(&ld->base);
-		if (mld)
-			fmd_component_free(&mld->base);
+		if (size > FMD_JOURNAL_COMPACT_BYTES)
+			grew = true;
+		if (grew && size < 4096)
+			break;
 	}
+	size = journal_size(dir, text, sizeof(text));
+	CHECK(rc == 0 && synced, "a record not written, or not synced: %d", rc);
+	CHECK(grew && size < 4096 && !fmd_journal_open_ops(ctx),
+	      "compacted past %d bytes: %ld bytes now", FMD_JOURNAL_COMPACT_BYTES,
+	      size);
+	if (ld)
+		fmd_component_free(&ld->base);
+	if (mld)
+		fmd_component_free(&mld->base);
 	fmd_journal_sync = fdatasync;
 	fmd_ctx_free(ctx);
 	journal_rmdir(dir);
