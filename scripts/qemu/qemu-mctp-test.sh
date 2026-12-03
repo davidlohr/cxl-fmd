@@ -34,7 +34,6 @@ WORKDIR=""
 
 # MCTP configuration
 MCTP_NET=11
-MCTP_LOCAL_EID=50
 SWITCH_I2C_ADDR=0x4
 SWITCH_EID=8
 TYPE3_1_I2C_ADDR=0x5
@@ -176,18 +175,6 @@ GROUP
 </busconfig>
 DBUSCONF
     fi
-
-    # Create MCTP configuration
-    cat > "$initramfs_dir/etc/mctp.conf" <<MCTP_CONF
-MCTP_NET=$MCTP_NET
-MCTP_LOCAL_EID=$MCTP_LOCAL_EID
-SWITCH_I2C_ADDR=$SWITCH_I2C_ADDR
-SWITCH_EID=$SWITCH_EID
-TYPE3_1_I2C_ADDR=$TYPE3_1_I2C_ADDR
-TYPE3_1_EID=$TYPE3_1_EID
-TYPE3_2_I2C_ADDR=$TYPE3_2_I2C_ADDR
-TYPE3_2_EID=$TYPE3_2_EID
-MCTP_CONF
 
     # Minimal device nodes
     mknod -m 622 "$initramfs_dir/dev/console" c 5 1 2>/dev/null || true

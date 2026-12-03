@@ -327,7 +327,7 @@ static int assign_mctp_endpoint(int i2c_addr, int expected_eid)
 	return 0;
 }
 
-static int setup_mctp_network(void)
+static void setup_mctp_network(void)
 {
 	char cmd[512];
 	int rc;
@@ -425,8 +425,6 @@ static int setup_mctp_network(void)
 		run_cmd("mctp addr 2>/dev/null");
 		run_cmd("mctp route 2>/dev/null");
 	}
-
-	return 0;
 }
 #endif /* MCTP_TEST */
 
@@ -645,10 +643,7 @@ int main(void)
 			goto out;
 		}
 
-		if (setup_mctp_network() < 0) {
-			printf("CXL_FMD_SETUP_FAILED MCTP network\n");
-			goto out;
-		}
+		setup_mctp_network();
 	} else
 #endif
 	{
