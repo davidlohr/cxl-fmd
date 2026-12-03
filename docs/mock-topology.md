@@ -1237,7 +1237,6 @@ A Multi-Headed Device (MHD) has multiple CXL upstream ports (heads), allowing mu
             "device_id": "0x0d95",
 
             "num_heads": 2,
-            "max_heads": 4,
 
             "heads": [
                 {
@@ -1269,7 +1268,6 @@ A Multi-Headed Device (MHD) has multiple CXL upstream ports (heads), allowing mu
             "device_id": "0x0d96",
 
             "num_heads": 2,
-            "max_heads": 2,
 
             "heads": [
                 {
@@ -1310,10 +1308,8 @@ A Multi-Headed Device (MHD) has multiple CXL upstream ports (heads), allowing mu
 | `device_id` | string/int | 0 | PCI Device ID (hex string or integer) |
 | `serial_number` | string/int | 0 | 64-bit device serial number |
 | `num_heads` | integer | 2 | Number of active heads |
-| `max_heads` | integer | num_heads | Maximum supported heads |
 | `heads` | array | [] | Head configuration array |
 | `ld_pool` | array | [] | LD pool configuration |
-| `dynamic_capacity` | boolean | false | Supports dynamic capacity |
 | `memory_granularity` | integer | 1 | Memory granularity (256MB units) |
 | `pool_capacity_mb` | integer | sum of `ld_pool` sizes | The Memory Size the LD Pool CCI answers Get LD Info (5400h) with, which the MemoryDomain is. Without it the domain is the sum of the pool LD allocations, as for a device that does not answer 5400h there |
 | `qos_telemetry_capability` | integer | 0 | QoS telemetry capability bitmask |

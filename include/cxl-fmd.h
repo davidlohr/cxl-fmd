@@ -116,7 +116,6 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
  * CCI message header (Tables 7-39 and 7-40).
  */
 #define FMD_CCI_MSG_MIN          256
-#define FMD_CCI_MSG_MAX          1024
 #define FMD_CCI_TUNNEL_OVERHEAD  16
 
 #define FMD_CCI_LIST_MAX   UINT8_MAX
@@ -249,7 +248,6 @@ struct fmd_component {
 	((type *)((char *)(ptr) - offsetof(type, member)))
 
 /* Type casting macros */
-#define fmd_to_fabric(c)   fmd_container_of(c, struct fmd_fabric, base)
 #define fmd_to_switch(c)   fmd_container_of(c, struct fmd_switch, base)
 #define fmd_to_port(c)     fmd_container_of(c, struct fmd_port, base)
 #define fmd_to_sld(c)      fmd_container_of(c, struct fmd_sld, base)
@@ -322,12 +320,6 @@ static inline bool fmd_sld_behind_switch(const struct fmd_component *c)
 	       c->parent->type == FMD_COMPONENT_PORT;
 }
 
-/* Check if component is a Multi-Headed Device */
-static inline bool fmd_is_mhd(struct fmd_component *c)
-{
-	return c && c->type == FMD_COMPONENT_MHD;
-}
-
 
 /*
  * Fabric root - top-level container for the CXL topology
@@ -338,8 +330,6 @@ static inline bool fmd_is_mhd(struct fmd_component *c)
  */
 struct fmd_fabric {
 	struct fmd_component base;
-
-	char description[256];
 
 	/* Statistics */
 	int switch_count;
@@ -732,7 +722,6 @@ struct fmd_mld {
 	uint8_t max_ld_count;
 	uint8_t memory_granularity;          /* 256MB units */
 	uint8_t qos_telemetry_capability;    /* Bit 0: Egress Port Backpressure */
-	uint16_t total_memory_ranges;
 
 	/*
 	 * Get LD Info (5400h) Memory Size, "Total device memory capacity"
@@ -812,8 +801,6 @@ struct fmd_ld {
 	char journal_id[FMD_TASK_ID_LEN];    /* the journal record of the Set LD
 						Allocations that made it so; ended
 						when it is read (src/journal.c) */
-	uint64_t range_start;
-	uint64_t range_length;
 
 	/* From Get QoS Allocated BW (5406h) */
 	uint8_t qos_allocated_bw;            /* Fraction of 256 */
@@ -879,7 +866,6 @@ static inline const char *fmd_head_presentation_name(enum fmd_head_type p)
 enum fmd_head_state {
 	FMD_HEAD_DISABLED = 0,
 	FMD_HEAD_ENABLED,
-	FMD_HEAD_ERROR,
 };
 
 /*
@@ -1015,8 +1001,6 @@ struct fmd_mhd {
 
 	/* Multi-Head configuration (from Get MHD Info or identify) */
 	uint8_t num_heads;                   /* Number of heads (CXL ports) */
-	uint8_t max_heads;                   /* Maximum supported heads */
-	bool dynamic_capacity;               /* Supports dynamic capacity */
 
 	/* LD Pool configuration */
 	uint8_t total_lds;                   /* Total LDs in pool */
@@ -1685,7 +1669,6 @@ struct fmd_ctx {
 	struct fmd_ioctl_node {
 		struct cxlmi_endpoint *ep;
 		char name[NAME_MAX + 1];	/* under /dev/cxl */
-		dev_t rdev;
 		char *sysfs_dir;		/* NULL if not found */
 		enum fmd_sysfs_kind kind;
 		struct cxlmi_cmd_identify_rsp identify;	/* FMD_SYSFS_TYPE3 */
@@ -1742,11 +1725,6 @@ struct fmd_ctx {
 		unsigned int http_threads;	/* threads serving requests */
 		char *mock_topology_path;
 		char *state_dir;		/* --state-dir: the journal's */
-		/*
-		 * Where sysfs is, NULL for /sys. No option sets it: it is
-		 * for the tests, which make one of their own.
-		 */
-		const char *sysfs_root;
 	} config;
 };
 
@@ -1796,34 +1774,6 @@ struct fmd_mem_chunk *fmd_topology_find_chunk(struct fmd_topology *topo, const c
 struct fmd_mhd *fmd_topology_find_mhd(struct fmd_topology *topo, const char *id);
 struct fmd_head *fmd_topology_find_head(struct fmd_topology *topo,
 					const char *mhd_id, uint8_t head_id);
-
-/* Tree traversal callback */
-typedef int (*fmd_walk_cb)(struct fmd_component *comp, void *ctx);
-
-/* Walk entire tree depth-first */
-int fmd_topology_walk(struct fmd_topology *topo, fmd_walk_cb callback, void *ctx);
-
-/*
- * Count components of a specific type in the topology.
- * Caller must hold topology read lock.
- */
-static inline int fmd_topology_count_type(struct fmd_topology *topo,
-					  enum fmd_component_type type)
-{
-	int count = 0;
-	struct fmd_component *comp;
-
-	for (int i = 0; i < FMD_HASH_BUCKETS; i++) {
-		for (comp = topo->components.buckets[i]; comp; comp = comp->hash_next) {
-			if (comp->type == type)
-				count++;
-		}
-	}
-	return count;
-}
-
-/* Walk subtree from given component */
-int fmd_component_walk(struct fmd_component *root, fmd_walk_cb callback, void *ctx);
 
 /* Count children of specific type */
 int fmd_component_count_children(struct fmd_component *comp, enum fmd_component_type type);
@@ -2558,13 +2508,13 @@ bool fmd_endpoint_owns_events(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);
 
 /*
  * Record @ep as opened through the kernel's mailbox, from /dev/cxl/@name,
- * a character device numbered @rdev whose device is at @sysfs_dir in sysfs
- * (NULL if not found; copied), and what it is, read from there
+ * a character device whose device is at @sysfs_dir in sysfs (NULL if not
+ * found; copied), and what it is, read from there
  * (fmd_sysfs_identify()). Returns 0, or -1 if out of memory, with nothing
  * recorded.
  */
 int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
-			      const char *name, dev_t rdev, const char *sysfs_dir);
+			      const char *name, const char *sysfs_dir);
 
 /*
  * What @n is, and for FMD_SYSFS_TYPE3, what Identify would say of it in
@@ -2941,24 +2891,10 @@ int fmd_mhd_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			      uint8_t pool_ld_id, uint64_t size_bytes);
 
 /*
- * Find which head of an MHD a host is attached to.
- * Returns head pointer if found, NULL otherwise.
- */
-struct fmd_head *fmd_mhd_find_host_head(struct fmd_mhd *mhd, const char *host_id);
-
-/*
- * Validate that a pool LD is accessible from a given head.
- * Returns true if ld->binding_point_id matches head->head_id.
- */
-bool fmd_mhd_ld_accessible_from_head(struct fmd_ld *ld, struct fmd_head *head);
-
-/*
  * Set Partition Info (4101h). Capacities are in units of 256 MB, and
  * @next_volatile is the total volatile capacity wanted, Volatile Only
  * capacity included. See src/discovery.c.
  */
-int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
-			   uint64_t next_volatile, uint64_t *volatile_capacity);
 int fmd_memdev_set_partition(struct fmd_ctx *ctx, const char *name,
 			     struct cxlmi_endpoint *ep,
 			     struct cxlmi_tunnel_info *ti,

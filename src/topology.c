@@ -101,28 +101,6 @@ static void tree_remove_child(struct fmd_component *parent, struct fmd_component
 	}
 }
 
-/*
- * Walk subtree depth-first (recursive helper)
- */
-static int walk_subtree(struct fmd_component *comp, fmd_walk_cb callback, void *ctx)
-{
-	struct fmd_component *child;
-	int ret;
-
-	ret = callback(comp, ctx);
-	if (ret != 0)
-		return ret;
-
-	fmd_for_each_child(comp, child) {
-		ret = walk_subtree(child, callback, ctx);
-		if (ret != 0)
-			return ret;
-	}
-
-	return 0;
-}
-
-
 void fmd_topology_rdlock(struct fmd_topology *topo)
 {
 	pthread_rwlock_rdlock(&topo->lock);
@@ -527,28 +505,6 @@ struct fmd_mem_chunk *fmd_topology_find_chunk(struct fmd_topology *topo, const c
 }
 
 
-int fmd_topology_walk(struct fmd_topology *topo, fmd_walk_cb callback, void *ctx)
-{
-	int ret;
-
-	if (!topo || !callback || !topo->root)
-		return -1;
-
-	pthread_rwlock_rdlock(&topo->lock);
-	ret = walk_subtree(&topo->root->base, callback, ctx);
-	pthread_rwlock_unlock(&topo->lock);
-
-	return ret;
-}
-
-int fmd_component_walk(struct fmd_component *root, fmd_walk_cb callback, void *ctx)
-{
-	if (!root || !callback)
-		return -1;
-
-	return walk_subtree(root, callback, ctx);
-}
-
 int fmd_component_count_children(struct fmd_component *comp, enum fmd_component_type type)
 {
 	struct fmd_component *child;
@@ -594,7 +550,6 @@ struct fmd_fabric *fmd_fabric_create(const char *id)
 		free(fabric);
 		return NULL;
 	}
-	snprintf(fabric->description, sizeof(fabric->description), "CXL Fabric");
 
 	return fabric;
 }

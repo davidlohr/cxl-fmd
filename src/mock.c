@@ -956,8 +956,6 @@ static struct fmd_mhd *parse_mhd(struct fmd_ctx *ctx, json_t *jdev,
 
 	/* MHD configuration */
 	mhd->num_heads = (uint8_t)json_int_or(jdev, "num_heads", 2);
-	mhd->max_heads = (uint8_t)json_int_or(jdev, "max_heads", mhd->num_heads);
-	mhd->dynamic_capacity = json_is_true(json_object_get(jdev, "dynamic_capacity"));
 	mhd->memory_granularity = (uint8_t)json_int_or(jdev, "memory_granularity", 1);
 	mhd->qos_telemetry_capability = (uint8_t)json_int_or(jdev, "qos_telemetry_capability", 0);
 
@@ -1645,7 +1643,6 @@ static int parse_dcd(struct fmd_ctx *ctx, json_t *jdev, struct fmd_component *de
 		break;
 	default:
 		fmd_to_mhd(dev)->dcd = dcd;
-		fmd_to_mhd(dev)->dynamic_capacity = true;
 		break;
 	}
 

@@ -2446,7 +2446,6 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
 		break;
 	case FMD_COMPONENT_MHD:
 		fmd_to_mhd(dev)->dcd = dcd;
-		fmd_to_mhd(dev)->dynamic_capacity = true;
 		break;
 	default:
 		free(dcd);

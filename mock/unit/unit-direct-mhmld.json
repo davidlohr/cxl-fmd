@@ -25,7 +25,6 @@
             "serial_number": "0x4d484d4c44303030",
 
             "num_heads": 2,
-            "max_heads": 2,
 
             "heads": [
                 {

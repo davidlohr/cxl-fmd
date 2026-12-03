@@ -106,7 +106,6 @@
             "device_id": "0x0d95",
             "serial_number": "0x4d48534c44303031",
             "num_heads": 2,
-            "max_heads": 4,
             "heads": [
                 {
                     "head_id": 0,

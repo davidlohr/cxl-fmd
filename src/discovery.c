@@ -281,13 +281,6 @@ out:
 /* Forward declarations */
 static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
 			  struct fmd_component *parent);
-static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld,
-			struct fmd_component *parent);
-static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
-			struct fmd_component *parent);
-static int discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
-		       struct fmd_mld *mld);
-static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
 /*
  * Link status from the LTSSM State of Get Physical Port State and of Get
@@ -321,14 +314,13 @@ static enum fmd_link_status ltssm_to_link_status(uint8_t ltssm)
  *
  * SLDs never need tunneling - switch is transparent for SLD access.
  *
- * Its capacity is read before it is added under @parent (NULL: the root):
+ * Its capacity is read before it is added under the root:
  * one whose Identify Memory Device fails for the moment is not added, and
  * is discovered again later (-EAGAIN). One that does not support it is
  * added, of unknown capacity (1). Returns 0 once it is added and read, and
  * a negative value when it is not added, @sld then freed.
  */
-static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld,
-			struct fmd_component *parent)
+static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld)
 {
 	struct cxlmi_endpoint *ep;
 	int rc;
@@ -348,7 +340,7 @@ static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld,
 		fmd_component_free(&sld->base);
 		return -EAGAIN;
 	}
-	if (discovered_add(ctx, &sld->base, parent))
+	if (discovered_add(ctx, &sld->base, NULL))
 		return -1;
 	if (rc) {
 		fmd_warn(ctx, "%s: memdev identify failed: %d", sld->base.id, rc);
@@ -395,8 +387,8 @@ static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld,
  *           Memdev Identify (4000h), Get Partition Info (4100h),
  *           Get Health Info (4200h)
  */
-static int discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
-		       struct fmd_mld *mld)
+static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
+			struct fmd_mld *mld)
 {
 	struct cxlmi_endpoint *ep;
 	struct cxlmi_tunnel_info *ti;
@@ -404,7 +396,7 @@ static int discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 
 	ep = mld->base.ep;
 	if (!ep)
-		return -1;
+		return;
 
 	/* Select tunnel based on MLD topology */
 	ti = (mld->switch_port < 0)
@@ -443,8 +435,6 @@ static int discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 		mld->base.id, ld->ld_id,
 		(uint64_t)(ld->memory_size / (1024ULL * 1024)),
 		ld->health.health_status, ld->health.media_status);
-
-	return 0;
 }
 
 /*
@@ -470,8 +460,7 @@ static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
 /*
  * Discover MLD - Complex memory device with multiple LDs
  *
- * Commands: Get Supported Logs (0400h), Get Log/CEL (0401h),
- *           Get LD Info (5400h), Get LD Allocations (5401h),
+ * Commands: Get LD Info (5400h), Get LD Allocations (5401h),
  *           Get QoS Control (5403h), Get QoS Status (5405h),
  *           Get QoS Allocated BW (5406h), Get QoS BW Limit (5408h),
  *           Per-LD: tunneled Memdev Identify, Partition Info, Health Info
@@ -518,9 +507,6 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 		? CXLMI_NO_TUNNEL
 		: CXLMI_TUNNEL_SWITCH(mld->switch_port);
 
-	/* Get supported commands from CEL */
-	//get_supported_commands(ctx, ep, ti, &mld->supported_cmds);
-
 	/* Get LD Info (5400h) */
 	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_get_ld_info(ep, ti, &ld_info);
@@ -547,7 +533,6 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	mld->ld_count = mld->max_ld_count;
 	mld->qos_telemetry_capability = ld_info.qos_telemetry_capability;
 	mld->memory_granularity = 1; /* 256 MB, until 5401h says otherwise */
-	mld->total_memory_ranges = 0; /* Not available in this response */
 
 	/*
 	 * Memory Size: "Total device memory capacity" (Table 7-46), what
@@ -837,7 +822,7 @@ static uint8_t ld_map_head(const uint8_t *head_port, int nheads, uint8_t port_nu
  *           Per-LD discovery similar to MLD
  *
  * Get Multi-Headed Info, which says what heads and LDs it has, is read
- * before it is added under @parent (NULL: the root): if it fails for the
+ * before it is added under the root: if it fails for the
  * moment (enum fmd_probe) the device is not added, and -EAGAIN says to
  * discover it again later. @replaces, if not NULL, is the component the
  * device was known as until now, under the same ID: it is removed when
@@ -846,7 +831,6 @@ static uint8_t ld_map_head(const uint8_t *head_port, int nheads, uint8_t port_nu
  * read whole, and a negative value when it is not added, @mhd then freed.
  */
 static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
-			struct fmd_component *parent,
 			struct fmd_component *replaces)
 {
 	struct cxlmi_cmd_fmapi_get_multiheaded_info_req mh_req = {0};
@@ -907,7 +891,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			fmd_switch_resolve_vppb_bindings(&ctx->topology,
 							 fmd_to_switch(was_on->parent));
 	}
-	if (discovered_add(ctx, &mhd->base, parent)) {
+	if (discovered_add(ctx, &mhd->base, NULL)) {
 		free(mh_rsp);
 		return -1;
 	}
@@ -946,7 +930,6 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	}
 
 	mhd->num_heads = mh_rsp->num_heads;
-	mhd->max_heads = mh_rsp->num_heads;  /* Assume current = max */
 	mhd->total_lds = mh_rsp->num_lds;
 	mhd->max_lds = mh_rsp->num_lds;
 
@@ -1001,7 +984,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 		head->state = FMD_HEAD_ENABLED;
 
 		/* Fill from head info response if available */
-		if (head_rsp && i < head_rsp->num_heads) {
+		if (i < head_rsp->num_heads) {
 			struct cxlmi_cmd_fmapi_get_head_info_blkfmt *hi =
 				&head_rsp->head_info_list[i];
 
@@ -1266,14 +1249,6 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 		       port->base.parent->id, port->port_number);
 
 	switch (port->conn_dev_type) {
-	case FMD_CONN_NONE:
-		break;
-	case FMD_CONN_PCIE:
-		break;
-	case FMD_CONN_TYPE1:
-		break;
-	case FMD_CONN_TYPE2:
-		break;
 	case FMD_CONN_SLD: {
 		struct fmd_sld *sld = fmd_sld_create(dev_id);
 		if (!sld)
@@ -1373,9 +1348,8 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 		break;
 	}
 
-	case FMD_CONN_PBR:
-		break;
 	default:
+		/* only SLDs and MLDs are discovered through a switch port */
 		break;
 	}
 
@@ -2116,7 +2090,7 @@ static int discover_new_mhd(struct fmd_ctx *ctx, const char *dev_id,
 	mhd->base.msg_limit = msg_limit;
 
 	/* added once what it is has been read */
-	rc = discover_mhd(ctx, mhd, NULL, replaces);
+	rc = discover_mhd(ctx, mhd, replaces);
 	if (rc < 0)
 		return rc;
 	if (rc == 0)
@@ -2378,7 +2352,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			sld->base.ep = ep;
 			sld->base.msg_limit = msg_limit;
 
-			rc = discover_sld(ctx, sld, NULL);
+			rc = discover_sld(ctx, sld);
 			if (rc < 0)
 				return rc;
 			if (rc == 0)
@@ -2462,7 +2436,7 @@ static int endpoint_mark_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 }
 
 int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
-			      const char *name, dev_t rdev, const char *sysfs_dir)
+			      const char *name, const char *sysfs_dir)
 {
 	struct fmd_ioctl_node *tmp = realloc(ctx->ioctl_nodes,
 			(ctx->nioctl_nodes + 1) * sizeof(*tmp));
@@ -2472,7 +2446,7 @@ int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		return -1;
 	ctx->ioctl_nodes = tmp;
 	n = &tmp[ctx->nioctl_nodes];
-	*n = (struct fmd_ioctl_node){ .ep = ep, .rdev = rdev };
+	*n = (struct fmd_ioctl_node){ .ep = ep };
 	(void)snprintf(n->name, sizeof(n->name), "%s", name);
 	if (sysfs_dir) {
 		n->sysfs_dir = strdup(sysfs_dir);
@@ -2632,14 +2606,13 @@ static void scan_ioctl_nodes(struct fmd_ctx *ctx)
 			fmd_dbg(ctx, "%s could not be opened", path);
 			continue;
 		}
-		sysfs_dir = fmd_sysfs_char_dir(ctx->config.sysfs_root, st.st_rdev);
+		sysfs_dir = fmd_sysfs_char_dir(NULL, st.st_rdev);
 		if (!sysfs_dir)
 			fmd_warn(ctx, "%s: no device in sysfs for %u:%u (is sysfs "
 				 "mounted?): a memory device is named after its "
 				 "endpoint, and the journal does not know it again",
 				 path, major(st.st_rdev), minor(st.st_rdev));
-		if (fmd_endpoint_attach_ioctl(ctx, ep, de->d_name, st.st_rdev,
-					      sysfs_dir)) {
+		if (fmd_endpoint_attach_ioctl(ctx, ep, de->d_name, sysfs_dir)) {
 			/* not known as the kernel's: not kept, opened again later */
 			fmd_err(ctx, "%s: out of memory", path);
 			cxlmi_close(ep);
@@ -4429,44 +4402,6 @@ int fmd_mhd_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 
 
 /*
- * Find which head of an MHD a host is attached to.
- * Searches MHD's head children for one with matching attached_host_id.
- */
-struct fmd_head *fmd_mhd_find_host_head(struct fmd_mhd *mhd, const char *host_id)
-{
-	struct fmd_component *child;
-
-	if (!mhd || !host_id)
-		return NULL;
-
-	fmd_for_each_child(&mhd->base, child) {
-		if (child->type == FMD_COMPONENT_HEAD) {
-			struct fmd_head *head = fmd_to_head(child);
-			if (head->attached_host_id[0] != '\0' &&
-			    strcmp(head->attached_host_id, host_id) == 0) {
-				return head;
-			}
-		}
-	}
-
-	return NULL;
-}
-
-
-/*
- * Validate that a pool LD is accessible from a given head.
- * An LD is accessible if its binding_point_id matches the head's head_id.
- */
-bool fmd_mhd_ld_accessible_from_head(struct fmd_ld *ld, struct fmd_head *head)
-{
-	if (!ld || !head)
-		return false;
-
-	return ld->binding_point_id == head->head_id;
-}
-
-
-/*
  * The Volatile Capacity of Set Partition Info (4101h) that leaves a device
  * with @next_volatile of volatile capacity in all, in units of 256 MB.
  *
@@ -4489,8 +4424,9 @@ bool fmd_mhd_ld_accessible_from_head(struct fmd_ld *ld, struct fmd_head *head)
  * capacity, or is not on the partition alignment: "The device shall
  * return Invalid Input if the specified capacity is not aligned".
  */
-int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
-			   uint64_t next_volatile, uint64_t *volatile_capacity)
+static int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
+				  uint64_t next_volatile,
+				  uint64_t *volatile_capacity)
 {
 	uint64_t fixed = id->volatile_capacity + id->persistent_capacity;
 	uint64_t part;

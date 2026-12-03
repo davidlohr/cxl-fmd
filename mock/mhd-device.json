@@ -28,7 +28,6 @@
             "serial_number": "0x4d48534c44303030",
 
             "num_heads": 2,
-            "max_heads": 4,
 
             "heads": [
                 {
@@ -79,7 +78,6 @@
             "serial_number": "0x4d484d4c44303030",
 
             "num_heads": 2,
-            "max_heads": 2,
 
             "heads": [
                 {
@@ -126,7 +124,6 @@
             "serial_number": "0x4d49584544303030",
 
             "num_heads": 2,
-            "max_heads": 4,
 
             "heads": [
                 {
@@ -161,7 +158,6 @@
             "device_id": "0x0d97",
 
             "num_heads": 2,
-            "max_heads": 4,
 
             "heads": [
                 {

@@ -16732,7 +16732,7 @@ static void sysfs_memdev(struct sysfs_tree *t, const char *class,
 static void ioctl_node_at(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			  const char *name, const char *dir)
 {
-	if (fmd_endpoint_attach_ioctl(ctx, ep, name, makedev(250, 0), dir)) {
+	if (fmd_endpoint_attach_ioctl(ctx, ep, name, dir)) {
 		printf("FAIL  out of memory\n");
 		exit(1);
 	}
