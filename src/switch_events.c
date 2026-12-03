@@ -65,7 +65,6 @@ struct switch_events {
 	int nports;
 	bool everything;	/* a log overflowed: records were lost */
 	bool bindings;		/* a Binding Change no task follows */
-	int records;
 };
 
 /*
@@ -76,8 +75,6 @@ static void handle_record(struct fmd_ctx *ctx, struct fmd_switch *sw, int log,
 			  struct cxlmi_event_record *rec,
 			  struct switch_events *ev)
 {
-	ev->records++;
-
 	if (!memcmp(rec->uuid, physical_switch_uuid, sizeof(physical_switch_uuid))) {
 		/* Table 7-79: 30h Physical Port ID, 31h Event Type */
 		uint8_t port = rec->data[0];
@@ -191,9 +188,9 @@ static void switch_events(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	fmd_switch_refresh_ports(ctx, sw, ids, n);
 }
 
-int fmd_switch_events_poll(struct fmd_ctx *ctx)
+void fmd_switch_events_poll(struct fmd_ctx *ctx)
 {
-	return fmd_switch_events_poll_ep(ctx, NULL) < 0 ? -1 : 0;
+	fmd_switch_events_poll_ep(ctx, NULL);
 }
 
 int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)

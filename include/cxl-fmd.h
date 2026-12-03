@@ -2550,7 +2550,7 @@ void fmd_switch_port_device_removed(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * The event logs of the switches (src/switch_events.c): read, acted on and
  * cleared. Takes fabric_lock.
  */
-int fmd_switch_events_poll(struct fmd_ctx *ctx);
+void fmd_switch_events_poll(struct fmd_ctx *ctx);
 
 /*
  * The logs of the components on endpoint @ep alone, which sent an MCTP
@@ -2633,8 +2633,7 @@ void fmd_log_clear(struct fmd_component *comp);
 void fmd_log_free(struct fmd_component *comp);
 bool fmd_device_logs_read(struct fmd_ctx *ctx, struct fmd_component *dev);
 void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
-			    int which, const struct cxlmi_event_record *rec,
-			    void *arg);
+			    int which, const struct cxlmi_event_record *rec);
 void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 
 /* The log of a kept record that came from the Dynamic Capacity Event Log */

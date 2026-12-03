@@ -361,7 +361,7 @@ static void parse_event_records(struct fmd_ctx *ctx, json_t *jobj,
 		if (comp->type == FMD_COMPONENT_SWITCH)
 			fmd_log_add(comp, which, &rec);
 		else
-			fmd_device_record_keep(ctx, comp, which, &rec, NULL);
+			fmd_device_record_keep(ctx, comp, which, &rec);
 	}
 
 	if (over && !json_is_object(over)) {

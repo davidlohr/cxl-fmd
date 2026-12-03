@@ -421,12 +421,9 @@ static struct fmd_ld *mld_ld(struct fmd_mld *mld, int ld_id)
 }
 
 void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
-			    int which, const struct cxlmi_event_record *rec,
-			    void *arg)
+			    int which, const struct cxlmi_event_record *rec)
 {
 	struct fmd_component *child;
-
-	(void)arg;
 
 	if (dev->type == FMD_COMPONENT_SLD) {
 		fmd_log_add(dev, which, rec);
@@ -457,7 +454,7 @@ static void device_record_count(struct fmd_ctx *ctx, struct fmd_component *dev,
 				int which, const struct cxlmi_event_record *rec,
 				void *arg)
 {
-	fmd_device_record_keep(ctx, dev, which, rec, NULL);
+	fmd_device_record_keep(ctx, dev, which, rec);
 	(*(int *)arg)++;
 }
 
