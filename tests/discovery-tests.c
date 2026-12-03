@@ -14,10 +14,6 @@
  * Limits of the mock endpoint: it matches on the opcode alone, so the tunnel
  * a command is sent through is not checked, and it only keeps the last
  * command it received.
- *
- * XFAIL() marks a check for a known defect. It does not fail the run; once
- * the defect is fixed it reports XPASS, which does, so that the check gets
- * turned into a CHECK().
  */
 #define _GNU_SOURCE	/* nftw() */
 #include <inttypes.h>
@@ -49,24 +45,13 @@
 
 #include "cxl-fmd.h"
 
-static int failures, checks, xfails;
+static int failures, checks;
 
 #define CHECK(cond, fmt, ...) do {					\
 	checks++;							\
 	if (!(cond)) {							\
 		failures++;						\
 		printf("FAIL  %s: " fmt "\n", __func__, ##__VA_ARGS__);	\
-	}								\
-} while (0)
-
-#define XFAIL(cond, fmt, ...) do {					\
-	checks++;							\
-	if (cond) {							\
-		failures++;						\
-		printf("XPASS %s: " fmt "\n", __func__, ##__VA_ARGS__);	\
-	} else {							\
-		xfails++;						\
-		printf("xfail %s: " fmt "\n", __func__, ##__VA_ARGS__);	\
 	}								\
 } while (0)
 
@@ -9353,7 +9338,7 @@ static void test_sld_partition_lost(void)
 		goto out;
 	answer_4101_lost(ep);
 	answer_rc(ep, 0x4100, CXLMI_RET_INTERNAL);
-	rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, a);
+	fmd_redfish_delete_memory_chunk(ctx, id, dom, a);
 	answer_partition(ep, 20, 44, 0, 0);
 	answer(ep, 0x4101, NULL, 0);
 	rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, a);
@@ -16428,7 +16413,7 @@ static void test_journal_file(void)
 	      "a torn last line: %d, %d open, %s", rc, fmd_journal_open_ops(ctx), text);
 	/* compaction: the boot record and the one record not ended */
 	rc = fmd_journal_compact(ctx);
-	size = journal_size(dir, text, sizeof(text));
+	journal_size(dir, text, sizeof(text));
 	CHECK(rc == 0 && strstr(text, "aa-1") && !strstr(text, "aa-2") &&
 	      !strncmp(text, "{\"t\":\"boot\"", 11) && strchr(text, '\n') &&
 	      !strchr(strchr(text, '\n') + 1, '\n')[1],
@@ -17465,7 +17450,6 @@ int main(void)
 	test_sysfs_parse();
 	test_sysfs_char_dir();
 
-	printf("%d checks, %d failed, %d expected failures\n", checks,
-	       failures, xfails);
+	printf("%d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 }

@@ -135,11 +135,6 @@ The responses are written byte by byte from the payload tables of the CXL
 specification, with the table number next to each, so the decoding is checked
 against the specification and not against libcxlmi's structures.
 
-A check for a known defect is written with `XFAIL()`. It is reported as
-`xfail` and does not fail the run. When the defect is fixed it reports `XPASS`,
-which does fail, so that the check is turned into a `CHECK()`. The `xfail`
-lines are therefore the list of discovery defects the tests currently pin down.
-
 An endpoint is taken as opened through the kernel's mailbox (`/dev/cxl`)
 when the test says so with `fmd_endpoint_attach_ioctl()`, before
 `fmd_discover()`, naming the node and its sysfs directory: the scan of
