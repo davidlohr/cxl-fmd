@@ -243,8 +243,8 @@ static int parse_uuid(const char *str, uint8_t uuid[16])
  * DCD" (Section 8.2.10.2.1.6): which LD-ID its Host ID carries on such a
  * device is unsettled (see docs/DCD-FM-API.md).
  */
-static int parse_dc_record(struct fmd_ctx *ctx, struct fmd_component *comp,
-			   size_t idx, json_t *item, struct cxlmi_event_record *rec)
+static int parse_dc_record(struct fmd_component *comp, size_t idx,
+			   json_t *item, struct cxlmi_event_record *rec)
 {
 	static const uint8_t dc_uuid[16] = {
 		0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,
@@ -252,7 +252,6 @@ static int parse_dc_record(struct fmd_ctx *ctx, struct fmd_component *comp,
 	};
 	int host = rec->data[2] | (rec->data[3] << 8);
 
-	(void)ctx;
 	if (!fmd_memdev_dcd(comp) || comp->type == FMD_COMPONENT_MHD) {
 		load_error("%s: event record %zu: a dynamic_capacity record of a "
 			   "device that is not a DCD, or is multi-headed", comp->id, idx);
@@ -355,7 +354,7 @@ static void parse_event_records(struct fmd_ctx *ctx, json_t *jobj,
 		}
 
 		if (which == FMD_LOG_DYNAMIC_CAPACITY) {
-			if (!parse_dc_record(ctx, comp, idx, item, &rec))
+			if (!parse_dc_record(comp, idx, item, &rec))
 				fmd_dc_record_keep(comp, &rec);
 			continue;
 		}
@@ -623,13 +622,10 @@ static uint64_t parse_cel_commands(json_t *jcel)
 }
 
 
-static struct fmd_sld *parse_sld(struct fmd_ctx *ctx, json_t *jdev,
-				 const char *dev_id)
+static struct fmd_sld *parse_sld(json_t *jdev, const char *dev_id)
 {
 	struct fmd_sld *sld;
 	json_t *obj;
-
-	(void)ctx;
 
 	sld = fmd_sld_create(dev_id);
 	if (!sld)
@@ -726,14 +722,11 @@ static struct fmd_sld *parse_sld(struct fmd_ctx *ctx, json_t *jdev,
 }
 
 
-static struct fmd_mld *parse_mld(struct fmd_ctx *ctx, json_t *jdev,
-				 const char *dev_id)
+static struct fmd_mld *parse_mld(json_t *jdev, const char *dev_id)
 {
 	struct fmd_mld *mld;
 	json_t *obj;
 	json_t *jcel;
-
-	(void)ctx;
 
 	mld = fmd_mld_create(dev_id);
 	if (!mld)
@@ -744,9 +737,6 @@ static struct fmd_mld *parse_mld(struct fmd_ctx *ctx, json_t *jdev,
 	mld->identify.device_id = parse_hex16(json_object_get(jdev, "device_id"));
 	mld->identify.serial_num = parse_hex64(json_object_get(jdev, "serial_number"));
 	mld->identify.component_type = CXL_COMPONENT_TYPE3;
-
-	/* switch_port will be set by caller if MLD is behind a switch */
-	mld->switch_port = -1;  /* Direct-attached by default */
 
 	/* LD count and allocation granularity (from Get LD Info 5400h) */
 	mld->ld_count = (uint8_t)json_int_or(jdev, "ld_count", 1);
@@ -800,8 +790,7 @@ static struct fmd_mld *parse_mld(struct fmd_ctx *ctx, json_t *jdev,
 	return mld;
 }
 
-static struct fmd_ld *parse_ld(struct fmd_ctx *ctx, json_t *jld,
-			       const char *mld_id, int ld_idx,
+static struct fmd_ld *parse_ld(json_t *jld, const char *mld_id, int ld_idx,
 			       uint8_t default_health, uint8_t default_media)
 {
 	char ld_id_str[128];
@@ -815,8 +804,6 @@ static struct fmd_ld *parse_ld(struct fmd_ctx *ctx, json_t *jld,
 	int limit_pct;
 	int alloc_cxl;
 	int limit_cxl;
-
-	(void)ctx;
 
 	(void)snprintf(ld_id_str, sizeof(ld_id_str), "%.50s_ld%d", mld_id, ld_idx);
 
@@ -879,7 +866,7 @@ static struct fmd_ld *parse_ld(struct fmd_ctx *ctx, json_t *jld,
 /*
  * Parse a head from JSON (child of MHD)
  */
-static struct fmd_head *parse_head(struct fmd_ctx *ctx, json_t *jhead,
+static struct fmd_head *parse_head(json_t *jhead,
 				   const char *mhd_id, int head_idx)
 {
 	char head_id_str[FMD_MAX_ID_LEN];
@@ -888,8 +875,6 @@ static struct fmd_head *parse_head(struct fmd_ctx *ctx, json_t *jhead,
 	const char *pres;
 	const char *attached;
 	json_t *jlds;
-
-	(void)ctx;
 
 	(void)snprintf(head_id_str, sizeof(head_id_str), "%.50s_head%d", mhd_id, head_idx);
 
@@ -933,14 +918,11 @@ static struct fmd_head *parse_head(struct fmd_ctx *ctx, json_t *jhead,
 /*
  * Parse MHD (Multi-Headed Device) from JSON
  */
-static struct fmd_mhd *parse_mhd(struct fmd_ctx *ctx, json_t *jdev,
-				 const char *dev_id)
+static struct fmd_mhd *parse_mhd(json_t *jdev, const char *dev_id)
 {
 	struct fmd_mhd *mhd;
 	json_t *obj;
 	json_t *jcel;
-
-	(void)ctx;
 
 	mhd = fmd_mhd_create(dev_id);
 	if (!mhd)
@@ -1002,7 +984,7 @@ static struct fmd_mhd *parse_mhd(struct fmd_ctx *ctx, json_t *jdev,
 /*
  * Parse LD pool entry for MHD (similar to parse_ld but with MHD context)
  */
-static struct fmd_ld *parse_ld_pool_entry(struct fmd_ctx *ctx, json_t *jld,
+static struct fmd_ld *parse_ld_pool_entry(json_t *jld,
 					  const char *mhd_id, int pool_idx,
 					  uint8_t default_health, uint8_t default_media)
 {
@@ -1017,8 +999,6 @@ static struct fmd_ld *parse_ld_pool_entry(struct fmd_ctx *ctx, json_t *jld,
 	int limit_pct;
 	int alloc_cxl;
 	int limit_cxl;
-
-	(void)ctx;
 
 	(void)snprintf(ld_id_str, sizeof(ld_id_str), "%.50s_ld%d", mhd_id, pool_idx);
 
@@ -1051,10 +1031,6 @@ static struct fmd_ld *parse_ld_pool_entry(struct fmd_ctx *ctx, json_t *jld,
 	limit_cxl = (limit_pct * 256 + 50) / 100;
 	ld->qos_allocated_bw = (uint8_t)(alloc_cxl > 255 ? 255 : alloc_cxl);
 	ld->qos_limit_bw = (uint8_t)(limit_cxl > 255 ? 255 : limit_cxl);
-
-	/* Initially unbound */
-	ld->binding_point_id = 0xFF;
-	ld->visible_ld_id = ld_num;
 
 	/* Per-LD health */
 	obj = json_object_get(jld, "health_info");
@@ -1838,7 +1814,7 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 
 	/* Handle MHD type explicitly */
 	if (type_str && strcmp(type_str, "MHD") == 0) {
-		struct fmd_mhd *mhd = parse_mhd(ctx, jdev, id);
+		struct fmd_mhd *mhd = parse_mhd(jdev, id);
 		if (!mhd)
 			return -1;
 
@@ -1865,7 +1841,7 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 					break;
 				}
 
-				struct fmd_ld *ld = parse_ld_pool_entry(ctx, jld, id, ld_idx,
+				struct fmd_ld *ld = parse_ld_pool_entry(jld, id, ld_idx,
 									def_health, def_media);
 				if (ld)
 					mock_add(ctx, &ld->base, &mhd->base);
@@ -1888,7 +1864,7 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 					break;
 				}
 
-				struct fmd_head *head = parse_head(ctx, jhead, id, head_idx);
+				struct fmd_head *head = parse_head(jhead, id, head_idx);
 				if (head && mock_add(ctx, &head->base, &mhd->base)) {
 
 					/* Update LD bindings based on head's lds array */
@@ -1912,7 +1888,7 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 
 	if (ld_count <= 1) {
 		/* SLD */
-		struct fmd_sld *sld = parse_sld(ctx, jdev, id);
+		struct fmd_sld *sld = parse_sld(jdev, id);
 		if (!sld)
 			return -1;
 
@@ -1927,7 +1903,7 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 			 id, (uint64_t)(sld->memory_size / (1024ULL * 1024)));
 	} else {
 		/* MLD */
-		struct fmd_mld *mld = parse_mld(ctx, jdev, id);
+		struct fmd_mld *mld = parse_mld(jdev, id);
 		if (!mld)
 			return -1;
 
@@ -1959,7 +1935,7 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 					break;
 				}
 
-				struct fmd_ld *ld = parse_ld(ctx, jld, id, ld_idx,
+				struct fmd_ld *ld = parse_ld(jld, id, ld_idx,
 							    def_health, def_media);
 				struct fmd_component *other;
 
@@ -2085,14 +2061,14 @@ static enum fmd_vppb_binding_status parse_binding_status(const char *str)
  * Parse VCS configuration for a switch.
  * Resolves vPPB bindings to physical port and LD pointers.
  */
-static int parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
-			    json_t *jvcs_array)
+static void parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			     json_t *jvcs_array)
 {
 	size_t vcs_idx;
 	json_t *jvcs;
 
 	if (!jvcs_array || !json_is_array(jvcs_array))
-		return 0;
+		return;
 
 	json_array_foreach(jvcs_array, vcs_idx, jvcs) {
 		if (vcs_idx >= FMD_MAX_VCS) {
@@ -2155,8 +2131,6 @@ static int parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		fmd_dbg(ctx, "Mock VCS %d: %d vPPBs, USP=%d",
 			vcs->vcs_id, vcs->num_vppbs, vcs->upstream_port_id);
 	}
-
-	return 0;
 }
 
 
@@ -2181,8 +2155,7 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 	sw->identify.serial_num = parse_hex64(json_object_get(jsw, "serial_number"));
 	sw->identify.component_type = CXL_COMPONENT_SWITCH;
 
-	/* VCS configuration - default to 0 if no vcs array provided */
-	sw->num_vcs = 0;
+	/* VCS configuration: none until a vcs array is parsed */
 	sw->max_vcs = (uint8_t)json_int_or(jsw, "max_vcs", 8);
 	/* binds and unbinds in the background, as a switch does them */
 	sw->mock_bind_time_ms = (unsigned int)json_uint_or(jsw, "bind_time_ms", 0);
@@ -2387,7 +2360,6 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 	/* Parse VCS configuration (after devices so references resolve) */
 	json_t *jvcs = json_object_get(jsw, "vcs");
 	if (jvcs) {
-		sw->num_vcs = 0;  /* Reset - will be counted during parsing */
 		parse_vcs_config(ctx, sw, jvcs);
 		fmd_switch_resolve_vppb_bindings(&ctx->topology, sw);
 		fmd_info(ctx, "Mock switch %s: %d VCS(s) configured", id, sw->num_vcs);
@@ -2544,11 +2516,9 @@ static int parse_host(struct fmd_ctx *ctx, json_t *jhost)
 	host->usp_port_id = (uint8_t)json_int_or(jhost, "usp_port_id", 0);
 	host->direct_attached = json_is_true(json_object_get(jhost, "direct_attached"));
 
-	/* If vcs_id is specified and direct_attached is not, assume switch-attached */
-	if (!host->direct_attached && json_object_get(jhost, "vcs_id"))
-		host->direct_attached = false;
-	else if (!json_object_get(jhost, "direct_attached"))
-		host->direct_attached = true;  /* Default to direct-attached */
+	/* Without direct_attached, a host with a vcs_id is switch-attached */
+	if (!json_object_get(jhost, "direct_attached"))
+		host->direct_attached = !json_object_get(jhost, "vcs_id");
 
 	/* a host on a VCS is on a VCS of some switch: which one */
 	if (!host->direct_attached) {
@@ -2869,24 +2839,4 @@ int fmd_mock_external_next(struct fmd_ctx *ctx)
 
 	pthread_rwlock_unlock(&ctx->fabric_lock);
 	return 0;
-}
-
-int fmd_mock_discover(struct fmd_ctx *ctx)
-{
-	/*
-	 * For mock mode, fmd_mock_load already builds the topology tree.
-	 * This function is here for API compatibility.
-	 */
-	if (!ctx || !ctx->mock_fabric)
-		return -1;
-
-	fmd_info(ctx, "Mock discovery: %d device(s) already in topology",
-		 ctx->topology.root->device_count);
-
-	return ctx->topology.root->device_count;
-}
-
-bool fmd_is_mock_mode(struct fmd_ctx *ctx)
-{
-	return ctx && ctx->mock_fabric != NULL;
 }

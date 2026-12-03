@@ -132,17 +132,4 @@ int fmd_mock_unplug_next(struct fmd_ctx *ctx);
  */
 int fmd_mock_external_next(struct fmd_ctx *ctx);
 
-/*
- * Discover devices from mock topology
- *
- * For mock mode, this is a no-op since fmd_mock_load already
- * builds the topology tree.
- */
-int fmd_mock_discover(struct fmd_ctx *ctx);
-
-/*
- * Check if running in mock mode
- */
-bool fmd_is_mock_mode(struct fmd_ctx *ctx);
-
 #endif /* FMD_MOCK_H */

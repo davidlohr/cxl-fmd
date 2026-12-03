@@ -502,10 +502,8 @@ int main(int argc, char *argv[])
 			fmd_err(ctx, "Failed to load mock topology");
 			goto out;
 		}
-		if (fmd_mock_discover(ctx) < 0) {
-			fmd_err(ctx, "Mock discovery failed");
-			goto out;
-		}
+		fmd_info(ctx, "Mock discovery: %d device(s) already in topology",
+			 ctx->topology.root->device_count);
 	} else {
 		fmd_info(ctx, "Discovering CXL devices...");
 		if (fmd_discover(ctx) < 0) {
