@@ -47,7 +47,6 @@
 
 /* Get Event Records, Table 8-232 */
 #define EVENT_FLAG_OVERFLOW	(1 << 0)
-#define EVENT_FLAG_MORE		(1 << 1)
 /*
  * Pages read in one drain: 32 to 224 records at 1 to 7 a page (Response
  * Message Limit 256 to 1024 bytes, Table 8-218). A log with more is read

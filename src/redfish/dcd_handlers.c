@@ -364,13 +364,12 @@ static bool dc_task_extents_again(struct fmd_component *dev,
  * CXLDevice/DynamicCapacity from Get DCD Info (5600h).
  * Returns NULL when the device is not a DCD.
  */
-json_t *fmd_redfish_dc_capabilities(struct fmd_ctx *ctx, struct fmd_component *dev,
+json_t *fmd_redfish_dc_capabilities(struct fmd_component *dev,
 				    const char *chassis_id, const char *dev_id)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	json_t *result, *add, *release, *blocks, *sanitize;
 
-	(void)ctx;
 	if (!dcd)
 		return NULL;
 
@@ -597,7 +596,7 @@ static json_t *dc_add_allowable(const struct fmd_dcd_info *dcd)
 	return values;
 }
 
-void fmd_redfish_dc_logical_device_props(struct fmd_ctx *ctx, struct fmd_component *dev,
+void fmd_redfish_dc_logical_device_props(struct fmd_component *dev,
 					 int ld_idx, const char *chassis_id,
 					 const char *dev_id, const char *ld_id,
 					 json_t *result)
@@ -607,7 +606,6 @@ void fmd_redfish_dc_logical_device_props(struct fmd_ctx *ctx, struct fmd_compone
 	uint32_t ext_sup, ext_avail, tag_sup, tag_avail;
 	int host_id;
 
-	(void)ctx;
 	if (!dcd)
 		return;
 
@@ -1435,12 +1433,6 @@ static int action_dc_add_locked(struct fmd_ctx *ctx, const char *chassis_id,
 	case -ENOENT:
 		*msg = "Region or extents not found for this host";
 		return rc;
-	case -EEXIST:
-		*msg = "Host already has access to an extent in ExtentList";
-		return rc;
-	case -EBUSY:
-		*msg = "An extent in ExtentList is held by another host; share it with EnableSharedAccess";
-		return rc;
 	default:
 		*msg = "Initiate Dynamic Capacity Add failed";
 		return rc;
@@ -1834,7 +1826,7 @@ static json_t *dc_ranges_json(const struct fmd_dc_range *v, int n)
  * Oem/Cxl of a DC Task: the request as it was recorded before it was sent,
  * the host's extents before it, and what has been seen added or released.
  */
-json_t *fmd_redfish_dc_task_oem(struct fmd_ctx *ctx, const struct fmd_task *task)
+json_t *fmd_redfish_dc_task_oem(const struct fmd_task *task)
 {
 	const struct fmd_dc_task *dc = task->dc;
 	bool add = task->kind == FMD_TASK_DC_ADD;
@@ -1842,7 +1834,6 @@ json_t *fmd_redfish_dc_task_oem(struct fmd_ctx *ctx, const struct fmd_task *task
 	json_t *o;
 	char tag[40];
 
-	(void)ctx;
 	fmd_dc_tag_to_str(dc->tag, tag, sizeof(tag));
 	o = json_pack("{s:i, s:s, s:I, s:o}",
 		"HostId", dc->host_id,

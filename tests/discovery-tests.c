@@ -3049,7 +3049,7 @@ static void test_dcd_info(void)
 	sld = fmd_topology_find_sld(&ctx->topology, id);
 	CHECK(sld && sld->dcd, "no DCD %s", id);
 	if (sld && sld->dcd) {
-		json_t *cap = fmd_redfish_dc_capabilities(ctx, &sld->base, id, id);
+		json_t *cap = fmd_redfish_dc_capabilities(&sld->base, id, id);
 
 		CHECK(sld->dcd->total_dc_capacity == 4ULL << 28,
 		      "total dynamic capacity %" PRIu64 " bytes",

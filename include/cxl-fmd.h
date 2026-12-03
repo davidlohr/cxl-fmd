@@ -2070,7 +2070,6 @@ struct fmd_dc_task {
 	struct fmd_dc_range *base;		/* the host's extents before the command */
 	int n_base;
 	uint32_t base_gen;			/* their Extent List Generation Number */
-	bool stale_after;			/* the read after the command failed */
 	bool pend_seen;				/* the host seen pending for the tag since */
 	bool none_record;			/* an Add Capacity Response record with
 						   no capacity was taken to be this
@@ -2092,7 +2091,6 @@ struct fmd_dc_task {
 						   it or another add may own */
 	struct fmd_dc_range *done;		/* added, or released, as last observed */
 	int n_done;
-	uint64_t done_bytes;
 };
 
 /*
@@ -3043,10 +3041,6 @@ struct fmd_dc_region *fmd_dc_find_region(struct fmd_component *dev, int host_id,
 struct fmd_dc_extent *fmd_dc_find_extent(struct fmd_component *dev, int host_id,
 					 uint64_t dpa);
 
-/* Count a host's extents in one of its regions */
-unsigned int fmd_dc_host_extent_count(struct fmd_component *dev, int host_id,
-				      uint8_t region_id);
-
 /*
  * Hardware discovery: 5600h, then 5601h/5603h per host and 5608h. A 5600h
  * answered Unsupported (or Unsupported Mailbox or CCI) says the device is
@@ -3458,12 +3452,12 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx, const char *switch_id,
  * -EAGAIN 503, anything else 500. @msg receives a static error message when
  * non-NULL. FMD_DC_ACCEPTED_STALE is a success, 200 with @msg in the body.
  */
-json_t *fmd_redfish_dc_capabilities(struct fmd_ctx *ctx, struct fmd_component *dev,
+json_t *fmd_redfish_dc_capabilities(struct fmd_component *dev,
 				    const char *chassis_id, const char *dev_id);
 json_t *fmd_redfish_dc_pcie_actions(const char *chassis_id, const char *dev_id);
 json_t *fmd_redfish_dc_tags_oem(struct fmd_ctx *ctx, struct fmd_component *dev,
 				const char *chassis_id, const char *dev_id);
-void fmd_redfish_dc_logical_device_props(struct fmd_ctx *ctx, struct fmd_component *dev,
+void fmd_redfish_dc_logical_device_props(struct fmd_component *dev,
 					 int ld_idx, const char *chassis_id,
 					 const char *dev_id, const char *ld_id,
 					 json_t *result);
@@ -3498,7 +3492,7 @@ int fmd_redfish_action_dc_release(struct fmd_ctx *ctx, const char *chassis_id,
 				  const char *body, size_t body_size, const char **msg,
 				  json_t **task);
 /* The Oem/Cxl of a Dynamic Capacity Task, and the extents it added that remain */
-json_t *fmd_redfish_dc_task_oem(struct fmd_ctx *ctx, const struct fmd_task *task);
+json_t *fmd_redfish_dc_task_oem(const struct fmd_task *task);
 json_t *fmd_redfish_dc_task_created(struct fmd_ctx *ctx, const struct fmd_task *task);
 int fmd_redfish_action_dc_reference(struct fmd_ctx *ctx, const char *chassis_id,
 				    const char *dev_id, const char *body,

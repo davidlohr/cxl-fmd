@@ -628,7 +628,7 @@ static json_t *dc_task(struct fmd_ctx *ctx, const struct fmd_task *task,
 		"StartTime", start,
 		"TaskMonitor", monitor,
 		"Payload", payload,
-		"Oem", fmd_redfish_dc_task_oem(ctx, task));
+		"Oem", fmd_redfish_dc_task_oem(task));
 	task_operator_decision(task, result);
 
 	status = task->state == FMD_TASK_EXCEPTION ? "Critical" :
@@ -3546,7 +3546,7 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	 * CXLReferenceDCMemory action for DC Add/Remove Reference (5606h/5607h).
 	 */
 	{
-		json_t *dyn = fmd_redfish_dc_capabilities(ctx, comp, chassis_id, dev_id);
+		json_t *dyn = fmd_redfish_dc_capabilities(comp, chassis_id, dev_id);
 		if (dyn) {
 			json_object_set_new(cxl_device, "DynamicCapacity", dyn);
 			json_object_set_new(result, "Actions",
@@ -3946,7 +3946,7 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 			json_decref(actions);
 	}
 
-	fmd_redfish_dc_logical_device_props(ctx, comp, ld_idx, chassis_id, pcie_id,
+	fmd_redfish_dc_logical_device_props(comp, ld_idx, chassis_id, pcie_id,
 					    ld_id, result);
 
 	return result;

@@ -34,9 +34,8 @@
 #define DC_EVENT_LOG		4
 #define DC_EVENT_ADD_RESPONSE	0x04
 #define DC_EVENT_RELEASED	0x05
-/* Flags of Get Event Records, Table 8-232: Bit[0] Overflow, Bit[1] More */
+/* Flags of Get Event Records, Table 8-232: Bit[0] Overflow */
 #define EVENT_FLAG_OVERFLOW	(1 << 0)
-#define EVENT_FLAG_MORE		(1 << 1)
 #define DC_EVENT_MAX_PAGES	16
 
 static const uint8_t dc_event_uuid[0x10] = {
@@ -257,20 +256,6 @@ struct fmd_dc_extent *fmd_dc_find_extent(struct fmd_component *dev, int host_id,
 			return ext;
 	}
 	return NULL;
-}
-
-unsigned int fmd_dc_host_extent_count(struct fmd_component *dev, int host_id,
-				      uint8_t region_id)
-{
-	struct fmd_component *child;
-	unsigned int count = 0;
-
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
-		struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
-		if (ext->host_id == host_id && ext->region_id == region_id)
-			count++;
-	}
-	return count;
 }
 
 static void mock_offers_free(struct fmd_dc_mock_offer **list)
@@ -1480,7 +1465,7 @@ static int mock_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int h
  * 7.6.7.6.8): the tag must be on an extent in a Sharable region, or be
  * capacity an FM reference keeps.
  */
-static int mock_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
+static int mock_dc_reference(struct fmd_component *dev,
 			     const uint8_t tag[FMD_DC_TAG_LEN], bool add)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
@@ -1488,7 +1473,6 @@ static int mock_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	struct fmd_dc_mock_hold *hold;
 	bool sharable = false;
 
-	(void)ctx;
 	fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
 		struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
 
@@ -3176,7 +3160,7 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return -EINVAL;
 
 	if (unlikely(!dev_is_hw(dev))) {
-		int rc = mock_dc_reference(ctx, dev, tag, add);
+		int rc = mock_dc_reference(dev, tag, add);
 
 		fmd_dc_mock_recount(dev);
 		fmd_dc_mock_retag(dev);
@@ -3462,13 +3446,11 @@ static enum fmd_dc_pend dc_pend(struct fmd_component *dev, int host_id,
 	return t && fmd_dc_bm_test(t->pend, host_id) ? DC_PEND_YES : DC_PEND_NO;
 }
 
-static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n,
-			 uint64_t bytes)
+static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
 {
 	free(dc->done);
 	dc->done = v;
 	dc->n_done = n;
-	dc->done_bytes = bytes;
 }
 
 /* an add a zero-length, zero-Tag Add Capacity Response may answer */
@@ -3528,7 +3510,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	free(cur);
 	if (m < 0)
 		return;
-	dc_task_done(dc, added, m, bytes);
+	dc_task_done(dc, added, m);
 
 	/*
 	 * A tag list that could not be read: whether the host has answered
@@ -3624,7 +3606,7 @@ static void dc_judge_release(struct fmd_ctx *ctx, struct fmd_component *dev,
 	free(cur);
 	if (m < 0)
 		return;
-	dc_task_done(dc, gone, m, bytes);
+	dc_task_done(dc, gone, m);
 
 	size_str(bytes, got, sizeof(got));
 	size_str(total, asked, sizeof(asked));
@@ -3877,7 +3859,6 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 	struct fmd_dc_task *dc = task->dc;
 
 	fmd_dc_task_list(ctx, task);
-	dc->stale_after = stale;
 	if (dc->unknown_send) {
 		snprintf(task->message, sizeof(task->message), "Outcome unknown: no "
 			 "response to the command could be read, and the device may "

@@ -1333,10 +1333,8 @@ struct fmd_dc_mock_hold {
   `dc_extents_available`, `dc_tags_supported`, `dc_tags_available`) and
   its 5603h state (`dc_ext_gen`, `dc_sync`, `dc_sync_err`).
 - An extent's internal component Id is `<device>_h<host>_e<hex DPA>`.
-  `fmd_dc_find_extent(dev, host, dpa)` finds it, and
-  `fmd_dc_host_extent_count(dev, host, region)` counts a host's extents in
-  a region. `fmd_dc_tag_find(dev, tag)` finds the row of a non-zero tag in
-  a tag list that is known.
+  `fmd_dc_find_extent(dev, host, dpa)` finds it. `fmd_dc_tag_find(dev,
+  tag)` finds the row of a non-zero tag in a tag list that is known.
 
 ### Discovery and refresh (`src/dcd.c`)
 
