@@ -16,7 +16,6 @@ Each topology is mock/single-sld.json with all of its capacity
 partitionable.
 """
 
-import copy
 import json
 from pathlib import Path
 
@@ -59,7 +58,7 @@ def partitionable(volatile=True):
     dev["partition_info"] = {"active_volatile_mb": active,
                              "active_persistent_mb": 16384 - active,
                              "next_volatile_mb": 0, "next_persistent_mb": 0}
-    return copy.deepcopy(topology)
+    return topology
 
 
 def get(base, uri):

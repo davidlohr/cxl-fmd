@@ -45,7 +45,7 @@ def start(executable, topology, *args):
         proc.wait()
         log.seek(0)
         pytest.fail("daemon did not start: " + log.read().decode())
-    return proc, base, log
+    return proc, base
 
 
 def stop(proc, sig=signal.SIGTERM):
@@ -88,7 +88,7 @@ def bind(base):
 def test_a_bind_under_way_survives_a_restart(cxl_fmd_executable, slow_bind,
                                              tmp_path, sig):
     state = tmp_path / "state"
-    proc, base, _ = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
+    proc, base = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
     try:
         task = bind(base)
         connection = task["Links"]["CreatedResources"][0]["@odata.id"]
@@ -96,7 +96,7 @@ def test_a_bind_under_way_survives_a_restart(cxl_fmd_executable, slow_bind,
         stop(proc, sig)
     assert (state / "journal.jsonl").exists()
 
-    proc, base, _ = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
+    proc, base = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
     try:
         # the run-1 Task URI: the same task, Interrupted, an operator to decide
         response = requests.get(base + task["@odata.id"], timeout=30)
@@ -126,7 +126,7 @@ def test_a_bind_under_way_survives_a_restart(cxl_fmd_executable, slow_bind,
         stop(proc)
 
     # ended: a third start has nothing to make again
-    proc, base, _ = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
+    proc, base = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
     try:
         assert requests.get(base + task["@odata.id"], timeout=30).status_code == 404
     finally:
@@ -135,12 +135,12 @@ def test_a_bind_under_way_survives_a_restart(cxl_fmd_executable, slow_bind,
 
 def test_without_a_state_directory_nothing_survives(cxl_fmd_executable, slow_bind):
     """With --mock and no --state-dir there is no journal (cxl-fmd's choice)."""
-    proc, base, _ = start(cxl_fmd_executable, slow_bind)
+    proc, base = start(cxl_fmd_executable, slow_bind)
     try:
         task = bind(base)
     finally:
         stop(proc, signal.SIGKILL)
-    proc, base, _ = start(cxl_fmd_executable, slow_bind)
+    proc, base = start(cxl_fmd_executable, slow_bind)
     try:
         assert requests.get(base + task["@odata.id"], timeout=30).status_code == 404
     finally:
@@ -149,7 +149,7 @@ def test_without_a_state_directory_nothing_survives(cxl_fmd_executable, slow_bin
 
 def test_a_state_directory_is_one_daemons(cxl_fmd_executable, slow_bind, tmp_path):
     state = tmp_path / "state"
-    proc, _, _ = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
+    proc, _ = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
     try:
         second = subprocess.run([str(cxl_fmd_executable), "-M", str(slow_bind), "-p",
                                  str(_find_free_port()), "--state-dir", str(state)],

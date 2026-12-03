@@ -14,7 +14,6 @@ Tests marked xfail are known issues that need to be fixed.
 """
 
 import pytest
-import json
 
 
 # =============================================================================

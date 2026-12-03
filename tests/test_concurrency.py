@@ -28,7 +28,7 @@ CONNECTIONS = "/redfish/v1/Fabrics/CXL/Connections"
 CLIENTS = 16
 
 
-def body(base, host, dev, chunk):
+def body(host, dev, chunk):
     return {
         "ConnectionType": "Memory",
         "Links": {
@@ -73,7 +73,7 @@ class TestRaceForOneDevice:
 
         def ask(host):
             def job():
-                r = requests.post(base + CONNECTIONS, json=body(base, host, "sld_0", chunk),
+                r = requests.post(base + CONNECTIONS, json=body(host, "sld_0", chunk),
                                   timeout=30)
                 return host, r.status_code, r.headers.get("Location")
             return job
@@ -104,7 +104,7 @@ class TestRaceForOneDevice:
 
         def ask():
             r = requests.post(base + CONNECTIONS,
-                              json=body(base, "switch_0_host0", "sld_0", chunk), timeout=30)
+                              json=body("switch_0_host0", "sld_0", chunk), timeout=30)
             return r.status_code, r.headers.get("Location")
 
         results = together([ask] * 8)
@@ -127,7 +127,7 @@ class TestRaceInTheBackground:
 
         def ask():
             r = requests.post(base + CONNECTIONS,
-                              json=body(base, "switch_0_host0", "sld_0", chunk), timeout=30)
+                              json=body("switch_0_host0", "sld_0", chunk), timeout=30)
             return r.status_code, r.json().get("@odata.id")
 
         results = together([ask] * 8)
@@ -148,7 +148,7 @@ class TestRaceInTheBackground:
         def ask(dev):
             return lambda: requests.post(
                 base + CONNECTIONS, timeout=30,
-                json=body(base, "switch_0_host0", dev, chunk_of(api_client, dev))).status_code
+                json=body("switch_0_host0", dev, chunk_of(api_client, dev))).status_code
 
         results = together([ask("sld_0"), ask("sld_1")])
         assert sorted(results) == [202, 503]
@@ -170,7 +170,7 @@ class TestManyAtOnce:
         def ask(ld):
             host = "switch_a_host%d" % (ld % 4)
             return lambda: requests.post(
-                base + CONNECTIONS, json=body(base, host, "a_mld_0", chunks[ld]),
+                base + CONNECTIONS, json=body(host, "a_mld_0", chunks[ld]),
                 timeout=30).status_code
 
         assert together([ask(ld) for ld in range(8, 16)]) == [201] * 8
@@ -195,7 +195,7 @@ class TestManyAtOnce:
         for ld in range(8, 12):
             response = requests.post(
                 base + CONNECTIONS, timeout=30,
-                json=body(base, "switch_a_host%d" % (ld % 4), "a_mld_0", chunks[ld]))
+                json=body("switch_a_host%d" % (ld % 4), "a_mld_0", chunks[ld]))
             assert response.status_code == 201
             first.append(response.json()["@odata.id"])
 
@@ -205,7 +205,7 @@ class TestManyAtOnce:
         def create(ld):
             host = "switch_a_host%d" % (ld % 4)
             return lambda: requests.post(
-                base + CONNECTIONS, json=body(base, host, "a_mld_0", chunks[ld]),
+                base + CONNECTIONS, json=body(host, "a_mld_0", chunks[ld]),
                 timeout=30).status_code
 
         results = together([remove(uri) for uri in first] +
@@ -224,7 +224,7 @@ class TestManyAtOnce:
         def create(ld):
             host = "switch_a_host%d" % (ld % 4)
             return lambda: requests.post(
-                base + CONNECTIONS, json=body(base, host, "a_mld_0", chunks[ld]),
+                base + CONNECTIONS, json=body(host, "a_mld_0", chunks[ld]),
                 timeout=30).status_code
 
         def read(path):
@@ -269,7 +269,7 @@ class TestManyAtOnce:
         def create(ld):
             host = "switch_a_host%d" % (ld % 4)
             return lambda: ("POST", requests.post(
-                base + CONNECTIONS, json=body(base, host, "a_mld_0", chunks[ld]),
+                base + CONNECTIONS, json=body(host, "a_mld_0", chunks[ld]),
                 timeout=30).status_code, None)
 
         results = together([read(path) for path in paths * 5] +
@@ -332,7 +332,7 @@ class TestStress:
 
         def post(ld, host):
             return lambda: ("POST", ld, host, requests.post(
-                base + CONNECTIONS, json=body(base, host, "a_mld_0", chunks[ld]),
+                base + CONNECTIONS, json=body(host, "a_mld_0", chunks[ld]),
                 timeout=30))
 
         def delete(ld, uri):
@@ -404,7 +404,7 @@ class TestStress:
             assert requests.delete(base + uri, timeout=30).status_code == 204
         for ld in self.LDS:
             response = requests.post(base + CONNECTIONS, timeout=30,
-                                     json=body(base, owner[ld], "a_mld_0", chunks[ld]))
+                                     json=body(owner[ld], "a_mld_0", chunks[ld]))
             assert response.status_code == 201, (ld, response.text)
             assert requests.delete(base + response.headers["Location"],
                                    timeout=30).status_code == 204
@@ -430,7 +430,7 @@ class TestStressInTheBackground:
         def ask():
             return ("POST", requests.post(
                 base + CONNECTIONS, timeout=30,
-                json=body(base, "switch_0_host0", "sld_0", chunk)))
+                json=body("switch_0_host0", "sld_0", chunk)))
 
         for rnd in range(self.ROUNDS):
             results = together([ask] * 8)

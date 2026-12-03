@@ -315,7 +315,6 @@ class TestPostIdempotent:
         assert status == 400
 
     EP = "/redfish/v1/Fabrics/CXL/Endpoints/"
-    CH = "/redfish/v1/Chassis/"
 
     def vppbs(self, api_client):
         out = {}

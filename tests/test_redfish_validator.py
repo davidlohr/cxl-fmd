@@ -4,7 +4,6 @@
 import json
 import re
 import subprocess
-import sys
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -230,7 +229,7 @@ class TestRedfishValidator:
         assert dc_post(api_client, SLD_RELEASE, release_body(
             "TagBased", Tag=TAG_NEW, Length=512))[0] == 200
         assert dc_delete(api_client, SLD + "/MemoryExtents/ext_0_400000000") == 204
-        status, tasks = api_client.get("/redfish/v1/TaskService/Tasks")
+        _, tasks = api_client.get("/redfish/v1/TaskService/Tasks")
         assert tasks["Members@odata.count"] == 3
         self._validate(cxl_fmd_daemon["url"], schema_dir, validator_venv)
 

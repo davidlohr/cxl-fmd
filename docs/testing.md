@@ -420,7 +420,6 @@ Starts cxl-fmd with a mock topology and provides connection info:
 
 ```python
 def test_example(cxl_fmd_daemon):
-    port = cxl_fmd_daemon['port']
     url = cxl_fmd_daemon['url']
     # daemon auto-starts and stops
 ```

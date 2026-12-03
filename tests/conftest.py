@@ -8,9 +8,6 @@ def pytest_configure(config):
         "markers", "mock_topology(path): specify mock topology JSON file for test"
     )
     config.addinivalue_line(
-        "markers", "port(num): specify port number for daemon"
-    )
-    config.addinivalue_line(
         "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
     )
     config.addinivalue_line(
@@ -22,7 +19,6 @@ def pytest_configure(config):
 import os
 import subprocess
 import tempfile
-import sys
 import time
 import urllib.request
 import urllib.error
@@ -204,7 +200,6 @@ def cxl_fmd_daemon(cxl_fmd_executable, request):
 
     Use markers to customize:
         @pytest.mark.mock_topology("mock/mld-device.json")
-        @pytest.mark.port(8081)
         @pytest.mark.daemon_args("--allow-mctp-restricted")
     """
     # Get mock topology from test marker or use default
@@ -212,9 +207,7 @@ def cxl_fmd_daemon(cxl_fmd_executable, request):
     mock_file = marker.args[0] if marker else "mock/single-sld.json"
     mock_path = PROJECT_ROOT / mock_file
 
-    # Get port from marker or find a free one
-    port_marker = request.node.get_closest_marker("port")
-    port = port_marker.args[0] if port_marker else _find_free_port()
+    port = _find_free_port()
 
     args_marker = request.node.get_closest_marker("daemon_args")
     extra = list(args_marker.args) if args_marker else []
@@ -252,9 +245,7 @@ def cxl_fmd_daemon(cxl_fmd_executable, request):
 
     yield {
         "process": process,
-        "port": port,
         "url": f"http://localhost:{port}",
-        "mock_topology": str(mock_path),
         "output": output,
     }
 
