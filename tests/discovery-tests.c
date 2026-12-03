@@ -7161,6 +7161,114 @@ static struct fmd_component *dc_sharable_stale(struct fmd_ctx *ctx,
 	return dev;
 }
 
+/*
+ * The tag grew to 512 MB, and the device accepts the release: the
+ * task is not Completed while the host still has the second 256 MB
+ */
+static void dc_whole_tag_delete_held_in_part(uint64_t mb256, uint64_t second,
+					    const struct dc_ext *two,
+					    const struct dc_ext *only_second)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_component *dev = dc_sharable_stale(ctx, ep, 0x2f0, id, sizeof(id));
+	const char *msg = NULL, *m;
+	json_t *task = NULL, *t;
+	char tid[FMD_TASK_ID_LEN] = "";
+	int rc, monitor = 0;
+
+	if (dev) {
+		dc_sharable_regions(ep);
+		answer_dc_extents(ep, 5, 0, 2, two, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+		/* the read after the command: the host has both still */
+		dc_sharable_regions(ep);
+		answer_dc_extents(ep, 6, 0, 2, two, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		rc = fmd_redfish_delete_dc_memory_extent(ctx, id, id, "ext_0_40000000",
+							 &msg, &task);
+		dc_task_id(task, tid);
+		CHECK(rc == FMD_OP_STARTED && tid[0] &&
+		      json_array_size(dc_task_oem(task, "BaselineExtents")) == 2 &&
+		      json_integer_value(dc_task_oem(task, "LengthBytes")) ==
+		      (json_int_t)(2 * mb256),
+		      "an accepted whole-tag DELETE: rc %d, task %s", rc, tid);
+		json_decref(task);
+
+		/* the next tick: the host gave back the first 256 MB only */
+		dc_sharable_regions(ep);
+		answer_dc_extents(ep, 7, 0, 1, only_second, 1);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		fmd_dc_tasks_poll(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		m = json_string_value(json_object_get(json_array_get(
+			json_object_get(t, "Messages"), 0), "Message"));
+		CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202 &&
+		      m && strstr(m, "256 MiB of the 512 MiB") &&
+		      fmd_dc_find_extent(dev, 0, second),
+		      "a whole-tag DELETE with 256 MB of the tag still held: %s, "
+		      "monitor %d, \"%s\"", dc_task_state(t), monitor, m ? m : "");
+		json_decref(t);
+
+		/* and the second */
+		dc_sharable_regions(ep);
+		answer_dc_extents(ep, 8, 0, 0, NULL, 0);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		fmd_dc_tasks_poll(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 204,
+		      "a whole-tag DELETE, the whole tag gone: %s, monitor %d",
+		      dc_task_state(t), monitor);
+		json_decref(t);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A Tag-based release of 512 MB of a tag the host has 256 MB of, at
+ * the baseline: it is over once those 256 MB are gone, as no more of
+ * the tag can be seen to go
+ */
+static void dc_tag_release_longer_than_held(uint64_t mb256, uint64_t first)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0x2f1, 0x00);
+	struct dc_ext seed = { first, mb256, dc_tag, 0 };
+	static const char *rel =
+		"{\"Policy\": \"TagBased\", \"ForcedRemoval\": false, "
+		"\"SanitizeOnRelease\": false, \"Length\": 512, "
+		"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
+	char id[FMD_MAX_ID_LEN];
+	const char *msg = NULL;
+	json_t *task = NULL, *t;
+	char tid[FMD_TASK_ID_LEN] = "";
+	int rc, monitor = 0;
+
+	if (dev) {
+		device_id(id, sizeof(id), 0x2f1);
+		answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
+						   &msg, &task);
+		dc_task_id(task, tid);
+		json_decref(task);
+		answer_dcd_host(ep, 3, NULL, 0, NULL, -1);
+		fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(rc == FMD_OP_STARTED && !strcmp(dc_task_state(t), "Completed") &&
+		      monitor == 200,
+		      "a Tag-based release longer than the host's tag, all of it gone: "
+		      "%d, %s, monitor %d", rc, dc_task_state(t), monitor);
+		json_decref(t);
+	}
+	fmd_ctx_free(ctx);
+}
+
 static void dc_tasks_whole_tag_delete(void)
 {
 	const uint64_t mb256 = 1ULL << 28, first = 1ULL << 30, second = first + mb256;
@@ -7243,109 +7351,185 @@ static void dc_tasks_whole_tag_delete(void)
 		fmd_ctx_free(ctx);
 	}
 
-	/*
-	 * The tag grew to 512 MB, and the device accepts the release: the
-	 * task is not Completed while the host still has the second 256 MB
-	 */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		char id[FMD_MAX_ID_LEN];
-		struct fmd_component *dev = dc_sharable_stale(ctx, ep, 0x2f0, id, sizeof(id));
-		const char *msg = NULL, *m;
-		json_t *task = NULL, *t;
-		char tid[FMD_TASK_ID_LEN] = "";
-		int rc, monitor = 0;
+	dc_whole_tag_delete_held_in_part(mb256, second, two, only_second);
+	dc_tag_release_longer_than_held(mb256, first);
+}
 
-		if (dev) {
-			dc_sharable_regions(ep);
-			answer_dc_extents(ep, 5, 0, 2, two, 2);
-			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-			answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
-			/* the read after the command: the host has both still */
-			dc_sharable_regions(ep);
-			answer_dc_extents(ep, 6, 0, 2, two, 2);
-			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-			rc = fmd_redfish_delete_dc_memory_extent(ctx, id, id, "ext_0_40000000",
-								 &msg, &task);
-			dc_task_id(task, tid);
-			CHECK(rc == FMD_OP_STARTED && tid[0] &&
-			      json_array_size(dc_task_oem(task, "BaselineExtents")) == 2 &&
-			      json_integer_value(dc_task_oem(task, "LengthBytes")) ==
-			      (json_int_t)(2 * mb256),
-			      "an accepted whole-tag DELETE: rc %d, task %s", rc, tid);
-			json_decref(task);
+/*
+ * No tag list, and the host's list does not change: Running, however
+ * many ticks (never a refusal made up). An Add Capacity Response
+ * record with no capacity, "the capacity accepted by the host" (Table
+ * 8-229), is the host refusing it.
+ */
+static void dc_tasks_hw_no_tag_list(struct dc_ext seed)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0x1a8, 0x00);
+	uint8_t page[0x20 + 0x80] = { 0 };
+	char id[FMD_MAX_ID_LEN];
+	json_t *task = NULL, *t;
+	char tid[FMD_TASK_ID_LEN] = "";
+	int monitor;
 
-			/* the next tick: the host gave back the first 256 MB only */
-			dc_sharable_regions(ep);
-			answer_dc_extents(ep, 7, 0, 1, only_second, 1);
-			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-			fmd_dcd_retry_stale(ctx);
-			fmd_dc_tasks_poll(ctx);
-			t = dc_task_now(ctx, tid, &monitor);
-			m = json_string_value(json_object_get(json_array_get(
-				json_object_get(t, "Messages"), 0), "Message"));
-			CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202 &&
-			      m && strstr(m, "256 MiB of the 512 MiB") &&
-			      fmd_dc_find_extent(dev, 0, second),
-			      "a whole-tag DELETE with 256 MB of the tag still held: %s, "
-			      "monitor %d, \"%s\"", dc_task_state(t), monitor, m ? m : "");
-			json_decref(t);
-
-			/* and the second */
-			dc_sharable_regions(ep);
-			answer_dc_extents(ep, 8, 0, 0, NULL, 0);
-			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-			fmd_dcd_retry_stale(ctx);
-			fmd_dc_tasks_poll(ctx);
-			t = dc_task_now(ctx, tid, &monitor);
-			CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 204,
-			      "a whole-tag DELETE, the whole tag gone: %s, monitor %d",
-			      dc_task_state(t), monitor);
-			json_decref(t);
-		}
-		fmd_ctx_free(ctx);
-	}
-
-	/*
-	 * A Tag-based release of 512 MB of a tag the host has 256 MB of, at
-	 * the baseline: it is over once those 256 MB are gone, as no more of
-	 * the tag can be seen to go
-	 */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0x2f1, 0x00);
-		struct dc_ext seed = { first, mb256, dc_tag, 0 };
-		static const char *rel =
-			"{\"Policy\": \"TagBased\", \"ForcedRemoval\": false, "
-			"\"SanitizeOnRelease\": false, \"Length\": 512, "
-			"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
-		char id[FMD_MAX_ID_LEN];
-		const char *msg = NULL;
-		json_t *task = NULL, *t;
-		char tid[FMD_TASK_ID_LEN] = "";
-		int rc, monitor = 0;
-
-		if (dev) {
-			device_id(id, sizeof(id), 0x2f1);
-			answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+	if (dev) {
+		device_id(id, sizeof(id), 0x1a8);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
+		dc_task_add(ctx, id, TAG_B, 256, &task);
+		dc_task_id(task, tid);
+		json_decref(task);
+		for (int k = 0; k < 3; k++) {
 			answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
-			rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
-							   &msg, &task);
-			dc_task_id(task, tid);
-			json_decref(task);
-			answer_dcd_host(ep, 3, NULL, 0, NULL, -1);
 			fmd_dcd_retry_stale(ctx);
-			t = dc_task_now(ctx, tid, &monitor);
-			CHECK(rc == FMD_OP_STARTED && !strcmp(dc_task_state(t), "Completed") &&
-			      monitor == 200,
-			      "a Tag-based release longer than the host's tag, all of it gone: "
-			      "%d, %s, monitor %d", rc, dc_task_state(t), monitor);
-			json_decref(t);
 		}
-		fmd_ctx_free(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202,
+		      "no tag list, nothing listed: %s", dc_task_state(t));
+		json_decref(t);
+
+		put16(page + 0x14, 1);
+		put_dc_record(page + 0x20, 0x91, 0x04, 0, 0, 0, 0);
+		answer(ep, 0x0100, page, sizeof(page));
+		answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+		answer_no_events(ep, false);
+		answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
+		fmd_dcd_poll_events(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Exception") && monitor == 409,
+		      "a record of no capacity: %s, monitor %d", dc_task_state(t),
+		      monitor);
+		json_decref(t);
 	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * One task at a time follows a host and a tag: a second add of it is
+ * refused with nothing sent, one of another tag is sent
+ */
+static void dc_tasks_hw_one_per_tag(struct dc_ext seed)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0x1a9, 0x00);
+	char id[FMD_MAX_ID_LEN];
+	json_t *task = NULL;
+	unsigned int sent;
+	int rc;
+
+	if (dev) {
+		/* no tag list: only the task says an add of the tag is open */
+		device_id(id, sizeof(id), 0x1a9);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
+		dc_task_add(ctx, id, TAG_B, 256, &task);
+		json_decref(task);
+		sent = commands_sent(ep);
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		CHECK(rc == -EALREADY && !task && commands_sent(ep) == sent,
+		      "a second add of the tag: %d, %u sent", rc,
+		      commands_sent(ep) - sent);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 3, &seed, 1, NULL, -1);
+		rc = dc_task_add(ctx, id, TAG_C, 256, &task);
+		CHECK(rc == FMD_OP_STARTED, "an add of another tag: %d", rc);
+		json_decref(task);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * The baseline is the host as the device has it: a host whose last
+ * read failed is read before the command, and if that fails, nothing
+ * is sent
+ */
+static void dc_tasks_hw_baseline_unread(const struct dc_ext *with_b)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0x1aa, 0x00);
+	char id[FMD_MAX_ID_LEN];
+	json_t *task = NULL;
+	unsigned int sent;
+	int rc;
+
+	if (dev) {
+		device_id(id, sizeof(id), 0x1aa);
+		answer_dcd_host(ep, 0, NULL, 0, NULL, -1);
+		fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_STALE, "host 0 not stale");
+		answer_rc(ep, 0x5601, CXLMI_RET_INTERNAL);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		sent = commands_sent(ep);
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		CHECK(rc == -EAGAIN && !task && last_opcode(ep) == 0x5608 &&
+		      commands_sent(ep) - sent == 2,
+		      "a baseline that cannot be read: %d, last %04xh", rc,
+		      last_opcode(ep));
+		answer_dcd_host(ep, 5, with_b, 2, NULL, -1);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 5, with_b, 2, NULL, -1);
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		CHECK(rc == FMD_OP_STARTED &&
+		      json_array_size(dc_task_oem(task, "BaselineExtents")) == 2 &&
+		      json_integer_value(dc_task_oem(task, "BaselineGeneration")) == 5,
+		      "the baseline read first: %d, %zu extents", rc,
+		      json_array_size(dc_task_oem(task, "BaselineExtents")));
+		json_decref(task);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* a Tag-based release the host carries out in two parts */
+static void dc_tasks_hw_release_in_parts(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0x1ab, 0x00);
+	struct dc_ext two[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag, 0 },
+	};
+	static const char *rel =
+		"{\"Policy\": \"TagBased\", \"ForcedRemoval\": false, "
+		"\"SanitizeOnRelease\": false, \"Length\": 512, "
+		"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
+	char id[FMD_MAX_ID_LEN];
+	const char *msg = NULL;
+	json_t *task = NULL, *t;
+	char tid[FMD_TASK_ID_LEN] = "";
+	int rc, monitor;
+
+	if (dev) {
+		device_id(id, sizeof(id), 0x1ab);
+		answer_dcd_host(ep, 2, two, 2, NULL, -1);
+		fmd_dcd_refresh(ctx, dev, 0);
+		answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, two, 2, NULL, -1);
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
+						   &msg, &task);
+		dc_task_id(task, tid);
+		json_decref(task);
+		answer_dcd_host(ep, 3, &two[1], 1, NULL, -1);
+		fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(rc == FMD_OP_STARTED && !strcmp(dc_task_state(t), "Running") &&
+		      json_array_size(dc_task_oem(t, "ReleasedExtents")) == 1 &&
+		      strstr(json_string_value(json_object_get(json_array_get(
+				json_object_get(t, "Messages"), 0), "Message")),
+			     "256 MiB of the 512 MiB"),
+		      "half released: %d, %s", rc, dc_task_state(t));
+		json_decref(t);
+		answer_dcd_host(ep, 4, NULL, 0, NULL, -1);
+		fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
+		      json_array_size(dc_task_oem(t, "ReleasedExtents")) == 2,
+		      "all released: %s, monitor %d", dc_task_state(t), monitor);
+		json_decref(t);
+	}
+	fmd_ctx_free(ctx);
 }
 
 static void test_dc_tasks_hw(void)
@@ -7452,178 +7636,10 @@ static void test_dc_tasks_hw(void)
 		fmd_ctx_free(ctx);
 	}
 
-	/*
-	 * No tag list, and the host's list does not change: Running, however
-	 * many ticks (never a refusal made up). An Add Capacity Response
-	 * record with no capacity, "the capacity accepted by the host" (Table
-	 * 8-229), is the host refusing it.
-	 */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1a8, 0x00);
-		uint8_t page[0x20 + 0x80] = { 0 };
-		char id[FMD_MAX_ID_LEN];
-		json_t *task = NULL, *t;
-		char tid[FMD_TASK_ID_LEN] = "";
-		int monitor;
-
-		if (dev) {
-			device_id(id, sizeof(id), 0x1a8);
-			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
-			answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
-			dc_task_add(ctx, id, TAG_B, 256, &task);
-			dc_task_id(task, tid);
-			json_decref(task);
-			for (int k = 0; k < 3; k++) {
-				answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
-				fmd_dcd_retry_stale(ctx);
-			}
-			t = dc_task_now(ctx, tid, &monitor);
-			CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202,
-			      "no tag list, nothing listed: %s", dc_task_state(t));
-			json_decref(t);
-
-			put16(page + 0x14, 1);
-			put_dc_record(page + 0x20, 0x91, 0x04, 0, 0, 0, 0);
-			answer(ep, 0x0100, page, sizeof(page));
-			answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
-			answer_no_events(ep, false);
-			answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
-			fmd_dcd_poll_events(ctx);
-			t = dc_task_now(ctx, tid, &monitor);
-			CHECK(!strcmp(dc_task_state(t), "Exception") && monitor == 409,
-			      "a record of no capacity: %s, monitor %d", dc_task_state(t),
-			      monitor);
-			json_decref(t);
-		}
-		fmd_ctx_free(ctx);
-	}
-
-	/*
-	 * One task at a time follows a host and a tag: a second add of it is
-	 * refused with nothing sent, one of another tag is sent
-	 */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1a9, 0x00);
-		char id[FMD_MAX_ID_LEN];
-		json_t *task = NULL;
-		unsigned int sent;
-		int rc;
-
-		if (dev) {
-			/* no tag list: only the task says an add of the tag is open */
-			device_id(id, sizeof(id), 0x1a9);
-			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
-			answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
-			dc_task_add(ctx, id, TAG_B, 256, &task);
-			json_decref(task);
-			sent = commands_sent(ep);
-			rc = dc_task_add(ctx, id, TAG_B, 256, &task);
-			CHECK(rc == -EALREADY && !task && commands_sent(ep) == sent,
-			      "a second add of the tag: %d, %u sent", rc,
-			      commands_sent(ep) - sent);
-			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
-			answer_dcd_host(ep, 3, &seed, 1, NULL, -1);
-			rc = dc_task_add(ctx, id, TAG_C, 256, &task);
-			CHECK(rc == FMD_OP_STARTED, "an add of another tag: %d", rc);
-			json_decref(task);
-		}
-		fmd_ctx_free(ctx);
-	}
-
-	/*
-	 * The baseline is the host as the device has it: a host whose last
-	 * read failed is read before the command, and if that fails, nothing
-	 * is sent
-	 */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1aa, 0x00);
-		char id[FMD_MAX_ID_LEN];
-		json_t *task = NULL;
-		unsigned int sent;
-		int rc;
-
-		if (dev) {
-			device_id(id, sizeof(id), 0x1aa);
-			answer_dcd_host(ep, 0, NULL, 0, NULL, -1);
-			fmd_dcd_refresh(ctx, dev, 0);
-			CHECK(fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_STALE, "host 0 not stale");
-			answer_rc(ep, 0x5601, CXLMI_RET_INTERNAL);
-			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-			sent = commands_sent(ep);
-			rc = dc_task_add(ctx, id, TAG_B, 256, &task);
-			CHECK(rc == -EAGAIN && !task && last_opcode(ep) == 0x5608 &&
-			      commands_sent(ep) - sent == 2,
-			      "a baseline that cannot be read: %d, last %04xh", rc,
-			      last_opcode(ep));
-			answer_dcd_host(ep, 5, with_b, 2, NULL, -1);
-			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
-			answer_dcd_host(ep, 5, with_b, 2, NULL, -1);
-			rc = dc_task_add(ctx, id, TAG_B, 256, &task);
-			CHECK(rc == FMD_OP_STARTED &&
-			      json_array_size(dc_task_oem(task, "BaselineExtents")) == 2 &&
-			      json_integer_value(dc_task_oem(task, "BaselineGeneration")) == 5,
-			      "the baseline read first: %d, %zu extents", rc,
-			      json_array_size(dc_task_oem(task, "BaselineExtents")));
-			json_decref(task);
-		}
-		fmd_ctx_free(ctx);
-	}
-
-	/* a Tag-based release the host carries out in two parts */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1ab, 0x00);
-		struct dc_ext two[2] = {
-			{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
-			{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag, 0 },
-		};
-		static const char *rel =
-			"{\"Policy\": \"TagBased\", \"ForcedRemoval\": false, "
-			"\"SanitizeOnRelease\": false, \"Length\": 512, "
-			"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
-		char id[FMD_MAX_ID_LEN];
-		const char *msg = NULL;
-		json_t *task = NULL, *t;
-		char tid[FMD_TASK_ID_LEN] = "";
-		int rc, monitor;
-
-		if (dev) {
-			device_id(id, sizeof(id), 0x1ab);
-			answer_dcd_host(ep, 2, two, 2, NULL, -1);
-			fmd_dcd_refresh(ctx, dev, 0);
-			answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
-			answer_dcd_host(ep, 2, two, 2, NULL, -1);
-			rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
-							   &msg, &task);
-			dc_task_id(task, tid);
-			json_decref(task);
-			answer_dcd_host(ep, 3, &two[1], 1, NULL, -1);
-			fmd_dcd_retry_stale(ctx);
-			t = dc_task_now(ctx, tid, &monitor);
-			CHECK(rc == FMD_OP_STARTED && !strcmp(dc_task_state(t), "Running") &&
-			      json_array_size(dc_task_oem(t, "ReleasedExtents")) == 1 &&
-			      strstr(json_string_value(json_object_get(json_array_get(
-					json_object_get(t, "Messages"), 0), "Message")),
-				     "256 MiB of the 512 MiB"),
-			      "half released: %d, %s", rc, dc_task_state(t));
-			json_decref(t);
-			answer_dcd_host(ep, 4, NULL, 0, NULL, -1);
-			fmd_dcd_retry_stale(ctx);
-			t = dc_task_now(ctx, tid, &monitor);
-			CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
-			      json_array_size(dc_task_oem(t, "ReleasedExtents")) == 2,
-			      "all released: %s, monitor %d", dc_task_state(t), monitor);
-			json_decref(t);
-		}
-		fmd_ctx_free(ctx);
-	}
+	dc_tasks_hw_no_tag_list(seed);
+	dc_tasks_hw_one_per_tag(seed);
+	dc_tasks_hw_baseline_unread(with_b);
+	dc_tasks_hw_release_in_parts();
 
 	/*
 	 * The read for the baseline frees the extents the device no longer
@@ -7705,6 +7721,41 @@ static const char *dc_task_msg(json_t *t)
 		json_object_get(t, "Messages"), 0), "Message"));
 
 	return m ? m : "";
+}
+
+/*
+ * G: while an add of tag B runs on an unread tag list (case A), a
+ * second add of tag B is refused, with nothing sent
+ */
+static void dc_pending_unread_second_add(struct dc_ext seed, const struct dc_ext *with_b,
+					 const struct dc_tag_row *pend_b)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0x3a8, 0x00);
+	char id[FMD_MAX_ID_LEN];
+	json_t *task = NULL;
+	unsigned int sent;
+	int rc;
+
+	if (dev) {
+		device_id(id, sizeof(id), 0x3a8);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, pend_b, 2);
+		dc_task_add(ctx, id, TAG_B, 256, &task);
+		json_decref(task);
+		task = NULL;
+		answer_dcd_host_nt(ep, 3, with_b, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_INTERNAL);
+		fmd_dcd_retry_stale(ctx);
+		sent = commands_sent(ep);
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		CHECK(rc == -EALREADY && commands_sent(ep) == sent,
+		      "G: a second add of tag B while the first's runs: %d, %u sent",
+		      rc, commands_sent(ep) - sent);
+		json_decref(task);
+	}
+	fmd_ctx_free(ctx);
 }
 
 /*
@@ -7798,38 +7849,7 @@ static void test_dc_pending_unread(void)
 		fmd_ctx_free(ctx);
 	}
 
-	/*
-	 * G: while an add of tag B runs on an unread tag list (case A), a
-	 * second add of tag B is refused, with nothing sent
-	 */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0x3a8, 0x00);
-		char id[FMD_MAX_ID_LEN];
-		json_t *task = NULL;
-		unsigned int sent;
-		int rc;
-
-		if (dev) {
-			device_id(id, sizeof(id), 0x3a8);
-			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
-			answer_dcd_host(ep, 2, &seed, 1, pend_b, 2);
-			dc_task_add(ctx, id, TAG_B, 256, &task);
-			json_decref(task);
-			task = NULL;
-			answer_dcd_host_nt(ep, 3, with_b, 2);
-			answer_rc(ep, 0x5608, CXLMI_RET_INTERNAL);
-			fmd_dcd_retry_stale(ctx);
-			sent = commands_sent(ep);
-			rc = dc_task_add(ctx, id, TAG_B, 256, &task);
-			CHECK(rc == -EALREADY && commands_sent(ep) == sent,
-			      "G: a second add of tag B while the first's runs: %d, %u sent",
-			      rc, commands_sent(ep) - sent);
-			json_decref(task);
-		}
-		fmd_ctx_free(ctx);
-	}
+	dc_pending_unread_second_add(seed, with_b, pend_b);
 
 	/*
 	 * D (control): the tag list read, host 0 pending on tag B: -EALREADY.
@@ -8023,6 +8043,99 @@ static int dc_accepted_case(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	return rc;
 }
 
+/* refused by the device: still a failure, nothing marked */
+static void dc_accepted_stale_refused(const struct dc_ext *e)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0xf6, 0x08);
+	char id[FMD_MAX_ID_LEN];
+	const char *msg;
+	unsigned int cmds;
+	json_t *task;
+	int rc;
+
+	if (dev) {
+		device_id(id, sizeof(id), 0xf6);
+		answer_rc(ep, 0x5604, CXLMI_RET_INTERNAL);
+		rc = dc_accepted_case(ctx, ep, id, 0, &cmds, &msg, &task);
+		CHECK(rc == -EIO && cmds == 1 && fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_OK,
+		      "5604h Internal Error: %d, %u commands, host 0 %d", rc, cmds,
+		      fmd_dc_host_sync(dev, 0));
+		answer_rc(ep, 0x5604, CXLMI_RET_RETRY);
+		rc = dc_accepted_case(ctx, ep, id, 0, &cmds, &msg, &task);
+		CHECK(rc == -EAGAIN && msg && strstr(msg, "try again"),
+		      "5604h Retry Required: %d", rc);
+
+		/*
+		 * not known: the outcome; a task follows it, and the
+		 * host is read again (follow-up review item 6)
+		 */
+		answer(ep, 0x5604, (uint8_t[4]){ 0 }, 4);
+		rc = dc_accepted_case(ctx, ep, id, 0, &cmds, &msg, &task);
+		CHECK(rc == FMD_OP_STARTED && task && ctx->tasks &&
+		      ctx->tasks->dc->unknown_send &&
+		      strstr(ctx->tasks->message, "Outcome unknown") &&
+		      cmds == 1 && fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY,
+		      "5604h with a response that cannot be read: %d, %u commands, "
+		      "host 0 %d", rc, cmds, fmd_dc_host_sync(dev, 0));
+		json_decref(task);
+		task = NULL;
+		/* the operator ends it */
+		if (ctx->tasks)
+			CHECK(fmd_redfish_task_monitor_delete(ctx, ctx->tasks->id) == 204 &&
+			      !ctx->tasks, "the monitor DELETE");
+
+		/* 5605h likewise */
+		cxlmi_mock_clear_responses(ep);
+		answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
+		answer_dc_extents(ep, 1, 0, 1, &e[0], 1);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		answer(ep, 0x5605, (uint8_t[4]){ 0 }, 4);
+		rc = dc_accepted_case(ctx, ep, id, 1, &cmds, &msg, &task);
+		CHECK(rc == FMD_OP_STARTED && ctx->tasks &&
+		      ctx->tasks->dc->unknown_send &&
+		      cmds == 1 && fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY,
+		      "5605h with a response that cannot be read: %d, %u commands, "
+		      "host 0 %d", rc, cmds, fmd_dc_host_sync(dev, 0));
+		json_decref(task);
+		task = NULL;
+
+		/* 5606h: the tag list is read again */
+		fmd_memdev_dcd(dev)->tags.unsupported = false;
+		fmd_memdev_dcd(dev)->tags.known = true;
+		answer(ep, 0x5606, (uint8_t[4]){ 0 }, 4);
+		rc = dc_accepted_case(ctx, ep, id, 4, &cmds, &msg, &task);
+		CHECK(rc == -EREMOTEIO && msg && strstr(msg, "Outcome unknown") &&
+		      cmds == 1 && fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags),
+		      "5606h with a response that cannot be read: %d, %u commands, "
+		      "tags known %d", rc, cmds, fmd_memdev_dcd(dev)->tags.known);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* 5602h: every host is read again, on an MLD whose hosts were current */
+static void dc_accepted_stale_5602h(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev = dc_retry_dev(ctx, &ep, 0xfb, NULL, 0);
+	int rc;
+
+	if (dev) {
+		answer(ep, 0x5602, (uint8_t[4]){ 0 }, 4);
+		rc = fmd_dc_set_region_config(ctx, dev, fmd_dc_find_region(dev, 1, 1),
+					      1ULL << 28, false);
+		CHECK(rc == -EREMOTEIO &&
+		      fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY &&
+		      fmd_dc_host_sync(dev, 1) == FMD_DC_SYNC_DIRTY,
+		      "5602h with a response that cannot be read: %d, hosts %d %d", rc,
+		      fmd_dc_host_sync(dev, 0), fmd_dc_host_sync(dev, 1));
+	}
+	fmd_ctx_free(ctx);
+}
+
 static void test_dc_accepted_stale(void)
 {
 	static const struct {
@@ -8149,96 +8262,8 @@ static void test_dc_accepted_stale(void)
 		fmd_ctx_free(ctx);
 	}
 
-	/* refused by the device: still a failure, nothing marked */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep = new_device(ctx);
-		struct fmd_component *dev = hw_dcd(ctx, ep, 0xf6, 0x08);
-		char id[FMD_MAX_ID_LEN];
-		const char *msg;
-		unsigned int cmds;
-		json_t *task;
-		int rc;
-
-		if (dev) {
-			device_id(id, sizeof(id), 0xf6);
-			answer_rc(ep, 0x5604, CXLMI_RET_INTERNAL);
-			rc = dc_accepted_case(ctx, ep, id, 0, &cmds, &msg, &task);
-			CHECK(rc == -EIO && cmds == 1 && fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_OK,
-			      "5604h Internal Error: %d, %u commands, host 0 %d", rc, cmds,
-			      fmd_dc_host_sync(dev, 0));
-			answer_rc(ep, 0x5604, CXLMI_RET_RETRY);
-			rc = dc_accepted_case(ctx, ep, id, 0, &cmds, &msg, &task);
-			CHECK(rc == -EAGAIN && msg && strstr(msg, "try again"),
-			      "5604h Retry Required: %d", rc);
-
-			/*
-			 * not known: the outcome; a task follows it, and the
-			 * host is read again (follow-up review item 6)
-			 */
-			answer(ep, 0x5604, (uint8_t[4]){ 0 }, 4);
-			rc = dc_accepted_case(ctx, ep, id, 0, &cmds, &msg, &task);
-			CHECK(rc == FMD_OP_STARTED && task && ctx->tasks &&
-			      ctx->tasks->dc->unknown_send &&
-			      strstr(ctx->tasks->message, "Outcome unknown") &&
-			      cmds == 1 && fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY,
-			      "5604h with a response that cannot be read: %d, %u commands, "
-			      "host 0 %d", rc, cmds, fmd_dc_host_sync(dev, 0));
-			json_decref(task);
-			task = NULL;
-			/* the operator ends it */
-			if (ctx->tasks)
-				CHECK(fmd_redfish_task_monitor_delete(ctx, ctx->tasks->id) == 204 &&
-				      !ctx->tasks, "the monitor DELETE");
-
-			/* 5605h likewise */
-			cxlmi_mock_clear_responses(ep);
-			answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
-			answer_dc_extents(ep, 1, 0, 1, &e[0], 1);
-			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-			fmd_dcd_retry_stale(ctx);
-			answer(ep, 0x5605, (uint8_t[4]){ 0 }, 4);
-			rc = dc_accepted_case(ctx, ep, id, 1, &cmds, &msg, &task);
-			CHECK(rc == FMD_OP_STARTED && ctx->tasks &&
-			      ctx->tasks->dc->unknown_send &&
-			      cmds == 1 && fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY,
-			      "5605h with a response that cannot be read: %d, %u commands, "
-			      "host 0 %d", rc, cmds, fmd_dc_host_sync(dev, 0));
-			json_decref(task);
-			task = NULL;
-
-			/* 5606h: the tag list is read again */
-			fmd_memdev_dcd(dev)->tags.unsupported = false;
-			fmd_memdev_dcd(dev)->tags.known = true;
-			answer(ep, 0x5606, (uint8_t[4]){ 0 }, 4);
-			rc = dc_accepted_case(ctx, ep, id, 4, &cmds, &msg, &task);
-			CHECK(rc == -EREMOTEIO && msg && strstr(msg, "Outcome unknown") &&
-			      cmds == 1 && fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags),
-			      "5606h with a response that cannot be read: %d, %u commands, "
-			      "tags known %d", rc, cmds, fmd_memdev_dcd(dev)->tags.known);
-		}
-		fmd_ctx_free(ctx);
-	}
-
-	/* 5602h: every host is read again, on an MLD whose hosts were current */
-	{
-		struct fmd_ctx *ctx = new_ctx();
-		struct cxlmi_endpoint *ep;
-		struct fmd_component *dev = dc_retry_dev(ctx, &ep, 0xfb, NULL, 0);
-		int rc;
-
-		if (dev) {
-			answer(ep, 0x5602, (uint8_t[4]){ 0 }, 4);
-			rc = fmd_dc_set_region_config(ctx, dev, fmd_dc_find_region(dev, 1, 1),
-						      1ULL << 28, false);
-			CHECK(rc == -EREMOTEIO &&
-			      fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY &&
-			      fmd_dc_host_sync(dev, 1) == FMD_DC_SYNC_DIRTY,
-			      "5602h with a response that cannot be read: %d, hosts %d %d", rc,
-			      fmd_dc_host_sync(dev, 0), fmd_dc_host_sync(dev, 1));
-		}
-		fmd_ctx_free(ctx);
-	}
+	dc_accepted_stale_refused(e);
+	dc_accepted_stale_5602h();
 	report("a DC request the device accepted is not reported as a failure", before);
 }
 
