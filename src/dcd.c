@@ -2216,7 +2216,7 @@ static int dcd_refresh_hosts_locked(struct fmd_ctx *ctx, struct fmd_component *d
 {
 	struct cxlmi_tunnel_info tbuf, *ti;
 	struct cxlmi_endpoint *ep;
-	int rc = 0;
+	int rc = 0, r;
 
 	if (unlikely(!dev_is_hw(dev)) || !fmd_memdev_dcd(dev))
 		return 0;
@@ -2234,8 +2234,7 @@ static int dcd_refresh_hosts_locked(struct fmd_ctx *ctx, struct fmd_component *d
 	 * read: the first failure is returned (cxl-fmd's choice).
 	 */
 	for (int i = 0; i < n; i++) {
-		int r = hw_refresh_regions(ctx, dev, ep, ti, hosts[i]);
-
+		r = hw_refresh_regions(ctx, dev, ep, ti, hosts[i]);
 		if (r)
 			dc_host_synced(dev, hosts[i], r, 0);
 		else
@@ -2244,12 +2243,9 @@ static int dcd_refresh_hosts_locked(struct fmd_ctx *ctx, struct fmd_component *d
 			rc = r;
 	}
 
-	{
-		int r = hw_refresh_tags(ctx, dev, ep, ti);
-
-		if (r && !rc)
-			rc = r;
-	}
+	r = hw_refresh_tags(ctx, dev, ep, ti);
+	if (r && !rc)
+		rc = r;
 	/* what the tasks following these hosts wait for */
 	for (int i = 0; i < n; i++)
 		dc_tasks_judge(ctx, dev, hosts[i]);
@@ -2354,6 +2350,8 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
 	struct cxlmi_tunnel_info tbuf, *ti;
 	struct cxlmi_endpoint *ep;
 	struct fmd_dcd_info *dcd;
+	struct fmd_retry *retry;
+	bool *pending;
 	int rc;
 
 	if (unlikely(!dev_is_hw(dev)) || !fmd_is_memdev(dev))
@@ -2373,12 +2371,10 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
 	 * Capacity. One that fails otherwise is asked again, with backoff
 	 * and up to a cap (fmd_dcd_retry_pending(), cxl-fmd's policy).
 	 */
+	pending = dcd_pending_of(dev, &retry);
 	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_get_dcd_info(ep, ti, &info);
 	if (rc) {
-		struct fmd_retry *retry;
-		bool *pending = dcd_pending_of(dev, &retry);
-
 		if (fmd_probe_result(rc) != FMD_PROBE_TRANSIENT || !pending) {
 			fmd_dbg(ctx, "%s: no dynamic capacity support (%d)", dev->id, rc);
 			if (pending)
@@ -2395,14 +2391,9 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
 				dev->id, FMD_RETRY_MAX, rc);
 		return -EAGAIN;
 	}
-	{
-		struct fmd_retry *retry;
-		bool *pending = dcd_pending_of(dev, &retry);
-
-		if (pending) {
-			*pending = false;
-			fmd_retry_reset(retry);
-		}
+	if (pending) {
+		*pending = false;
+		fmd_retry_reset(retry);
 	}
 
 	dcd = calloc(1, sizeof(*dcd));
@@ -2861,6 +2852,8 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 			     bool sanitize_on_release)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+	struct fmd_component *child;
+	struct fmd_dc_mock_hold *hold;
 
 	if (!dcd || !region)
 		return -ENOENT;
@@ -2887,18 +2880,13 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 * 7.6.7.6.7). The mock knows where that is; on hardware an FM
 	 * reference no host holds names no region, and the device decides.
 	 */
-	{
-		struct fmd_component *child;
-		struct fmd_dc_mock_hold *hold;
-
-		fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
-			if (fmd_to_dc_extent(child)->region_id == region->region_id)
-				return -EBUSY;
-		}
-		for (hold = dcd->mock_orphans; hold; hold = hold->next) {
-			if (hold->region_id == region->region_id)
-				return -EBUSY;
-		}
+	fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
+		if (fmd_to_dc_extent(child)->region_id == region->region_id)
+			return -EBUSY;
+	}
+	for (hold = dcd->mock_orphans; hold; hold = hold->next) {
+		if (hold->region_id == region->region_id)
+			return -EBUSY;
 	}
 
 	if (likely(dev_is_hw(dev))) {
@@ -2931,6 +2919,80 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 	for (int h = 0; h < dcd->num_hosts; h++)
 		mock_host_read_now(dev, h);
 	return 0;
+}
+
+/* Initiate Dynamic Capacity Add (5604h) on the device */
+static int hw_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
+		     uint8_t policy, uint8_t region_id, uint64_t length,
+		     const uint8_t tag[FMD_DC_TAG_LEN],
+		     struct fmd_dc_extent **extents, int ext_count)
+{
+	struct cxlmi_cmd_fmapi_initiate_dc_add_req *req;
+	struct cxlmi_tunnel_info tbuf, *ti;
+	struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
+	int n = (policy == FMD_DC_POLICY_PRESCRIPTIVE) ? ext_count : 0;
+	int rc;
+
+	if (!ep)
+		return -EOPNOTSUPP;
+
+	if (policy == FMD_DC_POLICY_PRESCRIPTIVE && (n <= 0 || !extents))
+		return -EINVAL;
+
+	/*
+	 * Length is "Always a multiple of the configured Region Block
+	 * Size" (Table 7-72), which the device would refuse with
+	 * Invalid Input: not sent when the region is known.
+	 */
+	if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS) {
+		struct fmd_dc_region *region = fmd_dc_find_region(dev, host_id, region_id);
+
+		if (length == 0 || (region && region->block_size &&
+				    length % region->block_size))
+			return -EINVAL;
+	}
+
+	req = calloc(1, sizeof(*req) + n * sizeof(req->extents[0]));
+	if (!req)
+		return -ENOMEM;
+
+	/*
+	 * Table 7-72: Region Number and Tag are "reserved when the
+	 * Selection Policy is set to Prescriptive", Length "when the
+	 * Selection Policy is set to Prescriptive or Enable Shared
+	 * Access". Reserved fields are sent as zero.
+	 */
+	req->host_id = host_id;
+	req->selection_policy = policy;
+	if (policy != FMD_DC_POLICY_PRESCRIPTIVE) {
+		req->region_num = region_id;
+		if (tag)
+			memcpy(req->tag, tag, FMD_DC_TAG_LEN);
+	}
+	if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS)
+		req->length = length;
+	req->ext_count = n;
+	for (int i = 0; i < n; i++) {
+		if (!extents[i]) {
+			free(req);
+			return -ENOENT;
+		}
+		req->extents[i].start_dpa = extents[i]->start_dpa;
+		req->extents[i].len = extents[i]->len;
+		memcpy(req->extents[i].tag, extents[i]->tag, FMD_DC_TAG_LEN);
+		req->extents[i].shared_seq = extents[i]->shared_seq;
+	}
+
+	rc = cxlmi_cmd_fmapi_initiate_dc_add(ep, ti, req);
+	free(req);
+	if (rc) {
+		dc_cmd_failed(ctx, dev, "Initiate Dynamic Capacity Add", rc);
+		if (rc < 0)
+			dc_hosts_dirty(dev, host_id);
+		return dc_cmd_errno(rc, false);
+	}
+
+	return dc_refresh_after(ctx, dev, host_id, "Initiate Dynamic Capacity Add");
 }
 
 int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
@@ -2976,74 +3038,67 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		return rc;
 	}
 
-	{
-		struct cxlmi_cmd_fmapi_initiate_dc_add_req *req;
-		struct cxlmi_tunnel_info tbuf, *ti;
-		struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
-		int n = (policy == FMD_DC_POLICY_PRESCRIPTIVE) ? ext_count : 0;
-		int rc;
+	return hw_dc_add(ctx, dev, host_id, policy, region_id, length, tag,
+			 extents, ext_count);
+}
 
-		if (!ep)
-			return -EOPNOTSUPP;
+/* Initiate Dynamic Capacity Release (5605h) on the device */
+static int hw_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
+			 uint8_t policy, bool forced, bool sanitize, uint64_t length,
+			 const uint8_t tag[FMD_DC_TAG_LEN],
+			 struct fmd_dc_extent **extents, int ext_count)
+{
+	struct cxlmi_cmd_fmapi_initiate_dc_release_req *req;
+	struct cxlmi_tunnel_info tbuf, *ti;
+	struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
+	int n = (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE) ? ext_count : 0;
+	int rc;
 
-		if (policy == FMD_DC_POLICY_PRESCRIPTIVE && (n <= 0 || !extents))
-			return -EINVAL;
+	if (!ep)
+		return -EOPNOTSUPP;
 
-		/*
-		 * Length is "Always a multiple of the configured Region Block
-		 * Size" (Table 7-72), which the device would refuse with
-		 * Invalid Input: not sent when the region is known.
-		 */
-		if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS) {
-			struct fmd_dc_region *region = fmd_dc_find_region(dev, host_id, region_id);
+	if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE && (n <= 0 || !extents))
+		return -EINVAL;
 
-			if (length == 0 || (region && region->block_size &&
-					    length % region->block_size))
-				return -EINVAL;
-		}
+	req = calloc(1, sizeof(*req) + n * sizeof(req->extents[0]));
+	if (!req)
+		return -ENOMEM;
 
-		req = calloc(1, sizeof(*req) + n * sizeof(req->extents[0]));
-		if (!req)
-			return -ENOMEM;
-
-		/*
-		 * Table 7-72: Region Number and Tag are "reserved when the
-		 * Selection Policy is set to Prescriptive", Length "when the
-		 * Selection Policy is set to Prescriptive or Enable Shared
-		 * Access". Reserved fields are sent as zero.
-		 */
-		req->host_id = host_id;
-		req->selection_policy = policy;
-		if (policy != FMD_DC_POLICY_PRESCRIPTIVE) {
-			req->region_num = region_id;
-			if (tag)
-				memcpy(req->tag, tag, FMD_DC_TAG_LEN);
-		}
-		if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS)
-			req->length = length;
-		req->ext_count = n;
-		for (int i = 0; i < n; i++) {
-			if (!extents[i]) {
-				free(req);
-				return -ENOENT;
-			}
-			req->extents[i].start_dpa = extents[i]->start_dpa;
-			req->extents[i].len = extents[i]->len;
-			memcpy(req->extents[i].tag, extents[i]->tag, FMD_DC_TAG_LEN);
-			req->extents[i].shared_seq = extents[i]->shared_seq;
-		}
-
-		rc = cxlmi_cmd_fmapi_initiate_dc_add(ep, ti, req);
-		free(req);
-		if (rc) {
-			dc_cmd_failed(ctx, dev, "Initiate Dynamic Capacity Add", rc);
-			if (rc < 0)
-				dc_hosts_dirty(dev, host_id);
-			return dc_cmd_errno(rc, false);
-		}
-
-		return dc_refresh_after(ctx, dev, host_id, "Initiate Dynamic Capacity Add");
+	/*
+	 * Table 7-73: Length and Tag are reserved "when the Removal
+	 * Policy is set to Prescriptive", and sent as zero.
+	 */
+	req->host_id = host_id;
+	req->flags = (policy & FMD_DC_REL_POLICY_MASK) |
+		     (forced ? FMD_DC_REL_FORCED_REMOVAL : 0) |
+		     (sanitize ? FMD_DC_REL_SANITIZE : 0);
+	if (policy != FMD_DC_REL_POLICY_PRESCRIPTIVE) {
+		req->length = length;
+		if (tag)
+			memcpy(req->tag, tag, FMD_DC_TAG_LEN);
 	}
+	req->ext_count = n;
+	for (int i = 0; i < n; i++) {
+		if (!extents[i]) {
+			free(req);
+			return -ENOENT;
+		}
+		req->extents[i].start_dpa = extents[i]->start_dpa;
+		req->extents[i].len = extents[i]->len;
+		memcpy(req->extents[i].tag, extents[i]->tag, FMD_DC_TAG_LEN);
+		req->extents[i].shared_seq = extents[i]->shared_seq;
+	}
+
+	rc = cxlmi_cmd_fmapi_initiate_dc_release(ep, ti, req);
+	free(req);
+	if (rc) {
+		dc_cmd_failed(ctx, dev, "Initiate Dynamic Capacity Release", rc);
+		if (rc < 0)
+			dc_hosts_dirty(dev, host_id);
+		return dc_cmd_errno(rc, false);
+	}
+
+	return dc_refresh_after(ctx, dev, host_id, "Initiate Dynamic Capacity Release");
 }
 
 int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
@@ -3095,59 +3150,49 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		return rc;
 	}
 
-	{
-		struct cxlmi_cmd_fmapi_initiate_dc_release_req *req;
-		struct cxlmi_tunnel_info tbuf, *ti;
-		struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
-		int n = (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE) ? ext_count : 0;
-		int rc;
+	return hw_dc_release(ctx, dev, host_id, policy, forced, sanitize, length,
+			     tag, extents, ext_count);
+}
 
-		if (!ep)
-			return -EOPNOTSUPP;
+/* Dynamic Capacity Add or Remove Reference (5606h, 5607h) on the device */
+static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
+			   const uint8_t tag[FMD_DC_TAG_LEN], bool add)
+{
+	struct cxlmi_tunnel_info tbuf, *ti;
+	struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
+	int rc;
 
-		if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE && (n <= 0 || !extents))
-			return -EINVAL;
-
-		req = calloc(1, sizeof(*req) + n * sizeof(req->extents[0]));
-		if (!req)
-			return -ENOMEM;
-
-		/*
-		 * Table 7-73: Length and Tag are reserved "when the Removal
-		 * Policy is set to Prescriptive", and sent as zero.
-		 */
-		req->host_id = host_id;
-		req->flags = (policy & FMD_DC_REL_POLICY_MASK) |
-			     (forced ? FMD_DC_REL_FORCED_REMOVAL : 0) |
-			     (sanitize ? FMD_DC_REL_SANITIZE : 0);
-		if (policy != FMD_DC_REL_POLICY_PRESCRIPTIVE) {
-			req->length = length;
-			if (tag)
-				memcpy(req->tag, tag, FMD_DC_TAG_LEN);
-		}
-		req->ext_count = n;
-		for (int i = 0; i < n; i++) {
-			if (!extents[i]) {
-				free(req);
-				return -ENOENT;
-			}
-			req->extents[i].start_dpa = extents[i]->start_dpa;
-			req->extents[i].len = extents[i]->len;
-			memcpy(req->extents[i].tag, extents[i]->tag, FMD_DC_TAG_LEN);
-			req->extents[i].shared_seq = extents[i]->shared_seq;
-		}
-
-		rc = cxlmi_cmd_fmapi_initiate_dc_release(ep, ti, req);
-		free(req);
-		if (rc) {
-			dc_cmd_failed(ctx, dev, "Initiate Dynamic Capacity Release", rc);
-			if (rc < 0)
-				dc_hosts_dirty(dev, host_id);
-			return dc_cmd_errno(rc, false);
-		}
-
-		return dc_refresh_after(ctx, dev, host_id, "Initiate Dynamic Capacity Release");
+	if (!ep)
+		return -EOPNOTSUPP;
+	if (add) {
+		struct cxlmi_cmd_fmapi_dc_add_ref_req req;
+		memcpy(req.tag, tag, FMD_DC_TAG_LEN);
+		rc = cxlmi_cmd_fmapi_dc_add_reference(ep, ti, &req);
+	} else {
+		struct cxlmi_cmd_fmapi_dc_remove_ref_req req;
+		memcpy(req.tag, tag, FMD_DC_TAG_LEN);
+		rc = cxlmi_cmd_fmapi_dc_remove_reference(ep, ti, &req);
 	}
+
+	if (rc) {
+		dc_cmd_failed(ctx, dev, add ? "Dynamic Capacity Add Reference" :
+			      "Dynamic Capacity Remove Reference", rc);
+		/* the tag list is to be read again */
+		if (rc < 0 && !fmd_memdev_dcd(dev)->tags.unsupported)
+			fmd_memdev_dcd(dev)->tags.known = false;
+		return dc_cmd_errno(rc, false);
+	}
+
+	/* carried out: a tag list that cannot be read is stale, as above */
+	rc = hw_refresh_tags(ctx, dev, ep, ti);
+	if (rc || fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
+		fmd_warn(ctx, "%s: %s was carried out, but the tag list could not "
+			 "be read after it", dev->id,
+			 add ? "Dynamic Capacity Add Reference" :
+			 "Dynamic Capacity Remove Reference");
+		return FMD_DC_ACCEPTED_STALE;
+	}
+	return 0;
 }
 
 int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
@@ -3167,43 +3212,7 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return rc;
 	}
 
-	{
-		struct cxlmi_tunnel_info tbuf, *ti;
-		struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
-		int rc;
-
-		if (!ep)
-			return -EOPNOTSUPP;
-		if (add) {
-			struct cxlmi_cmd_fmapi_dc_add_ref_req req;
-			memcpy(req.tag, tag, FMD_DC_TAG_LEN);
-			rc = cxlmi_cmd_fmapi_dc_add_reference(ep, ti, &req);
-		} else {
-			struct cxlmi_cmd_fmapi_dc_remove_ref_req req;
-			memcpy(req.tag, tag, FMD_DC_TAG_LEN);
-			rc = cxlmi_cmd_fmapi_dc_remove_reference(ep, ti, &req);
-		}
-
-		if (rc) {
-			dc_cmd_failed(ctx, dev, add ? "Dynamic Capacity Add Reference" :
-				      "Dynamic Capacity Remove Reference", rc);
-			/* the tag list is to be read again */
-			if (rc < 0 && !fmd_memdev_dcd(dev)->tags.unsupported)
-				fmd_memdev_dcd(dev)->tags.known = false;
-			return dc_cmd_errno(rc, false);
-		}
-
-		/* carried out: a tag list that cannot be read is stale, as above */
-		rc = hw_refresh_tags(ctx, dev, ep, ti);
-		if (rc || fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
-			fmd_warn(ctx, "%s: %s was carried out, but the tag list could not "
-				 "be read after it", dev->id,
-				 add ? "Dynamic Capacity Add Reference" :
-				 "Dynamic Capacity Remove Reference");
-			return FMD_DC_ACCEPTED_STALE;
-		}
-		return 0;
-	}
+	return hw_dc_reference(ctx, dev, tag, add);
 }
 
 void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
