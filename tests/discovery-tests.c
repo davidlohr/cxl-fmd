@@ -431,6 +431,7 @@ static void test_ld_allocation_ranges(void)
 	struct fmd_mld *mld;
 	struct fmd_ld *ld;
 	uint8_t pl[64] = { 0 }, get[4 + 16] = { 2, 1, 0, 1 };
+	uint8_t set_rsp[4 + 16] = { 1, 0 };
 	uint16_t opcode = 0;
 	unsigned int sent;
 
@@ -448,13 +449,9 @@ static void test_ld_allocation_ranges(void)
 
 	/* to 4 GiB, 8 units: Range 1 becomes 6, Range 2 stays 2 */
 	answer(ep, 0x5401, get, sizeof(get));
-	{
-		uint8_t set_rsp[4 + 16] = { 1, 0 };
-
-		put64(set_rsp + 4, 6);
-		put64(set_rsp + 12, 2);
-		answer(ep, 0x5402, set_rsp, sizeof(set_rsp));
-	}
+	put64(set_rsp + 4, 6);
+	put64(set_rsp + 12, 2);
+	answer(ep, 0x5402, set_rsp, sizeof(set_rsp));
 	rc = fmd_mld_set_ld_allocation(ctx, mld, 0, 4ULL << 30);
 	last_payload(ep, &opcode, pl, sizeof(pl));
 	CHECK(rc == 0 && opcode == 0x5402, "set: %d, last command %04xh", rc,
@@ -714,6 +711,7 @@ static void test_port_resource(void)
 	char sw_id[FMD_MAX_ID_LEN], port_id[FMD_MAX_ID_LEN + 8];
 	json_t *port, *cxl, *speeds;
 	struct cxlmi_endpoint *ep = new_switch(ctx, 0x5006);
+	struct fmd_port *p2;
 	unsigned int sent;
 	int rc;
 
@@ -788,33 +786,29 @@ static void test_port_resource(void)
 	 * Supported Link Speeds Vector is Bits[5:0], Bits[7:6] Reserved
 	 * (Table 7-21): bit 6 is not a speed.
 	 */
-	{
-		struct fmd_port *p2 = fmd_topology_find_port(&ctx->topology,
-							    sw_id, 2);
-
-		CHECK(p2, "no port 2");
-		if (p2) {
-			p2->max_link_speed = 7;
-			p2->current_link_speed = 7;
-			p2->supported_link_speeds = 0x7f;
-		}
-		snprintf(port_id, sizeof(port_id), "%s_dsp2", sw_id);
-		port = fmd_redfish_port(ctx, "CXL", sw_id, port_id);
-		CHECK(port, "no Port resource %s", port_id);
-		if (port) {
-			speeds = json_object_get(json_array_get(
-					json_object_get(port, "LinkConfiguration"), 0),
-					"CapableLinkSpeedGbps");
-			CHECK(json_number_value(json_object_get(port, "MaxSpeedGbps")) == 128 &&
-			      json_number_value(json_object_get(port, "CurrentSpeedGbps")) == 128,
-			      "128 GT/s: speeds %g/%g",
-			      json_number_value(json_object_get(port, "MaxSpeedGbps")),
-			      json_number_value(json_object_get(port, "CurrentSpeedGbps")));
-			CHECK(json_array_size(speeds) == 6,
-			      "%d capable speeds from a vector of 7Fh",
-			      (int)json_array_size(speeds));
-			json_decref(port);
-		}
+	p2 = fmd_topology_find_port(&ctx->topology, sw_id, 2);
+	CHECK(p2, "no port 2");
+	if (p2) {
+		p2->max_link_speed = 7;
+		p2->current_link_speed = 7;
+		p2->supported_link_speeds = 0x7f;
+	}
+	snprintf(port_id, sizeof(port_id), "%s_dsp2", sw_id);
+	port = fmd_redfish_port(ctx, "CXL", sw_id, port_id);
+	CHECK(port, "no Port resource %s", port_id);
+	if (port) {
+		speeds = json_object_get(json_array_get(
+				json_object_get(port, "LinkConfiguration"), 0),
+				"CapableLinkSpeedGbps");
+		CHECK(json_number_value(json_object_get(port, "MaxSpeedGbps")) == 128 &&
+		      json_number_value(json_object_get(port, "CurrentSpeedGbps")) == 128,
+		      "128 GT/s: speeds %g/%g",
+		      json_number_value(json_object_get(port, "MaxSpeedGbps")),
+		      json_number_value(json_object_get(port, "CurrentSpeedGbps")));
+		CHECK(json_array_size(speeds) == 6,
+		      "%d capable speeds from a vector of 7Fh",
+		      (int)json_array_size(speeds));
+		json_decref(port);
 	}
 
 	/* port 3 is disabled: it has no direction, and its link is down */
@@ -1738,6 +1732,8 @@ static void test_health_read_failed(void)
 	struct fmd_sld *sld;
 	char id[FMD_MAX_ID_LEN];
 	json_t *views[4];
+	uint8_t pl[0x12] = { 0 };
+	char *text;
 	int before = failures, rc;
 
 	answer_identify(ep, 0x1701, 0x03);
@@ -1754,8 +1750,7 @@ static void test_health_read_failed(void)
 	views[2] = fmd_redfish_pcie_device(ctx, id, id);
 	views[3] = fmd_redfish_cxl_logical_device(ctx, id, id, "0");
 	for (int i = 0; i < 4; i++) {
-		char *text = status_text(views[i]);
-
+		text = status_text(views[i]);
 		CHECK(!strcmp(text, "{\"State\":\"Enabled\"}"),
 		      "view %d Status %s", i, text);
 		free(text);
@@ -1768,22 +1763,15 @@ static void test_health_read_failed(void)
 	ep = new_device(ctx);
 	answer_identify(ep, 0x1702, 0x03);
 	answer_memdev_identify(ep, 64, 64, 0);
-	{
-		uint8_t pl[0x12] = { 0 };
-
-		pl[0] = 0x03;		/* Maintenance Needed, Performance Degraded */
-		answer(ep, 0x4200, pl, sizeof(pl));
-	}
+	pl[0] = 0x03;		/* Maintenance Needed, Performance Degraded */
+	answer(ep, 0x4200, pl, sizeof(pl));
 	fmd_discover(ctx);
 	device_id(id, sizeof(id), 0x1702);
 	views[0] = fmd_redfish_chassis(ctx, id);
-	{
-		char *text = status_text(views[0]);
-
-		CHECK(!strcmp(text, "{\"Health\":\"Warning\",\"HealthRollup\":\"Warning\","
-			      "\"State\":\"Enabled\"}"), "Chassis Status %s", text);
-		free(text);
-	}
+	text = status_text(views[0]);
+	CHECK(!strcmp(text, "{\"Health\":\"Warning\",\"HealthRollup\":\"Warning\","
+		      "\"State\":\"Enabled\"}"), "Chassis Status %s", text);
+	free(text);
 	json_decref(views[0]);
 	fmd_ctx_free(ctx);
 	report("a failed health read is not OK", before);
@@ -1836,7 +1824,15 @@ static json_t *health_sld_view(struct fmd_ctx **ctxp, uint16_t serial, uint8_t h
 
 static void test_conditions(void)
 {
+	static const char *const media_keys[] = {
+		"", "", "WritePersistencyLost", "AllDataLost",
+		"WritePersistencyLossOnPowerLoss", "WritePersistencyLossOnShutdown",
+		"WritePersistencyLossImminent", "AllDataLossOnPowerLoss",
+		"AllDataLossOnShutdown", "AllDataLossImminent",
+	};
 	struct fmd_ctx *ctx;
+	struct cxlmi_endpoint *ep;
+	char id[FMD_MAX_ID_LEN];
 	char keys[512];
 	int before = failures;
 	json_t *j, *c, *args;
@@ -1888,22 +1884,13 @@ static void test_conditions(void)
 	}
 
 	/* each Media Status: none for 00h and 01h, which leave Health OK */
-	{
-		static const char *const media_keys[] = {
-			"", "", "WritePersistencyLost", "AllDataLost",
-			"WritePersistencyLossOnPowerLoss", "WritePersistencyLossOnShutdown",
-			"WritePersistencyLossImminent", "AllDataLossOnPowerLoss",
-			"AllDataLossOnShutdown", "AllDataLossImminent",
-		};
-
-		for (int media = 0; media <= 9; media++) {
-			j = health_sld_view(&ctx, 0x1715, 0, media, 0, 0);
-			condition_keys(j, keys, sizeof(keys));
-			CHECK(!strcmp(keys, media_keys[media]),
-			      "Media Status %02xh: \"%s\"", media, keys);
-			json_decref(j);
-			fmd_ctx_free(ctx);
-		}
+	for (int media = 0; media <= 9; media++) {
+		j = health_sld_view(&ctx, 0x1715, 0, media, 0, 0);
+		condition_keys(j, keys, sizeof(keys));
+		CHECK(!strcmp(keys, media_keys[media]),
+		      "Media Status %02xh: \"%s\"", media, keys);
+		json_decref(j);
+		fmd_ctx_free(ctx);
 	}
 
 	/* a reserved Media Status, with its value as the argument */
@@ -1929,23 +1916,18 @@ static void test_conditions(void)
 	fmd_ctx_free(ctx);
 
 	/* not read: no Health and no Conditions */
-	{
-		struct cxlmi_endpoint *ep;
-		char id[FMD_MAX_ID_LEN];
-
-		ctx = new_ctx();
-		ep = new_device(ctx);
-		answer_identify(ep, 0x1718, 0x03);
-		answer_memdev_identify(ep, 64, 64, 0);
-		answer_rc(ep, 0x4200, CXLMI_RET_INTERNAL);
-		fmd_discover(ctx);
-		device_id(id, sizeof(id), 0x1718);
-		j = fmd_redfish_memory(ctx, id, id);
-		CHECK(j && !json_object_get(json_object_get(j, "Status"), "Conditions"),
-		      "a device not read has Conditions");
-		json_decref(j);
-		fmd_ctx_free(ctx);
-	}
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	answer_identify(ep, 0x1718, 0x03);
+	answer_memdev_identify(ep, 64, 64, 0);
+	answer_rc(ep, 0x4200, CXLMI_RET_INTERNAL);
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0x1718);
+	j = fmd_redfish_memory(ctx, id, id);
+	CHECK(j && !json_object_get(json_object_get(j, "Status"), "Conditions"),
+	      "a device not read has Conditions");
+	json_decref(j);
+	fmd_ctx_free(ctx);
 
 	report("Status.Conditions from Get Health Info", before);
 }
@@ -2844,6 +2826,9 @@ static void test_set_partition(void)
 	int64_t sent;
 	char id[FMD_MAX_ID_LEN], dom_id[FMD_MAX_ID_LEN + 16];
 	json_t *rsp = NULL;
+	const char *st;
+	uint8_t pl[16] = { 0 };
+	uint16_t opcode = 0;
 	static const char *const bad[] = {
 		"{\"CXL\": {\"StagedVolatileSizeMiB\": 3000}}",	/* not 256 MB */
 		"{\"CXL\": {\"StagedVolatileSizeMiB\": 1024}}",	/* < Volatile Only */
@@ -2899,23 +2884,15 @@ static void test_set_partition(void)
 		"{\"MemoryChunkSizeMiB\": 1024, \"AddressRangeType\": \"Volatile\"}",
 		strlen("{\"MemoryChunkSizeMiB\": 1024, \"AddressRangeType\": \"Volatile\"}"),
 		&rsp);
-	{
-		const char *st = json_string_value(json_object_get(
-				json_object_get(rsp, "Status"), "State"));
-
-		CHECK(st && !strcmp(st, "StandbyOffline"),
-		      "the POST answers a staged chunk as %s", st ? st : "(none)");
-	}
+	st = json_string_value(json_object_get(json_object_get(rsp, "Status"),
+					       "State"));
+	CHECK(st && !strcmp(st, "StandbyOffline"),
+	      "the POST answers a staged chunk as %s", st ? st : "(none)");
 	json_decref(rsp);
-	{
-		uint8_t pl[16] = { 0 };
-		uint16_t opcode = 0;
-
-		last_payload(ep, &opcode, pl, sizeof(pl));
-		CHECK(rc == 0 && opcode == 0x4101 && get64(pl) == 36,
-		      "Volatile chunk: %d, %04xh, Volatile Capacity %" PRIu64,
-		      rc, opcode, get64(pl));
-	}
+	last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(rc == 0 && opcode == 0x4101 && get64(pl) == 36,
+	      "Volatile chunk: %d, %04xh, Volatile Capacity %" PRIu64,
+	      rc, opcode, get64(pl));
 	test_staged_chunk(ctx, ep, sld, id, dom, dom_id);
 out:
 	fmd_ctx_free(ctx);
@@ -3732,6 +3709,13 @@ static void test_dc_exact_bytes(void)
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *ep = new_mld(ctx, 0xf3, 1, 0, 4);
 	uint8_t info[0x54] = { 0 };
+	uint8_t pl[0x04 + 2 * 0x28 + 0x10] = { 0 };
+	uint8_t *r1 = pl + 0x04 + 0x28, *tail = pl + 0x04 + 2 * 0x28;
+	struct dc_ext e[3] = {
+		{ 1ULL << 30, 1ULL << 16, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 16), 1ULL << 16, dc_tag_b, 0 },
+		{ (1ULL << 30) + (2ULL << 16), 14ULL << 16, dc_tag_c, 0 },
+	};
 	char id[FMD_MAX_ID_LEN];
 	struct fmd_component *dev;
 	int before = failures;
@@ -3777,30 +3761,20 @@ static void test_dc_exact_bytes(void)
 	j = fmd_redfish_cxl_logical_device(ctx, id, id, "0");
 	ld_mib = json_integer_value(json_object_get(j, "MemorySizeMiB"));
 	json_decref(j);
-	{
-		uint8_t pl[0x04 + 2 * 0x28 + 0x10] = { 0 };
-		uint8_t *r1 = pl + 0x04 + 0x28, *tail = pl + 0x04 + 2 * 0x28;
-		struct dc_ext e[3] = {
-			{ 1ULL << 30, 1ULL << 16, dc_tag, 0 },
-			{ (1ULL << 30) + (1ULL << 16), 1ULL << 16, dc_tag_b, 0 },
-			{ (1ULL << 30) + (2ULL << 16), 14ULL << 16, dc_tag_c, 0 },
-		};
-
-		pl[0x02] = 2;
-		pl[0x03] = 2;
-		put64(r1 + 0x00, 1ULL << 30);		/* Region Base */
-		put64(r1 + 0x08, 4);			/* Decode Length, 256 MB units */
-		put64(r1 + 0x10, (1ULL << 30) + (1ULL << 16));	/* Region Length */
-		put64(r1 + 0x18, 1ULL << 16);		/* 64 KiB blocks */
-		put16(tail + 0x00, 64);
-		put16(tail + 0x04, 62);
-		put16(tail + 0x08, 16);
-		put16(tail + 0x0c, 15);
-		answer(ep, 0x5601, pl, sizeof(pl));
-		answer_dc_extents(ep, 1, 0, 3, e, 3);
-		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
-		CHECK(fmd_dcd_refresh(ctx, dev, 0) == 0, "the refresh");
-	}
+	pl[0x02] = 2;
+	pl[0x03] = 2;
+	put64(r1 + 0x00, 1ULL << 30);		/* Region Base */
+	put64(r1 + 0x08, 4);			/* Decode Length, 256 MB units */
+	put64(r1 + 0x10, (1ULL << 30) + (1ULL << 16));	/* Region Length */
+	put64(r1 + 0x18, 1ULL << 16);		/* 64 KiB blocks */
+	put16(tail + 0x00, 64);
+	put16(tail + 0x04, 62);
+	put16(tail + 0x08, 16);
+	put16(tail + 0x0c, 15);
+	answer(ep, 0x5601, pl, sizeof(pl));
+	answer_dc_extents(ep, 1, 0, 3, e, 3);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	CHECK(fmd_dcd_refresh(ctx, dev, 0) == 0, "the refresh");
 	j = fmd_redfish_cxl_logical_device(ctx, id, id, "0");
 	CHECK(json_integer_value(json_object_get(j, "MemorySizeMiB")) == ld_mib + 1,
 	      "MemorySizeMiB %lld, was %lld: the extents not added up in bytes",
@@ -5005,6 +4979,8 @@ static void test_discovery_transient(void)
 	struct fmd_ctx *ctx;
 	struct cxlmi_endpoint *ep;
 	struct fmd_component *c;
+	char sw_id[FMD_MAX_ID_LEN];
+	struct fmd_port *port;
 	int before = failures, rc;
 
 	/* A: the probe answered, the second Get LD Info Retry Required */
@@ -5102,47 +5078,42 @@ static void test_discovery_transient(void)
 	answer_identify(ep, 0xf09f, 0x03);	/* through the tunnel to port 5 */
 	answer_rc(ep, 0x5400, CXLMI_RET_RETRY);
 	fmd_discover(ctx);
-	{
-		char sw_id[FMD_MAX_ID_LEN];
-		struct fmd_port *port;
+	device_id(sw_id, sizeof(sw_id), 0x5f09);
+	port = fmd_topology_find_port(&ctx->topology, sw_id, 5);
+	CHECK(port && !port->base.first_child && !find_serial(ctx, 0xf09f),
+	      "F: a device on port 5");
+	CHECK(port && port->dev_retry.failures == 1, "F: %d failures",
+	      port ? port->dev_retry.failures : -1);
 
-		device_id(sw_id, sizeof(sw_id), 0x5f09);
-		port = fmd_topology_find_port(&ctx->topology, sw_id, 5);
-		CHECK(port && !port->base.first_child && !find_serial(ctx, 0xf09f),
-		      "F: a device on port 5");
-		CHECK(port && port->dev_retry.failures == 1, "F: %d failures",
-		      port ? port->dev_retry.failures : -1);
+	/* not ready again: the next read of the ports lets it pass */
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_identify(ep, 0xf09f, 0x03);
+	answer_rc(ep, 0x5400, CXLMI_RET_RETRY);
+	fmd_rescan(ctx);
+	CHECK(port && port->dev_retry.failures == 2 && port->dev_retry.skip == 1,
+	      "F: %d failures, %d to skip", port ? port->dev_retry.failures : -1,
+	      port ? port->dev_retry.skip : -1);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && port && port->dev_retry.skip == 0 &&
+	      !port->base.first_child, "F: tried while backing off");
 
-		/* not ready again: the next read of the ports lets it pass */
-		answer_switch_ports(ep, 6, 0x00, 0x00);
-		answer_identify(ep, 0xf09f, 0x03);
-		answer_rc(ep, 0x5400, CXLMI_RET_RETRY);
-		fmd_rescan(ctx);
-		CHECK(port && port->dev_retry.failures == 2 && port->dev_retry.skip == 1,
-		      "F: %d failures, %d to skip", port ? port->dev_retry.failures : -1,
-		      port ? port->dev_retry.skip : -1);
-		answer_switch_ports(ep, 6, 0x00, 0x00);
-		rc = fmd_rescan(ctx);
-		CHECK(rc == 0 && port && port->dev_retry.skip == 0 &&
-		      !port->base.first_child, "F: tried while backing off");
-
-		/* and the port's state unchanged, it answers */
-		cxlmi_mock_clear_responses(ep);
-		answer_switch_ports(ep, 6, 0x00, 0x00);
-		answer_vcs(ep, 0, 0, port2, unbound);
-		answer_vcs(ep, 2, 1, unbound, unbound);
-		answer_identify(ep, 0xf09f, 0x03);
-		answer_ld_info(ep, 2ULL * 4 << 28, 2);
-		answer_ld_allocations(ep, 2, 0, 4);
-		rc = fmd_rescan(ctx);
-		c = find_serial(ctx, 0xf09f);
-		CHECK(rc == 3 && c && c->type == FMD_COMPONENT_MLD &&
-		      c->parent == &port->base && count_lds(c) == 2,
-		      "F: re-scan %d, MLD %p with %d LDs", rc, (void *)c,
-		      count_lds(c));
-		CHECK(port && port->dev_retry.failures == 0, "F: %d failures kept",
-		      port ? port->dev_retry.failures : -1);
-	}
+	/* and the port's state unchanged, it answers */
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	answer_identify(ep, 0xf09f, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	rc = fmd_rescan(ctx);
+	c = find_serial(ctx, 0xf09f);
+	CHECK(rc == 3 && c && c->type == FMD_COMPONENT_MLD &&
+	      c->parent == &port->base && count_lds(c) == 2,
+	      "F: re-scan %d, MLD %p with %d LDs", rc, (void *)c,
+	      count_lds(c));
+	CHECK(port && port->dev_retry.failures == 0, "F: %d failures kept",
+	      port ? port->dev_retry.failures : -1);
 	fmd_ctx_free(ctx);
 
 	/* Unsupported still says what it is not: an SLD, at once */
@@ -5625,6 +5596,7 @@ static void test_device_logs(void)
 	char id[FMD_MAX_ID_LEN];
 	struct fmd_sld *sld;
 	struct fmd_mld *mld;
+	struct fmd_ld *ld0, *ld1;
 	struct fmd_log_entry *e;
 
 	answer_identify(sld_ep, 0xe1, 0x03);
@@ -5691,19 +5663,16 @@ static void test_device_logs(void)
 		answer_no_events(mld_ep, false);
 	fmd_switch_events_poll(ctx);
 
-	{
-		struct fmd_ld *ld0 = fmd_topology_find_ld(&ctx->topology, id, 0);
-		struct fmd_ld *ld1 = fmd_topology_find_ld(&ctx->topology, id, 1);
-
-		CHECK(ld0 && ld1, "no LDs");
-		if (ld0 && ld1) {
-			CHECK(log_count(&ld1->base) == 2, "LD 1 has %d records",
-			      log_count(&ld1->base));
-			CHECK(log_count(&ld0->base) == 1, "LD 0 has %d records",
-			      log_count(&ld0->base));
-		}
-		CHECK(log_count(&mld->base) == 0, "the MLD itself has records");
+	ld0 = fmd_topology_find_ld(&ctx->topology, id, 0);
+	ld1 = fmd_topology_find_ld(&ctx->topology, id, 1);
+	CHECK(ld0 && ld1, "no LDs");
+	if (ld0 && ld1) {
+		CHECK(log_count(&ld1->base) == 2, "LD 1 has %d records",
+		      log_count(&ld1->base));
+		CHECK(log_count(&ld0->base) == 1, "LD 0 has %d records",
+		      log_count(&ld0->base));
 	}
+	CHECK(log_count(&mld->base) == 0, "the MLD itself has records");
 out:
 	fmd_ctx_free(ctx);
 	report("event logs of memory devices", before);
@@ -5742,6 +5711,8 @@ static void test_health_refresh(void)
 	struct fmd_component *c;
 	struct fmd_sld *sld;
 	struct fmd_mld *mld;
+	struct fmd_ld *ld0, *ld1;
+	struct cxlmi_tunnel_info ti;
 	int before = failures;
 	unsigned int sent;
 
@@ -5852,18 +5823,14 @@ static void test_health_refresh(void)
 	CHECK(commands_sent(ep2) - sent >= 2 && last_opcode(ep2) == 0x4200,
 	      "MLD: %u sent, last %04xh", commands_sent(ep2) - sent,
 	      last_opcode(ep2));
-	{
-		struct fmd_ld *ld0 = fmd_topology_find_ld(&ctx->topology, id, 0);
-		struct fmd_ld *ld1 = fmd_topology_find_ld(&ctx->topology, id, 1);
-		struct cxlmi_tunnel_info ti;
-
-		cxlmi_mock_get_last_tunnel(ep2, &ti);
-		CHECK(ld0 && ld1 && ld0->health_valid && ld0->health.health_status == 0x08 &&
-		      ld1->health_valid && ld1->health.health_status == 0x08,
-		      "the MLD's LDs after the re-scan");
-		CHECK(ti.level == 1 && (ti.ld == 0 || ti.ld == 1),
-		      "an LD's read through tunnel level %d, LD %d", ti.level, ti.ld);
-	}
+	ld0 = fmd_topology_find_ld(&ctx->topology, id, 0);
+	ld1 = fmd_topology_find_ld(&ctx->topology, id, 1);
+	cxlmi_mock_get_last_tunnel(ep2, &ti);
+	CHECK(ld0 && ld1 && ld0->health_valid && ld0->health.health_status == 0x08 &&
+	      ld1->health_valid && ld1->health.health_status == 0x08,
+	      "the MLD's LDs after the re-scan");
+	CHECK(ti.level == 1 && (ti.ld == 0 || ti.ld == 1),
+	      "an LD's read through tunnel level %d, LD %d", ti.level, ti.ld);
 out:
 	fmd_ctx_free(ctx);
 	report("health is read again", before);
@@ -6361,6 +6328,7 @@ static void test_switch_mld_logs(void)
 	char sw_id[FMD_MAX_ID_LEN], id[FMD_MAX_ID_LEN + 16];
 	struct fmd_component *mld, *sw;
 	struct fmd_ld *ld0, *ld1;
+	struct cxlmi_tunnel_info ti;
 	int before = failures;
 	unsigned int sent;
 
@@ -6397,15 +6365,12 @@ static void test_switch_mld_logs(void)
 	      log_count(&ld1->base) == 2 && log_count(&ld0->base) == 1,
 	      "records: switch %d, MLD %d, LD 0 %d, LD 1 %d", log_count(sw),
 	      log_count(mld), log_count(&ld0->base), log_count(&ld1->base));
-	{
-		struct cxlmi_tunnel_info ti;
 
-		/* the last command was the MLD's: through the tunnel to port 5 */
-		cxlmi_mock_get_last_tunnel(ep, &ti);
-		CHECK(last_opcode(ep) == 0x0100 && ti.level == 1 && ti.port == 5,
-		      "the MLD's log was read through tunnel level %d, port %d",
-		      ti.level, ti.port);
-	}
+	/* the last command was the MLD's: through the tunnel to port 5 */
+	cxlmi_mock_get_last_tunnel(ep, &ti);
+	CHECK(last_opcode(ep) == 0x0100 && ti.level == 1 && ti.port == 5,
+	      "the MLD's log was read through tunnel level %d, port %d",
+	      ti.level, ti.port);
 
 	/*
 	 * An MLD whose LDs could not be read has nothing to keep its records
@@ -6426,14 +6391,11 @@ static void test_switch_mld_logs(void)
 	fmd_switch_events_poll(ctx2);
 	CHECK(commands_sent(ep2) - sent == 4,
 	      "%u commands: the MLD's records were read", commands_sent(ep2) - sent);
-	{
-		struct cxlmi_tunnel_info ti;
 
-		/* so the last command was the switch's own: through none */
-		cxlmi_mock_get_last_tunnel(ep2, &ti);
-		CHECK(ti.level == 0, "the switch's log was read through a tunnel "
-		      "of level %d", ti.level);
-	}
+	/* so the last command was the switch's own: through none */
+	cxlmi_mock_get_last_tunnel(ep2, &ti);
+	CHECK(ti.level == 0, "the switch's log was read through a tunnel "
+	      "of level %d", ti.level);
 out:
 	fmd_ctx_free(ctx);
 	fmd_ctx_free(ctx2);
@@ -6938,6 +6900,7 @@ static void test_dc_retry_overflow_and_tags(void)
 	struct dc_ext e = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
 	struct fmd_component *dev = dc_retry_dev(ctx, &ep, 0xf9, &e, 1);
 	struct fmd_dcd_info *dcd;
+	uint8_t page[0x20 + 0x80] = { 0 };
 	unsigned int sent;
 	int before = failures, rc;
 	json_t *j;
@@ -6980,13 +6943,9 @@ static void test_dc_retry_overflow_and_tags(void)
 	 * and its extent Warning, until a read of it completes.
 	 */
 	cxlmi_mock_clear_responses(ep);
-	{
-		uint8_t page[0x20 + 0x80] = { 0 };
-
-		put16(page + 0x14, 1);
-		put_dc_record(page + 0x20, 0x92, 0x04, 1, 0, 0, 0);
-		answer(ep, 0x0100, page, sizeof(page));
-	}
+	put16(page + 0x14, 1);
+	put_dc_record(page + 0x20, 0x92, 0x04, 1, 0, 0, 0);
+	answer(ep, 0x0100, page, sizeof(page));
 	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
 	answer_no_events(ep, false);
 	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
