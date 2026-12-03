@@ -20,8 +20,7 @@
  * Forward declarations for internal helpers
  */
 static json_t *build_sld_semantics_array(struct fmd_sld *sld);
-static json_t *build_mld_semantics_array(struct fmd_mld *mld);
-static json_t *build_mhd_semantics_array(struct fmd_mhd *mhd);
+static json_t *build_ld_semantics_array(void);
 static void append_conn_targets(json_t *arr, const struct fmd_conn_view *v);
 static void append_conn_lds(json_t *arr, const struct fmd_conn_view *v);
 static int memory_endpoint_setup(struct fmd_ctx *ctx, const char *chassis_id,
@@ -3736,7 +3735,7 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 		serial = mld->identify.serial_num;
 
 		snprintf(name, sizeof(name), "CXL Logical Device %d", ld_idx);
-		semantics = build_mld_semantics_array(mld);
+		semantics = build_ld_semantics_array();
 	} else if (comp->type == FMD_COMPONENT_MHD) {
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
 
@@ -3771,7 +3770,7 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 			   ld->memdev.qos_telemetry_caps : mhd->qos_telemetry_capability;
 
 		snprintf(name, sizeof(name), "CXL Logical Device %d", ld_idx);
-		semantics = build_mhd_semantics_array(mhd);
+		semantics = build_ld_semantics_array();
 	} else {
 		return NULL;
 	}
@@ -6279,34 +6278,15 @@ static json_t *build_sld_semantics_array(struct fmd_sld *sld)
 }
 
 /*
- * Build semantics array for MLD
+ * Build semantics array for an LD of an MLD or an MHD: both support
+ * CXL.io and CXL.mem
  */
-static json_t *build_mld_semantics_array(struct fmd_mld *mld)
+static json_t *build_ld_semantics_array(void)
 {
 	json_t *arr = json_array();
-	(void)mld;
 
-	/* MLDs support CXL.io */
 	json_array_append_new(arr,
 		json_string(rf_cxl_semantic_to_str(CXL_SEMANTIC_CX_LIO)));
-
-	/* MLDs support CXL.mem */
-	json_array_append_new(arr,
-		json_string(rf_cxl_semantic_to_str(CXL_SEMANTIC_CX_LMEM)));
-
-	return arr;
-}
-
-static json_t *build_mhd_semantics_array(struct fmd_mhd *mhd)
-{
-	json_t *arr = json_array();
-	(void)mhd;
-
-	/* MHDs support CXL.io */
-	json_array_append_new(arr,
-		json_string(rf_cxl_semantic_to_str(CXL_SEMANTIC_CX_LIO)));
-
-	/* MHDs support CXL.mem */
 	json_array_append_new(arr,
 		json_string(rf_cxl_semantic_to_str(CXL_SEMANTIC_CX_LMEM)));
 

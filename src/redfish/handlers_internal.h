@@ -328,19 +328,6 @@ static inline void rf_set_date_time(json_t *obj, const char *name, time_t t)
 }
 
 /*
- * Build a Redfish Status object with HealthRollup.
- * HealthRollup aggregates health from subordinate resources.
- */
-static inline json_t *rf_status_rollup(const char *state, const char *health,
-				       const char *health_rollup)
-{
-	return json_pack("{s:s, s:s, s:s}",
-			 "State", state,
-			 "Health", health,
-			 "HealthRollup", health_rollup);
-}
-
-/*
  * Build an @odata.id link object.
  * Usage:
  *   json_array_append_new(endpoints, rf_link("/redfish/v1/.../%s", id));
@@ -410,22 +397,6 @@ static inline json_t *rf_links_array_single(const char *name, const char *fmt, .
 	va_end(ap);
 
 	return json_pack("{s:[{s:s}]}", name, "@odata.id", uri);
-}
-
-/*
- * Map health status from CCI to Redfish string.
- */
-static inline const char *rf_health_str(int health_status)
-{
-	/* Bits 0-1: overall device health */
-	int overall = health_status & 0x03;
-	switch (overall) {
-	case 0: return "OK";
-	case 1: return "Warning";   /* Non-critical */
-	case 2: return "Critical";  /* Critical */
-	case 3: return "Critical";  /* Fatal */
-	default: return "OK";
-	}
 }
 
 /*
