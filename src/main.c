@@ -213,6 +213,7 @@ static void print_version(void)
 struct fmd_ctx *fmd_ctx_new(void)
 {
 	struct fmd_ctx *ctx;
+	pthread_rwlockattr_t attr;
 
 	ctx = calloc(1, sizeof(*ctx));
 	if (!ctx)
@@ -225,15 +226,11 @@ struct fmd_ctx *fmd_ctx_new(void)
 	ctx->log_level = FMD_LOG_INFO;
 	ctx->notify_sd[0] = ctx->notify_sd[1] = -1;
 	pthread_mutex_init(&ctx->dcd_lock, NULL);
-	{
-		pthread_rwlockattr_t attr;
-
-		pthread_rwlockattr_init(&attr);
-		pthread_rwlockattr_setkind_np(&attr,
-			PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
-		pthread_rwlock_init(&ctx->fabric_lock, &attr);
-		pthread_rwlockattr_destroy(&attr);
-	}
+	pthread_rwlockattr_init(&attr);
+	pthread_rwlockattr_setkind_np(&attr,
+		PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+	pthread_rwlock_init(&ctx->fabric_lock, &attr);
+	pthread_rwlockattr_destroy(&attr);
 
 	/* Initialize topology */
 	if (fmd_topology_init(&ctx->topology) < 0) {
@@ -329,6 +326,7 @@ int main(int argc, char *argv[])
 	const char *state_dir = NULL;
 	char state_default[PATH_MAX];
 	int lock_fd = -1;
+	int invalid;
 
 	while ((opt = getopt_long(argc, argv, "p:M:cN:r:mie:vhV", long_opts, NULL)) != -1) {
 		switch (opt) {
@@ -519,23 +517,20 @@ int main(int argc, char *argv[])
 	 * learnt from it would hold on a real one. A discovered topology is
 	 * what the hardware said, so there it is only reported.
 	 */
-	{
-		int invalid = fmd_topology_validate(ctx);
-
-		if (invalid && mock_path) {
-			fmd_err(ctx, "%s is not a valid CXL topology: %d error(s)",
-				mock_path, invalid);
-			goto out;
-		}
-		if (invalid)
-			fmd_warn(ctx, "the discovered topology breaks %d rule(s) "
-				 "of the CXL specification", invalid);
-		if (check_only) {
-			if (!invalid)
-				printf("%s: valid\n", mock_path ? mock_path : "topology");
-			ret = invalid ? EXIT_FAILURE : EXIT_SUCCESS;
-			goto out;
-		}
+	invalid = fmd_topology_validate(ctx);
+	if (invalid && mock_path) {
+		fmd_err(ctx, "%s is not a valid CXL topology: %d error(s)",
+			mock_path, invalid);
+		goto out;
+	}
+	if (invalid)
+		fmd_warn(ctx, "the discovered topology breaks %d rule(s) "
+			 "of the CXL specification", invalid);
+	if (check_only) {
+		if (!invalid)
+			printf("%s: valid\n", mock_path ? mock_path : "topology");
+		ret = invalid ? EXIT_FAILURE : EXIT_SUCCESS;
+		goto out;
 	}
 
 	/*
