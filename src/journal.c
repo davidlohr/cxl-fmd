@@ -247,23 +247,21 @@ static int write_line(struct fmd_journal *j, int fd, off_t *size,
 		      const json_t *rec, bool sync)
 {
 	char *line = json_dumps(rec, JSON_COMPACT);
+	char *nl;
 	size_t len, done = 0;
 	int rc = 0;
 
 	if (!line)
 		return -ENOMEM;
 	len = strlen(line);
-	{
-		char *nl = realloc(line, len + 2);
-
-		if (!nl) {
-			free(line);
-			return -ENOMEM;
-		}
-		line = nl;
-		line[len++] = '\n';
-		line[len] = '\0';
+	nl = realloc(line, len + 2);
+	if (!nl) {
+		free(line);
+		return -ENOMEM;
 	}
+	line = nl;
+	line[len++] = '\n';
+	line[len] = '\0';
 	while (done < len) {
 		ssize_t n = write(fd, line + done, len - done);
 
