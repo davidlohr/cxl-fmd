@@ -714,9 +714,12 @@ static json_t *dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chassis_
 {
 	struct fmd_component *dev = find_dcd_device(ctx, chassis_id, dev_id);
 	struct fmd_dc_extent *ext;
+	struct fmd_dcd_info *dcd;
+	const struct fmd_dc_tag *t;
 	char uri[512];
 	char tag_str[40];
-	json_t *result, *regions;
+	json_t *result, *regions, *oem;
+	time_t regions_read, extents_read;
 	int ld_idx;
 
 	if (!dev)
@@ -767,33 +770,26 @@ static json_t *dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chassis_
 	 * ExtentSizeMiB, integers of MiB, round down.
 	 * Review F12 claim 5.
 	 */
-	{
-		json_t *oem = json_pack("{s:s, s:I, s:I}",
-			"@odata.type", "#Cxl.v1_0_0.MemoryExtent",
-			"ExtentOffsetBytes", (json_int_t)ext->start_dpa,
-			"ExtentSizeBytes", (json_int_t)ext->len);
-		time_t regions, extents;
-
-		/* when its host's extent list was last read to its end */
-		fmd_dc_host_read_times(dev, ext->host_id, &regions, &extents);
-		rf_set_date_time(oem, "LastRefreshed", extents);
-		json_object_set_new(result, "Oem", json_pack("{s:o}", "Cxl", oem));
-	}
+	oem = json_pack("{s:s, s:I, s:I}",
+		"@odata.type", "#Cxl.v1_0_0.MemoryExtent",
+		"ExtentOffsetBytes", (json_int_t)ext->start_dpa,
+		"ExtentSizeBytes", (json_int_t)ext->len);
+	/* when its host's extent list was last read to its end */
+	fmd_dc_host_read_times(dev, ext->host_id, &regions_read, &extents_read);
+	rf_set_date_time(oem, "LastRefreshed", extents_read);
+	json_object_set_new(result, "Oem", json_pack("{s:o}", "Cxl", oem));
 
 	/*
 	 * FMReferencedExtent: Flags Bit[0] "FM Holds Reference" of the tag's
 	 * 5608h entry (Table 7-78). Not said when the tag list is not known,
 	 * or the extent has no tag.
 	 */
-	{
-		struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
-		const struct fmd_dc_tag *t = fmd_dc_tag_find(dev, ext->tag);
-
-		if (t)
-			json_object_set_new(result, "FMReferencedExtent", json_boolean(t->fm_ref));
-		else if (dcd->tags.known && tag_str[0])
-			json_object_set_new(result, "FMReferencedExtent", json_false());
-	}
+	dcd = fmd_memdev_dcd(dev);
+	t = fmd_dc_tag_find(dev, ext->tag);
+	if (t)
+		json_object_set_new(result, "FMReferencedExtent", json_boolean(t->fm_ref));
+	else if (dcd->tags.known && tag_str[0])
+		json_object_set_new(result, "FMReferencedExtent", json_false());
 
 	/*
 	 * Links/MemoryRegions: the region of the host whose extent it is,
