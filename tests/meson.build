@@ -67,7 +67,6 @@ if pytest_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 120,
         suite: 'unit',
@@ -87,7 +86,6 @@ if pytest_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 60,
         suite: 'unit',
@@ -107,7 +105,6 @@ if pytest_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 120,
         suite: 'unit',
@@ -127,7 +124,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 120,
         suite: 'unit',
@@ -164,7 +160,6 @@ if pytest_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 120,
         suite: 'redfish',
@@ -185,7 +180,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -203,7 +197,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -221,7 +214,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -239,7 +231,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 300,
         suite: 'api',
@@ -257,7 +248,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 300,
         suite: 'api',
@@ -275,7 +265,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -293,7 +282,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -311,7 +299,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -329,7 +316,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -347,7 +333,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -365,7 +350,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -383,7 +367,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -401,7 +384,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -419,7 +401,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -437,7 +418,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -455,7 +435,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -473,7 +452,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -491,7 +469,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -509,7 +486,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -527,7 +503,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'security',
@@ -545,7 +520,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 300,
         suite: 'security',
@@ -563,7 +537,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 180,
         suite: 'api',
@@ -581,7 +554,6 @@ if pytest_available and requests_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 300,
         suite: 'unit',
@@ -603,7 +575,6 @@ if pytest_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 60,
         suite: 'unit',
@@ -624,7 +595,6 @@ if pytest_available
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 60,
         suite: 'unit',
@@ -645,7 +615,6 @@ if pytest_available and run_protocol_validator
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
-            'MESON_SOURCE_ROOT': meson.project_source_root(),
         },
         timeout: 1800,
         suite: 'validator',
@@ -679,7 +648,6 @@ if pytest_available and run_validator
             ],
             env: {
                 'MESON_BUILD_ROOT': meson.project_build_root(),
-                'MESON_SOURCE_ROOT': meson.project_source_root(),
             },
             timeout: t.length() > 2 ? t[2] : 600,
             suite: 'validator',

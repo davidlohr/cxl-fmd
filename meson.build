@@ -14,8 +14,6 @@ project(
     ]
 )
 
-cc = meson.get_compiler('c')
-
 # Dependencies
 # Force subproject to avoid system libcxlmi with incomplete headers
 libcxlmi_proj = subproject('libcxlmi', default_options: ['libdbus=enabled'])

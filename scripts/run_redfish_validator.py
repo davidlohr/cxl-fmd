@@ -17,7 +17,6 @@ Usage:
 """
 
 import argparse
-import os
 import subprocess
 import sys
 import time
@@ -29,7 +28,6 @@ import urllib.request
 import urllib.error
 
 # Default configuration
-DEFAULT_PORT = 8080
 DEFAULT_TIMEOUT = 300  # 5 minutes for full validation
 STARTUP_TIMEOUT = 30   # 30 seconds for daemon startup
 
