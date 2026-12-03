@@ -1600,8 +1600,6 @@ struct fmd_topology {
 
 struct fmd_redfish {
 	struct MHD_Daemon *daemon;
-	uint16_t port;
-	bool running;
 };
 
 

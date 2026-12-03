@@ -18,16 +18,6 @@
 /* Maximum request body size (64KB - sufficient for Redfish PATCH) */
 #define FMD_MAX_REQUEST_BODY (64 * 1024)
 
-/* Forward declaration */
-static enum MHD_Result handle_request(void *cls,
-				      struct MHD_Connection *conn,
-				      const char *url,
-				      const char *method,
-				      const char *version,
-				      const char *upload_data,
-				      size_t *upload_data_size,
-				      void **con_cls);
-
 /*
  * Simple pattern matching for routes like:
  * /redfish/v1/Chassis/{chassis_id}/PCIeDevices/{device_id}
@@ -1888,8 +1878,8 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 		rc = fmd_redfish_post_memory_chunk(ctx, params[0], params[1],
 						   body, body_size, &response);
 
-		/* made now (201), or there already (200): where it is */
-		if ((rc == 0 || rc == FMD_CONN_EXISTS) && response) {
+		/* made: 201, and where it is */
+		if (rc == 0 && response) {
 			/* Extract @odata.id for Location header */
 			json_t *odata_id = json_object_get(response, "@odata.id");
 			if (odata_id && json_is_string(odata_id)) {
@@ -2219,11 +2209,8 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 static enum MHD_Result handle_request_put(struct fmd_ctx *ctx,
 					  struct MHD_Connection *conn,
 					  const char *url,
-					  const char *body,
 					  size_t body_size)
 {
-	(void)body;
-
 	fmd_dbg(ctx, "PUT %s (%zu bytes body)", url, body_size);
 
 	/* no resource takes a PUT */
@@ -2786,8 +2773,7 @@ static enum MHD_Result handle_request(void *cls,
 		result = handle_request_post(ctx, conn, url,
 					     rctx->body, rctx->body_size);
 	else if (strcmp(method, "PUT") == 0)
-		result = handle_request_put(ctx, conn, url,
-					    rctx->body, rctx->body_size);
+		result = handle_request_put(ctx, conn, url, rctx->body_size);
 	else if (strcmp(method, "PATCH") == 0)
 		result = handle_request_patch(ctx, conn, url,
 					      rctx->body, rctx->body_size);
@@ -2823,8 +2809,6 @@ int fmd_redfish_start(struct fmd_ctx *ctx)
 	if (!ctx)
 		return -1;
 
-	ctx->redfish.port = ctx->config.port;
-
 	/*
 	 * A pool of threads, each serving connections of its own. What may
 	 * run at once is decided by fabric_lock, not here. libmicrohttpd
@@ -2836,7 +2820,7 @@ int fmd_redfish_start(struct fmd_ctx *ctx)
 	if (threads > 1)
 		ctx->redfish.daemon = MHD_start_daemon(
 			MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG,
-			ctx->redfish.port,
+			ctx->config.port,
 			NULL, NULL,                    /* accept policy */
 			handle_request, ctx,           /* request handler */
 			MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
@@ -2845,7 +2829,7 @@ int fmd_redfish_start(struct fmd_ctx *ctx)
 	else
 		ctx->redfish.daemon = MHD_start_daemon(
 			MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG,
-			ctx->redfish.port,
+			ctx->config.port,
 			NULL, NULL,                    /* accept policy */
 			handle_request, ctx,           /* request handler */
 			MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
@@ -2853,14 +2837,13 @@ int fmd_redfish_start(struct fmd_ctx *ctx)
 
 	if (!ctx->redfish.daemon) {
 		fmd_err(ctx, "Failed to start HTTP daemon on port %d",
-			ctx->redfish.port);
+			ctx->config.port);
 		return -1;
 	}
 
 	fmd_info(ctx, "Serving requests on %u thread%s", threads,
 		 threads == 1 ? "" : "s");
 
-	ctx->redfish.running = true;
 	return 0;
 }
 
@@ -2871,5 +2854,4 @@ void fmd_redfish_stop(struct fmd_ctx *ctx)
 
 	MHD_stop_daemon(ctx->redfish.daemon);
 	ctx->redfish.daemon = NULL;
-	ctx->redfish.running = false;
 }
