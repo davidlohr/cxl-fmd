@@ -3484,15 +3484,13 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	 * DSP0288 Table 1: Get/Set Timestamp → CXLDevice/Timestamp
 	 * Uses abstraction that handles both real hardware and mock mode
 	 */
-	{
-		uint64_t timestamp_ns = fmd_get_device_timestamp(comp);
-		if (timestamp_ns > 0) {
-			char *ts_str = format_cxl_timestamp(timestamp_ns);
-			if (ts_str) {
-				json_object_set_new(cxl_device, "Timestamp",
-						    json_string(ts_str));
-				free(ts_str);
-			}
+	uint64_t timestamp_ns = fmd_get_device_timestamp(comp);
+	if (timestamp_ns > 0) {
+		char *ts_str = format_cxl_timestamp(timestamp_ns);
+		if (ts_str) {
+			json_object_set_new(cxl_device, "Timestamp",
+					    json_string(ts_str));
+			free(ts_str);
 		}
 	}
 
@@ -3504,56 +3502,52 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	 * any of that not known, the property is left out (cxl-fmd's choice;
 	 * the CSDL does not make it required).
 	 */
-	{
-		enum rf_cxl_device_class dev_class = CXL_DEVICE_CLASS_SLD;
-		bool known = true;
+	enum rf_cxl_device_class dev_class = CXL_DEVICE_CLASS_SLD;
+	bool known = true;
 
-		if (comp->type == FMD_COMPONENT_MLD) {
-			dev_class = CXL_DEVICE_CLASS_MLD;
-		} else if (comp->type == FMD_COMPONENT_MHD) {
-			const struct fmd_mhd *mhd = fmd_to_mhd(comp);
-			struct fmd_component *child;
-			int heads = 0;
+	if (comp->type == FMD_COMPONENT_MLD) {
+		dev_class = CXL_DEVICE_CLASS_MLD;
+	} else if (comp->type == FMD_COMPONENT_MHD) {
+		const struct fmd_mhd *mhd = fmd_to_mhd(comp);
+		struct fmd_component *child;
+		int heads = 0;
 
-			dev_class = CXL_DEVICE_CLASS_MH_SLD;
-			fmd_topology_rdlock(&ctx->topology);
-			known = mhd->ld_map_complete &&
-				mhd->num_heads <= FMD_MAX_HEADS;
-			fmd_for_each_child_type(comp, child, FMD_COMPONENT_HEAD) {
-				enum fmd_head_type p = fmd_to_head(child)->presentation;
+		dev_class = CXL_DEVICE_CLASS_MH_SLD;
+		fmd_topology_rdlock(&ctx->topology);
+		known = mhd->ld_map_complete &&
+			mhd->num_heads <= FMD_MAX_HEADS;
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_HEAD) {
+			enum fmd_head_type p = fmd_to_head(child)->presentation;
 
-				heads++;
-				if (p == FMD_HEAD_MLD) {
-					dev_class = CXL_DEVICE_CLASS_MH_MLD;
-					known = true;
-					break;
-				}
-				if (p != FMD_HEAD_SLD)
-					known = false;
+			heads++;
+			if (p == FMD_HEAD_MLD) {
+				dev_class = CXL_DEVICE_CLASS_MH_MLD;
+				known = true;
+				break;
 			}
-			fmd_topology_rdunlock(&ctx->topology);
-			if (!heads)
+			if (p != FMD_HEAD_SLD)
 				known = false;
 		}
-		if (known)
-			json_object_set_new(cxl_device, "DeviceClass",
-				json_string(rf_cxl_device_class_to_str(dev_class)));
+		fmd_topology_rdunlock(&ctx->topology);
+		if (!heads)
+			known = false;
 	}
+	if (known)
+		json_object_set_new(cxl_device, "DeviceClass",
+			json_string(rf_cxl_device_class_to_str(dev_class)));
 
 	/*
 	 * DSP0288 gap, see docs/DCD-FM-API.md Table 3:
 	 * Get DCD Info (5600h) -> CXLDevice/DynamicCapacity, and the
 	 * CXLReferenceDCMemory action for DC Add/Remove Reference (5606h/5607h).
 	 */
-	{
-		json_t *dyn = fmd_redfish_dc_capabilities(comp, chassis_id, dev_id);
-		if (dyn) {
-			json_object_set_new(cxl_device, "DynamicCapacity", dyn);
-			json_object_set_new(result, "Actions",
-				fmd_redfish_dc_pcie_actions(chassis_id, dev_id));
-			json_object_set_new(result, "Oem",
-				fmd_redfish_dc_tags_oem(ctx, comp, chassis_id, dev_id));
-		}
+	json_t *dyn = fmd_redfish_dc_capabilities(comp, chassis_id, dev_id);
+	if (dyn) {
+		json_object_set_new(cxl_device, "DynamicCapacity", dyn);
+		json_object_set_new(result, "Actions",
+			fmd_redfish_dc_pcie_actions(chassis_id, dev_id));
+		json_object_set_new(result, "Oem",
+			fmd_redfish_dc_tags_oem(ctx, comp, chassis_id, dev_id));
 	}
 
 	json_object_set_new(result, "CXLDevice", cxl_device);
@@ -3935,16 +3929,14 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 	 * DSP0288 1.4.0 Table 1: the security actions (sec_ld_actions()). A
 	 * DCD's actions are added to the same Actions.
 	 */
-	{
-		json_t *actions = json_object();
+	json_t *actions = json_object();
 
-		if (actions)
-			sec_ld_actions(ctx, comp, ld_idx, uri, actions);
-		if (actions && json_object_size(actions))
-			json_object_set_new(result, "Actions", actions);
-		else
-			json_decref(actions);
-	}
+	if (actions)
+		sec_ld_actions(ctx, comp, ld_idx, uri, actions);
+	if (actions && json_object_size(actions))
+		json_object_set_new(result, "Actions", actions);
+	else
+		json_decref(actions);
 
 	fmd_redfish_dc_logical_device_props(comp, ld_idx, chassis_id, pcie_id,
 					    ld_id, result);
@@ -4955,6 +4947,8 @@ static int cover_ports(struct fmd_ctx *ctx, const struct fmd_component *dev,
 		       const struct fmd_ld *ld, struct cover_port *p,
 		       bool *incomplete)
 {
+	const struct fmd_mhd *mhd;
+	const struct fmd_head *head;
 	struct fmd_component *child;
 	int n = 0;
 
@@ -4975,41 +4969,39 @@ static int cover_ports(struct fmd_ctx *ctx, const struct fmd_component *dev,
 	if (dev->type != FMD_COMPONENT_MHD)
 		return 0;
 
-	{
-		const struct fmd_mhd *mhd = fmd_to_mhd(dev);
-		const struct fmd_head *head = ld ? fmd_ld_head(ld) : NULL;
+	mhd = fmd_to_mhd(dev);
+	head = ld ? fmd_ld_head(ld) : NULL;
 
-		fmd_for_each_child_type(dev, child, FMD_COMPONENT_HEAD) {
-			const struct fmd_head *h = fmd_to_head(child);
+	fmd_for_each_child_type(dev, child, FMD_COMPONENT_HEAD) {
+		const struct fmd_head *h = fmd_to_head(child);
 
-			if (h->presentation == FMD_HEAD_UNKNOWN)
-				*incomplete = true;
-			/*
-			 * The LD's head: any binding of its port (a head
-			 * that presents an MLD maps its LD-IDs to pool LDs
-			 * by no rule the FM is told, Section 2.5.1)
-			 */
-			if (h == head && h->port && h->port->base.parent)
-				n = cover_add(p, n, fmd_to_switch(h->port->base.parent),
-					      h->port->port_number, FMD_LD_NONE,
-					      false);
-		}
-		/* a switch port the device was found through, no head there */
-		for (int i = 0; i < mhd->nroutes; i++) {
-			const struct fmd_route *r = &mhd->routes[i];
-			struct fmd_switch *sw;
-			struct fmd_port *port;
+		if (h->presentation == FMD_HEAD_UNKNOWN)
+			*incomplete = true;
+		/*
+		 * The LD's head: any binding of its port (a head
+		 * that presents an MLD maps its LD-IDs to pool LDs
+		 * by no rule the FM is told, Section 2.5.1)
+		 */
+		if (h == head && h->port && h->port->base.parent)
+			n = cover_add(p, n, fmd_to_switch(h->port->base.parent),
+				      h->port->port_number, FMD_LD_NONE,
+				      false);
+	}
+	/* a switch port the device was found through, no head there */
+	for (int i = 0; i < mhd->nroutes; i++) {
+		const struct fmd_route *r = &mhd->routes[i];
+		struct fmd_switch *sw;
+		struct fmd_port *port;
 
-			if (!r->tunnel.level)
-				continue;
-			sw = switch_on_ep(ctx, r->ep);
-			port = sw ? fmd_topology_find_port(&ctx->topology,
-							   sw->base.id,
-							   r->tunnel.port) : NULL;
-			if (!port || port->head)
-				continue;
-			n = cover_add(p, n, sw, r->tunnel.port, FMD_LD_NONE, true);
-		}
+		if (!r->tunnel.level)
+			continue;
+		sw = switch_on_ep(ctx, r->ep);
+		port = sw ? fmd_topology_find_port(&ctx->topology,
+						   sw->base.id,
+						   r->tunnel.port) : NULL;
+		if (!port || port->head)
+			continue;
+		n = cover_add(p, n, sw, r->tunnel.port, FMD_LD_NONE, true);
 	}
 	return n;
 }
@@ -5240,7 +5232,8 @@ static int parse_chunk_plan(struct fmd_ctx *ctx, const struct fmd_component *dev
 {
 	json_t *type_j, *offset_j, *sets_j, *set = NULL, *size_j, *links_j, *lds_j;
 	const char *mem_uri = NULL, *ld_uri = NULL;
-	uint64_t set_size = 0, mib_bytes;
+	uint64_t set_size = 0, mib_bytes, gran, total;
+	const struct fmd_ld *l;
 	bool set_size_given = false;
 	int ld = -1;
 
@@ -5365,19 +5358,14 @@ static int parse_chunk_plan(struct fmd_ctx *ctx, const struct fmd_component *dev
 	 * sent if Get LD Allocations then gives another one, or a Range 2
 	 * the size is short of (set_ld_allocation()).
 	 */
-	{
-		const struct fmd_ld *l = fmd_chunk_ld(dev, &(struct fmd_mem_chunk){
-						      .backing_ld = ld });
-		uint64_t gran = (uint64_t)(dev->type == FMD_COMPONENT_MLD ?
-				 fmd_to_mld((struct fmd_component *)dev)->memory_granularity :
-				 fmd_to_mhd((struct fmd_component *)dev)->memory_granularity) *
-				CXL_CAPACITY_UNIT;
-		uint64_t total;
-
-		if (!l || __builtin_add_overflow(l->memory_size, plan->size, &total) ||
-		    (gran && total % gran))
-			return -6;
-	}
+	l = fmd_chunk_ld(dev, &(struct fmd_mem_chunk){ .backing_ld = ld });
+	gran = (uint64_t)(dev->type == FMD_COMPONENT_MLD ?
+			  fmd_to_mld((struct fmd_component *)dev)->memory_granularity :
+			  fmd_to_mhd((struct fmd_component *)dev)->memory_granularity) *
+	       CXL_CAPACITY_UNIT;
+	if (!l || __builtin_add_overflow(l->memory_size, plan->size, &total) ||
+	    (gran && total % gran))
+		return -6;
 	return 0;
 }
 
@@ -5588,6 +5576,117 @@ static void journal_partition_done(struct fmd_ctx *ctx, const char *id,
 	fmd_journal_end(ctx, id, rc ? "Failed" : "Completed");
 }
 
+/*
+ * Issue CCI command for hardware mode.
+ * For MLD: resize LD allocation via Set LD Allocations (5402h)
+ * For SLD: adjust partition via Set Partition Info (4101h)
+ * In mock mode the LD-allocation calls change the mock's LDs, as a
+ * device's would be (fmd_ld_alloc_set() sends nothing then); an
+ * SLD's partition is not changed.
+ *
+ * Returns 0, or the code fmd_redfish_post_memory_chunk() answers with.
+ */
+static int chunk_allocate(struct fmd_ctx *ctx, struct fmd_component *chassis,
+			  struct fmd_ld *ld, struct fmd_mem_chunk *chunk,
+			  const char *type)
+{
+	uint64_t old = ld ? ld->memory_size : 0;
+	char jid[FMD_TASK_ID_LEN];
+	int rc = 0;
+
+	if (chassis->type == FMD_COMPONENT_MLD ||
+	    chassis->type == FMD_COMPONENT_MHD) {
+		/* on the disk before it is sent (src/journal.c) */
+		if (journal_ld_alloc(ctx, jid, chassis, ld, old,
+				     old + chunk->size, chunk)) {
+			fmd_chunk_remove(&ctx->topology, chunk);
+			return FMD_JOURNAL_UNAVAILABLE;
+		}
+		/* the LD grows by the chunk (checked by the caller) */
+		rc = fmd_ld_alloc_set(ctx, chassis, ld, old + chunk->size);
+		journal_ld_alloc_done(ctx, jid, ld, rc);
+		if (rc == -EREMOTEIO) {
+			/*
+			 * Not known whether the LD grew: the chunk
+			 * stays, counted as allocated, until the LD
+			 * is read (fmd_ld_alloc_set()).
+			 */
+			ld->memory_size = old + chunk->size;
+			return -14;
+		}
+		if (!rc && ld->memory_size != old + chunk->size) {
+			/*
+			 * The LD has what the device says, not what
+			 * was asked: as it was, the chunk goes; any
+			 * other size, the domain is made what the LD
+			 * has (fmd_ld_domain_sync()), the new chunk
+			 * first. Either is a failure.
+			 */
+			fmd_warn(ctx, "%s: LD %u has %" PRIu64 " MB, not the %"
+				 PRIu64 " MB asked for", chassis->id, ld->ld_id,
+				 ld->memory_size >> 20, (old + chunk->size) >> 20);
+			if (ld->memory_size == old)
+				fmd_chunk_remove(&ctx->topology, chunk);
+			else
+				fmd_ld_domain_sync(ctx, chassis);
+			return -5;
+		}
+	} else if (chassis->type == FMD_COMPONENT_SLD) {
+		/*
+		 * Only volatile chunks of partitionable capacity change
+		 * the partition (chunk_repartitions()): the total
+		 * volatile capacity, as staged or else active, grows by
+		 * the chunk. Staged for the next reset, not at once.
+		 */
+		if (chunk_repartitions(chassis, type) && likely(!fmd_is_mock(ctx))) {
+			struct fmd_sld *sld = fmd_to_sld(chassis);
+			uint64_t new_volatile;
+
+			if (__builtin_add_overflow(CXL_TO_BYTES(
+					fmd_partition_next_volatile(&sld->partition)),
+					chunk->size, &new_volatile)) {
+				rc = -EINVAL;
+			} else {
+				if (journal_partition(ctx, jid, chassis, NULL, "POST",
+						      chunk, new_volatile / CXL_CAPACITY_UNIT,
+						      &sld->partition)) {
+					fmd_chunk_remove(&ctx->topology, chunk);
+					return FMD_JOURNAL_UNAVAILABLE;
+				}
+				rc = fmd_sld_set_partition(ctx, sld, new_volatile, false);
+				journal_partition_done(ctx, jid, sld, rc);
+			}
+			/*
+			 * The chunk is of the next configuration, not of
+			 * the active one, until a read-back shows it
+			 * active (fmd_sld_partition_refresh()). One whose
+			 * 4101h had an outcome not known is kept so too:
+			 * the read that makes the partition known again
+			 * judges it as any staged chunk.
+			 */
+			if (!rc || rc == -EREMOTEIO) {
+				chunk->staged = true;
+				chunk->staged_vmem = new_volatile / CXL_CAPACITY_UNIT;
+			}
+			if (rc == -EREMOTEIO)
+				return -19;
+		}
+	}
+
+	if (rc < 0) {
+		/* Rollback topology change on CCI failure */
+		fmd_chunk_remove(&ctx->topology, chunk);
+		/* no route to the LD Pool CCI known: nothing was sent */
+		if (rc == -EOPNOTSUPP && chassis->type == FMD_COMPONENT_MHD)
+			return -13;
+		/* a size the device cannot be given */
+		if (rc == -EINVAL || rc == -EOPNOTSUPP)
+			return -6;
+		return -5;  /* CCI command failed */
+	}
+	return 0;
+}
+
 int fmd_redfish_post_memory_chunk(struct fmd_ctx *ctx,
 				  const char *chassis_id,
 				  const char *domain_id,
@@ -5599,6 +5698,7 @@ int fmd_redfish_post_memory_chunk(struct fmd_ctx *ctx,
 	struct fmd_mem_domain *domain = NULL;
 	struct fmd_mem_chunk *chunk;
 	struct fmd_ld *ld = NULL;	/* the LD an MLD's or MHD's chunk grows */
+	const struct fmd_ld *cl;
 	struct chunk_plan plan;
 	json_t *root;
 	json_error_t error;
@@ -5716,110 +5816,9 @@ int fmd_redfish_post_memory_chunk(struct fmd_ctx *ctx,
 	if (!chunk)
 		return -4;
 
-	/*
-	 * Issue CCI command for hardware mode.
-	 * For MLD: resize LD allocation via Set LD Allocations (5402h)
-	 * For SLD: adjust partition via Set Partition Info (4101h)
-	 * In mock mode the LD-allocation calls change the mock's LDs, as a
-	 * device's would be (fmd_ld_alloc_set() sends nothing then); an
-	 * SLD's partition is not changed.
-	 */
-	{
-		uint64_t old = ld ? ld->memory_size : 0;
-		char jid[FMD_TASK_ID_LEN];
-
-		rc = 0;
-		if (chassis->type == FMD_COMPONENT_MLD ||
-		    chassis->type == FMD_COMPONENT_MHD) {
-			/* on the disk before it is sent (src/journal.c) */
-			if (journal_ld_alloc(ctx, jid, chassis, ld, old,
-					     old + chunk->size, chunk)) {
-				fmd_chunk_remove(&ctx->topology, chunk);
-				return FMD_JOURNAL_UNAVAILABLE;
-			}
-			/* the LD grows by the chunk (checked above) */
-			rc = fmd_ld_alloc_set(ctx, chassis, ld, old + chunk->size);
-			journal_ld_alloc_done(ctx, jid, ld, rc);
-			if (rc == -EREMOTEIO) {
-				/*
-				 * Not known whether the LD grew: the chunk
-				 * stays, counted as allocated, until the LD
-				 * is read (fmd_ld_alloc_set()).
-				 */
-				ld->memory_size = old + chunk->size;
-				return -14;
-			}
-			if (!rc && ld->memory_size != old + chunk->size) {
-				/*
-				 * The LD has what the device says, not what
-				 * was asked: as it was, the chunk goes; any
-				 * other size, the domain is made what the LD
-				 * has (fmd_ld_domain_sync()), the new chunk
-				 * first. Either is a failure.
-				 */
-				fmd_warn(ctx, "%s: LD %u has %" PRIu64 " MB, not the %"
-					 PRIu64 " MB asked for", chassis->id, ld->ld_id,
-					 ld->memory_size >> 20, (old + chunk->size) >> 20);
-				if (ld->memory_size == old)
-					fmd_chunk_remove(&ctx->topology, chunk);
-				else
-					fmd_ld_domain_sync(ctx, chassis);
-				return -5;
-			}
-		} else if (chassis->type == FMD_COMPONENT_SLD) {
-			/*
-			 * Only volatile chunks of partitionable capacity change
-			 * the partition (chunk_repartitions()): the total
-			 * volatile capacity, as staged or else active, grows by
-			 * the chunk. Staged for the next reset, not at once.
-			 */
-			if (chunk_repartitions(chassis, plan.type) && likely(!fmd_is_mock(ctx))) {
-				struct fmd_sld *sld = fmd_to_sld(chassis);
-				uint64_t new_volatile;
-
-				if (__builtin_add_overflow(CXL_TO_BYTES(
-						fmd_partition_next_volatile(&sld->partition)),
-						chunk->size, &new_volatile)) {
-					rc = -EINVAL;
-				} else {
-					if (journal_partition(ctx, jid, chassis, NULL, "POST",
-							      chunk, new_volatile / CXL_CAPACITY_UNIT,
-							      &sld->partition)) {
-						fmd_chunk_remove(&ctx->topology, chunk);
-						return FMD_JOURNAL_UNAVAILABLE;
-					}
-					rc = fmd_sld_set_partition(ctx, sld, new_volatile, false);
-					journal_partition_done(ctx, jid, sld, rc);
-				}
-				/*
-				 * The chunk is of the next configuration, not of
-				 * the active one, until a read-back shows it
-				 * active (fmd_sld_partition_refresh()). One whose
-				 * 4101h had an outcome not known is kept so too:
-				 * the read that makes the partition known again
-				 * judges it as any staged chunk.
-				 */
-				if (!rc || rc == -EREMOTEIO) {
-					chunk->staged = true;
-					chunk->staged_vmem = new_volatile / CXL_CAPACITY_UNIT;
-				}
-				if (rc == -EREMOTEIO)
-					return -19;
-			}
-		}
-
-		if (rc < 0) {
-			/* Rollback topology change on CCI failure */
-			fmd_chunk_remove(&ctx->topology, chunk);
-			/* no route to the LD Pool CCI known: nothing was sent */
-			if (rc == -EOPNOTSUPP && chassis->type == FMD_COMPONENT_MHD)
-				return -13;
-			/* a size the device cannot be given */
-			if (rc == -EINVAL || rc == -EOPNOTSUPP)
-				return -6;
-			return -5;  /* CCI command failed */
-		}
-	}
+	rc = chunk_allocate(ctx, chassis, ld, chunk, plan.type);
+	if (rc)
+		return rc;
 
 	/* Build response JSON */
 	if (chunk_uri(uri, sizeof(uri), chunk))
@@ -5858,20 +5857,17 @@ int fmd_redfish_post_memory_chunk(struct fmd_ctx *ctx,
 	 * MHD), as its one InterleaveSets entry and Links.CXLLogicalDevices,
 	 * built from the chunk's backing_ld.
 	 */
-	{
-		const struct fmd_ld *cl = fmd_chunk_ld(chassis, chunk);
-
-		if (cl && !ld_memory_uri(uri, sizeof(uri), chassis, cl) &&
-		    !ld_device_uri(ld_uri, sizeof(ld_uri), chassis, cl)) {
-			json_object_set_new(*response, "InterleaveSets",
-				json_pack("[{s:{s:s}, s:i, s:i, s:I}]",
-					  "Memory", "@odata.id", uri,
-					  "MemoryLevel", 1,
-					  "OffsetMiB", 0,
-					  "SizeMiB", (json_int_t)(chunk->size >> 20)));
-			json_object_set_new(*response, "Links",
-				rf_links_array_single("CXLLogicalDevices", "%s", ld_uri));
-		}
+	cl = fmd_chunk_ld(chassis, chunk);
+	if (cl && !ld_memory_uri(uri, sizeof(uri), chassis, cl) &&
+	    !ld_device_uri(ld_uri, sizeof(ld_uri), chassis, cl)) {
+		json_object_set_new(*response, "InterleaveSets",
+			json_pack("[{s:{s:s}, s:i, s:i, s:I}]",
+				  "Memory", "@odata.id", uri,
+				  "MemoryLevel", 1,
+				  "OffsetMiB", 0,
+				  "SizeMiB", (json_int_t)(chunk->size >> 20)));
+		json_object_set_new(*response, "Links",
+			rf_links_array_single("CXLLogicalDevices", "%s", ld_uri));
 	}
 
 	return 0;
@@ -6012,21 +6008,19 @@ int fmd_redfish_delete_memory_chunk(struct fmd_ctx *ctx,
 	 * read now show it (binding_coverage()) and as the Connections do
 	 * (chunk_connected())
 	 */
-	{
-		char what[FMD_MAX_ID_LEN + 8];
+	char what[FMD_MAX_ID_LEN + 8];
 
-		snprintf(what, sizeof(what), "chunk %s", chunk->base.id);
-		switch (binding_coverage(ctx, domain_parent,
-					 fmd_chunk_ld(domain_parent, chunk), what)) {
-		case COVER_BOUND:
-			return -5;
-		case COVER_UNREAD:
-			return -9;
-		case COVER_INCOMPLETE:
-			return -10;
-		case COVER_NONE:
-			break;
-		}
+	snprintf(what, sizeof(what), "chunk %s", chunk->base.id);
+	switch (binding_coverage(ctx, domain_parent,
+				 fmd_chunk_ld(domain_parent, chunk), what)) {
+	case COVER_BOUND:
+		return -5;
+	case COVER_UNREAD:
+		return -9;
+	case COVER_INCOMPLETE:
+		return -10;
+	case COVER_NONE:
+		break;
 	}
 	if (chunk_connected(ctx, chunk))
 		return -5;
@@ -6060,85 +6054,83 @@ int fmd_redfish_delete_memory_chunk(struct fmd_ctx *ctx,
 	 * In mock mode, as for a POST: the mock's LDs change, not an SLD's
 	 * partition.
 	 */
-	{
-		int rc = 0;
+	int rc = 0;
 
-		if (domain_parent->type == FMD_COMPONENT_MLD ||
-		    domain_parent->type == FMD_COMPONENT_MHD) {
-			struct fmd_ld *ld = (struct fmd_ld *)fmd_chunk_ld(domain_parent, chunk);
+	if (domain_parent->type == FMD_COMPONENT_MLD ||
+	    domain_parent->type == FMD_COMPONENT_MHD) {
+		struct fmd_ld *ld = (struct fmd_ld *)fmd_chunk_ld(domain_parent, chunk);
 
-			/*
-			 * The LD's allocation as it is now, as for a POST: the
-			 * chunk is what is left of it once the domain is made
-			 * what the LD has (fmd_ld_domain_sync()), and gone if
-			 * nothing is.
-			 */
-			if (ld) {
-				rc = fmd_ld_alloc_refresh_ld(ctx, domain_parent, ld);
-				if (rc == -EOPNOTSUPP)
-					return -6;	/* nothing sent */
-				if (rc)
-					return -3;
-				chunk = fmd_topology_find_chunk(&ctx->topology, chunk_id);
-				if (!chunk)
-					return -1;
-			}
-			rc = chunk_give_back(ctx, domain_parent, chunk);
+		/*
+		 * The LD's allocation as it is now, as for a POST: the
+		 * chunk is what is left of it once the domain is made
+		 * what the LD has (fmd_ld_domain_sync()), and gone if
+		 * nothing is.
+		 */
+		if (ld) {
+			rc = fmd_ld_alloc_refresh_ld(ctx, domain_parent, ld);
+			if (rc == -EOPNOTSUPP)
+				return -6;	/* nothing sent */
 			if (rc)
-				return rc;
-		} else if (domain_parent->type == FMD_COMPONENT_SLD) {
-			/* only volatile chunks of partitionable capacity change it */
-			if (chunk_repartitions(domain_parent, chunk->address_range_type) &&
-			    likely(!fmd_is_mock(ctx))) {
-				struct fmd_sld *sld = fmd_to_sld(domain_parent);
-				uint64_t cur = CXL_TO_BYTES(
-					fmd_partition_next_volatile(&sld->partition));
-				uint64_t new_volatile = 0;
-				char jid[FMD_TASK_ID_LEN];
-
-				if (cur > chunk->size)
-					new_volatile = cur - chunk->size;
-				if (journal_partition(ctx, jid, domain_parent, NULL,
-						      "DELETE", chunk,
-						      new_volatile / CXL_CAPACITY_UNIT,
-						      &sld->partition))
-					return FMD_JOURNAL_UNAVAILABLE;
-				rc = fmd_sld_set_partition(ctx, sld, new_volatile, false);
-				journal_partition_done(ctx, jid, sld, rc);
-				/*
-				 * The chunks staged after it wait for less; an
-				 * active one stays active until the reset, and
-				 * is kept as removing until a read shows it.
-				 */
-				if (!rc && fmd_sld_chunk_deleted(ctx, sld, chunk,
-								 new_volatile / CXL_CAPACITY_UNIT))
-					return 0;
-				/*
-				 * Not known whether it was carried out: the
-				 * chunk is kept as it was, and the read that
-				 * makes the partition known carries the DELETE
-				 * out if the device has it
-				 * (fmd_sld_partition_refresh()).
-				 */
-				if (rc == -EREMOTEIO) {
-					snprintf(sld->unknown_delete,
-						 sizeof(sld->unknown_delete), "%s",
-						 chunk->base.id);
-					sld->unknown_next = new_volatile / CXL_CAPACITY_UNIT;
-					return -11;
-				}
-			}
-		} else {
-			/* nothing would be given back: refused, not 204 */
-			return -6;
+				return -3;
+			chunk = fmd_topology_find_chunk(&ctx->topology, chunk_id);
+			if (!chunk)
+				return -1;
 		}
+		rc = chunk_give_back(ctx, domain_parent, chunk);
+		if (rc)
+			return rc;
+	} else if (domain_parent->type == FMD_COMPONENT_SLD) {
+		/* only volatile chunks of partitionable capacity change it */
+		if (chunk_repartitions(domain_parent, chunk->address_range_type) &&
+		    likely(!fmd_is_mock(ctx))) {
+			struct fmd_sld *sld = fmd_to_sld(domain_parent);
+			uint64_t cur = CXL_TO_BYTES(
+				fmd_partition_next_volatile(&sld->partition));
+			uint64_t new_volatile = 0;
+			char jid[FMD_TASK_ID_LEN];
 
-		/* a partition the device cannot be given, as for a POST */
-		if (rc == -EINVAL || rc == -EOPNOTSUPP)
-			return -4;
-		if (rc < 0)
-			return -3;  /* CCI command failed */
+			if (cur > chunk->size)
+				new_volatile = cur - chunk->size;
+			if (journal_partition(ctx, jid, domain_parent, NULL,
+					      "DELETE", chunk,
+					      new_volatile / CXL_CAPACITY_UNIT,
+					      &sld->partition))
+				return FMD_JOURNAL_UNAVAILABLE;
+			rc = fmd_sld_set_partition(ctx, sld, new_volatile, false);
+			journal_partition_done(ctx, jid, sld, rc);
+			/*
+			 * The chunks staged after it wait for less; an
+			 * active one stays active until the reset, and
+			 * is kept as removing until a read shows it.
+			 */
+			if (!rc && fmd_sld_chunk_deleted(ctx, sld, chunk,
+							 new_volatile / CXL_CAPACITY_UNIT))
+				return 0;
+			/*
+			 * Not known whether it was carried out: the
+			 * chunk is kept as it was, and the read that
+			 * makes the partition known carries the DELETE
+			 * out if the device has it
+			 * (fmd_sld_partition_refresh()).
+			 */
+			if (rc == -EREMOTEIO) {
+				snprintf(sld->unknown_delete,
+					 sizeof(sld->unknown_delete), "%s",
+					 chunk->base.id);
+				sld->unknown_next = new_volatile / CXL_CAPACITY_UNIT;
+				return -11;
+			}
+		}
+	} else {
+		/* nothing would be given back: refused, not 204 */
+		return -6;
 	}
+
+	/* a partition the device cannot be given, as for a POST */
+	if (rc == -EINVAL || rc == -EOPNOTSUPP)
+		return -4;
+	if (rc < 0)
+		return -3;  /* CCI command failed */
 
 	/* Remove the chunk */
 	return fmd_chunk_remove(&ctx->topology, chunk);
@@ -7399,6 +7391,7 @@ static int parse_post(struct fmd_ctx *ctx, const char *body, size_t body_size,
 {
 	json_t *root, *links, *info, *entry;
 	struct fmd_component *comp = NULL;
+	const char *init, *target;
 	json_error_t error;
 	size_t i;
 	int rc = -2;
@@ -7437,27 +7430,24 @@ static int parse_post(struct fmd_ctx *ctx, const char *body, size_t body_size,
 	}
 
 	/* one initiator, the host, and one target */
-	{
-		const char *init = only_link(json_object_get(links, "InitiatorEndpoints"));
-		const char *target = only_link(json_object_get(links, "TargetEndpoints"));
-
-		if (!init || !target)
-			goto out;
-		rc = resolve_endpoint(ctx, init, &comp);
-		if (rc)
-			goto out;
-		if (!comp || comp->type != FMD_COMPONENT_HOST) {
-			rc = -3;
-			goto out;
-		}
-		req->host = fmd_to_host(comp);
-		rc = resolve_endpoint(ctx, target, &req->target);
-		if (rc)
-			goto out;
-		if (!req->target) {
-			rc = -4;
-			goto out;
-		}
+	init = only_link(json_object_get(links, "InitiatorEndpoints"));
+	target = only_link(json_object_get(links, "TargetEndpoints"));
+	if (!init || !target)
+		goto out;
+	rc = resolve_endpoint(ctx, init, &comp);
+	if (rc)
+		goto out;
+	if (!comp || comp->type != FMD_COMPONENT_HOST) {
+		rc = -3;
+		goto out;
+	}
+	req->host = fmd_to_host(comp);
+	rc = resolve_endpoint(ctx, target, &req->target);
+	if (rc)
+		goto out;
+	if (!req->target) {
+		rc = -4;
+		goto out;
 	}
 
 	rc = -2;
@@ -7760,6 +7750,35 @@ static int direct_match(const struct fmd_conn_view *v, void *arg)
 }
 
 /*
+ * Direct-attached: the pair of @host and @dev (@head of a Multi-Headed
+ * device, on @port) has a Connection, or cannot have one. See
+ * fmd_redfish_post_connection().
+ */
+static int post_direct(struct fmd_ctx *ctx, const struct fmd_host *host,
+		       const struct fmd_component *dev,
+		       const struct fmd_head *head, const struct fmd_port *port,
+		       json_t **response)
+{
+	struct direct_find f = { .host = host, .dev = dev,
+				 .head = dev->type == FMD_COMPONENT_MHD ? head : NULL };
+	int rc;
+
+	if (!host->direct_attached || (port && !head))
+		return -10;
+	if (dev->type == FMD_COMPONENT_MHD && !head)
+		return -8;
+	fmd_topology_rdlock(&ctx->topology);
+	rc = fmd_conn_for_each(ctx, direct_match, &f);
+	fmd_topology_rdunlock(&ctx->topology);
+	if (rc != 1) {
+		fmd_warn(ctx, "Connection rejected: host %s is not attached to %s",
+			 host->base.id, head ? head->base.id : dev->id);
+		return -8;
+	}
+	return post_existing(ctx, f.id, response);
+}
+
+/*
  * POST /redfish/v1/Fabrics/{fabricId}/Connections
  *
  * Give a host a memory target: bind it to a vPPB of the host's VCS. The
@@ -7954,25 +7973,7 @@ int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
 				 response);
 	}
 
-	/* direct-attached: the pair has a Connection, or cannot have one */
-	{
-		struct direct_find f = { .host = host, .dev = dev,
-					 .head = dev->type == FMD_COMPONENT_MHD ? head : NULL };
-
-		if (!host->direct_attached || (port && !head))
-			return -10;
-		if (dev->type == FMD_COMPONENT_MHD && !head)
-			return -8;
-		fmd_topology_rdlock(&ctx->topology);
-		rc = fmd_conn_for_each(ctx, direct_match, &f);
-		fmd_topology_rdunlock(&ctx->topology);
-		if (rc != 1) {
-			fmd_warn(ctx, "Connection rejected: host %s is not attached to %s",
-				 host->base.id, head ? head->base.id : dev->id);
-			return -8;
-		}
-		return post_existing(ctx, f.id, response);
-	}
+	return post_direct(ctx, host, dev, head, port, response);
 }
 
 #define UNBIND_UNCONFIRMED "The switch answered Unbind vPPB with Success, " \
