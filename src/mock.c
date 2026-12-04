@@ -1788,6 +1788,20 @@ static int parse_dcd(struct fmd_ctx *ctx, json_t *jdev, struct fmd_component *de
 	return 0;
 }
 
+/*
+ * The health and media status an LD of @jdev has when it gives none of its
+ * own: the device's health_info, else 0
+ */
+static void ld_default_health(json_t *jdev, uint8_t *health, uint8_t *media)
+{
+	json_t *health_obj = json_object_get(jdev, "health_info");
+
+	*health = health_obj ?
+		(uint8_t)json_int_or(health_obj, "health_status", 0) : 0;
+	*media = health_obj ?
+		(uint8_t)json_int_or(health_obj, "media_status", 0) : 0;
+}
+
 static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 			struct fmd_component *parent)
 {
@@ -1814,11 +1828,9 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 			return -1;
 
 		/* Get default health for LDs */
-		json_t *health_obj = json_object_get(jdev, "health_info");
-		uint8_t def_health = health_obj ?
-			(uint8_t)json_int_or(health_obj, "health_status", 0) : 0;
-		uint8_t def_media = health_obj ?
-			(uint8_t)json_int_or(health_obj, "media_status", 0) : 0;
+		uint8_t def_health, def_media;
+
+		ld_default_health(jdev, &def_health, &def_media);
 
 		/* Parse LD pool */
 		json_t *ld_pool = json_object_get(jdev, "ld_pool");
@@ -1911,11 +1923,9 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 			return -1;
 
 		/* Get default health for LDs */
-		json_t *health_obj = json_object_get(jdev, "health_info");
-		uint8_t def_health = health_obj ?
-			(uint8_t)json_int_or(health_obj, "health_status", 0) : 0;
-		uint8_t def_media = health_obj ?
-			(uint8_t)json_int_or(health_obj, "media_status", 0) : 0;
+		uint8_t def_health, def_media;
+
+		ld_default_health(jdev, &def_health, &def_media);
 
 		/* Parse LDs */
 		json_t *lds = json_object_get(jdev, "logical_devices");
