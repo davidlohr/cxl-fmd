@@ -6514,7 +6514,6 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 				  const char *body,
 				  size_t body_size)
 {
-	struct fmd_component *comp;
 	json_t *root, *phys_addr_j, *length_j, *no_event_log_j;
 	json_error_t error;
 	uint64_t phys_addr;
@@ -6522,9 +6521,6 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 	uint8_t flags = 0;
 	int rc;
 
-	comp = fmd_topology_find(&ctx->topology, chassis_id);
-	if (!comp || !fmd_is_memdev(comp))
-		return -1;
 	rc = memory_action_check(ctx, chassis_id, mem_id, 0x4304);
 	if (rc)
 		return rc;
@@ -6588,36 +6584,8 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 		.scan_media_flags = flags,
 	};
 
-	if (comp->type == FMD_COMPONENT_SLD) {
-		struct fmd_sld *sld = fmd_to_sld(comp);
-
-		if (strcmp(chassis_id, mem_id) != 0)
-			return -1;
-
-		ep = sld->base.ep;
-		if (!ep || fmd_sld_behind_switch(&sld->base))
-			return -1;
-
-		/* SLDs don't need tunneling */
-		ti = CXLMI_NO_TUNNEL;
-
-	} else if (comp->type == FMD_COMPONENT_MLD) {
-		struct fmd_mld *mld = fmd_to_mld(comp);
-
-		/* Parse LD ID from mem_id (format: {chassis_id}_ld{n}) */
-		int ld_id = memory_ld_id(chassis_id, mem_id);
-		if (ld_id < 0)
-			return -1;
-
-		ep = mld->base.ep;
-		if (!ep)
-			return -1;
-
-		/* LDs need tunneling based on MLD topology */
-		ti = fmd_mld_ld_tunnel(mld, ld_id, &ti_buf);
-	} else {
+	if (memory_endpoint_setup(ctx, chassis_id, mem_id, &ep, &ti_buf, &ti))
 		return -1;
-	}
 
 	/* Scan Media runs in the background: "started" is success */
 	rc = cxlmi_cmd_memdev_scan_media(ep, ti, &req);
