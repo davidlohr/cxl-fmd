@@ -151,11 +151,11 @@ void fmd_dc_task_list(struct fmd_ctx *ctx, struct fmd_task *task)
 		 task->dc->host_id, task->dc->dev_id);
 }
 
-void fmd_dc_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
-		     enum fmd_task_outcome outcome, const char *message)
+/* The task is over, Completed if @ok, else an Exception, for @message */
+static void task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
+		     const char *message)
 {
 	task->state = ok ? FMD_TASK_COMPLETED : FMD_TASK_EXCEPTION;
-	task->outcome = outcome;
 	task->end = time(NULL);
 	snprintf(task->message, sizeof(task->message), "%s", message);
 	if (ok)
@@ -163,6 +163,13 @@ void fmd_dc_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
 	else
 		fmd_err(ctx, "Task %s: %s", task->id, message);
 	fmd_journal_end(ctx, task->id, ok ? "Completed" : "Exception");
+}
+
+void fmd_dc_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
+		     enum fmd_task_outcome outcome, const char *message)
+{
+	task->outcome = outcome;
+	task_end(ctx, task, ok, message);
 }
 
 struct fmd_task *fmd_task_activate(struct fmd_ctx *ctx, struct fmd_task *task,
@@ -406,17 +413,9 @@ bool fmd_tasks_running(struct fmd_ctx *ctx)
 static void task_finish(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
 			const char *message)
 {
-	task->state = ok ? FMD_TASK_COMPLETED : FMD_TASK_EXCEPTION;
 	task->percent = ok ? 100 : task->percent;
-	task->end = time(NULL);
-	snprintf(task->message, sizeof(task->message), "%s", message);
 	task_drop_op(ctx, task);
-
-	if (ok)
-		fmd_info(ctx, "Task %s: %s", task->id, message);
-	else
-		fmd_err(ctx, "Task %s: %s", task->id, message);
-	fmd_journal_end(ctx, task->id, ok ? "Completed" : "Exception");
+	task_end(ctx, task, ok, message);
 }
 
 
