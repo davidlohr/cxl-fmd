@@ -1013,6 +1013,37 @@ static int resolve_host(struct fmd_component *dev, const char *ld_id)
 	return fmd_dc_host_id(dev, ld_idx);
 }
 
+/* The JSON object of a request's body; NULL, with *@msg set, if it is not one */
+static json_t *load_body(const char *body, size_t body_size, const char **msg)
+{
+	json_t *root = json_loadb(body, body_size, 0, NULL);
+
+	if (!root || !json_is_object(root)) {
+		json_decref(root);
+		*msg = "Invalid JSON body";
+		return NULL;
+	}
+	return root;
+}
+
+/*
+ * The Tag of request @root, if it has one, into @tag, and *@have_tag set.
+ * Returns -EINVAL, with *@msg set, if it is not a UUID string.
+ */
+static int optional_tag(json_t *root, uint8_t *tag, bool *have_tag, const char **msg)
+{
+	json_t *val = json_object_get(root, "Tag");
+
+	if (!val)
+		return 0;
+	if (!json_is_string(val) || fmd_dc_tag_from_str(json_string_value(val), tag)) {
+		*msg = "Tag must be a UUID string";
+		return -EINVAL;
+	}
+	*have_tag = true;
+	return 0;
+}
+
 static json_t *dc_memory_regions_locked(struct fmd_ctx *ctx, const char *chassis_id,
 					const char *dev_id, const char *ld_id)
 {
@@ -1171,7 +1202,6 @@ static int patch_dc_memory_region_locked(struct fmd_ctx *ctx, const char *chassi
 	struct fmd_component *dev = find_dcd_device(ctx, chassis_id, dev_id);
 	struct fmd_dc_region *region;
 	json_t *root, *val;
-	json_error_t error;
 	uint64_t block_size;
 	bool sanitize;
 	const char *key;
@@ -1193,12 +1223,9 @@ static int patch_dc_memory_region_locked(struct fmd_ctx *ctx, const char *chassi
 		return -ENOENT;
 	}
 
-	root = json_loadb(body, body_size, 0, &error);
-	if (!root || !json_is_object(root)) {
-		json_decref(root);
-		*msg = "Invalid JSON body";
+	root = load_body(body, body_size, msg);
+	if (!root)
 		return -EINVAL;
-	}
 
 	block_size = region->block_size;
 	sanitize = region->sanitize_on_release;
@@ -1265,7 +1292,6 @@ static int action_dc_add_locked(struct fmd_ctx *ctx, const char *chassis_id,
 	struct fmd_component *dev = find_dcd_device(ctx, chassis_id, dev_id);
 	struct fmd_dc_extent **extents = NULL;
 	json_t *root, *val;
-	json_error_t error;
 	uint8_t tag[FMD_DC_TAG_LEN] = {0};
 	uint64_t length = 0;
 	bool have_tag = false;
@@ -1281,12 +1307,9 @@ static int action_dc_add_locked(struct fmd_ctx *ctx, const char *chassis_id,
 		return -ENOENT;
 	}
 
-	root = json_loadb(body, body_size, 0, &error);
-	if (!root || !json_is_object(root)) {
-		json_decref(root);
-		*msg = "Invalid JSON body";
+	root = load_body(body, body_size, msg);
+	if (!root)
 		return -EINVAL;
-	}
 
 	policy = fmd_dc_policy_from_str(false, json_string_value(json_object_get(root, "Policy")));
 	if (policy < 0) {
@@ -1315,14 +1338,9 @@ static int action_dc_add_locked(struct fmd_ctx *ctx, const char *chassis_id,
 		}
 	}
 
-	val = json_object_get(root, "Tag");
-	if (val) {
-		if (!json_is_string(val) || fmd_dc_tag_from_str(json_string_value(val), tag)) {
-			json_decref(root);
-			*msg = "Tag must be a UUID string";
-			return -EINVAL;
-		}
-		have_tag = true;
+	if (optional_tag(root, tag, &have_tag, msg)) {
+		json_decref(root);
+		return -EINVAL;
 	}
 
 	ext_count = parse_extent_list(dev, host_id, root, &extents);
@@ -1447,7 +1465,6 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 	struct fmd_component *dev = find_dcd_device(ctx, chassis_id, dev_id);
 	struct fmd_dc_extent **extents = NULL;
 	json_t *root, *val;
-	json_error_t error;
 	uint8_t tag[FMD_DC_TAG_LEN] = {0};
 	uint64_t length = 0;
 	bool forced, sanitize, have_tag = false, have_length = false;
@@ -1463,12 +1480,9 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 		return -ENOENT;
 	}
 
-	root = json_loadb(body, body_size, 0, &error);
-	if (!root || !json_is_object(root)) {
-		json_decref(root);
-		*msg = "Invalid JSON body";
+	root = load_body(body, body_size, msg);
+	if (!root)
 		return -EINVAL;
-	}
 
 	policy = fmd_dc_policy_from_str(true, json_string_value(json_object_get(root, "Policy")));
 	if (policy < 0) {
@@ -1504,14 +1518,9 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 		have_length = true;
 	}
 
-	val = json_object_get(root, "Tag");
-	if (val) {
-		if (!json_is_string(val) || fmd_dc_tag_from_str(json_string_value(val), tag)) {
-			json_decref(root);
-			*msg = "Tag must be a UUID string";
-			return -EINVAL;
-		}
-		have_tag = true;
+	if (optional_tag(root, tag, &have_tag, msg)) {
+		json_decref(root);
+		return -EINVAL;
 	}
 
 	ext_count = parse_extent_list(dev, host_id, root, &extents);
@@ -1614,7 +1623,6 @@ static int action_dc_reference_locked(struct fmd_ctx *ctx, const char *chassis_i
 {
 	struct fmd_component *dev = find_dcd_device(ctx, chassis_id, dev_id);
 	json_t *root, *val;
-	json_error_t error;
 	uint8_t tag[FMD_DC_TAG_LEN];
 	bool add;
 	int rc;
@@ -1624,12 +1632,9 @@ static int action_dc_reference_locked(struct fmd_ctx *ctx, const char *chassis_i
 		return -ENOENT;
 	}
 
-	root = json_loadb(body, body_size, 0, &error);
-	if (!root || !json_is_object(root)) {
-		json_decref(root);
-		*msg = "Invalid JSON body";
+	root = load_body(body, body_size, msg);
+	if (!root)
 		return -EINVAL;
-	}
 
 	val = json_object_get(root, "Tag");
 	if (!val || !json_is_string(val) || fmd_dc_tag_from_str(json_string_value(val), tag)) {
