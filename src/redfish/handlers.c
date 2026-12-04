@@ -2716,8 +2716,7 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 	);
 
 	/* Add bound port ID if applicable */
-	if (vppb->binding_status == FMD_VPPB_BOUND_PHYSICAL_PORT ||
-	    vppb->binding_status == FMD_VPPB_BOUND_LD) {
+	if (fmd_vppb_port_bound(vppb->binding_status)) {
 		json_object_set_new(result, "BoundPortId",
 				    json_integer(vppb->bound_port_id));
 	}
@@ -2759,8 +2758,7 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 	}
 
 	/* Add Links to bound port */
-	if (vppb->binding_status == FMD_VPPB_BOUND_PHYSICAL_PORT ||
-	    vppb->binding_status == FMD_VPPB_BOUND_LD) {
+	if (fmd_vppb_port_bound(vppb->binding_status)) {
 		struct fmd_component *target;
 		json_t *links;
 

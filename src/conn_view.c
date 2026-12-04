@@ -239,8 +239,7 @@ void fmd_vppb_seen(struct fmd_switch *sw, uint8_t vcs_id, uint8_t vppb_id,
 		return;
 	seen->read = true;
 	seen->status = vppb->binding_status;
-	if (vppb->binding_status == FMD_VPPB_BOUND_PHYSICAL_PORT ||
-	    vppb->binding_status == FMD_VPPB_BOUND_LD)
+	if (fmd_vppb_port_bound(vppb->binding_status))
 		seen->port_id = vppb->bound_port_id;
 	if (vppb->binding_status == FMD_VPPB_BOUND_LD)
 		seen->ld_id = vppb->bound_ld_id;
@@ -315,8 +314,7 @@ static bool vppb_key(const struct fmd_switch *sw, const struct fmd_vcs *vcs,
 		     const struct fmd_vppb *vppb, struct fmd_bind_key *key)
 {
 	/* Bound Port ID is "Valid only when Binding Status is 02h or 03h" */
-	if (vppb->binding_status != FMD_VPPB_BOUND_PHYSICAL_PORT &&
-	    vppb->binding_status != FMD_VPPB_BOUND_LD)
+	if (!fmd_vppb_port_bound(vppb->binding_status))
 		return false;
 	memset(key, 0, sizeof(*key));
 	snprintf(key->switch_id, sizeof(key->switch_id), "%s", sw->base.id);
