@@ -3684,19 +3684,10 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 		struct fmd_mld *mld = fmd_to_mld(comp);
 
 		/* Find the specific fmd_ld child */
-		struct fmd_ld *ld = NULL;
-		struct fmd_component *child;
+		struct fmd_ld *ld;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mld->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *l = fmd_to_ld(child);
-				if (l->ld_id == ld_idx) {
-					ld = l;
-					break;
-				}
-			}
-		}
+		ld = fmd_device_find_ld(&mld->base, ld_idx);
 		if (ld)
 			snprintf(ep_id, sizeof(ep_id), "%s", ld->base.id);
 		fmd_topology_rdunlock(&ctx->topology);
@@ -3719,19 +3710,10 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
 
 		/* Find the specific fmd_ld child in the pool */
-		struct fmd_ld *ld = NULL;
-		struct fmd_component *child;
+		struct fmd_ld *ld;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mhd->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *l = fmd_to_ld(child);
-				if (l->ld_id == ld_idx) {
-					ld = l;
-					break;
-				}
-			}
-		}
+		ld = fmd_device_find_ld(&mhd->base, ld_idx);
 		if (ld)
 			snprintf(ep_id, sizeof(ep_id), "%s", ld->base.id);
 		fmd_topology_rdunlock(&ctx->topology);
@@ -4078,19 +4060,10 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 			return NULL;
 
 		struct fmd_mld *mld = fmd_to_mld(comp);
-		struct fmd_ld *target_ld = NULL;
-		struct fmd_component *child;
+		struct fmd_ld *target_ld;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mld->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				if (ld->ld_id == ld_id) {
-					target_ld = ld;
-					break;
-				}
-			}
-		}
+		target_ld = fmd_device_find_ld(&mld->base, ld_id);
 		fmd_topology_rdunlock(&ctx->topology);
 
 		if (!target_ld)
@@ -4111,19 +4084,10 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 			return NULL;
 
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
-		struct fmd_ld *target_ld = NULL;
-		struct fmd_component *child;
+		struct fmd_ld *target_ld;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mhd->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				if (ld->ld_id == ld_id) {
-					target_ld = ld;
-					break;
-				}
-			}
-		}
+		target_ld = fmd_device_find_ld(&mhd->base, ld_id);
 		fmd_topology_rdunlock(&ctx->topology);
 
 		if (!target_ld)
@@ -4388,19 +4352,10 @@ json_t *fmd_redfish_memory_metrics(struct fmd_ctx *ctx,
 			return NULL;
 
 		struct fmd_mld *mld = fmd_to_mld(comp);
-		struct fmd_ld *target_ld = NULL;
-		struct fmd_component *child;
+		struct fmd_ld *target_ld;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mld->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				if (ld->ld_id == ld_id) {
-					target_ld = ld;
-					break;
-				}
-			}
-		}
+		target_ld = fmd_device_find_ld(&mld->base, ld_id);
 		fmd_topology_rdunlock(&ctx->topology);
 
 		if (!target_ld)
@@ -4417,19 +4372,10 @@ json_t *fmd_redfish_memory_metrics(struct fmd_ctx *ctx,
 			return NULL;
 
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
-		struct fmd_ld *target_ld = NULL;
-		struct fmd_component *child;
+		struct fmd_ld *target_ld;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mhd->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				if (ld->ld_id == ld_id) {
-					target_ld = ld;
-					break;
-				}
-			}
-		}
+		target_ld = fmd_device_find_ld(&mhd->base, ld_id);
 		fmd_topology_rdunlock(&ctx->topology);
 
 		if (!target_ld)
@@ -4638,25 +4584,19 @@ json_t *fmd_redfish_memory_chunk(struct fmd_ctx *ctx,
 				 device_id, device_id);
 		} else if (device->type == FMD_COMPONENT_MLD) {
 			struct fmd_mld *mld = fmd_to_mld(device);
-			struct fmd_component *child;
-
 			/* Now find the target LD for other properties */
-			fmd_for_each_child(&mld->base, child) {
-				if (child->type == FMD_COMPONENT_LD) {
-					struct fmd_ld *ld = fmd_to_ld(child);
-					if (ld->ld_id == ld_idx) {
-						size_mib = ld->memory_size / (1024ULL * 1024);
-						fmd_rollup_add(&r, &ld->health, ld->health_valid);
-						range_type = json_string_or_null(
-							fmd_range_type(&ld->memdev, &ld->partition));
+			struct fmd_ld *ld = fmd_device_find_ld(&mld->base, ld_idx);
 
-						/* Link to device's CXLLogicalDevice */
-						snprintf(ld_link_uri, sizeof(ld_link_uri),
-							 "/redfish/v1/Chassis/%s/PCIeDevices/%s/CXLLogicalDevices/%d",
-							 device_id, device_id, ld_idx);
-						break;
-					}
-				}
+			if (ld) {
+				size_mib = ld->memory_size / (1024ULL * 1024);
+				fmd_rollup_add(&r, &ld->health, ld->health_valid);
+				range_type = json_string_or_null(
+					fmd_range_type(&ld->memdev, &ld->partition));
+
+				/* Link to device's CXLLogicalDevice */
+				snprintf(ld_link_uri, sizeof(ld_link_uri),
+					 "/redfish/v1/Chassis/%s/PCIeDevices/%s/CXLLogicalDevices/%d",
+					 device_id, device_id, ld_idx);
 			}
 		}
 
@@ -6391,18 +6331,9 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx,
 			return -1;
 
 		struct fmd_mld *mld = fmd_to_mld(comp);
-		struct fmd_component *child;
 
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mld->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				if (ld->ld_id == ld_id) {
-					target_ld = ld;
-					break;
-				}
-			}
-		}
+		target_ld = fmd_device_find_ld(&mld->base, ld_id);
 		fmd_topology_rdunlock(&ctx->topology);
 
 		if (!target_ld)
