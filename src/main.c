@@ -72,14 +72,24 @@ enum {
  */
 #define FMD_STATE_DIR	"/var/lib/cxl-fmd"
 
+/*
+ * The first directory of $@env, a list separated by colons as systemd sets
+ * it, else @def
+ */
+static void systemd_dir(char *path, size_t len, const char *env,
+			const char *def)
+{
+	const char *dirs = getenv(env);
+
+	if (dirs && *dirs)
+		snprintf(path, len, "%.*s", (int)strcspn(dirs, ":"), dirs);
+	else
+		snprintf(path, len, "%s", def);
+}
+
 static void state_default_path(char *path, size_t len)
 {
-	const char *sd = getenv("STATE_DIRECTORY");
-
-	if (sd && *sd)
-		snprintf(path, len, "%.*s", (int)strcspn(sd, ":"), sd);
-	else
-		snprintf(path, len, "%s", FMD_STATE_DIR);
+	systemd_dir(path, len, "STATE_DIRECTORY", FMD_STATE_DIR);
 }
 
 /*
@@ -89,13 +99,9 @@ static void state_default_path(char *path, size_t len)
  */
 static int lock_default_path(char *path, size_t len)
 {
-	const char *rd = getenv("RUNTIME_DIRECTORY");
 	char dir[PATH_MAX];
 
-	if (rd && *rd)
-		snprintf(dir, sizeof(dir), "%.*s", (int)strcspn(rd, ":"), rd);
-	else
-		snprintf(dir, sizeof(dir), "%s", FMD_LOCK_DIR);
+	systemd_dir(dir, sizeof(dir), "RUNTIME_DIRECTORY", FMD_LOCK_DIR);
 
 	if (mkdir(dir, 0755) < 0 && errno != EEXIST) {
 		fprintf(stderr, "cxl-fmd: cannot create %s for the lock file: %s; "
