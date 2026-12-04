@@ -4007,6 +4007,20 @@ json_t *fmd_redfish_memory_collection(struct fmd_ctx *ctx, const char *chassis_i
 }
 
 /*
+ * The LD-ID of Memory @mem_id of an MLD or a Multi-Headed device
+ * @chassis_id, {chassis_id}_ld{n}; -1 if @mem_id is not one
+ */
+static int memory_ld_id(const char *chassis_id, const char *mem_id)
+{
+	char prefix[128];
+
+	snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
+	if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
+		return -1;
+	return safe_parse_int(mem_id + strlen(prefix));
+}
+
+/*
  * Memory Resource - /redfish/v1/Chassis/{id}/Memory/{mem_id}
  *
  * Per DSP0288, provides link to MemoryMetrics for health data.
@@ -4054,13 +4068,7 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 		staged_persistent_mib = sld->partition.next_pmem * 256;
 	} else if (comp->type == FMD_COMPONENT_MLD) {
 		/* MLD: mem_id should be chassis_id_ld{n} */
-		char prefix[128];
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return NULL;
-
-		ld_id = safe_parse_int(mem_id + strlen(prefix));
+		ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return NULL;
 
@@ -4093,13 +4101,7 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 		staged_persistent_mib = target_ld->partition.next_pmem * 256;
 	} else if (comp->type == FMD_COMPONENT_MHD) {
 		/* MHD: mem_id should be chassis_id_ld{n} */
-		char prefix[128];
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return NULL;
-
-		ld_id = safe_parse_int(mem_id + strlen(prefix));
+		ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return NULL;
 
@@ -4376,14 +4378,7 @@ json_t *fmd_redfish_memory_metrics(struct fmd_ctx *ctx,
 		corrected_persistent = sld->health.corrected_persistent_error_count;
 	} else if (comp->type == FMD_COMPONENT_MLD) {
 		/* MLD: mem_id should be chassis_id_ld{n} */
-		char prefix[128];
-		int ld_id = -1;
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return NULL;
-
-		ld_id = safe_parse_int(mem_id + strlen(prefix));
+		int ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return NULL;
 
@@ -4412,14 +4407,7 @@ json_t *fmd_redfish_memory_metrics(struct fmd_ctx *ctx,
 		corrected_persistent = target_ld->health.corrected_persistent_error_count;
 	} else if (comp->type == FMD_COMPONENT_MHD) {
 		/* MHD: mem_id should be chassis_id_ld{n} */
-		char prefix[128];
-		int ld_id = -1;
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return NULL;
-
-		ld_id = safe_parse_int(mem_id + strlen(prefix));
+		int ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return NULL;
 
@@ -6316,7 +6304,6 @@ static struct fmd_component *memory_device(struct fmd_ctx *ctx,
 					   const char *mem_id)
 {
 	struct fmd_component *comp = fmd_topology_find(&ctx->topology, chassis_id);
-	char prefix[128];
 
 	if (!comp)
 		return NULL;
@@ -6324,9 +6311,7 @@ static struct fmd_component *memory_device(struct fmd_ctx *ctx,
 		return strcmp(mem_id, chassis_id) ? NULL : comp;
 	if (comp->type != FMD_COMPONENT_MLD)
 		return NULL;
-	snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-	if (strncmp(mem_id, prefix, strlen(prefix)) != 0 ||
-	    safe_parse_int(mem_id + strlen(prefix)) < 0)
+	if (memory_ld_id(chassis_id, mem_id) < 0)
 		return NULL;
 	return comp;
 }
@@ -6406,11 +6391,7 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx,
 		memdev = &sld->memdev;
 		partition = &sld->partition;
 	} else if (comp->type == FMD_COMPONENT_MLD) {
-		char prefix[128];
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return -1;
-		int ld_id = safe_parse_int(mem_id + strlen(prefix));
+		int ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return -1;
 
@@ -6627,11 +6608,7 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 		struct fmd_mld *mld = fmd_to_mld(comp);
 
 		/* Parse LD ID from mem_id (format: {chassis_id}_ld{n}) */
-		char prefix[128];
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return -1;
-		int ld_id = safe_parse_int(mem_id + strlen(prefix));
+		int ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return -1;
 
@@ -6684,11 +6661,7 @@ static int memory_endpoint_setup(struct fmd_ctx *ctx,
 
 	} else if (comp->type == FMD_COMPONENT_MLD) {
 		/* MLD: mem_id should be chassis_id_ld{n} */
-		char prefix[128];
-		snprintf(prefix, sizeof(prefix), "%s_ld", chassis_id);
-		if (strncmp(mem_id, prefix, strlen(prefix)) != 0)
-			return -1;
-		int ld_id = safe_parse_int(mem_id + strlen(prefix));
+		int ld_id = memory_ld_id(chassis_id, mem_id);
 		if (ld_id < 0)
 			return -1;
 
@@ -7073,7 +7046,7 @@ static int memory_sec_action(struct fmd_ctx *ctx, const char *chassis_id,
 	if (!dev)
 		return -ENOENT;
 	if (dev->type == FMD_COMPONENT_MLD)
-		ld_idx = safe_parse_int(mem_id + strlen(chassis_id) + strlen("_ld"));
+		ld_idx = memory_ld_id(chassis_id, mem_id);
 	return sec_action(ctx, dev, ld_idx, &sec_actions[op], type, body,
 			  body_size, msg);
 }
@@ -7151,7 +7124,7 @@ static void sec_memory_actions(struct fmd_ctx *ctx, const char *chassis_id,
 	if (!dev)
 		return;
 	if (dev->type == FMD_COMPONENT_MLD)
-		ld_idx = safe_parse_int(mem_id + strlen(chassis_id) + strlen("_ld"));
+		ld_idx = memory_ld_id(chassis_id, mem_id);
 	if (sec_target(ctx, dev, ld_idx, &cmds))
 		return;
 	for (size_t i = 0; i < sizeof(memory_sec_aliases) / sizeof(memory_sec_aliases[0]); i++) {
