@@ -792,6 +792,15 @@ unsigned int fmd_redfish_vppb_failure(enum fmd_task_kind kind, int err,
 	return status;
 }
 
+/* 500 with @msg, and GeneralError whose Resolution says the outcome is not known */
+static int outcome_unknown(const char *msg, json_t **response)
+{
+	*response = fmd_redfish_error_body(msg,
+		fmd_redfish_message(FMD_RF_GENERAL_ERROR, FMD_RES_OUTCOME_UNKNOWN,
+				    NULL, 0));
+	return 500;
+}
+
 /*
  * The monitor of a DC task that is over answers as the request would have,
  * had what the host did been known at once (DSP0266 1.25.0 Section 12.2,
@@ -823,10 +832,7 @@ static int dc_task_monitor(const struct fmd_task *task, json_t **response)
 		snprintf(msg, sizeof(msg), "%s", task->message);
 	else
 		snprintf(msg, sizeof(msg), "Outcome unknown: %s", task->message);
-	*response = fmd_redfish_error_body(msg,
-		fmd_redfish_message(FMD_RF_GENERAL_ERROR, FMD_RES_OUTCOME_UNKNOWN,
-				    NULL, 0));
-	return 500;
+	return outcome_unknown(msg, response);
 }
 
 /*
@@ -918,17 +924,11 @@ int fmd_redfish_task_monitor(struct fmd_ctx *ctx, const char *id, json_t **respo
 				 "it %s the vPPB before it went is not known",
 				 task->message,
 				 task->kind == FMD_TASK_BIND ? "bound" : "unbound");
-			*response = fmd_redfish_error_body(msg,
-				fmd_redfish_message(FMD_RF_GENERAL_ERROR,
-						    FMD_RES_OUTCOME_UNKNOWN, NULL, 0));
-			return 500;
+			return outcome_unknown(msg, response);
 		case FMD_TASK_UNPROVEN:
 			snprintf(msg, sizeof(msg), "Outcome unknown: %s",
 				 task->message);
-			*response = fmd_redfish_error_body(msg,
-				fmd_redfish_message(FMD_RF_GENERAL_ERROR,
-						    FMD_RES_OUTCOME_UNKNOWN, NULL, 0));
-			return 500;
+			return outcome_unknown(msg, response);
 		default:
 			*response = fmd_redfish_error_body(task->message,
 				fmd_redfish_message(FMD_RF_GENERAL_ERROR,
