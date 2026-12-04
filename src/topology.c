@@ -214,9 +214,40 @@ static bool counted_change(const struct fmd_component *comp)
 		return false;
 	}
 }
+
+/*
+ * The statistic of @root that counts components of type @type, NULL for a
+ * type none counts (a head is counted as part of its MHD)
+ */
+static int *type_count(struct fmd_fabric *root, enum fmd_component_type type)
+{
+	switch (type) {
+	case FMD_COMPONENT_SWITCH:
+		return &root->switch_count;
+	case FMD_COMPONENT_PORT:
+		return &root->port_count;
+	case FMD_COMPONENT_SLD:
+	case FMD_COMPONENT_MLD:
+	case FMD_COMPONENT_MHD:
+		return &root->device_count;
+	case FMD_COMPONENT_LD:
+		return &root->ld_count;
+	case FMD_COMPONENT_DOMAIN:
+		return &root->domain_count;
+	case FMD_COMPONENT_CHUNK:
+		return &root->chunk_count;
+	case FMD_COMPONENT_HOST:
+		return &root->host_count;
+	default:
+		return NULL;
+	}
+}
+
 int fmd_topology_add(struct fmd_topology *topo, struct fmd_component *comp,
 		     struct fmd_component *parent)
 {
+	int *count;
+
 	if (!comp)
 		return -EINVAL;
 	if (!topo) {
@@ -257,36 +288,9 @@ int fmd_topology_add(struct fmd_topology *topo, struct fmd_component *comp,
 	hash_table_insert(&topo->components, comp);
 
 	/* Update statistics */
-	switch (comp->type) {
-	case FMD_COMPONENT_SWITCH:
-		topo->root->switch_count++;
-		break;
-	case FMD_COMPONENT_PORT:
-		topo->root->port_count++;
-		break;
-	case FMD_COMPONENT_SLD:
-	case FMD_COMPONENT_MLD:
-	case FMD_COMPONENT_MHD:
-		topo->root->device_count++;
-		break;
-	case FMD_COMPONENT_LD:
-		topo->root->ld_count++;
-		break;
-	case FMD_COMPONENT_DOMAIN:
-		topo->root->domain_count++;
-		break;
-	case FMD_COMPONENT_CHUNK:
-		topo->root->chunk_count++;
-		break;
-	case FMD_COMPONENT_HOST:
-		topo->root->host_count++;
-		break;
-	case FMD_COMPONENT_HEAD:
-		/* Heads are tracked as part of MHD, no separate counter */
-		break;
-	default:
-		break;
-	}
+	count = type_count(topo->root, comp->type);
+	if (count)
+		(*count)++;
 
 	if (counted_change(comp))
 		topo->added++;
@@ -307,6 +311,7 @@ static void remove_from_hash(struct fmd_topology *topo, struct fmd_component *co
 
 	struct fmd_fabric *root = topo->root;
 	struct fmd_component *child;
+	int *count;
 
 	fmd_for_each_child(comp, child) {
 		remove_from_hash(topo, child);
@@ -315,33 +320,9 @@ static void remove_from_hash(struct fmd_topology *topo, struct fmd_component *co
 	hash_table_remove(&topo->components, comp);
 
 	/* the statistics fmd_topology_add() keeps */
-	switch (comp->type) {
-	case FMD_COMPONENT_SWITCH:
-		root->switch_count--;
-		break;
-	case FMD_COMPONENT_PORT:
-		root->port_count--;
-		break;
-	case FMD_COMPONENT_SLD:
-	case FMD_COMPONENT_MLD:
-	case FMD_COMPONENT_MHD:
-		root->device_count--;
-		break;
-	case FMD_COMPONENT_LD:
-		root->ld_count--;
-		break;
-	case FMD_COMPONENT_DOMAIN:
-		root->domain_count--;
-		break;
-	case FMD_COMPONENT_CHUNK:
-		root->chunk_count--;
-		break;
-	case FMD_COMPONENT_HOST:
-		root->host_count--;
-		break;
-	default:
-		break;
-	}
+	count = type_count(root, comp->type);
+	if (count)
+		(*count)--;
 }
 
 int fmd_topology_remove(struct fmd_topology *topo, struct fmd_component *comp)
