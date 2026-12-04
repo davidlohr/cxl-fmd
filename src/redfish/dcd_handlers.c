@@ -1557,30 +1557,24 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 			   body, body_size, msg);
 	if (!task || dc_task_release_fill(task, (uint8_t)policy, forced, sanitize,
 					  length, tag, extents, ext_count)) {
-		fmd_task_discard(task);
-		free(extents);
 		*msg = "No memory for the task: nothing was sent";
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto out;
 	}
 	rc = fmd_dc_task_prepare(ctx, dev, task, msg);
-	if (rc) {
-		fmd_task_discard(task);
-		free(extents);
-		return rc;
-	}
+	if (rc)
+		goto out;
 	if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE &&
 	    !dc_task_extents_again(dev, task, extents, ext_count)) {
-		fmd_task_discard(task);
-		free(extents);
 		*msg = EXTENT_GONE_MSG;
-		return -ENOENT;
+		rc = -ENOENT;
+		goto out;
 	}
 
 	if (fmd_journal_dc(ctx, task)) {
-		fmd_task_discard(task);
-		free(extents);
 		*msg = JOURNAL_MSG;
-		return FMD_JOURNAL_UNAVAILABLE;
+		rc = FMD_JOURNAL_UNAVAILABLE;
+		goto out;
 	}
 	rc = fmd_dc_release(ctx, dev, host_id, (uint8_t)policy, forced, sanitize,
 			    length, tag, extents, ext_count);
@@ -1608,6 +1602,10 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 		*msg = "Initiate Dynamic Capacity Release failed";
 		return rc;
 	}
+out:
+	fmd_task_discard(task);
+	free(extents);
+	return rc;
 }
 
 /*
