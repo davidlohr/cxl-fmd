@@ -453,7 +453,6 @@ static bool route_exists(struct fmd_ctx *ctx, const char *url);
 static void allow_header(struct fmd_ctx *ctx, const char *url, char *buf, size_t len);
 static bool deletable(struct fmd_ctx *ctx, const char *url);
 
-/* A bind or unbind that failed with @err: as its task monitor answers */
 /*
  * A chunk POST or DELETE that a switch that can expose the chunk's LD or
  * SLD was read for just before (binding_coverage() in handlers.c), and
@@ -477,6 +476,7 @@ static enum MHD_Result send_chunk_incomplete(struct MHD_Connection *conn)
 				     "otherwise."));
 }
 
+/* A bind or unbind that failed with @err: as its task monitor answers */
 static enum MHD_Result send_vppb_failure(struct MHD_Connection *conn,
 					 enum fmd_task_kind kind, int err)
 {
@@ -699,9 +699,6 @@ static char *normalize_url(const char *url)
 	return normalized;
 }
 
-/*
- * Main request handler
- */
 /* Per-connection context for request body accumulation */
 struct request_context {
 	char *body;
@@ -764,9 +761,6 @@ static int request_context_append(struct request_context *rctx,
 	return 0;
 }
 
-/*
- * Handle GET request - route to appropriate handler
- */
 /*
  * GET @url. With @exists, nothing is sent: *@exists is whether @url is a
  * resource this service serves, for route_exists(). The builders called
@@ -1042,7 +1036,11 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 		goto not_found;
 	}
 
-	/* Tasks: binds and unbinds a switch carries out in the background */
+	/*
+	 * Tasks: binds and unbinds a switch carries out in the background,
+	 * and Dynamic Capacity adds and releases, followed on what cxl-fmd
+	 * sees of the host
+	 */
 	if (strcmp(norm_url, "/redfish/v1/TaskService") == 0) {
 		response = fmd_redfish_task_service(ctx);
 		if (response)
