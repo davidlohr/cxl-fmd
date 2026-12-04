@@ -3284,6 +3284,55 @@ int fmd_vppb_errno(uint16_t rc)
 }
 
 /*
+ * What @sw answered, @rc, to Bind vPPB (@bind) or Unbind vPPB of vPPB
+ * @vppb_id in VCS @vcs_id, sent again once if it answered Retry Required.
+ * Logged; once the switch has taken the command, its VCSs are read again.
+ * Returns FMD_OP_STARTED if it carries the command out in the background,
+ * 0 if it has done so, or the error fmd_vppb_bind() returns.
+ */
+static int vppb_cmd_result(struct fmd_ctx *ctx, struct fmd_switch *sw, int rc,
+			   uint8_t vcs_id, uint8_t vppb_id, bool bind)
+{
+	const char *what = bind ? "bind" : "unbind";
+
+	if (rc == CXLMI_RET_RETRY) {
+		fmd_warn(ctx, "%s: %s vPPB: Retry Required, twice", sw->base.id,
+			 what);
+		return -EAGAIN;
+	}
+	if (rc == CXLMI_RET_BUSY) {
+		/* it runs one background command at a time */
+		fmd_warn(ctx, "%s: %s vPPB: the switch is busy", sw->base.id, what);
+		return -EAGAIN;
+	}
+	if (rc < 0) {
+		/*
+		 * Not sent, sent and not answered, or answered with a
+		 * response that could not be read: libcxlmi tells these
+		 * apart no more than the request can (it has no identifier,
+		 * Table 7-35). Whether the switch did it is not known.
+		 */
+		fmd_err(ctx, "%s: %s vPPB: no response could be read (%d): "
+			"whether the switch %s is not known", sw->base.id, what,
+			rc, bind ? "bound" : "unbound");
+		return -EREMOTEIO;
+	}
+	if (rc && rc != CXLMI_RET_BACKGROUND) {
+		fmd_err(ctx, "%s: %s vPPB failed: %d (%s)",
+			sw->base.id, what, rc, cxlmi_cmd_retcode_tostr(rc));
+		return fmd_vppb_errno(rc);
+	}
+
+	/* Refresh VCS state to reflect the change */
+	fmd_vcs_refresh(ctx, sw);
+
+	fmd_info(ctx, "%s: %s of vPPB %d in VCS %d %s",
+		 sw->base.id, what, vppb_id, vcs_id,
+		 rc == CXLMI_RET_BACKGROUND ? "started" : "done");
+	return rc == CXLMI_RET_BACKGROUND ? FMD_OP_STARTED : 0;
+}
+
+/*
  * Bind a physical port (or MLD LD) to a vPPB: Bind vPPB (5201h), CXL r4.0
  * Section 7.6.7.2.2.
  *
@@ -3448,40 +3497,9 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	/* "An optional single retry may resolve the issue" (Table 8-208) */
 	if (rc == CXLMI_RET_RETRY)
 		rc = cxlmi_cmd_fmapi_bind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
-	if (rc == CXLMI_RET_RETRY) {
-		fmd_warn(ctx, "%s: bind vPPB: Retry Required, twice", sw->base.id);
-		return -EAGAIN;
-	}
-	if (rc == CXLMI_RET_BUSY) {
-		/* it runs one background command at a time */
-		fmd_warn(ctx, "%s: bind vPPB: the switch is busy", sw->base.id);
-		return -EAGAIN;
-	}
-	if (rc < 0) {
-		/*
-		 * Not sent, sent and not answered, or answered with a
-		 * response that could not be read: libcxlmi tells these
-		 * apart no more than the request can (it has no identifier,
-		 * Table 7-35). Whether the switch bound is not known.
-		 */
-		fmd_err(ctx, "%s: bind vPPB: no response could be read (%d): "
-			"whether the switch bound is not known", sw->base.id, rc);
-		return -EREMOTEIO;
-	}
-	if (rc && rc != CXLMI_RET_BACKGROUND) {
-		fmd_err(ctx, "%s: bind vPPB failed: %d (%s)",
-			sw->base.id, rc, cxlmi_cmd_retcode_tostr(rc));
-		return fmd_vppb_errno(rc);
-	}
-
-	/* Refresh VCS state to reflect the binding */
-	fmd_vcs_refresh(ctx, sw);
-
-	fmd_info(ctx, "%s: bind of vPPB %d in VCS %d %s",
-		 sw->base.id, vppb_id, vcs_id,
-		 rc == CXLMI_RET_BACKGROUND ? "started" : "done");
-	if (rc == CXLMI_RET_BACKGROUND)
-		return FMD_OP_STARTED;
+	rc = vppb_cmd_result(ctx, sw, rc, vcs_id, vppb_id, true);
+	if (rc)
+		return rc;
 
 	/* Success: taken as done only once the vPPB, read, shows it */
 	vcs = fmd_switch_find_vcs(sw, vcs_id);
@@ -3636,34 +3654,9 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	rc = cxlmi_cmd_fmapi_unbind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
 	if (rc == CXLMI_RET_RETRY)
 		rc = cxlmi_cmd_fmapi_unbind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
-	if (rc == CXLMI_RET_RETRY) {
-		fmd_warn(ctx, "%s: unbind vPPB: Retry Required, twice", sw->base.id);
-		return -EAGAIN;
-	}
-	if (rc == CXLMI_RET_BUSY) {
-		fmd_warn(ctx, "%s: unbind vPPB: the switch is busy", sw->base.id);
-		return -EAGAIN;
-	}
-	if (rc < 0) {
-		/* as for bind: whether the switch unbound is not known */
-		fmd_err(ctx, "%s: unbind vPPB: no response could be read (%d): "
-			"whether the switch unbound is not known", sw->base.id, rc);
-		return -EREMOTEIO;
-	}
-	if (rc && rc != CXLMI_RET_BACKGROUND) {
-		fmd_err(ctx, "%s: unbind vPPB failed: %d (%s)",
-			sw->base.id, rc, cxlmi_cmd_retcode_tostr(rc));
-		return fmd_vppb_errno(rc);
-	}
-
-	/* Refresh VCS state to reflect the unbinding */
-	fmd_vcs_refresh(ctx, sw);
-
-	fmd_info(ctx, "%s: unbind of vPPB %d in VCS %d %s",
-		 sw->base.id, vppb_id, vcs_id,
-		 rc == CXLMI_RET_BACKGROUND ? "started" : "done");
-	if (rc == CXLMI_RET_BACKGROUND)
-		return FMD_OP_STARTED;
+	rc = vppb_cmd_result(ctx, sw, rc, vcs_id, vppb_id, false);
+	if (rc)
+		return rc;
 
 	/* Success: taken as done only once the vPPB, read, is unbound */
 	vcs = fmd_switch_find_vcs(sw, vcs_id);
