@@ -108,15 +108,36 @@ static void add_headers(struct MHD_Response *response, const char *const *header
 			MHD_add_response_header(response, headers[0], headers[1]);
 }
 
+#define JSON_TYPE "application/json; charset=utf-8"
+
 /*
- * Send @json, which is consumed, with @status and @headers (add_headers())
+ * A response of @len bytes of @data, kept as @mode says, as @type, with
+ * the headers of every response. NULL if it could not be made, @data
+ * freed then if it was to be the response's to free.
  */
-static enum MHD_Result send_json_headers(struct MHD_Connection *conn,
-					 unsigned int status, json_t *json,
-					 const char *const *headers)
+static struct MHD_Response *make_response(const void *data, size_t len,
+					  enum MHD_ResponseMemoryMode mode,
+					  const char *type)
 {
 	struct MHD_Response *response;
-	enum MHD_Result ret;
+
+	response = MHD_create_response_from_buffer(len, (void *)data, mode);
+	if (!response) {
+		if (mode == MHD_RESPMEM_MUST_FREE)
+			free((void *)data);
+		return NULL;
+	}
+	MHD_add_response_header(response, "Content-Type", type);
+	add_common_headers(response);
+	return response;
+}
+
+/*
+ * A response of @json, which is consumed, or of {} for none; NULL if none
+ * could be made
+ */
+static struct MHD_Response *json_response(json_t *json)
+{
 	char *body;
 
 	if (json) {
@@ -125,26 +146,35 @@ static enum MHD_Result send_json_headers(struct MHD_Connection *conn,
 	} else {
 		body = strdup("{}");
 	}
-
 	if (!body)
-		return MHD_NO;
+		return NULL;
+	return make_response(body, strlen(body), MHD_RESPMEM_MUST_FREE, JSON_TYPE);
+}
 
-	response = MHD_create_response_from_buffer(strlen(body), body,
-						   MHD_RESPMEM_MUST_FREE);
-	if (!response) {
-		free(body);
-		return MHD_NO;
-	}
+/* Queue @response with @status, and drop it */
+static enum MHD_Result queue_response(struct MHD_Connection *conn,
+				      unsigned int status,
+				      struct MHD_Response *response)
+{
+	enum MHD_Result ret = MHD_queue_response(conn, status, response);
 
-	MHD_add_response_header(response, "Content-Type",
-				"application/json; charset=utf-8");
-	add_common_headers(response);
-	add_headers(response, headers);
-
-	ret = MHD_queue_response(conn, status, response);
 	MHD_destroy_response(response);
-
 	return ret;
+}
+
+/*
+ * Send @json, which is consumed, with @status and @headers (add_headers())
+ */
+static enum MHD_Result send_json_headers(struct MHD_Connection *conn,
+					 unsigned int status, json_t *json,
+					 const char *const *headers)
+{
+	struct MHD_Response *response = json_response(json);
+
+	if (!response)
+		return MHD_NO;
+	add_headers(response, headers);
+	return queue_response(conn, status, response);
 }
 
 /*
@@ -166,7 +196,6 @@ static enum MHD_Result send_error_body(struct MHD_Connection *conn,
 				       const char *allow)
 {
 	struct MHD_Response *response;
-	enum MHD_Result ret;
 	char *text = body ? json_dumps(body, JSON_INDENT(2)) : NULL;
 
 	json_decref(body);
@@ -174,20 +203,12 @@ static enum MHD_Result send_error_body(struct MHD_Connection *conn,
 		text = strdup(fmd_redfish_error_fallback);
 	if (!text)
 		return MHD_NO;
-	response = MHD_create_response_from_buffer(strlen(text), text,
-						   MHD_RESPMEM_MUST_FREE);
-	if (!response) {
-		free(text);
+	response = make_response(text, strlen(text), MHD_RESPMEM_MUST_FREE, JSON_TYPE);
+	if (!response)
 		return MHD_NO;
-	}
-	MHD_add_response_header(response, "Content-Type",
-				"application/json; charset=utf-8");
-	add_common_headers(response);
 	if (allow)
 		MHD_add_response_header(response, "Allow", allow);
-	ret = MHD_queue_response(conn, status, response);
-	MHD_destroy_response(response);
-	return ret;
+	return queue_response(conn, status, response);
 }
 
 /*
@@ -572,7 +593,6 @@ static enum MHD_Result send_errno(struct fmd_ctx *ctx,
 static enum MHD_Result send_no_content(struct MHD_Connection *conn)
 {
 	struct MHD_Response *response;
-	enum MHD_Result ret;
 
 	response = MHD_create_response_from_buffer(0, NULL, MHD_RESPMEM_PERSISTENT);
 	if (!response)
@@ -580,10 +600,7 @@ static enum MHD_Result send_no_content(struct MHD_Connection *conn)
 
 	add_common_headers(response);
 
-	ret = MHD_queue_response(conn, MHD_HTTP_NO_CONTENT, response);
-	MHD_destroy_response(response);
-
-	return ret;
+	return queue_response(conn, MHD_HTTP_NO_CONTENT, response);
 }
 
 /*
@@ -595,37 +612,13 @@ static enum MHD_Result send_json_response_with_location(
 	json_t *json,
 	const char *location)
 {
-	struct MHD_Response *response;
-	enum MHD_Result ret;
-	char *body;
+	struct MHD_Response *response = json_response(json);
 
-	if (json) {
-		body = json_dumps(json, JSON_INDENT(2));
-		json_decref(json);
-	} else {
-		body = strdup("{}");
-	}
-
-	if (!body)
+	if (!response)
 		return MHD_NO;
-
-	response = MHD_create_response_from_buffer(strlen(body), body,
-						   MHD_RESPMEM_MUST_FREE);
-	if (!response) {
-		free(body);
-		return MHD_NO;
-	}
-
-	MHD_add_response_header(response, "Content-Type",
-				"application/json; charset=utf-8");
-	add_common_headers(response);
 	if (location)
 		MHD_add_response_header(response, "Location", location);
-
-	ret = MHD_queue_response(conn, status, response);
-	MHD_destroy_response(response);
-
-	return ret;
+	return queue_response(conn, status, response);
 }
 
 /*
@@ -639,21 +632,12 @@ static enum MHD_Result send_static_response(struct MHD_Connection *conn,
 					    const char *const *headers)
 {
 	struct MHD_Response *response;
-	enum MHD_Result ret;
 
-	response = MHD_create_response_from_buffer(len, (void *)data,
-						   MHD_RESPMEM_PERSISTENT);
+	response = make_response(data, len, MHD_RESPMEM_PERSISTENT, type);
 	if (!response)
 		return MHD_NO;
-
-	MHD_add_response_header(response, "Content-Type", type);
-	add_common_headers(response);
 	add_headers(response, headers);
-
-	ret = MHD_queue_response(conn, status, response);
-	MHD_destroy_response(response);
-
-	return ret;
+	return queue_response(conn, status, response);
 }
 
 /*
@@ -665,29 +649,18 @@ static enum MHD_Result send_xml_response(struct MHD_Connection *conn,
 					 const char *const *headers)
 {
 	struct MHD_Response *response;
-	enum MHD_Result ret;
 	char *body;
 
 	body = strdup(xml);
 	if (!body)
 		return MHD_NO;
 
-	response = MHD_create_response_from_buffer(strlen(body), body,
-						   MHD_RESPMEM_MUST_FREE);
-	if (!response) {
-		free(body);
+	response = make_response(body, strlen(body), MHD_RESPMEM_MUST_FREE,
+				 "application/xml; charset=utf-8");
+	if (!response)
 		return MHD_NO;
-	}
-
-	MHD_add_response_header(response, "Content-Type",
-				"application/xml; charset=utf-8");
-	add_common_headers(response);
 	add_headers(response, headers);
-
-	ret = MHD_queue_response(conn, status, response);
-	MHD_destroy_response(response);
-
-	return ret;
+	return queue_response(conn, status, response);
 }
 
 /*
@@ -876,8 +849,7 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 			allow_header(ctx, url, allow, sizeof(allow));
 			describedby_of_text(data, len, link, sizeof(link));
 			return send_static_response(conn, MHD_HTTP_OK, data, len,
-						    "application/json; charset=utf-8",
-						    headers);
+						    JSON_TYPE, headers);
 		}
 		response = fmd_redfish_registry(ctx, params[0]);
 		free_params(params, 8);
