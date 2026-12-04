@@ -248,17 +248,23 @@ struct fmd_task *fmd_task_start(struct fmd_ctx *ctx, enum fmd_task_kind kind,
 	return NULL;
 }
 
-void fmd_task_interrupt(struct fmd_ctx *ctx, struct fmd_task *task,
-			const char *message)
+/* The task is Interrupted: each op it follows is marked lost */
+static void task_ops_lost(struct fmd_ctx *ctx, const struct fmd_task *task)
 {
 	struct fmd_binding_op *op;
 
-	task->state = FMD_TASK_INTERRUPTED;
-	snprintf(task->message, sizeof(task->message), "%s", message);
 	for (op = ctx->binding_ops; op; op = op->next) {
 		if (!strcmp(op->task_id, task->id))
 			op->lost = true;
 	}
+}
+
+void fmd_task_interrupt(struct fmd_ctx *ctx, struct fmd_task *task,
+			const char *message)
+{
+	task->state = FMD_TASK_INTERRUPTED;
+	snprintf(task->message, sizeof(task->message), "%s", message);
+	task_ops_lost(ctx, task);
 	fmd_warn(ctx, "Task %s: Interrupted: %s", task->id, message);
 }
 
@@ -737,7 +743,6 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
 static void task_lost(struct fmd_ctx *ctx, struct fmd_task *task,
 		      struct fmd_switch *sw, const char *message)
 {
-	struct fmd_binding_op *op;
 	struct fmd_vppb *vppb;
 	bool observed;
 
@@ -757,10 +762,7 @@ static void task_lost(struct fmd_ctx *ctx, struct fmd_task *task,
 	task->state = FMD_TASK_INTERRUPTED;
 	snprintf(task->message, sizeof(task->message), "%s; the vPPB is read "
 		 "again until it settles", message);
-	for (op = ctx->binding_ops; op; op = op->next) {
-		if (!strcmp(op->task_id, task->id))
-			op->lost = true;
-	}
+	task_ops_lost(ctx, task);
 	fmd_err(ctx, "Task %s: Interrupted: %s (the vPPB %s)", task->id,
 		task->message, observed ? "reads 01h" : "could not be read");
 }
