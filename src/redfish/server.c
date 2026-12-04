@@ -757,6 +757,21 @@ static int request_context_append(struct request_context *rctx,
 }
 
 /*
+ * In route_get(): when the URL matches @pattern, answer with @get, made
+ * with the params it filled, or 404 if that is NULL
+ */
+#define GET_ROUTE(pattern, get)						\
+	do {								\
+		if (match_route(pattern, norm_url, params, ROUTE_PARAMS)) { \
+			response = (get);				\
+			free_params(params, ROUTE_PARAMS);		\
+			if (response)					\
+				goto ok;				\
+			goto not_found;					\
+		}							\
+	} while (0)
+
+/*
  * GET @url. With @exists, nothing is sent: *@exists is whether @url is a
  * resource this service serves, for route_exists(). The builders called
  * here only read what cxl-fmd holds: none sends a command.
@@ -879,45 +894,19 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 		goto ok;
 	}
 
-	if (match_route("/redfish/v1/Systems/{sys}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_system(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Systems/{sys}", fmd_redfish_system(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Systems/{sys}/MemoryDomains", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_system_memory_domains(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Systems/{sys}/MemoryDomains",
+		  fmd_redfish_system_memory_domains(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Systems/{sys}/MemoryDomains/{dom}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_system_memory_domain(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Systems/{sys}/MemoryDomains/{dom}",
+		  fmd_redfish_system_memory_domain(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Systems/{sys}/MemoryDomains/{dom}/MemoryChunks", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_system_memory_chunks(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Systems/{sys}/MemoryDomains/{dom}/MemoryChunks",
+		  fmd_redfish_system_memory_chunks(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Systems/{sys}/MemoryDomains/{dom}/MemoryChunks/{chunk}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_system_memory_chunk(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Systems/{sys}/MemoryDomains/{dom}/MemoryChunks/{chunk}",
+		  fmd_redfish_system_memory_chunk(ctx, params[0], params[1], params[2]));
 
 	if (strcmp(norm_url, "/redfish/v1/Managers") == 0) {
 		response = fmd_redfish_managers_collection(ctx);
@@ -934,101 +923,40 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 		goto ok;
 	}
 
-	if (match_route("/redfish/v1/Fabrics/{id}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_fabric(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}", fmd_redfish_fabric(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_switches_collection(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches",
+		  fmd_redfish_switches_collection(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_switch(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}",
+		  fmd_redfish_switch(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/Ports", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_ports_collection(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/Ports",
+		  fmd_redfish_ports_collection(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/Ports/{port}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_port(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/Ports/{port}",
+		  fmd_redfish_port(ctx, params[0], params[1], params[2]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/Ports/{port}/Metrics", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_port_metrics(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/Ports/{port}/Metrics",
+		  fmd_redfish_port_metrics(ctx, params[0], params[1], params[2]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_vcs_collection(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs",
+		  fmd_redfish_vcs_collection(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_vcs(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}",
+		  fmd_redfish_vcs(ctx, params[0], params[1], params[2]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_vppb_collection(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs",
+		  fmd_redfish_vppb_collection(ctx, params[0], params[1], params[2]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_vppb(ctx, params[0], params[1], params[2], params[3]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}",
+		  fmd_redfish_vppb(ctx, params[0], params[1], params[2], params[3]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Endpoints", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_endpoints_collection(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Endpoints",
+		  fmd_redfish_endpoints_collection(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Endpoints/{ep}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_endpoint(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Endpoints/{ep}",
+		  fmd_redfish_endpoint(ctx, params[0], params[1]));
 
 	/*
 	 * Tasks: binds and unbinds a switch carries out in the background,
@@ -1049,13 +977,7 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 		goto not_found;
 	}
 
-	if (match_route("/redfish/v1/TaskService/Tasks/{task}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_task(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/TaskService/Tasks/{task}", fmd_redfish_task(ctx, params[0]));
 
 	/*
 	 * The task monitor: 202 and the task while the operation runs, then
@@ -1103,251 +1025,95 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 		return send_json_response(conn, status, response);
 	}
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Connections", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_connections_collection(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Connections",
+		  fmd_redfish_connections_collection(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_connection(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Connections/{conn}",
+		  fmd_redfish_connection(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Zones", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_zones_collection(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Zones", fmd_redfish_zones_collection(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Fabrics/{id}/Zones/{zone}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_zone(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Zones/{zone}",
+		  fmd_redfish_zone(ctx, params[0], params[1]));
 
 	if (strcmp(norm_url, "/redfish/v1/Chassis") == 0) {
 		response = fmd_redfish_chassis_collection(ctx);
 		goto ok;
 	}
 
-	if (match_route("/redfish/v1/Chassis/{id}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_chassis(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}", fmd_redfish_chassis(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_pcie_devices(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices",
+		  fmd_redfish_pcie_devices(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_pcie_device(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}",
+		  fmd_redfish_pcie_device(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_cxl_logical_devices(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices",
+		  fmd_redfish_cxl_logical_devices(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_cxl_logical_device(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}",
+		  fmd_redfish_cxl_logical_device(ctx, params[0], params[1], params[2]));
 
 	/* Dynamic capacity: MemoryRegions (per LD) and MemoryExtents (per device) */
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/MemoryRegions",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_dc_memory_regions(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/MemoryRegions",
+		  fmd_redfish_dc_memory_regions(ctx, params[0], params[1], params[2]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/MemoryRegions/{region}",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_dc_memory_region(ctx, params[0], params[1],
-							params[2], params[3]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/MemoryRegions/{region}",
+		  fmd_redfish_dc_memory_region(ctx, params[0], params[1], params[2], params[3]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/MemoryExtents",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_dc_memory_extents(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/MemoryExtents",
+		  fmd_redfish_dc_memory_extents(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/MemoryExtents/{ext}",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_dc_memory_extent(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/MemoryExtents/{ext}",
+		  fmd_redfish_dc_memory_extent(ctx, params[0], params[1], params[2]));
 
 	/* Memory Collection and Memory resources */
-	if (match_route("/redfish/v1/Chassis/{id}/Memory", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory_collection(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/Memory",
+		  fmd_redfish_memory_collection(ctx, params[0]));
 
 	/*
 	 * CXL event records: the log services of a switch's Chassis, and the
 	 * DeviceLog of each CXL logical device (src/event_log.c)
 	 */
-	if (match_route("/redfish/v1/Chassis/{id}/LogServices", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_switch_log(ctx, params[0], NULL, "services", 0);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/LogServices",
+		  fmd_redfish_switch_log(ctx, params[0], NULL, "services", 0));
 
-	if (match_route("/redfish/v1/Chassis/{id}/LogServices/{log}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_switch_log(ctx, params[0], params[1], "service", 0);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/LogServices/{log}",
+		  fmd_redfish_switch_log(ctx, params[0], params[1], "service", 0));
 
-	if (match_route("/redfish/v1/Chassis/{id}/LogServices/{log}/Entries",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_switch_log(ctx, params[0], params[1], "entries", 0);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/LogServices/{log}/Entries",
+		  fmd_redfish_switch_log(ctx, params[0], params[1], "entries", 0));
 
-	if (match_route("/redfish/v1/Chassis/{id}/LogServices/{log}/Entries/{entry}",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_switch_log(ctx, params[0], params[1], "entry",
-						  atoi(params[2]));
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/LogServices/{log}/Entries/{entry}",
+		  fmd_redfish_switch_log(ctx, params[0], params[1], "entry", atoi(params[2])));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/DeviceLog",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_ld_log(ctx, params[0], params[1], params[2],
-					      "service", 0);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/DeviceLog",
+		  fmd_redfish_ld_log(ctx, params[0], params[1], params[2], "service", 0));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/DeviceLog/Entries",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_ld_log(ctx, params[0], params[1], params[2],
-					      "entries", 0);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/DeviceLog/Entries",
+		  fmd_redfish_ld_log(ctx, params[0], params[1], params[2], "entries", 0));
 
-	if (match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/DeviceLog/Entries/{entry}",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_ld_log(ctx, params[0], params[1], params[2],
-					      "entry", atoi(params[3]));
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/CXLLogicalDevices/{ld}/DeviceLog/Entries/{entry}",
+		  fmd_redfish_ld_log(ctx, params[0], params[1], params[2], "entry", atoi(params[3])));
 
-	if (match_route("/redfish/v1/Chassis/{id}/Memory/{mem}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/Memory/{mem}",
+		  fmd_redfish_memory(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/Memory/{mem}/MemoryMetrics",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory_metrics(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/Memory/{mem}/MemoryMetrics",
+		  fmd_redfish_memory_metrics(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/MemoryDomains", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory_domains(ctx, params[0]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/MemoryDomains",
+		  fmd_redfish_memory_domains(ctx, params[0]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/MemoryDomains/{dom}", norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory_domain(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/MemoryDomains/{dom}",
+		  fmd_redfish_memory_domain(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/MemoryDomains/{dom}/MemoryChunks",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory_chunks(ctx, params[0], params[1]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/MemoryDomains/{dom}/MemoryChunks",
+		  fmd_redfish_memory_chunks(ctx, params[0], params[1]));
 
-	if (match_route("/redfish/v1/Chassis/{id}/MemoryDomains/{dom}/MemoryChunks/{chunk}",
-			norm_url, params, ROUTE_PARAMS)) {
-		response = fmd_redfish_memory_chunk(ctx, params[0], params[1], params[2]);
-		free_params(params, ROUTE_PARAMS);
-		if (response)
-			goto ok;
-		goto not_found;
-	}
+	GET_ROUTE("/redfish/v1/Chassis/{id}/MemoryDomains/{dom}/MemoryChunks/{chunk}",
+		  fmd_redfish_memory_chunk(ctx, params[0], params[1], params[2]));
 
 not_found:
 	free(norm_url);
@@ -1369,6 +1135,8 @@ ok:
 			   link, sizeof(link));
 	return send_json_headers(conn, MHD_HTTP_OK, response, headers);
 }
+
+#undef GET_ROUTE
 
 static enum MHD_Result handle_request_get(struct fmd_ctx *ctx,
 					  struct MHD_Connection *conn,
