@@ -190,7 +190,7 @@ static void print_usage(const char *prog)
 	       "                        operations under way survive a restart\n"
 	       "                        (default: $STATE_DIRECTORY, or %s;\n"
 	       "                        none with --mock unless given)\n"
-	       "  -v, --verbose         Increase verbosity (can repeat)\n"
+	       "  -v, --verbose         Log debug messages too\n"
 	       "  -h, --help            Show this help\n"
 	       "  -V, --version         Show version\n"
 	       "\n"
