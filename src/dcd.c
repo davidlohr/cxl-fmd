@@ -899,6 +899,34 @@ static int collect_region_ranges(struct fmd_component *dev, struct fmd_dc_region
 }
 
 /*
+ * Something @host_id is to answer, of the @n @pieces, which it takes
+ * (freed here if out of memory), last in @list: the host answers it after
+ * the file's after_ticks turns of the event loop (fmd_dc_mock_tick()).
+ * NULL if out of memory.
+ */
+static struct fmd_dc_mock_offer *mock_offer_queue(struct fmd_dcd_info *dcd,
+						  struct fmd_dc_mock_offer **list,
+						  int host_id, uint8_t region_id,
+						  int n, struct fmd_dc_mock_piece *pieces)
+{
+	struct fmd_dc_mock_offer *o = calloc(1, sizeof(*o)), **pp;
+
+	if (!o) {
+		free(pieces);
+		return NULL;
+	}
+	o->host_id = host_id;
+	o->region_id = region_id;
+	o->ticks = dcd->mock_host.after_ticks;
+	o->n = n;
+	o->pieces = pieces;
+	for (pp = list; *pp; pp = &(*pp)->next)
+		;
+	*pp = o;
+	return o;
+}
+
+/*
  * An add @host_id has not answered, of @n pieces, last in the list: the
  * host answers it after the file's after_ticks turns of the event loop
  * (fmd_dc_mock_tick()). NULL if out of memory.
@@ -907,23 +935,14 @@ static struct fmd_dc_mock_offer *mock_offer_new(struct fmd_dcd_info *dcd, int ho
 						const uint8_t *tag, uint8_t region_id,
 						int n)
 {
-	struct fmd_dc_mock_offer *o = calloc(1, sizeof(*o)), **pp;
+	struct fmd_dc_mock_piece *pieces = calloc(n ? n : 1, sizeof(*pieces));
+	struct fmd_dc_mock_offer *o;
 
-	if (o)
-		o->pieces = calloc(n ? n : 1, sizeof(*o->pieces));
-	if (!o || !o->pieces) {
-		free(o);
+	if (!pieces)
 		return NULL;
-	}
-	o->host_id = host_id;
-	if (tag)
+	o = mock_offer_queue(dcd, &dcd->mock_offers, host_id, region_id, n, pieces);
+	if (o && tag)
 		memcpy(o->tag, tag, FMD_DC_TAG_LEN);
-	o->region_id = region_id;
-	o->ticks = dcd->mock_host.after_ticks;
-	o->n = n;
-	for (pp = &dcd->mock_offers; *pp; pp = &(*pp)->next)
-		;
-	*pp = o;
 	return o;
 }
 
@@ -1288,26 +1307,15 @@ static int mock_release_pieces(struct fmd_ctx *ctx, struct fmd_component *dev,
 			       int n)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
-	struct fmd_dc_mock_offer *o, **pp;
 
 	if (!dcd->mock_host.set || forced) {
 		mock_release_apply(ctx, dev, host_id, pieces, n);
 		free(pieces);
 		return 0;
 	}
-	o = calloc(1, sizeof(*o));
-	if (!o) {
-		free(pieces);
+	if (!mock_offer_queue(dcd, &dcd->mock_releases, host_id, FMD_DC_REGION_NONE,
+			      n, pieces))
 		return -ENOMEM;
-	}
-	o->host_id = host_id;
-	o->region_id = FMD_DC_REGION_NONE;
-	o->ticks = dcd->mock_host.after_ticks;
-	o->n = n;
-	o->pieces = pieces;
-	for (pp = &dcd->mock_releases; *pp; pp = &(*pp)->next)
-		;
-	*pp = o;
 	fmd_info(ctx, "%s: mock DC release from host %d of %d piece(s) waits for the host",
 		 dev->id, host_id, n);
 	return 0;
