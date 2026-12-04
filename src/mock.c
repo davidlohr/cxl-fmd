@@ -252,12 +252,10 @@ static int parse_uuid(const char *str, uint8_t uuid[16])
 static int parse_dc_record(struct fmd_component *comp, size_t idx,
 			   json_t *item, struct cxlmi_event_record *rec)
 {
-	static const uint8_t dc_uuid[16] = {
-		0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,
-		0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a,
-	};
+	uint8_t dc_uuid[16];
 	int host = rec->data[2] | (rec->data[3] << 8);
 
+	fmd_event_record_kind_from_name("dynamic_capacity", dc_uuid);
 	if (!fmd_memdev_dcd(comp) || comp->type == FMD_COMPONENT_MHD) {
 		load_error("%s: event record %zu: a dynamic_capacity record of a "
 			   "device that is not a DCD, or is multi-headed", comp->id, idx);
