@@ -705,6 +705,20 @@ static void mock_host_read_now(struct fmd_component *dev, int host_id)
 	}
 }
 
+/* @tag among the @n distinct non-zero tags of @tags: added if it is not */
+static void mock_tag_count(const uint8_t **tags, uint32_t *n, const uint8_t *tag)
+{
+	uint32_t t;
+
+	if (dc_tag_is_zero(tag))
+		return;
+	for (t = 0; t < *n; t++) {
+		if (!memcmp(tags[t], tag, FMD_DC_TAG_LEN))
+			return;
+	}
+	tags[(*n)++] = tag;
+}
+
 /*
  * The mock's Number of Available Extents and Tags of each host: "its total
  * capacity minus all extents and tags tracked for capacity in the Pending,
@@ -759,26 +773,16 @@ void fmd_dc_mock_recount(struct fmd_component *dev)
 
 		/* "in the Pending, Added, and FM-referenced states" */
 		for (struct fmd_dc_mock_offer *o = dcd->mock_offers; o; o = o->next) {
-			uint32_t t;
-
 			if (o->host_id != h)
 				continue;
 			extents += o->n;
-			if (dc_tag_is_zero(o->tag))
-				continue;
-			for (t = 0; t < n_tags; t++) {
-				if (!memcmp(tags[t], o->tag, FMD_DC_TAG_LEN))
-					break;
-			}
-			if (t == n_tags)
-				tags[n_tags++] = o->tag;
+			mock_tag_count(tags, &n_tags, o->tag);
 		}
 
 		child = dev->first_child;
 		hold = dcd->mock_orphans;
 		for (;;) {
 			const uint8_t *tag;
-			uint32_t t;
 
 			if (child) {
 				struct fmd_dc_extent *ext;
@@ -804,14 +808,7 @@ void fmd_dc_mock_recount(struct fmd_component *dev)
 			}
 
 			extents++;
-			if (dc_tag_is_zero(tag))
-				continue;
-			for (t = 0; t < n_tags; t++) {
-				if (!memcmp(tags[t], tag, FMD_DC_TAG_LEN))
-					break;
-			}
-			if (t == n_tags)
-				tags[n_tags++] = tag;
+			mock_tag_count(tags, &n_tags, tag);
 		}
 
 		*ext_avail = extents < ext_sup ? ext_sup - extents : 0;
