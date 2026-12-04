@@ -179,6 +179,15 @@ static inline uint64_t parse_cxl_timestamp(const char *str)
 	return (uint64_t)secs * 1000000000ULL;
 }
 
+/* An @odata.id link object, {"@odata.id": uri}, of the URI @fmt and @ap make */
+static inline json_t *rf_vlink(const char *fmt, va_list ap)
+{
+	char uri[256];
+
+	vsnprintf(uri, sizeof(uri), fmt, ap);
+	return json_pack("{s:s}", "@odata.id", uri);
+}
+
 /*
  * ============================================================================
  * Redfish Collection Builder Utilities
@@ -230,15 +239,11 @@ static inline void rf_collection_init(struct rf_collection *coll,
 static inline void rf_collection_add(struct rf_collection *coll,
 				     const char *fmt, ...)
 {
-	char uri[256];
 	va_list ap;
 
 	va_start(ap, fmt);
-	vsnprintf(uri, sizeof(uri), fmt, ap);
+	json_array_append_new(coll->members, rf_vlink(fmt, ap));
 	va_end(ap);
-
-	json_array_append_new(coll->members,
-		json_pack("{s:s}", "@odata.id", uri));
 	coll->count++;
 }
 
@@ -335,14 +340,13 @@ static inline void rf_set_date_time(json_t *obj, const char *name, time_t t)
  */
 static inline json_t *rf_link(const char *fmt, ...)
 {
-	char uri[256];
 	va_list ap;
+	json_t *link;
 
 	va_start(ap, fmt);
-	vsnprintf(uri, sizeof(uri), fmt, ap);
+	link = rf_vlink(fmt, ap);
 	va_end(ap);
-
-	return json_pack("{s:s}", "@odata.id", uri);
+	return link;
 }
 
 /*
@@ -353,14 +357,13 @@ static inline json_t *rf_link(const char *fmt, ...)
  */
 static inline json_t *rf_nav(const char *fmt, ...)
 {
-	char uri[256];
 	va_list ap;
+	json_t *link;
 
 	va_start(ap, fmt);
-	vsnprintf(uri, sizeof(uri), fmt, ap);
+	link = rf_vlink(fmt, ap);
 	va_end(ap);
-
-	return json_pack("{s:s}", "@odata.id", uri);
+	return link;
 }
 
 /*
@@ -371,14 +374,13 @@ static inline json_t *rf_nav(const char *fmt, ...)
  */
 static inline json_t *rf_links_single(const char *name, const char *fmt, ...)
 {
-	char uri[256];
 	va_list ap;
+	json_t *link;
 
 	va_start(ap, fmt);
-	vsnprintf(uri, sizeof(uri), fmt, ap);
+	link = rf_vlink(fmt, ap);
 	va_end(ap);
-
-	return json_pack("{s:{s:s}}", name, "@odata.id", uri);
+	return json_pack("{s:o}", name, link);
 }
 
 /*
@@ -390,14 +392,13 @@ static inline json_t *rf_links_single(const char *name, const char *fmt, ...)
  */
 static inline json_t *rf_links_array_single(const char *name, const char *fmt, ...)
 {
-	char uri[256];
 	va_list ap;
+	json_t *link;
 
 	va_start(ap, fmt);
-	vsnprintf(uri, sizeof(uri), fmt, ap);
+	link = rf_vlink(fmt, ap);
 	va_end(ap);
-
-	return json_pack("{s:[{s:s}]}", name, "@odata.id", uri);
+	return json_pack("{s:[o]}", name, link);
 }
 
 /*
