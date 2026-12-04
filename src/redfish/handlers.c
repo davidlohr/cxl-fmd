@@ -4500,11 +4500,8 @@ json_t *fmd_redfish_memory_chunks(struct fmd_ctx *ctx,
 		/* Switch chassis: enumerate chunks from all attached devices */
 		char expected_id[128];
 		snprintf(expected_id, sizeof(expected_id), "%s_pool", chassis_id);
-		if (strcmp(domain_id, expected_id) != 0) {
-			fmd_topology_rdunlock(&ctx->topology);
-			json_decref(coll.members);
-			return NULL;
-		}
+		if (strcmp(domain_id, expected_id) != 0)
+			goto fail;
 
 		fmd_for_each_child_type(chassis, port_child, FMD_COMPONENT_PORT) {
 			fmd_for_each_child(port_child, dev_child) {
@@ -4525,11 +4522,8 @@ json_t *fmd_redfish_memory_chunks(struct fmd_ctx *ctx,
 	} else if (fmd_is_memdev(chassis)) {
 		/* Device chassis: enumerate chunk children of the domain */
 		struct fmd_mem_domain *dom = fmd_topology_find_domain(&ctx->topology, domain_id);
-		if (!dom || !dom->base.parent || strcmp(dom->base.parent->id, chassis_id) != 0) {
-			fmd_topology_rdunlock(&ctx->topology);
-			json_decref(coll.members);
-			return NULL;
-		}
+		if (!dom || !dom->base.parent || strcmp(dom->base.parent->id, chassis_id) != 0)
+			goto fail;
 
 		fmd_for_each_child_type(&dom->base, child, FMD_COMPONENT_CHUNK) {
 			rf_collection_add(&coll,
@@ -4537,14 +4531,17 @@ json_t *fmd_redfish_memory_chunks(struct fmd_ctx *ctx,
 				chassis_id, domain_id, child->id);
 		}
 	} else {
-		fmd_topology_rdunlock(&ctx->topology);
-		json_decref(coll.members);
-		return NULL;
+		goto fail;
 	}
 
 	fmd_topology_rdunlock(&ctx->topology);
 
 	return rf_collection_finish(&coll);
+
+fail:
+	fmd_topology_rdunlock(&ctx->topology);
+	json_decref(coll.members);
+	return NULL;
 }
 
 /*
