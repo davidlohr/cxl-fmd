@@ -51,6 +51,16 @@ static void task_key(const struct fmd_task *task, struct fmd_bind_key *key)
 	key->ld_id = task->ld_id;
 }
 
+/* The task binds or unbinds @key: its vPPB, port, LD and Connection */
+static void task_from_key(struct fmd_task *task, const struct fmd_bind_key *key)
+{
+	task->vcs_id = key->vcs_id;
+	task->vppb_id = key->vppb_id;
+	task->port_id = key->port_id;
+	task->ld_id = key->ld_id;
+	fmd_conn_id_format(key, task->connection_id, sizeof(task->connection_id));
+}
+
 /* The opcode of the task's command: Bind vPPB (5201h) or Unbind vPPB (5202h) */
 static uint16_t task_opcode(const struct fmd_task *task)
 {
@@ -93,12 +103,8 @@ struct fmd_task *fmd_task_alloc(struct fmd_ctx *ctx, enum fmd_task_kind kind,
 	}
 	task->kind = kind;
 	task->state = FMD_TASK_RUNNING;
-	task->vcs_id = key->vcs_id;
-	task->vppb_id = key->vppb_id;
-	task->port_id = key->port_id;
-	task->ld_id = key->ld_id;
+	task_from_key(task, key);
 	snprintf(task->switch_id, sizeof(task->switch_id), "%s", sw->base.id);
-	fmd_conn_id_format(key, task->connection_id, sizeof(task->connection_id));
 	fmd_vppb_seen(sw, key->vcs_id, key->vppb_id, &task->before);
 	task_name(ctx, task);
 	return task;
@@ -334,12 +340,8 @@ struct fmd_task *fmd_task_recover_vppb(struct fmd_ctx *ctx, const char *id,
 	task->kind = kind;
 	task->state = FMD_TASK_INTERRUPTED;
 	snprintf(task->switch_id, sizeof(task->switch_id), "%s", key->switch_id);
-	task->vcs_id = key->vcs_id;
-	task->vppb_id = key->vppb_id;
-	task->port_id = key->port_id;
-	task->ld_id = key->ld_id;
+	task_from_key(task, key);
 	task->before = *before;
-	fmd_conn_id_format(key, task->connection_id, sizeof(task->connection_id));
 	/* the op holds the vPPB, and says what it is becoming, as before */
 	op = fmd_binding_op_find(ctx, key->switch_id, key->vcs_id, key->vppb_id);
 	if (op)
