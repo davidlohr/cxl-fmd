@@ -630,7 +630,7 @@ static struct fmd_dc_tag *mock_tag_row(struct fmd_dcd_info *dcd, const uint8_t *
  * and both bitmaps valid, as they "shall" be for any device but a GFD
  * (Table 7-77).
  */
-void fmd_dc_mock_retag(struct fmd_component *dev)
+static void dc_mock_retag(struct fmd_component *dev)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	struct fmd_component *child;
@@ -778,7 +778,7 @@ static void mock_tag_count(const uint8_t **tags, uint32_t *n, const uint8_t *tag
  * against the specification does not say: the mock counts it, and its tag,
  * against every host that sees its region.
  */
-void fmd_dc_mock_recount(struct fmd_component *dev)
+static void dc_mock_recount(struct fmd_component *dev)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	struct fmd_component *child;
@@ -858,10 +858,10 @@ void fmd_dc_mock_recount(struct fmd_component *dev)
 }
 
 /* The mock's state changed: its hosts' counters and its tag list follow */
-static void mock_dc_changed(struct fmd_component *dev)
+void fmd_dc_mock_changed(struct fmd_component *dev)
 {
-	fmd_dc_mock_recount(dev);
-	fmd_dc_mock_retag(dev);
+	dc_mock_recount(dev);
+	dc_mock_retag(dev);
 }
 
 struct dpa_range {
@@ -3028,7 +3028,7 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		int rc = mock_dc_add(ctx, dev, host_id, policy, region_id, length,
 				     tag, extents, ext_count);
 
-		mock_dc_changed(dev);
+		fmd_dc_mock_changed(dev);
 		return rc;
 	}
 
@@ -3133,7 +3133,7 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		int rc = mock_dc_release(ctx, dev, host_id, policy, forced, length,
 					 tag, extents, ext_count);
 
-		mock_dc_changed(dev);
+		fmd_dc_mock_changed(dev);
 		return rc;
 	}
 
@@ -3193,7 +3193,7 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (unlikely(!dev_is_hw(dev))) {
 		int rc = mock_dc_reference(dev, tag, add);
 
-		mock_dc_changed(dev);
+		fmd_dc_mock_changed(dev);
 		return rc;
 	}
 
@@ -4026,5 +4026,5 @@ void fmd_dc_mock_tick(struct fmd_ctx *ctx, struct fmd_component *dev)
 		changed = true;
 
 	if (changed)
-		mock_dc_changed(dev);
+		fmd_dc_mock_changed(dev);
 }

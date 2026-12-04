@@ -3056,13 +3056,12 @@ struct fmd_dc_extent *fmd_dc_extent_add(struct fmd_ctx *ctx, struct fmd_componen
 					uint16_t shared_seq, uint8_t region_id);
 
 /*
- * Recount a mock device's available extents and tags of every host (SLD
- * keeps them on dcd, MLD/MHD on the LD) from its extents, Section 9.13.3.3
+ * A mock device's state changed: recount the available extents and tags of
+ * every host (SLD keeps them on dcd, MLD/MHD on the LD) from its extents,
+ * Section 9.13.3.3, and build its 5608h tag list from its extents and FM
+ * references
  */
-void fmd_dc_mock_recount(struct fmd_component *dev);
-
-/* Build a mock device's 5608h tag list from its extents and FM references */
-void fmd_dc_mock_retag(struct fmd_component *dev);
+void fmd_dc_mock_changed(struct fmd_component *dev);
 
 /* The 5608h entry of a tag, NULL when the list has none or is not known */
 const struct fmd_dc_tag *fmd_dc_tag_find(struct fmd_component *dev,
