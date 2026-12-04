@@ -643,8 +643,8 @@ class TestMHDInventory:
         """
         Verify MH-MLD device has all 6 LDs from pool.
 
-        cxl_mhmld_0 has ld_pool with indices 0-5, exceeding MLD's 16-LD limit
-        when counting across heads (head 0: 4 LDs, head 1: 2 LDs).
+        cxl_mhmld_0 has ld_pool with indices 0-5, split between its heads
+        (head 0: 4 LDs, head 1: 2 LDs).
         """
         status, data = api_client.get(
             "/redfish/v1/Chassis/cxl_mhmld_0/PCIeDevices/cxl_mhmld_0/CXLLogicalDevices"
@@ -736,7 +736,7 @@ class TestMHDConnections:
     """
 
     def test_mhmld_ld_has_binding_info(self, api_client):
-        """Verify CXLLogicalDevice includes head binding information."""
+        """Verify LD 0 of the MH-MLD can be read and has Status or CXL."""
         status, data = api_client.get(
             "/redfish/v1/Chassis/cxl_mhmld_0/PCIeDevices/cxl_mhmld_0/CXLLogicalDevices/0"
         )
@@ -800,7 +800,7 @@ class TestMHDConnections:
 
     def test_mhd_mixed_mld_head_multiple_lds(self, api_client):
         """
-        Verify mixed MHD with MLD presentation on head 1 has 3 LDs.
+        Verify the LDs of head 1 of the mixed MHD, an MLD, can be read.
 
         cxl_mhd_mixed head 1: MLD presentation, pool LDs 1-3
         """
@@ -886,7 +886,7 @@ def test_entitylinks_resolve(api_client, topology):
 # =============================================================================
 
 def _links(value):
-    """Every @odata.id in a resource, but its own."""
+    """Every @odata.id in a resource, its own included."""
     if isinstance(value, dict):
         for key, v in value.items():
             if key == "@odata.id" and isinstance(v, str):
