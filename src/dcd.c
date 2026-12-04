@@ -183,6 +183,72 @@ struct fmd_component *fmd_dc_host_component(struct fmd_component *dev, int host_
 }
 
 /*
+ * A host's Dynamic Capacity counters (5601h) and the state of its reads
+ * (5601h, 5603h)
+ */
+struct dc_host_state {
+	uint32_t *extents_supported;
+	uint32_t *extents_available;
+	uint32_t *tags_supported;
+	uint32_t *tags_available;
+	uint32_t *ext_gen;
+	uint8_t *sync;
+	int *sync_err;
+	time_t *regions_read;
+	time_t *extents_read;
+};
+
+/*
+ * Where the state of @owner, the host of @dev that fmd_dc_host_component()
+ * found, is kept: on the LD for a host of an MLD or MHD, on the SLD's dcd
+ * for host 0. False if @owner is NULL, or an SLD with no dcd.
+ */
+static bool dc_owner_state(struct fmd_component *dev, struct fmd_component *owner,
+			   struct dc_host_state *st)
+{
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+
+	if (owner && owner->type == FMD_COMPONENT_LD) {
+		struct fmd_ld *ld = fmd_to_ld(owner);
+
+		*st = (struct dc_host_state){
+			.extents_supported = &ld->dc_extents_supported,
+			.extents_available = &ld->dc_extents_available,
+			.tags_supported = &ld->dc_tags_supported,
+			.tags_available = &ld->dc_tags_available,
+			.ext_gen = &ld->dc_ext_gen,
+			.sync = &ld->dc_sync,
+			.sync_err = &ld->dc_sync_err,
+			.regions_read = &ld->dc_regions_read,
+			.extents_read = &ld->dc_extents_read,
+		};
+		return true;
+	}
+	if (owner && dcd) {
+		*st = (struct dc_host_state){
+			.extents_supported = &dcd->extents_supported,
+			.extents_available = &dcd->extents_available,
+			.tags_supported = &dcd->tags_supported,
+			.tags_available = &dcd->tags_available,
+			.ext_gen = &dcd->dc_ext_gen,
+			.sync = &dcd->dc_sync,
+			.sync_err = &dcd->dc_sync_err,
+			.regions_read = &dcd->dc_regions_read,
+			.extents_read = &dcd->dc_extents_read,
+		};
+		return true;
+	}
+	return false;
+}
+
+/* Where @host_id's state is kept; false if @dev has no such host */
+static bool dc_host_state(struct fmd_component *dev, int host_id,
+			  struct dc_host_state *st)
+{
+	return dc_owner_state(dev, fmd_dc_host_component(dev, host_id), st);
+}
+
+/*
  * The bytes of the extents the host of LD @ld_idx has, as its 5603h last
  * listed them: every one, as none is pending (dc_tags_check()). Each is a
  * child of @dev with the host's Host ID; extents are rebuilt under
@@ -692,16 +758,12 @@ static void mock_orphans_drop(struct fmd_dcd_info *dcd, const uint8_t *tag)
 /* A mock host's regions and extents are as the mock has just set them */
 static void mock_host_read_now(struct fmd_component *dev, int host_id)
 {
-	struct fmd_component *owner = fmd_dc_host_component(dev, host_id);
-	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+	struct dc_host_state st;
 	time_t now = time(NULL);
 
-	if (owner && owner->type == FMD_COMPONENT_LD) {
-		fmd_to_ld(owner)->dc_regions_read = now;
-		fmd_to_ld(owner)->dc_extents_read = now;
-	} else if (owner && dcd) {
-		dcd->dc_regions_read = now;
-		dcd->dc_extents_read = now;
+	if (dc_host_state(dev, host_id, &st)) {
+		*st.regions_read = now;
+		*st.extents_read = now;
 	}
 }
 
@@ -751,25 +813,11 @@ void fmd_dc_mock_recount(struct fmd_component *dev)
 		return;
 
 	for (int h = 0; h < dcd->num_hosts; h++) {
-		struct fmd_component *owner = fmd_dc_host_component(dev, h);
-		uint32_t *ext_avail, *tag_avail, ext_sup, tag_sup;
+		struct dc_host_state st;
 		uint32_t extents = 0, n_tags = 0;
 
-		if (!owner)
+		if (!dc_host_state(dev, h, &st))
 			continue;
-		if (owner->type == FMD_COMPONENT_LD) {
-			struct fmd_ld *ld = fmd_to_ld(owner);
-
-			ext_avail = &ld->dc_extents_available;
-			tag_avail = &ld->dc_tags_available;
-			ext_sup = ld->dc_extents_supported;
-			tag_sup = ld->dc_tags_supported;
-		} else {
-			ext_avail = &dcd->extents_available;
-			tag_avail = &dcd->tags_available;
-			ext_sup = dcd->extents_supported;
-			tag_sup = dcd->tags_supported;
-		}
 
 		/* "in the Pending, Added, and FM-referenced states" */
 		for (struct fmd_dc_mock_offer *o = dcd->mock_offers; o; o = o->next) {
@@ -811,8 +859,10 @@ void fmd_dc_mock_recount(struct fmd_component *dev)
 			mock_tag_count(tags, &n_tags, tag);
 		}
 
-		*ext_avail = extents < ext_sup ? ext_sup - extents : 0;
-		*tag_avail = n_tags < tag_sup ? tag_sup - n_tags : 0;
+		*st.extents_available = extents < *st.extents_supported ?
+					*st.extents_supported - extents : 0;
+		*st.tags_available = n_tags < *st.tags_supported ?
+				     *st.tags_supported - n_tags : 0;
 		/* the mock's state is current whenever it is counted: now */
 		mock_host_read_now(dev, h);
 	}
@@ -1747,8 +1797,8 @@ static int hw_refresh_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
 	} u = { 0 };
 	struct cxlmi_cmd_fmapi_get_host_dc_region_config_rsp *rsp = &u.rsp;
 	struct dc_region_staged st[FMD_MAX_DC_REGIONS] = { 0 };
-	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	struct fmd_component *owner = fmd_dc_host_component(dev, host_id);
+	struct dc_host_state hs;
 	int rc;
 
 	if (!owner)
@@ -1807,45 +1857,15 @@ static int hw_refresh_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return rc;
 
 	/* the counters after the last page's regions, and when it was read */
-	if (owner->type == FMD_COMPONENT_LD) {
-		struct fmd_ld *ld = fmd_to_ld(owner);
-		ld->dc_extents_supported = rsp->num_extents_supported;
-		ld->dc_extents_available = rsp->num_extents_available;
-		ld->dc_tags_supported = rsp->num_tags_supported;
-		ld->dc_tags_available = rsp->num_tags_available;
-		ld->dc_regions_read = time(NULL);
-	} else if (dcd) {
-		dcd->extents_supported = rsp->num_extents_supported;
-		dcd->extents_available = rsp->num_extents_available;
-		dcd->tags_supported = rsp->num_tags_supported;
-		dcd->tags_available = rsp->num_tags_available;
-		dcd->dc_regions_read = time(NULL);
+	if (dc_owner_state(dev, owner, &hs)) {
+		*hs.extents_supported = rsp->num_extents_supported;
+		*hs.extents_available = rsp->num_extents_available;
+		*hs.tags_supported = rsp->num_tags_supported;
+		*hs.tags_available = rsp->num_tags_available;
+		*hs.regions_read = time(NULL);
 	}
 
 	return 0;
-}
-
-/* A host's 5603h state: on the SLD's dcd for host 0, on the LD otherwise */
-static void dc_host_sync_ptrs(struct fmd_component *dev, int host_id, uint32_t **gen,
-			      uint8_t **sync, int **err, time_t **read)
-{
-	struct fmd_component *owner = fmd_dc_host_component(dev, host_id);
-	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
-
-	*gen = NULL;
-	if (owner && owner->type == FMD_COMPONENT_LD) {
-		struct fmd_ld *ld = fmd_to_ld(owner);
-
-		*gen = &ld->dc_ext_gen;
-		*sync = &ld->dc_sync;
-		*err = &ld->dc_sync_err;
-		*read = &ld->dc_extents_read;
-	} else if (owner && dcd) {
-		*gen = &dcd->dc_ext_gen;
-		*sync = &dcd->dc_sync;
-		*err = &dcd->dc_sync_err;
-		*read = &dcd->dc_extents_read;
-	}
 }
 
 /*
@@ -1858,50 +1878,39 @@ static void dc_host_sync_ptrs(struct fmd_component *dev, int host_id, uint32_t *
 void fmd_dc_host_read_times(struct fmd_component *dev, int host_id,
 			    time_t *regions, time_t *extents)
 {
-	struct fmd_component *owner = fmd_dc_host_component(dev, host_id);
-	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+	struct dc_host_state st;
 
 	*regions = *extents = 0;
-	if (owner && owner->type == FMD_COMPONENT_LD) {
-		*regions = fmd_to_ld(owner)->dc_regions_read;
-		*extents = fmd_to_ld(owner)->dc_extents_read;
-	} else if (owner && dcd) {
-		*regions = dcd->dc_regions_read;
-		*extents = dcd->dc_extents_read;
+	if (dc_host_state(dev, host_id, &st)) {
+		*regions = *st.regions_read;
+		*extents = *st.extents_read;
 	}
 }
 
 enum fmd_dc_sync fmd_dc_host_sync(struct fmd_component *dev, int host_id)
 {
-	uint32_t *gen;
-	uint8_t *sync;
-	int *err;
-	time_t *read;
+	struct dc_host_state st;
 
-	dc_host_sync_ptrs(dev, host_id, &gen, &sync, &err, &read);
-	return gen ? (enum fmd_dc_sync)*sync : FMD_DC_SYNC_NEVER;
+	return dc_host_state(dev, host_id, &st) ? (enum fmd_dc_sync)*st.sync :
+						 FMD_DC_SYNC_NEVER;
 }
 
 /* Record how a host's 5603h read went; @rc 0 is a read that completed */
 static void dc_host_synced(struct fmd_component *dev, int host_id, int rc,
 			   uint32_t generation)
 {
-	uint32_t *gen;
-	uint8_t *sync;
-	int *err;
-	time_t *read;
+	struct dc_host_state st;
 
-	dc_host_sync_ptrs(dev, host_id, &gen, &sync, &err, &read);
-	if (!gen)
+	if (!dc_host_state(dev, host_id, &st))
 		return;
 	if (rc) {
-		*sync = FMD_DC_SYNC_STALE;
-		*err = rc;
+		*st.sync = FMD_DC_SYNC_STALE;
+		*st.sync_err = rc;
 	} else {
-		*gen = generation;
-		*sync = FMD_DC_SYNC_OK;
-		*err = 0;
-		*read = time(NULL);
+		*st.ext_gen = generation;
+		*st.sync = FMD_DC_SYNC_OK;
+		*st.sync_err = 0;
+		*st.extents_read = time(NULL);
 	}
 }
 
@@ -1912,14 +1921,10 @@ static void dc_host_synced(struct fmd_component *dev, int host_id, int rc,
  */
 static void dc_host_dirty(struct fmd_component *dev, int host_id)
 {
-	uint32_t *gen;
-	uint8_t *sync;
-	int *err;
-	time_t *read;
+	struct dc_host_state st;
 
-	dc_host_sync_ptrs(dev, host_id, &gen, &sync, &err, &read);
-	if (gen && *sync != FMD_DC_SYNC_STALE)
-		*sync = FMD_DC_SYNC_DIRTY;
+	if (dc_host_state(dev, host_id, &st) && *st.sync != FMD_DC_SYNC_STALE)
+		*st.sync = FMD_DC_SYNC_DIRTY;
 }
 
 /*
@@ -2474,23 +2479,17 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
  */
 static void dc_event_counts(struct fmd_component *dev, int host_id, const uint8_t *d)
 {
-	struct fmd_component *owner = fmd_dc_host_component(dev, host_id);
-	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+	struct dc_host_state st;
 	uint32_t ext, tags;
 
-	if (!owner || !(d[0x31 - 0x30] & 0x01))
+	if (!dc_host_state(dev, host_id, &st) || !(d[0x31 - 0x30] & 0x01))
 		return;
 	ext = (uint32_t)d[0x48] | (uint32_t)d[0x49] << 8 |
 	      (uint32_t)d[0x4a] << 16 | (uint32_t)d[0x4b] << 24;
 	tags = (uint32_t)d[0x4c] | (uint32_t)d[0x4d] << 8 |
 	       (uint32_t)d[0x4e] << 16 | (uint32_t)d[0x4f] << 24;
-	if (owner->type == FMD_COMPONENT_LD) {
-		fmd_to_ld(owner)->dc_extents_available = ext;
-		fmd_to_ld(owner)->dc_tags_available = tags;
-	} else {
-		dcd->extents_available = ext;
-		dcd->tags_available = tags;
-	}
+	*st.extents_available = ext;
+	*st.tags_available = tags;
 }
 
 /*
@@ -3754,11 +3753,9 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
 			struct fmd_task *task, const char **msg)
 {
 	struct fmd_dc_task *dc = task->dc;
+	struct dc_host_state st;
 	struct fmd_task *t;
-	uint32_t *gen;
-	uint8_t *sync;
-	time_t *read;
-	int *err, n;
+	int n;
 
 	snprintf(dc->dev_id, sizeof(dc->dev_id), "%s", dev->id);
 
@@ -3853,8 +3850,7 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
 		dc->n_pre_handles = dcd->n_dc_uncleared;
 	}
 	dc->n_base = n;
-	dc_host_sync_ptrs(dev, dc->host_id, &gen, &sync, &err, &read);
-	dc->base_gen = gen ? *gen : 0;
+	dc->base_gen = dc_host_state(dev, dc->host_id, &st) ? *st.ext_gen : 0;
 	return 0;
 }
 
