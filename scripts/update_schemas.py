@@ -27,8 +27,8 @@ import generate_enums
 # DMTF Schema version to download
 VERSION = "DSP8010_2026.2"
 
-# Default schemas to install if no symlinks exist
-# These are the schemas used by cxl-fmd for CXL device management
+# Default schemas to install if no symlinks exist. The installed/ symlinks
+# are kept when present; they name fewer schemas than this list.
 DEFAULT_INSTALLED_SCHEMAS = [
     # Core resources
     "ServiceRoot_v1.xml",
@@ -55,7 +55,7 @@ DEFAULT_INSTALLED_SCHEMAS = [
     "MemoryChunksCollection_v1.xml",
     "CXLLogicalDeviceCollection_v1.xml",
 
-    # Resources for Phase 1 (Direct-attached SLD/MLD)
+    # Chassis and device resources
     "Chassis_v1.xml",
     "PCIeDevice_v1.xml",
     "PCIeFunction_v1.xml",
@@ -63,7 +63,7 @@ DEFAULT_INSTALLED_SCHEMAS = [
     "MemoryChunks_v1.xml",
     "CXLLogicalDevice_v1.xml",
 
-    # Phase 2 (Fabric/Switch)
+    # Fabric resources
     "FabricCollection_v1.xml",
     "Fabric_v1.xml",
     "SwitchCollection_v1.xml",
@@ -74,6 +74,8 @@ DEFAULT_INSTALLED_SCHEMAS = [
     "Endpoint_v1.xml",
     "ConnectionCollection_v1.xml",
     "Connection_v1.xml",
+
+    # Dynamic Capacity resources
     "MemoryRegionCollection_v1.xml",
     "MemoryRegion_v1.xml",
     "MemoryExtentCollection_v1.xml",
