@@ -11,9 +11,9 @@
  * specification (r4.0 table numbers are given), not with libcxlmi's
  * structures, so that the decoding is tested against the specification.
  *
- * Limits of the mock endpoint: it matches on the opcode alone, so the tunnel
- * a command is sent through is not checked, and it only keeps the last
- * command it received.
+ * Limits of the mock endpoint: it matches on the opcode alone, and it only
+ * keeps the last command it received, so the tunnel a command is sent
+ * through can be checked for that last command only.
  */
 #define _GNU_SOURCE	/* nftw() */
 #include <inttypes.h>
@@ -4608,12 +4608,6 @@ out:
 	report("a host whose extent list cannot be read", before);
 }
 
-/*
- * A bind in the background, to its end. The switch answers Bind vPPB with
- * Background Command Started; Background Operation Status (0002h, Table
- * 8-217) then says whether it is in progress (Bit[0]), how far it is
- * (Bits[7:1]) and, when it is complete, its return code.
- */
 static struct fmd_bind_key bind_key(const char *sw, uint8_t vcs, uint8_t vppb,
 				    uint8_t port, uint16_t ld);
 
@@ -4639,6 +4633,12 @@ static int ops_count(struct fmd_ctx *ctx)
 	return n;
 }
 
+/*
+ * A bind in the background, to its end. The switch answers Bind vPPB with
+ * Background Command Started; Background Operation Status (0002h, Table
+ * 8-217) then says whether it is in progress (Bit[0]), how far it is
+ * (Bits[7:1]) and, when it is complete, its return code.
+ */
 static void answer_bg_status(struct cxlmi_endpoint *ep, bool running,
 			     uint8_t percent, uint16_t opcode, uint16_t rc)
 {
@@ -5543,8 +5543,10 @@ static const uint8_t general_media_event[16] = {	/* fbcd0a77-c260-... */
 };
 static const uint8_t unknown_event[16] = { 0x12, 0x34 };
 
-/* a page with one record, with Event Record Flags and an LD-ID */
-/* the page alone; its Clear Event Records is answered with @clear_rc */
+/*
+ * A page with one record, with Event Record Flags and an LD-ID; its Clear
+ * Event Records is answered with @clear_rc
+ */
 static void answer_device_page(struct cxlmi_endpoint *ep, const uint8_t *uuid,
 			       uint16_t handle, uint8_t flags0, uint16_t ld_id,
 			       uint8_t page_flags, uint16_t clear_rc)
@@ -5567,6 +5569,7 @@ static void answer_device_page(struct cxlmi_endpoint *ep, const uint8_t *uuid,
 	answer_rc(ep, 0x0101, clear_rc);
 }
 
+/* the same, with its Clear Event Records answered with success */
 static void answer_device_event(struct cxlmi_endpoint *ep, const uint8_t *uuid,
 				uint16_t handle, uint8_t flags0, uint16_t ld_id,
 				uint8_t page_flags)
