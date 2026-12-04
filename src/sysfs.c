@@ -141,8 +141,8 @@ enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
 				       struct cxlmi_cmd_identify_rsp *id)
 {
 	char pci[PATH_MAX];
-	uint64_t class = 0, v;
-	bool has_class;
+	uint64_t class = 0, serial, v;
+	bool has_class, has_serial;
 
 	/* Component Type 00h is a switch: a zeroed identity is not a Type 3 */
 	*id = (struct cxlmi_cmd_identify_rsp){
@@ -175,13 +175,13 @@ enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
 	has_class = sysfs_read_u64(pci, "class", &class) == 0;
 	if (has_class && class == 0x0c0b00)
 		return FMD_SYSFS_IDENTIFY;
-	if (!(has_class && class == 0x050210) &&
-	    sysfs_read_u64(n->sysfs_dir, "serial", &v))
+	has_serial = sysfs_read_u64(n->sysfs_dir, "serial", &serial) == 0;
+	if (!(has_class && class == 0x050210) && !has_serial)
 		return FMD_SYSFS_SKIP;
 
 	/* the Device Serial Number, "%#llx": 0 is "0x0" */
-	if (sysfs_read_u64(n->sysfs_dir, "serial", &v) == 0)
-		id->serial_num = v;
+	if (has_serial)
+		id->serial_num = serial;
 	if (sysfs_read_u64(pci, "vendor", &v) == 0)
 		id->vendor_id = v;
 	if (sysfs_read_u64(pci, "device", &v) == 0)
