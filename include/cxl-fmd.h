@@ -99,12 +99,6 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
 #define CXL_CAPACITY_UNIT  (256ULL * 1024 * 1024)
 
 /*
- * libcxlmi copies as many list entries into a response as the device says
- * it returned, which need not be as many as were asked for. Every response
- * whose entry count is a single byte gets room for the most that byte can
- * hold, and no more entries are read from it than were requested.
- */
-/*
  * Message Payload limits, CXL r4.0 Section 8.2.10.1. A component takes
  * requests of up to its Maximum Supported Message Size (Identify, Table
  * 8-216) and limits its responses to its Response Message Limit (Table
@@ -118,6 +112,12 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
 #define FMD_CCI_MSG_MIN          256
 #define FMD_CCI_TUNNEL_OVERHEAD  16
 
+/*
+ * libcxlmi copies as many list entries into a response as the device says
+ * it returned, which need not be as many as were asked for. Every response
+ * whose entry count is a single byte gets room for the most that byte can
+ * hold, and no more entries are read from it than were requested.
+ */
 #define FMD_CCI_LIST_MAX   UINT8_MAX
 #define FMD_CCI_LIST_CLAMP(count, asked) \
 	do { if ((count) > (asked)) (count) = (asked); } while (0)
@@ -158,7 +158,8 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
  *
  *   fmd_fabric (Root)
  *   ├── fmd_switch
- *   │   └── fmd_port (DSP) → fmd_sld or fmd_mld or fmd_mhd or fmd_switch
+ *   │   └── fmd_port (DSP) → fmd_sld or fmd_mld; or a head of an fmd_mhd
+ *   │       (port->head, not a child)
  *   ├── fmd_sld/fmd_mld (direct-attached)
  *   │   └── fmd_mem_domain
  *   │       └── fmd_mem_chunk
@@ -466,7 +467,7 @@ struct fmd_vcs {
  * CXL Switch
  *
  * Children: fmd_port nodes (both USPs and DSPs in component tree)
- * Uses fabric's endpoint for CCI communication.
+ * Reached through its own endpoint (base.ep).
  *
  * VCS configuration is stored separately from the component tree.
  * Physical topology: switch → ports → devices
@@ -703,7 +704,8 @@ struct fmd_sld {
  * Children: fmd_ld nodes, fmd_mem_domain
  *
  * MLDs require tunneling when behind a switch (for MLD component commands).
- * Uses fabric's endpoint for CCI communication.
+ * Reached through base.ep: its own endpoint, or the switch's if it is
+ * behind one.
  */
 struct fmd_mld {
 	struct fmd_component base;
@@ -783,7 +785,8 @@ struct fmd_mld {
  *
  * LDs always require MLD tunneling. If parent MLD is behind a switch,
  * combined switch+MLD tunneling is needed.
- * Uses fabric's endpoint, tunnel info derived from parent MLD/MHD.
+ * Reached through the parent MLD's or MHD's endpoint (base.ep), with tunnel
+ * info derived from the parent.
  */
 struct fmd_ld {
 	struct fmd_component base;
@@ -1052,7 +1055,7 @@ struct fmd_mhd {
 /*
  * Memory Domain - addressable memory region
  *
- * Child of fmd_sld or fmd_mld.
+ * Child of fmd_sld, fmd_mld or fmd_mhd.
  * Children: fmd_mem_chunk
  */
 struct fmd_mem_domain {
@@ -1250,6 +1253,9 @@ struct fmd_dc_mock_offer {
 	struct fmd_dc_mock_offer *next;
 };
 
+/* DC event record handles kept read and not cleared: a page of them */
+#define FMD_DC_UNCLEARED_MAX 20
+
 /*
  * Device-wide Dynamic Capacity capabilities
  *
@@ -1257,9 +1263,6 @@ struct fmd_dc_mock_offer {
  * fmd_mhd when the device supports dynamic capacity. Redfish exposes it as
  * PCIeDevice.CXLDevice/DynamicCapacity.
  */
-/* DC event record handles kept read and not cleared: a page of them */
-#define FMD_DC_UNCLEARED_MAX 20
-
 struct fmd_dcd_info {
 	uint8_t  num_hosts;
 	uint8_t  num_regions;               /* Supported DC regions (1..8) */
@@ -1871,10 +1874,6 @@ struct fmd_head *fmd_ld_head(const struct fmd_ld *ld);
  */
 struct fmd_ld *fmd_head_whole_ld(const struct fmd_head *head);
 
-/*
- * The LD of @dev (an MLD or a Multi-Headed device) that chunk @chunk is
- * on, its backing_ld; NULL if it has none, or @dev has no such LD.
- */
 const char *fmd_range_type(const struct cxlmi_cmd_memdev_identify_rsp *id,
 			   const struct cxlmi_cmd_memdev_get_partition_info_rsp *part);
 bool fmd_range_type_possible(const struct cxlmi_cmd_memdev_identify_rsp *id,
@@ -1882,6 +1881,11 @@ bool fmd_range_type_possible(const struct cxlmi_cmd_memdev_identify_rsp *id,
 			     const char *type);
 bool fmd_partitionable(const struct cxlmi_cmd_memdev_identify_rsp *id);
 json_t *fmd_chunk_range_type(const struct fmd_mem_chunk *chunk);
+
+/*
+ * The LD of @dev (an MLD or a Multi-Headed device) that chunk @chunk is
+ * on, its backing_ld; NULL if it has none, or @dev has no such LD.
+ */
 const struct fmd_ld *fmd_chunk_ld(const struct fmd_component *dev,
 				  const struct fmd_mem_chunk *chunk);
 
@@ -1978,7 +1982,7 @@ void fmd_binding_marks_prune(struct fmd_ctx *ctx, const char *switch_id);
 void fmd_binding_state_free(struct fmd_ctx *ctx);
 
 /**
- * fmd_host_find - Find a host by ID
+ * fmd_topology_find_host - Find a host by ID
  * @topo: Topology
  * @id: Host ID
  *
@@ -2403,7 +2407,8 @@ int fmd_ld_domain_sync(struct fmd_ctx *ctx, struct fmd_component *dev);
  * endpoint. No tree walking needed.
  *
  * Tunneling logic:
- * - SLD: No tunneling (switch is transparent)
+ * - SLD: no tunneling on its own endpoint; one on a switch port cannot be
+ *   reached through the switch at all (fmd_sld_behind_switch())
  * - MLD commands: CXLMI_TUNNEL_SWITCH(port) if behind switch
  * - LD commands: CXLMI_TUNNEL_MLD(ld) or CXLMI_TUNNEL_SWITCH_MLD(port, ld)
  *
@@ -2683,6 +2688,14 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * commands for dynamically managing port/LD to vPPB bindings.
  */
 
+/*
+ * The errno fmd_vppb_bind() and fmd_vppb_unbind() return for the switch's
+ * return code @rc, not Success or Background Command Started: -EAGAIN for
+ * Retry Required and Busy, -EOPNOTSUPP for Unsupported, -EPROTO for
+ * Invalid Input, else -EIO
+ */
+int fmd_vppb_errno(uint16_t rc);
+
 /**
  * fmd_vppb_bind - Bind a physical port (or MLD LD) to a vPPB
  * @ctx: FMD context
@@ -2705,13 +2718,6 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * -EREMOTEIO if no response could be read (whether the switch bound is not
  * known), another negative errno on failure (see src/discovery.c)
  */
-/*
- * The errno fmd_vppb_bind() and fmd_vppb_unbind() return for the switch's
- * return code @rc, not Success or Background Command Started: -EAGAIN for
- * Retry Required and Busy, -EOPNOTSUPP for Unsupported, -EPROTO for
- * Invalid Input, else -EIO
- */
-int fmd_vppb_errno(uint16_t rc);
 int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		  uint8_t vcs_id, uint8_t vppb_id,
 		  uint8_t port_id, uint16_t ld_id);
