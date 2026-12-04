@@ -248,16 +248,17 @@ class Test409Conflict:
 
     def test_capacity_exhaustion(self, api_client):
         """Verify 409 when capacity is exhausted."""
-        # First allocate most capacity
+        # The discovered cxl_mem0_chunk0 already holds the whole domain, so
+        # this POST is refused as well
         api_client.post(
             "/redfish/v1/Chassis/cxl_mem0/MemoryDomains/cxl_mem0_domain0/MemoryChunks",
             {"MemoryChunkSizeMiB": 15360}  # 15 GiB of 16 GiB
         )
 
-        # Try to allocate more than remaining
+        # Nothing is left
         status, _, _ = api_client.post(
             "/redfish/v1/Chassis/cxl_mem0/MemoryDomains/cxl_mem0_domain0/MemoryChunks",
-            {"MemoryChunkSizeMiB": 2048}  # 2 GiB when only ~1 GiB left
+            {"MemoryChunkSizeMiB": 2048}  # 2 GiB
         )
         assert status in [400, 409]
 
