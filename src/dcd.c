@@ -2326,6 +2326,23 @@ static int dc_refresh_after(struct fmd_ctx *ctx, struct fmd_component *dev, int 
 	return FMD_DC_ACCEPTED_STALE;
 }
 
+/*
+ * The end of a command @what to @dev about @host_id (-1 for every host)
+ * that the device answered @rc: failed, with the hosts read again if no
+ * answer came, or carried out, with them read now (dc_refresh_after()).
+ */
+static int dc_cmd_done(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
+		       const char *what, int rc, bool unsupported_is_busy)
+{
+	if (rc) {
+		dc_cmd_failed(ctx, dev, what, rc);
+		if (rc < 0)
+			dc_hosts_dirty(dev, host_id);
+		return dc_cmd_errno(rc, unsupported_is_busy);
+	}
+	return dc_refresh_after(ctx, dev, host_id, what);
+}
+
 int fmd_dcd_refresh(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id)
 {
 	int rc;
@@ -2908,13 +2925,7 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 		req.sanitize_on_release = sanitize_on_release ? 1 : 0;
 
 		rc = cxlmi_cmd_fmapi_set_dc_region_config(ep, ti, &req);
-		if (rc) {
-			dc_cmd_failed(ctx, dev, "Set DC Region Configuration", rc);
-			if (rc < 0)
-				dc_hosts_dirty(dev, -1);
-			return dc_cmd_errno(rc, true);
-		}
-		return dc_refresh_after(ctx, dev, -1, "Set DC Region Configuration");
+		return dc_cmd_done(ctx, dev, -1, "Set DC Region Configuration", rc, true);
 	}
 
 	fmd_info(ctx, "%s: mock set DC region %u block size %" PRIu64 " MB sanitize=%d",
@@ -2990,14 +3001,7 @@ static int hw_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id
 
 	rc = cxlmi_cmd_fmapi_initiate_dc_add(ep, ti, req);
 	free(req);
-	if (rc) {
-		dc_cmd_failed(ctx, dev, "Initiate Dynamic Capacity Add", rc);
-		if (rc < 0)
-			dc_hosts_dirty(dev, host_id);
-		return dc_cmd_errno(rc, false);
-	}
-
-	return dc_refresh_after(ctx, dev, host_id, "Initiate Dynamic Capacity Add");
+	return dc_cmd_done(ctx, dev, host_id, "Initiate Dynamic Capacity Add", rc, false);
 }
 
 int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
@@ -3095,14 +3099,8 @@ static int hw_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int hos
 
 	rc = cxlmi_cmd_fmapi_initiate_dc_release(ep, ti, req);
 	free(req);
-	if (rc) {
-		dc_cmd_failed(ctx, dev, "Initiate Dynamic Capacity Release", rc);
-		if (rc < 0)
-			dc_hosts_dirty(dev, host_id);
-		return dc_cmd_errno(rc, false);
-	}
-
-	return dc_refresh_after(ctx, dev, host_id, "Initiate Dynamic Capacity Release");
+	return dc_cmd_done(ctx, dev, host_id, "Initiate Dynamic Capacity Release", rc,
+			   false);
 }
 
 int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
