@@ -2117,6 +2117,20 @@ json_t *fmd_redfish_ports_collection(struct fmd_ctx *ctx, const char *fabric_id,
 	return rf_collection_finish(&coll);
 }
 
+/* Port @port_id, by its full ID, if it is a port of switch @switch_id; else NULL */
+static struct fmd_port *switch_port(struct fmd_ctx *ctx, const char *switch_id,
+				    const char *port_id)
+{
+	struct fmd_component *comp = fmd_topology_find(&ctx->topology, port_id);
+
+	if (!comp || comp->type != FMD_COMPONENT_PORT)
+		return NULL;
+	if (!comp->parent || comp->parent->type != FMD_COMPONENT_SWITCH ||
+	    strcmp(comp->parent->id, switch_id) != 0)
+		return NULL;
+	return fmd_to_port(comp);
+}
+
 /*
  * Port - /redfish/v1/Fabrics/{fabric_id}/Switches/{switch_id}/Ports/{port_id}
  */
@@ -2126,16 +2140,8 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 	if (strcmp(fabric_id, "CXL") != 0)
 		return NULL;
 
-	/* Find port by its full ID */
-	struct fmd_component *comp = fmd_topology_find(&ctx->topology, port_id);
-	if (!comp || comp->type != FMD_COMPONENT_PORT)
-		return NULL;
-
-	struct fmd_port *port = fmd_to_port(comp);
-
-	/* Verify this port belongs to the specified switch */
-	if (!comp->parent || comp->parent->type != FMD_COMPONENT_SWITCH ||
-	    strcmp(comp->parent->id, switch_id) != 0)
+	struct fmd_port *port = switch_port(ctx, switch_id, port_id);
+	if (!port)
 		return NULL;
 
 	/* Map port state to Redfish */
@@ -2401,16 +2407,8 @@ json_t *fmd_redfish_port_metrics(struct fmd_ctx *ctx, const char *fabric_id,
 	if (strcmp(fabric_id, "CXL") != 0)
 		return NULL;
 
-	/* Find port by its full ID */
-	struct fmd_component *comp = fmd_topology_find(&ctx->topology, port_id);
-	if (!comp || comp->type != FMD_COMPONENT_PORT)
-		return NULL;
-
-	struct fmd_port *port = fmd_to_port(comp);
-
-	/* Verify this port belongs to the specified switch */
-	if (!comp->parent || comp->parent->type != FMD_COMPONENT_SWITCH ||
-	    strcmp(comp->parent->id, switch_id) != 0)
+	struct fmd_port *port = switch_port(ctx, switch_id, port_id);
+	if (!port)
 		return NULL;
 
 	snprintf(uri, sizeof(uri),
@@ -7186,23 +7184,11 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
 				 const char *switch_id,
 				 const char *port_id)
 {
-	/* Find the switch */
-	struct fmd_component *sw_comp = fmd_topology_find(&ctx->topology, switch_id);
-	if (!sw_comp || sw_comp->type != FMD_COMPONENT_SWITCH)
+	struct fmd_port *port = switch_port(ctx, switch_id, port_id);
+	if (!port)
 		return -1;
 
-	struct fmd_switch *sw = fmd_to_switch(sw_comp);
-
-	/* Find the port */
-	struct fmd_component *port_comp = fmd_topology_find(&ctx->topology, port_id);
-	if (!port_comp || port_comp->type != FMD_COMPONENT_PORT)
-		return -1;
-
-	/* Verify port belongs to this switch */
-	if (port_comp->parent != sw_comp)
-		return -1;
-
-	struct fmd_port *port = fmd_to_port(port_comp);
+	struct fmd_switch *sw = fmd_to_switch(port->base.parent);
 
 	/* offered only on a DSP (see fmd_redfish_port()), in mock mode too */
 	if (port->state != FMD_PORT_DSP)
