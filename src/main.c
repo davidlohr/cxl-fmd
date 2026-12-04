@@ -292,6 +292,15 @@ void fmd_ctx_free(struct fmd_ctx *ctx)
 	free(ctx);
 }
 
+/* Whether @str is a whole decimal number from @min to @max, into @val */
+static bool parse_long(const char *str, long min, long max, long *val)
+{
+	char *endptr;
+
+	*val = strtol(str, &endptr, 10);
+	return endptr != str && *endptr == '\0' && *val >= min && *val <= max;
+}
+
 int main(int argc, char *argv[])
 {
 	struct fmd_ctx *ctx = NULL;
@@ -333,49 +342,38 @@ int main(int argc, char *argv[])
 	char state_default[PATH_MAX];
 	int lock_fd = -1;
 	int invalid;
+	long val;
 
 	while ((opt = getopt_long(argc, argv, "p:M:cN:r:mie:vhV", long_opts, NULL)) != -1) {
 		switch (opt) {
-		case 'p': {
-			char *endptr;
-			long val = strtol(optarg, &endptr, 10);
-			if (endptr == optarg || *endptr != '\0' ||
-			    val <= 0 || val > 65535) {
+		case 'p':
+			if (!parse_long(optarg, 1, 65535, &val)) {
 				fprintf(stderr, "Invalid port: %s\n", optarg);
 				return EXIT_FAILURE;
 			}
 			port = (int)val;
 			break;
-		}
 		case 'M':
 			mock_path = optarg;
 			break;
 		case 'c':
 			check_only = true;
 			break;
-		case 'r': {
-			char *endptr;
-			long val = strtol(optarg, &endptr, 10);
-			if (endptr == optarg || *endptr != '\0' || val < 0 ||
-			    val > 86400) {
+		case 'r':
+			if (!parse_long(optarg, 0, 86400, &val)) {
 				fprintf(stderr, "Invalid re-scan interval: %s\n", optarg);
 				return EXIT_FAILURE;
 			}
 			rescan_sec = (unsigned int)val;
 			break;
-		}
-		case 'N': {
-			char *endptr;
-			long val = strtol(optarg, &endptr, 10);
-			if (endptr == optarg || *endptr != '\0' ||
-			    val < 1 || val > FMD_MAX_HTTP_THREADS) {
+		case 'N':
+			if (!parse_long(optarg, 1, FMD_MAX_HTTP_THREADS, &val)) {
 				fprintf(stderr, "Invalid number of threads: %s "
 					"(1 to %d)\n", optarg, FMD_MAX_HTTP_THREADS);
 				return EXIT_FAILURE;
 			}
 			http_threads = (unsigned int)val;
 			break;
-		}
 		case 'm':
 			use_mctp = true;
 			transport_specified = true;
@@ -384,16 +382,13 @@ int main(int argc, char *argv[])
 			use_ioctl = true;
 			transport_specified = true;
 			break;
-		case 'e': {
-			char *endptr;
-			long val = strtol(optarg, &endptr, 10);
-			if (endptr == optarg || *endptr != '\0' || val < 0) {
+		case 'e':
+			if (!parse_long(optarg, 0, LONG_MAX, &val)) {
 				fprintf(stderr, "Invalid event poll interval: %s\n", optarg);
 				return EXIT_FAILURE;
 			}
 			event_poll_sec = (unsigned int)val;
 			break;
-		}
 		case OPT_ALLOW_MCTP_RESTRICTED:
 			allow_mctp_restricted = true;
 			break;
