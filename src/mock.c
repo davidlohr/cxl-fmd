@@ -2085,6 +2085,23 @@ static void parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	}
 }
 
+/*
+ * What a mock switch port has when the file does not say (Get Physical
+ * Port State, Table 7-21): Supported CXL Modes, Supported Link Speeds
+ * Vector, and for a CXL device on a link that is up, Connected Device Mode
+ * 2h, CXL 68B Flit and VH mode. The mock's choice.
+ */
+#define MOCK_PORT_CXL_MODES	0x06
+#define MOCK_PORT_LINK_SPEEDS	0x1F
+#define MOCK_PORT_DEV_MODE	0x2
+
+/* The Connected Device Type of a port with @jdev on it, from its ld_count */
+static enum fmd_conn_dev_type mock_conn_dev_type(json_t *jdev)
+{
+	int ld_count = (int)json_int_or(jdev, "ld_count", 1);
+
+	return (ld_count > 1) ? FMD_CONN_MLD : FMD_CONN_SLD;
+}
 
 static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 {
@@ -2158,8 +2175,10 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				port->max_link_width = (uint8_t)json_int_or(jport, "max_link_width", 16);
 				port->negotiated_link_width = (uint8_t)json_int_or(jport, "negotiated_link_width", 16);
 				/* the same defaults as a DSP's, below */
-				port->port_cxl_ver_bitmask = (uint8_t)json_int_or(jport, "port_cxl_ver_bitmask", 0x06);
-				port->supported_link_speeds = (uint8_t)json_int_or(jport, "supported_link_speeds", 0x1F);
+				port->port_cxl_ver_bitmask = (uint8_t)json_int_or(jport,
+					"port_cxl_ver_bitmask", MOCK_PORT_CXL_MODES);
+				port->supported_link_speeds = (uint8_t)json_int_or(jport,
+					"supported_link_speeds", MOCK_PORT_LINK_SPEEDS);
 				if (mock_add(ctx, &port->base, &sw->base))
 					sw->num_usps++;
 				fmd_dbg(ctx, "Mock USP %s: link=%s",
@@ -2203,9 +2222,12 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				       port->conn_dev_type == FMD_CONN_SLD ||
 				       port->conn_dev_type == FMD_CONN_MLD;
 			port->conn_dev_cxl_ver = (uint8_t)json_int_or(jport, "conn_dev_cxl_ver",
-				(cxl_dev && port->link_status == FMD_LINK_UP) ? 0x2 : 0);
-			port->port_cxl_ver_bitmask = (uint8_t)json_int_or(jport, "port_cxl_ver_bitmask", 0x06);
-			port->supported_link_speeds = (uint8_t)json_int_or(jport, "supported_link_speeds", 0x1F);
+				(cxl_dev && port->link_status == FMD_LINK_UP) ?
+				MOCK_PORT_DEV_MODE : 0);
+			port->port_cxl_ver_bitmask = (uint8_t)json_int_or(jport,
+				"port_cxl_ver_bitmask", MOCK_PORT_CXL_MODES);
+			port->supported_link_speeds = (uint8_t)json_int_or(jport,
+				"supported_link_speeds", MOCK_PORT_LINK_SPEEDS);
 
 			if (!mock_add(ctx, &port->base, &sw->base))
 				continue;
@@ -2268,12 +2290,11 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				port = fmd_port_create(port_id, parent_port);
 				if (port) {
 					port->link_status = FMD_LINK_UP;
-					int ld_count = (int)json_int_or(jdev, "ld_count", 1);
-					port->conn_dev_type = (ld_count > 1) ? FMD_CONN_MLD : FMD_CONN_SLD;
+					port->conn_dev_type = mock_conn_dev_type(jdev);
 					/* as a port the file describes gets by default */
-					port->conn_dev_cxl_ver = 0x2;
-					port->port_cxl_ver_bitmask = 0x06;
-					port->supported_link_speeds = 0x1F;
+					port->conn_dev_cxl_ver = MOCK_PORT_DEV_MODE;
+					port->port_cxl_ver_bitmask = MOCK_PORT_CXL_MODES;
+					port->supported_link_speeds = MOCK_PORT_LINK_SPEEDS;
 					if (mock_add(ctx, &port->base, &sw->base))
 						sw->num_dsps++;
 					else
@@ -2288,10 +2309,8 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				 * the device on it is for the validator to say.
 				 * One it gives none gets it from ld_count.
 				 */
-				if (port->conn_dev_type == FMD_CONN_NONE) {
-					int ld_count = (int)json_int_or(jdev, "ld_count", 1);
-					port->conn_dev_type = (ld_count > 1) ? FMD_CONN_MLD : FMD_CONN_SLD;
-				}
+				if (port->conn_dev_type == FMD_CONN_NONE)
+					port->conn_dev_type = mock_conn_dev_type(jdev);
 
 				/* Parse device under this port */
 				if (parse_device(ctx, jdev, &port->base) < 0)
