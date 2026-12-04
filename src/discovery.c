@@ -3115,6 +3115,12 @@ static bool mock_bg_busy(struct fmd_switch *sw)
 	return false;
 }
 
+/* @ts, a CLOCK_REALTIME time, in nanoseconds since the Unix epoch */
+static uint64_t timespec_ns(const struct timespec *ts)
+{
+	return (uint64_t)ts->tv_sec * 1000000000ULL + ts->tv_nsec;
+}
+
 void fmd_mock_binding_record(struct fmd_switch *sw, int which, uint8_t vcs_id,
 			     const struct fmd_vppb *vppb)
 {
@@ -3127,7 +3133,7 @@ void fmd_mock_binding_record(struct fmd_switch *sw, int which, uint8_t vcs_id,
 	rec.flags[0] = (uint8_t)which;		/* Event Record Severity */
 	rec.handle = (uint16_t)(0x8000 | ++sw->mock_record_handle);
 	clock_gettime(CLOCK_REALTIME, &ts);
-	rec.timestamp = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+	rec.timestamp = timespec_ns(&ts);
 	rec.data[0] = vcs_id;			/* 30h VCS ID */
 	rec.data[1] = vppb->vppb_id;		/* 31h vPPB ID */
 	rec.data[2] = 0x00;			/* 32h Event Type: Binding Change */
@@ -3789,7 +3795,7 @@ uint64_t fmd_get_device_timestamp(struct fmd_component *comp)
 
 	/* Mock mode: return current system time */
 	if (clock_gettime(CLOCK_REALTIME, &ts) == 0)
-		return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+		return timespec_ns(&ts);
 
 	return 0;
 }
