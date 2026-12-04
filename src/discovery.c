@@ -3118,10 +3118,11 @@ static bool mock_bg_busy(struct fmd_switch *sw)
 void fmd_mock_binding_record(struct fmd_switch *sw, int which, uint8_t vcs_id,
 			     const struct fmd_vppb *vppb)
 {
+	static const uint8_t vs_uuid[16] = FMD_VIRTUAL_SWITCH_EVENT_UUID;
 	struct cxlmi_event_record rec = { 0 };
 	struct timespec ts;
 
-	fmd_event_record_kind_from_name("virtual_switch", rec.uuid);
+	memcpy(rec.uuid, vs_uuid, sizeof(vs_uuid));
 	rec.length = 0x80;
 	rec.flags[0] = (uint8_t)which;		/* Event Record Severity */
 	rec.handle = (uint16_t)(0x8000 | ++sw->mock_record_handle);
