@@ -412,12 +412,12 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
  * them either.
  */
 
-/* the LD of an MLD with @ld_id */
-static struct fmd_ld *mld_ld(struct fmd_mld *mld, int ld_id)
+/* the LD of an MLD or MHD @dev with @ld_id */
+static struct fmd_ld *dev_ld(struct fmd_component *dev, int ld_id)
 {
 	struct fmd_component *child;
 
-	fmd_for_each_child_type(&mld->base, child, FMD_COMPONENT_LD) {
+	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
 		if (fmd_to_ld(child)->ld_id == ld_id)
 			return fmd_to_ld(child);
 	}
@@ -440,7 +440,7 @@ void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 * to every LD (Table 8-221).
 	 */
 	if (rec->flags[0] & EVENT_RECORD_LD_ID_VALID) {
-		struct fmd_ld *ld = mld_ld(fmd_to_mld(dev), rec->ld_id);
+		struct fmd_ld *ld = dev_ld(dev, rec->ld_id);
 
 		if (ld)
 			fmd_log_add(&ld->base, which, rec);
@@ -870,8 +870,8 @@ static struct fmd_component *ld_component(struct fmd_ctx *ctx, const char *chass
 					  bool *enabled)
 {
 	struct fmd_component *dev = fmd_topology_find(&ctx->topology, chassis_id);
-	struct fmd_component *child;
 	int ld_idx = parse_ld_id(ld_id);
+	struct fmd_ld *ld;
 
 	if (!dev || !fmd_is_memdev(dev) || strcmp(chassis_id, pcie_id) || ld_idx < 0)
 		return NULL;
@@ -883,15 +883,13 @@ static struct fmd_component *ld_component(struct fmd_ctx *ctx, const char *chass
 	if (dev->type == FMD_COMPONENT_SLD)
 		return ld_idx == 0 ? dev : NULL;
 
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-		if (fmd_to_ld(child)->ld_id != ld_idx)
-			continue;
-		/* a pool LD of a Multi-Headed device: its logs are not read */
-		if (dev->type == FMD_COMPONENT_MHD)
-			*enabled = false;
-		return child;
-	}
-	return NULL;
+	ld = dev_ld(dev, ld_idx);
+	if (!ld)
+		return NULL;
+	/* a pool LD of a Multi-Headed device: its logs are not read */
+	if (dev->type == FMD_COMPONENT_MHD)
+		*enabled = false;
+	return &ld->base;
 }
 
 /* where a switch record points: the port, or the vPPB */
