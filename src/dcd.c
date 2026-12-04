@@ -2642,13 +2642,52 @@ int fmd_dcd_poll_events(struct fmd_ctx *ctx)
 	return fmd_dcd_poll_events_ep(ctx, NULL) < 0 ? -1 : 0;
 }
 
+/* What a DCD can be */
+static const enum fmd_component_type dcd_types[] = {
+	FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
+};
+
+/*
+ * The hardware DCDs, every one, in *@devs, which the caller frees: how
+ * many, or -ENOMEM. With @drain, only those whose DC event log cxl-fmd
+ * drains, and that are on @ep. fabric_lock held, either way; the array is
+ * sized under the topology lock each time, as the devices can change
+ * between two calls.
+ */
+static int dc_hw_devs(struct fmd_ctx *ctx, bool drain, struct cxlmi_endpoint *ep,
+		      struct fmd_component ***devs)
+{
+	struct fmd_component *comp;
+	int n = 0, max = 0;
+
+	fmd_topology_rdlock(&ctx->topology);
+	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+		fmd_for_each_type(&ctx->topology, comp, dcd_types[t])
+			max++;
+	}
+	*devs = calloc(max ? max : 1, sizeof(**devs));
+	if (!*devs) {
+		fmd_topology_rdunlock(&ctx->topology);
+		return -ENOMEM;
+	}
+	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
+			/* a log that is the host's is not drained */
+			if (likely(dev_is_hw(comp)) && fmd_memdev_dcd(comp) &&
+			    (!drain || (fmd_endpoint_owns_events(ctx, comp->ep) &&
+					fmd_component_on_ep(comp, ep))) &&
+			    n < max)
+				(*devs)[n++] = comp;
+		}
+	}
+	fmd_topology_rdunlock(&ctx->topology);
+	return n;
+}
+
 int fmd_dcd_poll_events_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
-	static const enum fmd_component_type types[] = {
-		FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
-	};
-	struct fmd_component **devs, *comp;
-	int n = 0, max = 0, rc = 0;
+	struct fmd_component **devs;
+	int n, rc = 0;
 
 	/*
 	 * A drain sends commands and replaces a device's regions and extents:
@@ -2661,23 +2700,8 @@ int fmd_dcd_poll_events_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	 * fixed bound, so that none is left out of every tick (follow-up
 	 * review item 8). Each drain then runs under dcd_lock.
 	 */
-	fmd_topology_rdlock(&ctx->topology);
-	for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, types[t])
-			max++;
-	}
-	devs = calloc(max ? max : 1, sizeof(*devs));
-	for (size_t t = 0; devs && t < sizeof(types) / sizeof(types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, types[t]) {
-			/* a log that is the host's is not drained */
-			if (likely(dev_is_hw(comp)) && fmd_memdev_dcd(comp) &&
-			    fmd_endpoint_owns_events(ctx, comp->ep) &&
-			    fmd_component_on_ep(comp, ep) && n < max)
-				devs[n++] = comp;
-		}
-	}
-	fmd_topology_rdunlock(&ctx->topology);
-	if (!devs) {
+	n = dc_hw_devs(ctx, true, ep, &devs);
+	if (n < 0) {
 		pthread_rwlock_unlock(&ctx->fabric_lock);
 		fmd_err(ctx, "no memory to drain the DC event logs");
 		return -1;
@@ -2692,40 +2716,6 @@ int fmd_dcd_poll_events_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	pthread_rwlock_unlock(&ctx->fabric_lock);
 	free(devs);
 	return rc ? -1 : n;
-}
-
-static const enum fmd_component_type dc_retry_types[] = {
-	FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
-};
-
-/*
- * The hardware DCDs, every one, in *@devs, which the caller frees: how
- * many, or -ENOMEM. fabric_lock held, either way; the array is sized under
- * the topology lock each time, as the devices can change between two calls.
- */
-static int dc_retry_devs(struct fmd_ctx *ctx, struct fmd_component ***devs)
-{
-	struct fmd_component *comp;
-	int n = 0, max = 0;
-
-	fmd_topology_rdlock(&ctx->topology);
-	for (size_t t = 0; t < sizeof(dc_retry_types) / sizeof(dc_retry_types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, dc_retry_types[t])
-			max++;
-	}
-	*devs = calloc(max ? max : 1, sizeof(**devs));
-	if (!*devs) {
-		fmd_topology_rdunlock(&ctx->topology);
-		return -ENOMEM;
-	}
-	for (size_t t = 0; t < sizeof(dc_retry_types) / sizeof(dc_retry_types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, dc_retry_types[t]) {
-			if (likely(dev_is_hw(comp)) && fmd_memdev_dcd(comp) && n < max)
-				(*devs)[n++] = comp;
-		}
-	}
-	fmd_topology_rdunlock(&ctx->topology);
-	return n;
 }
 
 /*
@@ -2782,7 +2772,7 @@ int fmd_dcd_retry_stale(struct fmd_ctx *ctx)
 	 * item 8).
 	 */
 	pthread_rwlock_rdlock(&ctx->fabric_lock);
-	n = dc_retry_devs(ctx, &devs);
+	n = dc_hw_devs(ctx, false, NULL, &devs);
 	any = n > 0 && dc_retry_any(ctx, devs, n);
 	pthread_rwlock_unlock(&ctx->fabric_lock);
 	if (n >= 0)
@@ -2793,7 +2783,7 @@ int fmd_dcd_retry_stale(struct fmd_ctx *ctx)
 		return n < 0 ? -1 : 0;
 
 	pthread_rwlock_wrlock(&ctx->fabric_lock);
-	n = dc_retry_devs(ctx, &devs);
+	n = dc_hw_devs(ctx, false, NULL, &devs);
 	if (n < 0) {
 		pthread_rwlock_unlock(&ctx->fabric_lock);
 		fmd_err(ctx, "no memory to read the DC hosts again");
@@ -3217,9 +3207,6 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
 {
-	static const enum fmd_component_type types[] = {
-		FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
-	};
 	char (*ids)[FMD_MAX_ID_LEN];
 	struct fmd_component *comp;
 	int n = 0, max = ctx->topology.root->device_count;
@@ -3228,8 +3215,8 @@ void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
 	ids = calloc(max ? max : 1, sizeof(*ids));
 	if (!ids)
 		return;
-	for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, types[t]) {
+	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
 			struct fmd_retry *retry;
 			bool *pending = dcd_pending_of(comp, &retry);
 
@@ -3892,16 +3879,13 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 void fmd_dc_tasks_poll(struct fmd_ctx *ctx)
 {
-	static const enum fmd_component_type types[] = {
-		FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
-	};
 	struct fmd_component *comp;
 	struct fmd_task *task;
 
 	pthread_mutex_lock(&ctx->dcd_lock);
 	/* a turn of the loop for the mock's hosts, then what they did is judged */
-	for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, types[t]) {
+	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
 			if (!dev_is_hw(comp))
 				fmd_dc_mock_tick(ctx, comp);
 		}
