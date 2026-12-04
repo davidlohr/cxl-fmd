@@ -8,7 +8,7 @@
  *   PCIeDevice.CXLDevice/DynamicCapacity                 <- Get DCD Info (5600h)
  *   PCIeDevice/MemoryExtents/{ext}                       <- Get DC Region Extent Lists (5603h)
  *   PCIeDevice.CXLReferenceDCMemory action               -> DC Add/Remove Reference (5606h/5607h)
- *   PCIeDevice Oem/Cxl/DynamicCapacityTags               <- Get DC Region Tag List (5608h)
+ *   PCIeDevice Oem/Cxl/DynamicCapacityTags               <- Dynamic Capacity List Tags (5608h)
  *   CXLLogicalDevice/MemoryRegions/{region}              <- Get Host DC Region Config (5601h)
  *   PATCH CXLLogicalDevice/MemoryRegions/{region}        -> Set DC Region Config (5602h)
  *   CXLLogicalDevice.DynamicCapacityAdd action           -> Initiate DC Add (5604h)
