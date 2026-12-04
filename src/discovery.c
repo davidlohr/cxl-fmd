@@ -7,8 +7,10 @@
  *    opened through the kernel (/dev/cxl), read what it would say from
  *    sysfs (src/sysfs.c)
  * 2. Check component_type:
- *    - TYPE3: Send Get LD Info (5400h) to determine SLD vs MLD
- *    - SWITCH: Get Physical Port State (5100h), recurse into each port
+ *    - TYPE3: Send Get Multi-Headed Info (5500h): more than one head is an
+ *      MHD; otherwise Get LD Info (5400h) tells an MLD from an SLD
+ *    - SWITCH: Identify Switch Device (5100h), then Get Physical Port
+ *      State (5101h), recurse into each port
  * 3. SLD discovery: Memdev Identify (4000h), Partition Info (4100h), Health (4200h)
  * 4. MLD discovery: LD Info (5400h), LD Allocations (5401h), QoS commands,
  *                   tunneled per-LD memdev commands
@@ -312,7 +314,9 @@ static enum fmd_link_status ltssm_to_link_status(uint8_t ltssm)
  *           Memdev Identify (4000h), Get Partition Info (4100h),
  *           Get Health Info (4200h)
  *
- * SLDs never need tunneling - switch is transparent for SLD access.
+ * An SLD is reached on an endpoint of its own, without tunneling: one on a
+ * switch port cannot be reached through the switch (see
+ * fmd_sld_behind_switch()), and is not discovered here.
  *
  * Its capacity is read before it is added under the root:
  * one whose Identify Memory Device fails for the moment is not added, and
@@ -1005,8 +1009,8 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 
 	/*
 	 * Create LD pool children and map them to heads.
-	 * ld_map[i] contains the binding point (head ID) for pool LD i.
-	 * Value 0xFF means unbound.
+	 * ld_map[i] is the Port Number of the head pool LD i is assigned
+	 * to, 0xFF for none (see below).
 	 */
 	for (i = 0; i < mhd->total_lds && i < FMD_MAX_LD_POOL; i++) {
 		char ld_id_str[FMD_MAX_ID_LEN];
@@ -1637,14 +1641,6 @@ bool fmd_switch_complete(const struct fmd_switch *sw)
 
 
 /*
- * Discover switch - enumerate ports and devices attached to them
- *
- * 1. Identify Switch Device (5100h) - port count, enabled ports/VCSs
- * 2. Get Physical Port State (5101h) - for each enabled port
- * 3. Get Virtual CXL Switch Info (5200h) - for each enabled VCS
- */
-/* A port of a switch, from its Get Physical Port State information block */
-/*
  * The device on a switch port is no longer there: when the port is read
  * again, it reports no device, or another kind of one. Deciding that from
  * Connected Device Type is cxl-fmd's; the specification does not say what
@@ -1806,17 +1802,6 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	}
 
 	/*
-	 * Connected Device Type "is reserved for all values of Current Port
-	 * Configuration State except 3h (DSP) or 5h (Fabric Port)" (Table
-	 * 7-21). Only a DSP can have a memory device on it, so only DSPs are
-	 * checked for removals. One that reports no device where there was
-	 * one, or another kind of device ("A bound port will not advertise
-	 * support for MLDs during negotiation, so MLD components will link up
-	 * as an SLD"), no longer has the one that was there. A link that is
-	 * down with the device still detected, a surprise Link Down, is not a
-	 * removal: "the presence pin ... will remain asserted".
-	 */
-	/*
 	 * A head of a Multi-Headed device placed on the port stays while the
 	 * port is a DSP that reports what the head presents (Section 2.5),
 	 * and is otherwise gone from it, as a device would be: one whose
@@ -1830,6 +1815,18 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			return;
 		head_left_port(ctx, sw, port);
 	}
+
+	/*
+	 * Connected Device Type "is reserved for all values of Current Port
+	 * Configuration State except 3h (DSP) or 5h (Fabric Port)" (Table
+	 * 7-21). Only a DSP can have a memory device on it, so only DSPs are
+	 * checked for removals. One that reports no device where there was
+	 * one, or another kind of device ("A bound port will not advertise
+	 * support for MLDs during negotiation, so MLD components will link up
+	 * as an SLD"), no longer has the one that was there. A link that is
+	 * down with the device still detected, a surprise Link Down, is not a
+	 * removal: "the presence pin ... will remain asserted".
+	 */
 	if (port->state != FMD_PORT_DSP)
 		return;
 
@@ -1938,6 +1935,14 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	return rc;
 }
 
+/*
+ * Discover switch - enumerate ports and devices attached to them
+ *
+ * 1. Identify Switch Device (5100h) - port count, enabled ports/VCSs
+ * 2. Get Physical Port State (5101h) - for each enabled port
+ * 3. Get Virtual CXL Switch Info (5200h) - for each enabled VCS
+ * 4. A host for each enabled VCS that has none yet
+ */
 static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	struct cxlmi_endpoint *ep;
@@ -2027,12 +2032,6 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 }
 
 
-/*
- * Discover a single MCTP endpoint
- *
- * Sends Identify command, then dispatches to appropriate discovery function
- * based on component type.
- */
 /*
  * The Message Payload limit of a component on its own endpoint: the smaller
  * of what it accepts in a request, from Identify, and what it sends in a
@@ -2804,26 +2803,6 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 	return count;
 }
 
-/*
- * Bring the topology up to date with what is there now, adding and never
- * removing.
- *
- * "When a device is Hot-Added to an unbound port on a switch, the FM
- * receives a notification ... FM issues the Get Physical Port State
- * command for the physical port that has linked up to discover the
- * connected device type" (CXL r4.0 Section 7.6.6.7). So, for every switch:
- * its ports are read again, a port it did not have is added, the state of
- * the others is brought up to date, and a device that has appeared on one
- * is discovered. Its VCSs are read again, and a VCS it did not have gets
- * its host. Endpoints that have appeared, or that were not ready, are
- * discovered as at start-up.
- *
- * A device that a port no longer reports is removed, with what it had:
- * see fmd_switch_port_device_removed(). Requests hold pointers into the topology only
- * while they hold fabric_lock, which this holds exclusively.
- *
- * Returns how many components were added.
- */
 /* Everything a switch says of itself, again. fabric_lock held exclusively */
 int fmd_switch_rediscover(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
@@ -2974,6 +2953,29 @@ static int ld_devices(struct fmd_ctx *ctx, char (**ids)[FMD_MAX_ID_LEN])
 	return n;
 }
 
+/*
+ * Bring the topology up to date with what is there now.
+ *
+ * "When a device is Hot-Added to an unbound port on a switch, the FM
+ * receives a notification ... FM issues the Get Physical Port State
+ * command for the physical port that has linked up to discover the
+ * connected device type" (CXL r4.0 Section 7.6.6.7). So, for every switch:
+ * its ports are read again, a port it did not have is added, the state of
+ * the others is brought up to date, and a device that has appeared on one
+ * is discovered. Its VCSs are read again, and a VCS it did not have gets
+ * its host. Endpoints that have appeared, or that were not ready, are
+ * discovered as at start-up.
+ *
+ * A device that a port no longer reports is removed, with what it had:
+ * see fmd_switch_port_device_removed(). Requests hold pointers into the topology only
+ * while they hold fabric_lock, which this holds exclusively.
+ *
+ * It also reads again what no notification reports: Get DCD Info that
+ * could not be read before, the allocations of MLDs and MHDs, the health
+ * of memory devices, and partitions staged for a reset.
+ *
+ * Returns how many components were added, or -1 on error.
+ */
 int fmd_rescan(struct fmd_ctx *ctx)
 {
 	struct fmd_component *comp;
@@ -3739,14 +3741,6 @@ int fmd_switch_bg_status(struct fmd_ctx *ctx, struct fmd_switch *sw,
 }
 
 /*
- * Get device timestamp - abstraction for Get Timestamp (0300h)
- *
- * For real hardware: calls cxlmi_cmd_get_timestamp()
- * For mock mode: returns current system time
- *
- * Returns timestamp in nanoseconds since Unix epoch, or 0 on error.
- */
-/*
  * Commands sent by requests that hold fabric_lock shared. libcxlmi does not
  * keep two commands on one endpoint apart, and two readers may be on the
  * same one. One lock for all endpoints: there are two such commands, both
@@ -3782,6 +3776,15 @@ static struct cxlmi_tunnel_info *timestamp_tunnel(struct fmd_component *comp,
 	return CXLMI_NO_TUNNEL;
 }
 
+/*
+ * Get device timestamp - abstraction for Get Timestamp (0300h)
+ *
+ * For real hardware: calls cxlmi_cmd_get_timestamp()
+ * For mock mode: returns current system time
+ *
+ * Returns timestamp in nanoseconds since Unix epoch, or 0 on error or, on
+ * real hardware, for an SLD on a switch port, which is not asked.
+ */
 uint64_t fmd_get_device_timestamp(struct fmd_component *comp)
 {
 	struct timespec ts;
