@@ -800,7 +800,12 @@ static struct fmd_mld *parse_mld(json_t *jdev, const char *dev_id)
 	return mld;
 }
 
-static struct fmd_ld *parse_ld(json_t *jld, const char *mld_id, int ld_idx,
+/*
+ * An LD of an MLD, or of an MHD's pool: its LD number is @num_key of @jld
+ * ("ld_id", or "pool_index"), else @ld_idx
+ */
+static struct fmd_ld *parse_ld(json_t *jld, const char *dev_id, int ld_idx,
+			       const char *num_key,
 			       uint8_t default_health, uint8_t default_media)
 {
 	char ld_id_str[128];
@@ -815,9 +820,9 @@ static struct fmd_ld *parse_ld(json_t *jld, const char *mld_id, int ld_idx,
 	int alloc_cxl;
 	int limit_cxl;
 
-	(void)snprintf(ld_id_str, sizeof(ld_id_str), "%.50s_ld%d", mld_id, ld_idx);
+	(void)snprintf(ld_id_str, sizeof(ld_id_str), "%.50s_ld%d", dev_id, ld_idx);
 
-	ld_num = (uint8_t)json_int_or(jld, "ld_id", ld_idx);
+	ld_num = (uint8_t)json_int_or(jld, num_key, ld_idx);
 	ld = fmd_ld_create(ld_id_str, ld_num);
 	if (!ld)
 		return NULL;
@@ -975,72 +980,6 @@ static struct fmd_mhd *parse_mhd(json_t *jdev, const char *dev_id)
 	}
 
 	return mhd;
-}
-
-/*
- * Parse LD pool entry for MHD (similar to parse_ld but with MHD context)
- */
-static struct fmd_ld *parse_ld_pool_entry(json_t *jld,
-					  const char *mhd_id, int pool_idx,
-					  uint8_t default_health, uint8_t default_media)
-{
-	char ld_id_str[128];
-	struct fmd_ld *ld;
-	json_t *obj;
-	uint8_t ld_num;
-	uint64_t total_mb;
-	uint64_t volatile_mb;
-	uint64_t persistent_mb;
-	int alloc_pct;
-	int limit_pct;
-	int alloc_cxl;
-	int limit_cxl;
-
-	(void)snprintf(ld_id_str, sizeof(ld_id_str), "%.50s_ld%d", mhd_id, pool_idx);
-
-	ld_num = (uint8_t)json_int_or(jld, "pool_index", pool_idx);
-	ld = fmd_ld_create(ld_id_str, ld_num);
-	if (!ld)
-		return NULL;
-	ld->health_valid = true;	/* a mock answers Get Health Info */
-
-	/* Memory size */
-	ld->memory_size = json_uint_or(jld, "memory_size_mb", 0) * 1024ULL * 1024;
-
-	/* Per-LD memdev identify info (volatile/persistent split) */
-	total_mb = json_uint_or(jld, "memory_size_mb", 0);
-	volatile_mb = json_uint_or(jld, "volatile_capacity_mb", 0);
-	persistent_mb = json_uint_or(jld, "persistent_capacity_mb", 0);
-
-	/* If no split specified, default all to persistent */
-	if (volatile_mb == 0 && persistent_mb == 0)
-		persistent_mb = total_mb;
-
-	ld->memdev.total_capacity = total_mb / 256;
-	ld->memdev.volatile_capacity = volatile_mb / 256;
-	ld->memdev.persistent_capacity = persistent_mb / 256;
-
-	/* QoS */
-	alloc_pct = (int)json_int_or(jld, "qos_allocated_bw", 100);
-	limit_pct = (int)json_int_or(jld, "qos_limit_bw", 100);
-	alloc_cxl = (alloc_pct * 256 + 50) / 100;
-	limit_cxl = (limit_pct * 256 + 50) / 100;
-	ld->qos_allocated_bw = (uint8_t)(alloc_cxl > 255 ? 255 : alloc_cxl);
-	ld->qos_limit_bw = (uint8_t)(limit_cxl > 255 ? 255 : limit_cxl);
-
-	/* Per-LD health */
-	obj = json_object_get(jld, "health_info");
-	if (obj) {
-		ld->health.health_status = (uint8_t)json_int_or(obj, "health_status", 0);
-		ld->health.media_status = (uint8_t)json_int_or(obj, "media_status", 0);
-		ld->health.additional_status =
-			(uint8_t)json_int_or(obj, "additional_status", 0);
-	} else {
-		ld->health.health_status = default_health;
-		ld->health.media_status = default_media;
-	}
-
-	return ld;
 }
 
 /*
@@ -1845,8 +1784,8 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 					break;
 				}
 
-				struct fmd_ld *ld = parse_ld_pool_entry(jld, id, ld_idx,
-									def_health, def_media);
+				struct fmd_ld *ld = parse_ld(jld, id, ld_idx, "pool_index",
+							     def_health, def_media);
 				if (ld)
 					mock_add(ctx, &ld->base, &mhd->base);
 			}
@@ -1939,8 +1878,8 @@ static int parse_device(struct fmd_ctx *ctx, json_t *jdev,
 					break;
 				}
 
-				struct fmd_ld *ld = parse_ld(jld, id, ld_idx,
-							    def_health, def_media);
+				struct fmd_ld *ld = parse_ld(jld, id, ld_idx, "ld_id",
+							     def_health, def_media);
 				struct fmd_component *other;
 
 				if (!ld)
