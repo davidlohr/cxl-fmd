@@ -535,43 +535,19 @@ bool fmd_device_logs_read(struct fmd_ctx *ctx, struct fmd_component *dev)
 	return fmd_first_child_type(dev, FMD_COMPONENT_LD) != NULL;
 }
 
-/*
- * Ask a memory device for an MCTP Event Notification when one of the logs
- * cxl-fmd reads goes from empty to not (Set MCTP Event Interrupt Policy,
- * Table 8-236): Bits[3:0] for the four logs it keeps, Bit[4] for the
- * Dynamic Capacity Event Log of a DCD. The bits already set stay set.
- *
- * Only a device on an MCTP endpoint of its own: one reached through a
- * switch's tunnel has no defined way to send the FM a notification, as the
- * requester it would answer is the switch. Its logs are read on the timer.
- */
-#define NOTIFY_LOGS		0x000f
+/* MCTP Event Interrupt Policy, Table 8-236 */
 #define NOTIFY_DC_LOG		0x0010
 #define NOTIFY_DEFINED		0x801f	/* Bits[14:5] are reserved */
 
-void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
+int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want)
 {
 	struct cxlmi_cmd_get_mctp_event_interrupt_policy_rsp cur = { 0 };
 	struct cxlmi_cmd_set_mctp_event_interrupt_policy_req pol = { 0 };
-	uint16_t want = 0;
 	int rc;
 
-	if (unlikely(!dev->ep) || !fmd_endpoint_owns_events(ctx, dev->ep) ||
-	    (dev->parent && dev->parent->type == FMD_COMPONENT_PORT))
-		return;
-
-	if (fmd_device_logs_read(ctx, dev))
-		want |= NOTIFY_LOGS;
-	if (fmd_memdev_dcd(dev))
-		want |= NOTIFY_DC_LOG;
-	if (!want)
-		return;
-
-	rc = cxlmi_cmd_get_mctp_event_interrupt_policy(dev->ep, CXLMI_NO_TUNNEL, &cur);
-	if (rc) {
-		fmd_dbg(ctx, "%s: no MCTP event notifications (%d)", dev->id, rc);
-		return;
-	}
+	rc = cxlmi_cmd_get_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL, &cur);
+	if (rc)
+		return rc;
 	/*
 	 * Set even when the bits are set already: "The receiver may capture
 	 * the address of the requesting component ... The subsequent enabled
@@ -583,16 +559,46 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 	 */
 	pol.event_interrupt_settings = (cur.event_interrupt_settings | want) &
 				       NOTIFY_DEFINED;
-	rc = cxlmi_cmd_set_mctp_event_interrupt_policy(dev->ep, CXLMI_NO_TUNNEL, &pol);
+	rc = cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL, &pol);
 
 	/*
 	 * Read it back: a libcxlmi that does not take Set's response payload
 	 * reports a failure when the device has set the policy.
 	 */
-	if (rc && cxlmi_cmd_get_mctp_event_interrupt_policy(dev->ep, CXLMI_NO_TUNNEL,
+	if (rc && cxlmi_cmd_get_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL,
 							   &cur) == 0 &&
 	    (cur.event_interrupt_settings & want) == want)
 		rc = 0;
+	return rc;
+}
+
+/*
+ * Ask a memory device for an MCTP Event Notification when one of the logs
+ * cxl-fmd reads goes from empty to not (Set MCTP Event Interrupt Policy,
+ * Table 8-236): Bits[3:0] for the four logs it keeps, Bit[4] for the
+ * Dynamic Capacity Event Log of a DCD. The bits already set stay set.
+ *
+ * Only a device on an MCTP endpoint of its own: one reached through a
+ * switch's tunnel has no defined way to send the FM a notification, as the
+ * requester it would answer is the switch. Its logs are read on the timer.
+ */
+void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
+{
+	uint16_t want = 0;
+	int rc;
+
+	if (unlikely(!dev->ep) || !fmd_endpoint_owns_events(ctx, dev->ep) ||
+	    (dev->parent && dev->parent->type == FMD_COMPONENT_PORT))
+		return;
+
+	if (fmd_device_logs_read(ctx, dev))
+		want |= FMD_EVENT_NOTIFY_LOGS;
+	if (fmd_memdev_dcd(dev))
+		want |= NOTIFY_DC_LOG;
+	if (!want)
+		return;
+
+	rc = fmd_event_interrupts_enable(dev->ep, want);
 	if (rc)
 		fmd_dbg(ctx, "%s: no MCTP event notifications (%d)", dev->id, rc);
 	else
