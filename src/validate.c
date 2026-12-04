@@ -110,14 +110,6 @@ static void check_capacity(struct validation *v, const char *id, uint64_t total,
  * 7-71 refers).
  */
 
-/* An all-zero Tag, which cxl-fmd takes for no tag */
-static bool tag_is_zero(const uint8_t *tag)
-{
-	static const uint8_t zero[FMD_DC_TAG_LEN];
-
-	return memcmp(tag, zero, FMD_DC_TAG_LEN) == 0;
-}
-
 /* Flags of the region an extent is in, as its own host sees it; 0 for none */
 static uint8_t extent_flags(struct fmd_component *dev, struct fmd_dc_extent *ext)
 {
@@ -162,7 +154,7 @@ static void check_dc_sharing(struct validation *v, struct fmd_component *dev)
 		 * range this field is required": a sharable extent without one
 		 * is not shared, which the specification does not forbid.
 		 */
-		if (tag_is_zero(ext->tag)) {
+		if (fmd_dc_tag_is_zero(ext->tag)) {
 			doubtful(v, rule, "%s: extent at %#" PRIx64 " of host %d in "
 				 "Sharable region %d has no tag", dev->id,
 				 ext->start_dpa, ext->host_id, ext->region_id);
@@ -336,7 +328,7 @@ static void check_dcd(struct validation *v, struct fmd_component *dev)
 		 * via a non-Sharable region" (Section 7.6.7.6.5). Capacity is
 		 * known across hosts by its tag alone.
 		 */
-		if (reg && !(reg->flags & FMD_DC_REGION_SHAREABLE) && !tag_is_zero(ext->tag)) {
+		if (reg && !(reg->flags & FMD_DC_REGION_SHAREABLE) && !fmd_dc_tag_is_zero(ext->tag)) {
 			fmd_for_each_child_type(dev, other, FMD_COMPONENT_DC_EXTENT) {
 				struct fmd_dc_extent *o = fmd_to_dc_extent(other);
 

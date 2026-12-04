@@ -3209,6 +3209,8 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 /* Tag helpers: 16-byte tag <-> UUID string (37 bytes incl. NUL) */
 void fmd_dc_tag_to_str(const uint8_t tag[FMD_DC_TAG_LEN], char *buf, size_t len);
 int fmd_dc_tag_from_str(const char *str, uint8_t tag[FMD_DC_TAG_LEN]);
+/* An all-zero tag, or none (NULL): cxl-fmd's "no tag" */
+bool fmd_dc_tag_is_zero(const uint8_t *tag);
 
 
 int fmd_redfish_start(struct fmd_ctx *ctx);

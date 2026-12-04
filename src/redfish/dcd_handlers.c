@@ -169,16 +169,6 @@ static struct fmd_dc_extent *find_extent_by_link(struct fmd_component *dev,
 	return find_extent_by_rf_id(dev, odata_id + n);
 }
 
-/* An all-zero Tag is no tag (cxl-fmd's convention) */
-static bool tag_is_zero(const uint8_t *tag)
-{
-	for (int i = 0; i < FMD_DC_TAG_LEN; i++) {
-		if (tag[i])
-			return false;
-	}
-	return true;
-}
-
 static void region_uri(const char *chassis_id, const char *dev_id, int ld_idx,
 		       uint8_t region_id, char *buf, size_t len)
 {
@@ -921,7 +911,7 @@ static int delete_dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chass
 	region = fmd_dc_find_region(dev, host_id, region_id);
 	sanitize = region ? region->sanitize_on_release : false;
 	sharable = region && (region->flags & FMD_DC_REGION_SHAREABLE) &&
-		   !tag_is_zero(tag);
+		   !fmd_dc_tag_is_zero(tag);
 
 	if (!sharable) {
 		extents = calloc(1, sizeof(*extents));

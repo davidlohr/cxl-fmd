@@ -1281,7 +1281,7 @@ static void parse_dc_tags(struct fmd_component *dev, struct fmd_dcd_info *dcd,
 
 		memset(t, 0, sizeof(*t));
 		if (fmd_dc_tag_from_str(tag_str, t->tag) < 0 ||
-		    !memcmp(t->tag, (uint8_t[FMD_DC_TAG_LEN]){0}, FMD_DC_TAG_LEN)) {
+		    fmd_dc_tag_is_zero(t->tag)) {
 			load_error("%s: dcd tag %zu: '%s' is not a tag", dev->id, idx,
 				   tag_str);
 			continue;
@@ -1326,7 +1326,6 @@ struct mock_phys {
 
 static void check_mock_phys(struct fmd_component *dev, struct fmd_dcd_info *dcd)
 {
-	static const uint8_t zero[FMD_DC_TAG_LEN];
 	struct fmd_component *child;
 	struct fmd_dc_mock_hold *hold;
 	struct mock_phys *v;
@@ -1376,7 +1375,7 @@ static void check_mock_phys(struct fmd_component *dev, struct fmd_dcd_info *dcd)
 			if (a->phys >= b->phys + b->len || b->phys >= a->phys + a->len)
 				continue;
 			same_tag = !memcmp(a->tag, b->tag, FMD_DC_TAG_LEN) &&
-				   memcmp(a->tag, zero, FMD_DC_TAG_LEN);
+				   !fmd_dc_tag_is_zero(a->tag);
 			if (same_tag && (a->flags & FMD_DC_REGION_SHAREABLE))
 				continue;
 			load_error("%s: dcd: region %u capacity at offset %" PRIu64 " MB of "

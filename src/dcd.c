@@ -342,7 +342,7 @@ void fmd_dcd_info_free(struct fmd_dcd_info *dcd)
  * no tag. The specification calls the Tag "Optional" (Table 8-230) and does
  * not say which value means none: this is cxl-fmd's convention.
  */
-static bool dc_tag_is_zero(const uint8_t *tag)
+bool fmd_dc_tag_is_zero(const uint8_t *tag)
 {
 	static const uint8_t zero[FMD_DC_TAG_LEN];
 
@@ -351,7 +351,7 @@ static bool dc_tag_is_zero(const uint8_t *tag)
 
 void fmd_dc_tag_to_str(const uint8_t tag[FMD_DC_TAG_LEN], char *buf, size_t len)
 {
-	if (dc_tag_is_zero(tag)) {
+	if (fmd_dc_tag_is_zero(tag)) {
 		if (len)
 			buf[0] = '\0';
 		return;
@@ -409,7 +409,7 @@ const struct fmd_dc_tag *fmd_dc_tag_find(struct fmd_component *dev,
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 
-	if (!dcd || !dcd->tags.known || dc_tag_is_zero(tag))
+	if (!dcd || !dcd->tags.known || fmd_dc_tag_is_zero(tag))
 		return NULL;
 	for (uint32_t i = 0; i < dcd->tags.n; i++) {
 		if (!memcmp(dcd->tags.v[i].tag, tag, FMD_DC_TAG_LEN))
@@ -556,7 +556,7 @@ static bool extent_shared(struct fmd_component *dev, struct fmd_dc_extent *ext)
 	struct fmd_component *child;
 	uint64_t phys = extent_phys(dev, ext);
 
-	if (dc_tag_is_zero(ext->tag))
+	if (fmd_dc_tag_is_zero(ext->tag))
 		return false;
 	fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
 		struct fmd_dc_extent *o = fmd_to_dc_extent(child);
@@ -582,7 +582,7 @@ static bool mock_ref_has(struct fmd_dcd_info *dcd, const uint8_t *tag)
 void fmd_dc_mock_ref_set(struct fmd_dcd_info *dcd, const uint8_t tag[FMD_DC_TAG_LEN],
 			 bool on)
 {
-	if (dc_tag_is_zero(tag))
+	if (fmd_dc_tag_is_zero(tag))
 		return;
 	for (uint32_t i = 0; i < dcd->n_mock_refs; i++) {
 		if (memcmp(dcd->mock_refs[i], tag, FMD_DC_TAG_LEN))
@@ -648,7 +648,7 @@ void fmd_dc_mock_retag(struct fmd_component *dev)
 		struct fmd_dc_tag *t;
 		uint8_t *bm;
 
-		if (dc_tag_is_zero(ext->tag) || !(t = mock_tag_row(dcd, ext->tag)))
+		if (fmd_dc_tag_is_zero(ext->tag) || !(t = mock_tag_row(dcd, ext->tag)))
 			continue;
 		if (ext->host_id > FMD_DC_MAX_HOST_ID)
 			continue;
@@ -661,7 +661,7 @@ void fmd_dc_mock_retag(struct fmd_component *dev)
 	for (struct fmd_dc_mock_offer *o = dcd->mock_offers; o; o = o->next) {
 		struct fmd_dc_tag *t;
 
-		if (dc_tag_is_zero(o->tag) || o->host_id > FMD_DC_MAX_HOST_ID ||
+		if (fmd_dc_tag_is_zero(o->tag) || o->host_id > FMD_DC_MAX_HOST_ID ||
 		    !(t = mock_tag_row(dcd, o->tag)))
 			continue;
 		t->pend[o->host_id / 8] |= 1 << (o->host_id % 8);
@@ -759,7 +759,7 @@ static void mock_tag_count(const uint8_t **tags, uint32_t *n, const uint8_t *tag
 {
 	uint32_t t;
 
-	if (dc_tag_is_zero(tag))
+	if (fmd_dc_tag_is_zero(tag))
 		return;
 	for (t = 0; t < *n; t++) {
 		if (!memcmp(tags[t], tag, FMD_DC_TAG_LEN))
@@ -1383,7 +1383,7 @@ static bool extent_of_host_tagged(const struct fmd_dc_extent *ext, int host_id,
 /* Whether @ext is in a Sharable region of its own host and has a tag */
 static bool extent_sharable_tagged(struct fmd_component *dev, struct fmd_dc_extent *ext)
 {
-	return !dc_tag_is_zero(ext->tag) &&
+	return !fmd_dc_tag_is_zero(ext->tag) &&
 	       (extent_region_flags(dev, ext) & FMD_DC_REGION_SHAREABLE);
 }
 
@@ -3021,7 +3021,7 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 	 * the Tag "is required" (Table 8-230). cxl-fmd takes an all-zero
 	 * Tag for none.
 	 */
-	if (policy == FMD_DC_POLICY_SHARED_ACCESS && dc_tag_is_zero(tag))
+	if (policy == FMD_DC_POLICY_SHARED_ACCESS && fmd_dc_tag_is_zero(tag))
 		return -EINVAL;
 
 	if (unlikely(!dev_is_hw(dev))) {
@@ -3187,7 +3187,7 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (!fmd_memdev_dcd(dev))
 		return -ENOENT;
 	/* cxl-fmd takes an all-zero Tag for none: it names no sharable tag */
-	if (dc_tag_is_zero(tag))
+	if (fmd_dc_tag_is_zero(tag))
 		return -EINVAL;
 
 	if (unlikely(!dev_is_hw(dev))) {
@@ -3426,7 +3426,7 @@ static enum fmd_dc_pend dc_pend(struct fmd_component *dev, int host_id,
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	const struct fmd_dc_tag *t;
 
-	if (dc_tag_is_zero(tag) || dcd->tags.unsupported)
+	if (fmd_dc_tag_is_zero(tag) || dcd->tags.unsupported)
 		return DC_PEND_NO_EVIDENCE;
 	if (fmd_dc_tags_failed(&dcd->tags))
 		return DC_PEND_UNKNOWN;
@@ -3723,7 +3723,7 @@ static void dc_tasks_add_response(struct fmd_ctx *ctx, struct fmd_component *dev
 		if (!dc_task_of(task, dev, host_id) || task->kind != FMD_TASK_DC_ADD ||
 		    dc_record_before(task->dc, handle))
 			continue;
-		if (!dc_tag_is_zero(tag)) {
+		if (!fmd_dc_tag_is_zero(tag)) {
 			if (!memcmp(tag, task->dc->tag, FMD_DC_TAG_LEN))
 				task->dc->none_record = true;
 		} else if (adds == 1 && !unknown) {
@@ -3778,7 +3778,7 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
 		 * (cxl-fmd's choice)
 		 */
 		if (task->kind == FMD_TASK_DC_ADD && t->kind == FMD_TASK_DC_ADD &&
-		    dc_tag_is_zero(dc->tag))
+		    fmd_dc_tag_is_zero(dc->tag))
 			meet = true;
 		if (meet) {
 			*msg = "Another Dynamic Capacity task is following this host "
