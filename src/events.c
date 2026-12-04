@@ -208,14 +208,6 @@ void fmd_events_route(struct fmd_ctx *ctx, unsigned int net, uint8_t eid,
 	}
 }
 
-static int64_t now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /*
  * Drain the DC event log when the poll interval has elapsed. Notifications
  * only shorten the wait; the timer is what works on every transport. A DC
@@ -241,7 +233,7 @@ static void poll_dc_events_if_due(struct fmd_ctx *ctx, int64_t now)
 	fmd_dcd_retry_stale(ctx);
 	/* and the logs of the switches, on the same timer */
 	fmd_switch_events_poll(ctx);
-	ctx->next_dc_poll_ms = now_ms() + interval;
+	ctx->next_dc_poll_ms = fmd_mono_ms() + interval;
 }
 
 /*
@@ -271,18 +263,18 @@ static void rescan_if_due(struct fmd_ctx *ctx, int64_t now)
 		fmd_dcd_poll_events(ctx);
 		fmd_switch_events_poll(ctx);
 	}
-	ctx->next_rescan_ms = now_ms() + interval;
+	ctx->next_rescan_ms = fmd_mono_ms() + interval;
 }
 
 int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 {
 	struct pollfd fds[2];
-	int64_t now = now_ms();
+	int64_t now = fmd_mono_ms();
 	int n = 0, rc;
 
 	poll_dc_events_if_due(ctx, now);
 	rescan_if_due(ctx, now);
-	now = now_ms();
+	now = fmd_mono_ms();
 	if (ctx->next_dc_poll_ms && ctx->next_dc_poll_ms - now < timeout_ms)
 		timeout_ms = (int)(ctx->next_dc_poll_ms - now);
 	if (ctx->next_rescan_ms && ctx->next_rescan_ms - now < timeout_ms)

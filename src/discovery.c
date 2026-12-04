@@ -3100,15 +3100,6 @@ int fmd_discover(struct fmd_ctx *ctx)
 	return count;
 }
 
-
-static int64_t mono_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /*
  * Mock: whether the switch has a bind or unbind under way. A component runs
  * one background command at a time, and answers another with Busy.
@@ -3195,7 +3186,7 @@ static int mock_bg_start(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	vppb->mock_next_status = next;
 	vppb->mock_next_port_id = port;
 	vppb->mock_next_ld_id = ld;
-	vppb->mock_done_ms = mono_ms() + sw->mock_bind_time_ms;
+	vppb->mock_done_ms = fmd_mono_ms() + sw->mock_bind_time_ms;
 	sw->mock_bg_opcode = opcode;
 	sw->mock_bg_rc = result;
 	return FMD_OP_STARTED;
@@ -3668,7 +3659,7 @@ int fmd_switch_bg_status(struct fmd_ctx *ctx, struct fmd_switch *sw,
 
 	if (!sw->base.ep) {
 		/* Mock: the operation is over when its time is up */
-		int64_t now = mono_ms();
+		int64_t now = fmd_mono_ms();
 		bool running = false;
 
 		for (int v = 0; v < sw->num_vcs; v++) {
