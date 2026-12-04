@@ -477,6 +477,20 @@ static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
 }
 
 /*
+ * The tunnel to @mld's own CCI: none if it is attached directly, through
+ * its switch port otherwise. Written to @buf, as fmd_mld_ld_tunnel() does.
+ */
+static struct cxlmi_tunnel_info *mld_tunnel(const struct fmd_mld *mld,
+					    struct cxlmi_tunnel_info *buf)
+{
+	if (mld->switch_port < 0)
+		return CXLMI_NO_TUNNEL;
+	/* CXLMI_TUNNEL_SWITCH() is a compound literal of this block */
+	*buf = *CXLMI_TUNNEL_SWITCH(mld->switch_port);
+	return buf;
+}
+
+/*
  * Discover MLD - Complex memory device with multiple LDs
  *
  * Commands: Get LD Info (5400h), Get LD Allocations (5401h),
@@ -505,7 +519,7 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	struct cxlmi_cmd_fmapi_get_qos_allocated_bw_rsp *alloc_bw = NULL;
 	struct cxlmi_cmd_fmapi_get_qos_bw_limit_rsp *limit_bw = NULL;
 	struct cxlmi_endpoint *ep;
-	struct cxlmi_tunnel_info *ti;
+	struct cxlmi_tunnel_info ti_buf, *ti;
 	size_t rsp_size;
 	size_t bw_rsp_size;
 	uint64_t granularity = CXL_CAPACITY_UNIT; /* until 5401h says otherwise */
@@ -522,9 +536,7 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	}
 
 	/* MLD component commands: tunnel through switch if behind one */
-	ti = (mld->switch_port < 0)
-		? CXLMI_NO_TUNNEL
-		: CXLMI_TUNNEL_SWITCH(mld->switch_port);
+	ti = mld_tunnel(mld, &ti_buf);
 
 	/* Get LD Info (5400h) */
 	errno = 0;	/* see fmd_probe_result() */
@@ -2188,8 +2200,8 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 			struct fmd_mld *mld = fmd_to_mld(known);
 
 			was.role = FMD_CCI_HEAD_FMLD;
-			if (mld->switch_port >= 0)
-				was.tunnel = *CXLMI_TUNNEL_SWITCH(mld->switch_port);
+			/* left zeroed, no tunnel, for one attached directly */
+			(void)mld_tunnel(mld, &was.tunnel);
 		}
 		if (known->parent && known->parent->type == FMD_COMPONENT_PORT)
 			port = fmd_to_port(known->parent);
@@ -3766,10 +3778,8 @@ void fmd_cci_read_unlock(void)
 static struct cxlmi_tunnel_info *timestamp_tunnel(struct fmd_component *comp,
 						  struct cxlmi_tunnel_info *ti)
 {
-	if (comp->type == FMD_COMPONENT_MLD && fmd_to_mld(comp)->switch_port >= 0) {
-		*ti = *CXLMI_TUNNEL_SWITCH(fmd_to_mld(comp)->switch_port);
-		return ti;
-	}
+	if (comp->type == FMD_COMPONENT_MLD)
+		return mld_tunnel(fmd_to_mld(comp), ti);
 	return CXLMI_NO_TUNNEL;
 }
 
@@ -3902,12 +3912,7 @@ static int ld_alloc_route(struct fmd_ctx *ctx, struct fmd_component *dev,
 		if (!mld->base.ep)
 			return -ENODEV;
 		*ep = mld->base.ep;
-		*ti = CXLMI_NO_TUNNEL;
-		if (mld->switch_port >= 0) {
-			/* CXLMI_TUNNEL_SWITCH() is a compound literal of this block */
-			*buf = *CXLMI_TUNNEL_SWITCH(mld->switch_port);
-			*ti = buf;
-		}
+		*ti = mld_tunnel(mld, buf);
 		return 0;
 	}
 	if (unlikely(fmd_is_mock(ctx)))
