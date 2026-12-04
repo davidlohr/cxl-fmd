@@ -1254,6 +1254,12 @@ static void head_left_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	fmd_switch_resolve_vppb_bindings(&ctx->topology, sw);
 }
 
+/* The ID of the device of Device Serial Number @serial, in @id */
+static void serial_dev_id(char id[FMD_MAX_ID_LEN], uint64_t serial)
+{
+	(void)snprintf(id, FMD_MAX_ID_LEN, "cxl_%016" PRIx64, serial);
+}
+
 /*
  * Discover devices attached to a switch port
  *
@@ -1321,8 +1327,7 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 			return -EAGAIN;
 		}
 		if (rc == 0 && identify.serial_num) {
-			(void)snprintf(dev_id, sizeof(dev_id), "cxl_%016" PRIx64,
-				       identify.serial_num);
+			serial_dev_id(dev_id, identify.serial_num);
 			struct fmd_component *known =
 				fmd_topology_find(&ctx->topology, dev_id);
 
@@ -2295,8 +2300,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	 * after its endpoint, and is never taken for another.
 	 */
 	if (identify.serial_num) {
-		(void)snprintf(dev_id, sizeof(dev_id), "cxl_%016" PRIx64,
-			       identify.serial_num);
+		serial_dev_id(dev_id, identify.serial_num);
 		struct fmd_component *known = fmd_topology_find(&ctx->topology, dev_id);
 
 		if (known)
