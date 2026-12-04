@@ -18,6 +18,14 @@
 /* Maximum request body size (64KB - sufficient for Redfish PATCH) */
 #define FMD_MAX_REQUEST_BODY (64 * 1024)
 
+static void free_params(const char **params, int count)
+{
+	for (int i = 0; i < count; i++) {
+		free((void *)params[i]);
+		params[i] = NULL;
+	}
+}
+
 /*
  * Simple pattern matching for routes like:
  * /redfish/v1/Chassis/{chassis_id}/PCIeDevices/{device_id}
@@ -69,19 +77,8 @@ static bool match_route(const char *pattern, const char *url,
 
 fail:
 	/* Free any params allocated during partial match */
-	for (int i = 0; i < param_idx; i++) {
-		free((void *)params[i]);
-		params[i] = NULL;
-	}
+	free_params(params, param_idx);
 	return false;
-}
-
-static void free_params(const char **params, int count)
-{
-	for (int i = 0; i < count; i++) {
-		free((void *)params[i]);
-		params[i] = NULL;
-	}
 }
 
 /*
@@ -495,6 +492,20 @@ static const char *action_of(const char *url)
 }
 
 /*
+ * Cut @url short at "/Actions/", to the resource an action is of; false if
+ * it is not an action's
+ */
+static bool cut_actions(char *url)
+{
+	char *actions = strstr(url, "/Actions/");
+
+	if (!actions)
+		return false;
+	*actions = '\0';
+	return true;
+}
+
+/*
  * Map a negative errno from a DC handler to an HTTP error response, for
  * @url (@action, if the request is one)
  */
@@ -505,7 +516,6 @@ static enum MHD_Result send_errno(struct fmd_ctx *ctx,
 				  const char *body, size_t body_size)
 {
 	char target[512];
-	char *actions;
 
 	if (!msg)
 		msg = "Request failed";
@@ -513,9 +523,7 @@ static enum MHD_Result send_errno(struct fmd_ctx *ctx,
 	case ENOENT:
 		/* the resource of the URI, or of the action, or one the body names */
 		snprintf(target, sizeof(target), "%s", url);
-		actions = strstr(target, "/Actions/");
-		if (actions)
-			*actions = '\0';
+		cut_actions(target);
 		if (!route_exists(ctx, target))
 			return send_not_found(conn, url, msg);
 		return send_error(conn, MHD_HTTP_NOT_FOUND, msg,
@@ -536,9 +544,7 @@ static enum MHD_Result send_errno(struct fmd_ctx *ctx,
 					"request if it still applies.", NULL, 0));
 	case ENOSPC:
 		snprintf(target, sizeof(target), "%s", url);
-		actions = strstr(target, "/Actions/");
-		if (actions)
-			*actions = '\0';
+		cut_actions(target);
 		return send_error(conn, MHD_HTTP_CONFLICT, msg,
 				  fmd_redfish_message(FMD_RF_RESOURCE_EXHAUSTION,
 						      NULL, NULL, 1, target));
@@ -1505,15 +1511,12 @@ static bool takes_method(struct fmd_ctx *ctx, const char *method,
 			 const char *url)
 {
 	char *norm_url = normalize_url(url);
-	char *actions;
 	bool takes = false;
 
 	if (!norm_url)
 		return false;
 	if (!strcmp(method, "POST")) {
-		actions = strstr(norm_url, "/Actions/");
-		if (actions) {
-			*actions = '\0';
+		if (cut_actions(norm_url)) {
 			takes = route_exists(ctx, norm_url);
 		} else {
 			takes = matches_any(post_routes, ROUTES(post_routes), norm_url) &&
