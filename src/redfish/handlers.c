@@ -1146,6 +1146,38 @@ static void append_endpoint_once(json_t *arr, const char *id)
 }
 
 /*
+ * The Endpoints of VCS @vcs of switch @sw: its host, the one on this VCS
+ * of this switch, then each target Endpoint a vPPB of it is bound to,
+ * each once. Takes the topology read lock.
+ */
+static json_t *vcs_endpoints(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			     const struct fmd_vcs *vcs)
+{
+	json_t *endpoints = json_array();
+	struct fmd_component *child;
+
+	fmd_topology_rdlock(&ctx->topology);
+	if (ctx->topology.root) {
+		fmd_for_each_child_type(&ctx->topology.root->base, child,
+					FMD_COMPONENT_HOST) {
+			struct fmd_host *host = fmd_to_host(child);
+
+			if (!host->direct_attached && host->vcs_id == vcs->vcs_id &&
+			    !strcmp(host->switch_id, sw->base.id))
+				append_endpoint_once(endpoints, child->id);
+		}
+	}
+	for (int i = 0; i < vcs->num_vppbs; i++) {
+		struct fmd_component *target = vppb_target(&vcs->vppbs[i]);
+
+		if (target)
+			append_endpoint_once(endpoints, target->id);
+	}
+	fmd_topology_rdunlock(&ctx->topology);
+	return endpoints;
+}
+
+/*
  * The target Endpoints of memory device @dev: the device for an SLD,
  * each LD of an MLD or a Multi-Headed device. Caller holds the topology
  * read lock.
@@ -1887,39 +1919,7 @@ json_t *fmd_redfish_zone(struct fmd_ctx *ctx, const char *fabric_id,
 	char uri[256];
 	snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Zones/%s", zone_id);
 
-	/* Build the endpoints array from bound vPPBs and hosts */
-	json_t *endpoints = json_array();
-	struct fmd_component *child;
-
-	fmd_topology_rdlock(&ctx->topology);
-
-	/* Add host endpoints connected to this VCS */
-	struct fmd_fabric *fabric = ctx->topology.root;
-	if (fabric) {
-		fmd_for_each_child(&fabric->base, child) {
-			if (child->type == FMD_COMPONENT_HOST) {
-				struct fmd_host *host = fmd_to_host(child);
-				/* the host on this VCS of this switch */
-				if (!host->direct_attached &&
-				    host->vcs_id == vcs_num &&
-				    strcmp(host->switch_id, switch_id) == 0) {
-					json_array_append_new(endpoints,
-						rf_link("/redfish/v1/Fabrics/CXL/Endpoints/%s",
-							host->base.id));
-				}
-			}
-		}
-	}
-
-	/* Add the target endpoints of bound vPPBs, each once */
-	for (int i = 0; i < vcs->num_vppbs; i++) {
-		struct fmd_component *target = vppb_target(&vcs->vppbs[i]);
-
-		if (target)
-			append_endpoint_once(endpoints, target->id);
-	}
-
-	fmd_topology_rdunlock(&ctx->topology);
+	json_t *endpoints = vcs_endpoints(ctx, sw, vcs);
 
 	/* Build Zone resource */
 	json_t *result = json_pack(
@@ -2549,30 +2549,9 @@ json_t *fmd_redfish_vcs(struct fmd_ctx *ctx, const char *fabric_id,
 
 	/*
 	 * Endpoints, "the endpoints for this Virtual CXL Switch"
-	 * (VirtualCXLSwitch_v1): its host, and each target Endpoint a vPPB
-	 * of it is bound to, each once, as in its Zone.
+	 * (VirtualCXLSwitch_v1), as in its Zone
 	 */
-	json_t *endpoints = json_array();
-	struct fmd_component *child;
-
-	fmd_topology_rdlock(&ctx->topology);
-	if (ctx->topology.root) {
-		fmd_for_each_child_type(&ctx->topology.root->base, child,
-					FMD_COMPONENT_HOST) {
-			struct fmd_host *host = fmd_to_host(child);
-
-			if (!host->direct_attached && host->vcs_id == vcs->vcs_id &&
-			    !strcmp(host->switch_id, sw->base.id))
-				append_endpoint_once(endpoints, child->id);
-		}
-	}
-	for (int i = 0; i < vcs->num_vppbs; i++) {
-		struct fmd_component *target = vppb_target(&vcs->vppbs[i]);
-
-		if (target)
-			append_endpoint_once(endpoints, target->id);
-	}
-	fmd_topology_rdunlock(&ctx->topology);
+	json_t *endpoints = vcs_endpoints(ctx, sw, vcs);
 
 	if (json_array_size(endpoints) > 0)
 		json_object_set_new(links, "Endpoints", endpoints);
