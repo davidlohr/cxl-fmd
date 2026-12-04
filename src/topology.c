@@ -1332,6 +1332,27 @@ static int sync_add_chunk(struct fmd_ctx *ctx, struct fmd_component *dev,
 }
 
 /*
+ * What the chunks of @domain that @ld backs add up to, in *@size: false if
+ * that does not fit in 64 bits, *@size being the sum modulo 2^64
+ */
+static bool ld_chunks_size(struct fmd_mem_domain *domain,
+			   const struct fmd_ld *ld, uint64_t *size)
+{
+	struct fmd_component *child;
+	bool fits = true;
+
+	*size = 0;
+	fmd_for_each_child_type(&domain->base, child, FMD_COMPONENT_CHUNK) {
+		struct fmd_mem_chunk *c = fmd_to_chunk(child);
+
+		if (c->backing_ld == ld->ld_id &&
+		    __builtin_add_overflow(*size, c->size, size))
+			fits = false;
+	}
+	return fits;
+}
+
+/*
  * The chunks of @ld add up to its allocation: see fmd_ld_domain_sync().
  * The chunks a domain has are newest first (tree_add_child()).
  */
@@ -1339,15 +1360,11 @@ static int sync_ld_chunks(struct fmd_ctx *ctx, struct fmd_component *dev,
 			  struct fmd_mem_domain *domain, const struct fmd_ld *ld)
 {
 	struct fmd_component *child, *next;
-	uint64_t have = 0, off, len;
+	uint64_t have, off, len;
 	int rc;
 
-	fmd_for_each_child_type(&domain->base, child, FMD_COMPONENT_CHUNK) {
-		struct fmd_mem_chunk *c = fmd_to_chunk(child);
-
-		if (c->backing_ld == ld->ld_id && __builtin_add_overflow(have, c->size, &have))
-			return -EOVERFLOW;
-	}
+	if (!ld_chunks_size(domain, ld, &have))
+		return -EOVERFLOW;
 
 	if (have > ld->memory_size) {
 		uint64_t lose = have - ld->memory_size;
@@ -1435,12 +1452,10 @@ int fmd_ld_domain_sync(struct fmd_ctx *ctx, struct fmd_component *dev)
 	for (int pass = 0; pass < 2; pass++) {
 		fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
 			struct fmd_ld *ld = fmd_to_ld(child);
-			uint64_t have = 0;
-			struct fmd_component *c;
+			uint64_t have;
 
-			fmd_for_each_child_type(&domain->base, c, FMD_COMPONENT_CHUNK)
-				if (fmd_to_chunk(c)->backing_ld == ld->ld_id)
-					have += fmd_to_chunk(c)->size;
+			/* past 64 bits: sync_ld_chunks() says so */
+			(void)ld_chunks_size(domain, ld, &have);
 			if ((pass == 0) != (have > ld->memory_size))
 				continue;
 			rc = sync_ld_chunks(ctx, dev, domain, ld);
