@@ -2093,6 +2093,37 @@ static uint16_t endpoint_msg_limit(struct cxlmi_endpoint *ep,
 }
 
 /*
+ * Memory device @dev, added by discover_sld(), discover_mld() or
+ * discover_mhd(), which returned @rc (0 or 1): its memory resources if it
+ * was read whole, its Dynamic Capacity if they were made, and its events
+ * enabled whatever the outcome. Returns @rc, or the error of making the
+ * memory resources.
+ */
+static int memdev_set_up(struct fmd_ctx *ctx, struct fmd_component *dev,
+			 int rc)
+{
+	if (rc == 0) {
+		switch (dev->type) {
+		case FMD_COMPONENT_SLD:
+			rc = fmd_create_sld_memory_resources(ctx, fmd_to_sld(dev));
+			break;
+		case FMD_COMPONENT_MLD:
+			rc = fmd_create_mld_memory_resources(ctx, fmd_to_mld(dev));
+			break;
+		case FMD_COMPONENT_MHD:
+			rc = fmd_create_mhd_memory_resources(ctx, fmd_to_mhd(dev));
+			break;
+		default:
+			break;
+		}
+	}
+	if (rc == 0)
+		fmd_dcd_discover(ctx, dev);
+	fmd_device_events_enable(ctx, dev);
+	return rc;
+}
+
+/*
  * A Multi-Headed device on @ep, which answered Get Multi-Headed Info with
  * no tunnel: discovered, added at the root, and its memory and Dynamic
  * Capacity read. @replaces: see discover_mhd(). As discover_mhd().
@@ -2116,11 +2147,7 @@ static int discover_new_mhd(struct fmd_ctx *ctx, const char *dev_id,
 	rc = discover_mhd(ctx, mhd, replaces);
 	if (rc < 0)
 		return rc;
-	if (rc == 0)
-		rc = fmd_create_mhd_memory_resources(ctx, mhd);
-	if (rc == 0)
-		fmd_dcd_discover(ctx, &mhd->base);
-	fmd_device_events_enable(ctx, &mhd->base);
+	rc = memdev_set_up(ctx, &mhd->base, rc);
 
 	fmd_info(ctx, "%s: MHD with %d heads, %d LDs",
 		 dev_id, mhd->num_heads, mhd->total_lds);
@@ -2378,11 +2405,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			rc = discover_sld(ctx, sld);
 			if (rc < 0)
 				return rc;
-			if (rc == 0)
-				rc = fmd_create_sld_memory_resources(ctx, sld);
-			if (rc == 0)
-				fmd_dcd_discover(ctx, &sld->base);
-			fmd_device_events_enable(ctx, &sld->base);
+			rc = memdev_set_up(ctx, &sld->base, rc);
 
 			fmd_info(ctx, "%s: SLD with %" PRIu64 " MB",
 				 dev_id, (uint64_t)(sld->memory_size / (1024ULL * 1024)));
@@ -2400,11 +2423,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			rc = discover_mld(ctx, mld, NULL);
 			if (rc < 0)
 				return rc;
-			if (rc == 0)
-				rc = fmd_create_mld_memory_resources(ctx, mld);
-			if (rc == 0)
-				fmd_dcd_discover(ctx, &mld->base);
-			fmd_device_events_enable(ctx, &mld->base);
+			rc = memdev_set_up(ctx, &mld->base, rc);
 
 			fmd_info(ctx, "%s: MLD with %d LDs",
 				 dev_id, mld->ld_count);
