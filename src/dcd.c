@@ -1069,6 +1069,20 @@ out:
 	return rc;
 }
 
+/* Whether @ext is in region @region_id and has @tag */
+static bool extent_tagged_in(const struct fmd_dc_extent *ext, uint8_t region_id,
+			     const uint8_t *tag)
+{
+	return ext->region_id == region_id && !memcmp(ext->tag, tag, FMD_DC_TAG_LEN);
+}
+
+/* Whether what an FM reference keeps, @hold, is in region @region_id with @tag */
+static bool hold_tagged_in(const struct fmd_dc_mock_hold *hold, uint8_t region_id,
+			   const uint8_t *tag)
+{
+	return hold->region_id == region_id && !memcmp(hold->tag, tag, FMD_DC_TAG_LEN);
+}
+
 /*
  * Enable Shared Access: give @host_id, in @region, the capacity the tag
  * names. It is copied from the holder with the lowest Host ID, each piece
@@ -1086,8 +1100,7 @@ static int mock_share(struct fmd_ctx *ctx, struct fmd_component *dev, int host_i
 	fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
 		struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
 
-		if (ext->region_id == region->region_id &&
-		    !memcmp(ext->tag, tag, FMD_DC_TAG_LEN) &&
+		if (extent_tagged_in(ext, region->region_id, tag) &&
 		    (src < 0 || ext->host_id < src))
 			src = ext->host_id;
 	}
@@ -1100,12 +1113,10 @@ static int mock_share(struct fmd_ctx *ctx, struct fmd_component *dev, int host_i
 			struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
 
 			n += src >= 0 && ext->host_id == src &&
-			     ext->region_id == region->region_id &&
-			     !memcmp(ext->tag, tag, FMD_DC_TAG_LEN);
+			     extent_tagged_in(ext, region->region_id, tag);
 		}
 		for (hold = dcd->mock_orphans; src < 0 && hold; hold = hold->next)
-			n += hold->region_id == region->region_id &&
-			     !memcmp(hold->tag, tag, FMD_DC_TAG_LEN);
+			n += hold_tagged_in(hold, region->region_id, tag);
 		o = mock_offer_new(dcd, host_id, tag, region->region_id, n);
 		if (!o)
 			return -ENOMEM;
@@ -1114,16 +1125,14 @@ static int mock_share(struct fmd_ctx *ctx, struct fmd_component *dev, int host_i
 			struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
 
 			if (src < 0 || ext->host_id != src ||
-			    ext->region_id != region->region_id ||
-			    memcmp(ext->tag, tag, FMD_DC_TAG_LEN))
+			    !extent_tagged_in(ext, region->region_id, tag))
 				continue;
 			o->pieces[n].phys = extent_phys(dev, ext);
 			o->pieces[n].len = ext->len;
 			o->pieces[n++].shared_seq = ext->shared_seq;
 		}
 		for (hold = dcd->mock_orphans; src < 0 && hold; hold = hold->next) {
-			if (hold->region_id != region->region_id ||
-			    memcmp(hold->tag, tag, FMD_DC_TAG_LEN))
+			if (!hold_tagged_in(hold, region->region_id, tag))
 				continue;
 			o->pieces[n].phys = hold->phys;
 			o->pieces[n].len = hold->len;
@@ -1136,8 +1145,8 @@ static int mock_share(struct fmd_ctx *ctx, struct fmd_component *dev, int host_i
 		fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
 			struct fmd_dc_extent *ext = fmd_to_dc_extent(child), *copy;
 
-			if (ext->host_id != src || ext->region_id != region->region_id ||
-			    memcmp(ext->tag, tag, FMD_DC_TAG_LEN))
+			if (ext->host_id != src ||
+			    !extent_tagged_in(ext, region->region_id, tag))
 				continue;
 			copy = fmd_dc_extent_add(ctx, dev, host_id,
 						 region->base_dpa + extent_phys(dev, ext),
@@ -1152,8 +1161,7 @@ static int mock_share(struct fmd_ctx *ctx, struct fmd_component *dev, int host_i
 	for (hold = dcd->mock_orphans; hold; hold = hold->next) {
 		struct fmd_dc_extent *copy;
 
-		if (hold->region_id != region->region_id ||
-		    memcmp(hold->tag, tag, FMD_DC_TAG_LEN))
+		if (!hold_tagged_in(hold, region->region_id, tag))
 			continue;
 		copy = fmd_dc_extent_add(ctx, dev, host_id, region->base_dpa + hold->phys,
 					 hold->len, tag, hold->shared_seq, region->region_id);
@@ -1321,6 +1329,13 @@ static int mock_release_pieces(struct fmd_ctx *ctx, struct fmd_component *dev,
 	return 0;
 }
 
+/* Whether @ext is @host_id's and has @tag */
+static bool extent_of_host_tagged(const struct fmd_dc_extent *ext, int host_id,
+				  const uint8_t *tag)
+{
+	return ext->host_id == host_id && !memcmp(ext->tag, tag, FMD_DC_TAG_LEN);
+}
+
 /* Whether @ext is in a Sharable region of its own host and has a tag */
 static bool extent_sharable_tagged(struct fmd_component *dev, struct fmd_dc_extent *ext)
 {
@@ -1358,8 +1373,7 @@ static int mock_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int h
 		fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
 			struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
 
-			if (ext->host_id != host_id ||
-			    memcmp(ext->tag, tag, FMD_DC_TAG_LEN) != 0)
+			if (!extent_of_host_tagged(ext, host_id, tag))
 				continue;
 			held += ext->len;
 			if (extent_sharable_tagged(dev, ext))
@@ -1376,7 +1390,7 @@ static int mock_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int h
 		fmd_for_each_child_type(dev, child, FMD_COMPONENT_DC_EXTENT) {
 			struct fmd_dc_extent *ext = fmd_to_dc_extent(child);
 
-			n += ext->host_id == host_id && !memcmp(ext->tag, tag, FMD_DC_TAG_LEN);
+			n += extent_of_host_tagged(ext, host_id, tag);
 		}
 		pieces = calloc(n ? n : 1, sizeof(*pieces));
 		if (!pieces)
@@ -1390,8 +1404,7 @@ static int mock_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int h
 			if (child->type != FMD_COMPONENT_DC_EXTENT)
 				continue;
 			ext = fmd_to_dc_extent(child);
-			if (ext->host_id != host_id ||
-			    memcmp(ext->tag, tag, FMD_DC_TAG_LEN) != 0)
+			if (!extent_of_host_tagged(ext, host_id, tag))
 				continue;
 			take = remaining < ext->len ? remaining : ext->len;
 			pieces[n].phys = ext->start_dpa + ext->len - take;
@@ -1429,8 +1442,7 @@ static int mock_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int h
 				struct fmd_dc_extent *o = fmd_to_dc_extent(child);
 				bool listed = false;
 
-				if (o->host_id != host_id ||
-				    memcmp(o->tag, ext->tag, FMD_DC_TAG_LEN) ||
+				if (!extent_of_host_tagged(o, host_id, ext->tag) ||
 				    !extent_sharable_tagged(dev, o))
 					continue;
 				for (int j = 0; j < ext_count && !listed; j++)
