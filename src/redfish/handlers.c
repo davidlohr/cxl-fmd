@@ -1541,6 +1541,22 @@ json_t *fmd_redfish_endpoints_collection(struct fmd_ctx *ctx, const char *fabric
 	return rf_collection_finish(&coll);
 }
 
+/* The Identify of memory device @dev: an SLD, an MLD or a Multi-Headed device */
+static struct cxlmi_cmd_identify_rsp *memdev_identify(struct fmd_component *dev)
+{
+	if (dev->type == FMD_COMPONENT_SLD)
+		return &fmd_to_sld(dev)->identify;
+	if (dev->type == FMD_COMPONENT_MLD)
+		return &fmd_to_mld(dev)->identify;
+	return &fmd_to_mhd(dev)->identify;
+}
+
+/* A serial number as SerialNumber is written: "0x" and 16 hex digits */
+static void format_serial(char *buf, size_t len, uint64_t serial)
+{
+	snprintf(buf, len, "0x%016llX", (unsigned long long)serial);
+}
+
 /*
  * Endpoint - /redfish/v1/Fabrics/{fabric_id}/Endpoints/{endpoint_id}
  *
@@ -1652,12 +1668,7 @@ host_done:
 		return NULL;
 	}
 
-	if (dev->type == FMD_COMPONENT_SLD)
-		identify = &fmd_to_sld(dev)->identify;
-	else if (dev->type == FMD_COMPONENT_MLD)
-		identify = &fmd_to_mld(dev)->identify;
-	else
-		identify = &fmd_to_mhd(dev)->identify;
+	identify = memdev_identify(dev);
 	snprintf(vendor_str, sizeof(vendor_str), "0x%04X", identify->vendor_id);
 	snprintf(device_str, sizeof(device_str), "0x%04X", identify->device_id);
 
@@ -3021,8 +3032,7 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 		struct fmd_switch *sw = fmd_to_switch(comp);
 		name = "CXL Switch";
 		chassis_type = "Module";
-		snprintf(serial_str, sizeof(serial_str), "0x%016llX",
-			 (unsigned long long)sw->identify.serial_num);
+		format_serial(serial_str, sizeof(serial_str), sw->identify.serial_num);
 
 		/* Count attached devices and aggregate capacity */
 		int device_count = 0;
@@ -3129,8 +3139,6 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 		struct fmd_sld *sld = fmd_to_sld(comp);
 		name = "CXL SLD Memory Device";
 		chassis_type = "Component";
-		snprintf(serial_str, sizeof(serial_str), "0x%016llX",
-			 (unsigned long long)sld->identify.serial_num);
 		snprintf(description, sizeof(description),
 			 "CXL Type 3 Single Logical Device (%llu MB)",
 			 (unsigned long long)(sld->memory_size / (1024ULL * 1024)));
@@ -3138,8 +3146,6 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 		struct fmd_mld *mld = fmd_to_mld(comp);
 		name = "CXL MLD Memory Device";
 		chassis_type = "Component";
-		snprintf(serial_str, sizeof(serial_str), "0x%016llX",
-			 (unsigned long long)mld->identify.serial_num);
 		snprintf(description, sizeof(description),
 			 "CXL Type 3 Multi-Logical Device with %d LDs",
 			 mld->ld_count);
@@ -3147,14 +3153,13 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
 		name = "CXL MHD Memory Device";
 		chassis_type = "Component";
-		snprintf(serial_str, sizeof(serial_str), "0x%016llX",
-			 (unsigned long long)mhd->identify.serial_num);
 		snprintf(description, sizeof(description),
 			 "CXL Type 3 Multi-Headed Device with %d heads, %d LDs",
 			 mhd->num_heads, mhd->total_lds);
 	} else {
 		return NULL;
 	}
+	format_serial(serial_str, sizeof(serial_str), memdev_identify(comp)->serial_num);
 
 	/*
 	 * An SLD's Get Health Info, or that of each LD of an MLD or a
@@ -3275,21 +3280,17 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	if (comp->type == FMD_COMPONENT_SLD) {
 		struct fmd_sld *sld = fmd_to_sld(comp);
 		snprintf(fw_str, sizeof(fw_str), "%.16s", (char *)sld->memdev.fw_revision);
-		serial = sld->identify.serial_num;
 		dev_name = "CXL Type 3 SLD";
 	} else if (comp->type == FMD_COMPONENT_MLD) {
-		struct fmd_mld *mld = fmd_to_mld(comp);
 		fw_str[0] = '\0';	/* an LD has a firmware revision, the MLD none */
-		serial = mld->identify.serial_num;
 		dev_name = "CXL Type 3 MLD";
 	} else if (comp->type == FMD_COMPONENT_MHD) {
-		struct fmd_mhd *mhd = fmd_to_mhd(comp);
 		fw_str[0] = '\0';
-		serial = mhd->identify.serial_num;
 		dev_name = "CXL Type 3 MHD";
 	} else {
 		return NULL;
 	}
+	serial = memdev_identify(comp)->serial_num;
 
 	/* as its Chassis' (fmd_redfish_chassis()) */
 	fmd_topology_rdlock(&ctx->topology);
@@ -3328,8 +3329,7 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	if (serial) {
 		char serial_str[32];
 
-		snprintf(serial_str, sizeof(serial_str), "0x%016llX",
-			 (unsigned long long)serial);
+		format_serial(serial_str, sizeof(serial_str), serial);
 		json_object_set_new(result, "SerialNumber", json_string(serial_str));
 	}
 
