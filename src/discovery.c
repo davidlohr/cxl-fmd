@@ -308,6 +308,23 @@ static enum fmd_link_status ltssm_to_link_status(uint8_t ltssm)
 
 
 /*
+ * Get Health Info into @health, @valid saying whether it was read: what
+ * was read before is not kept for a read that failed.
+ */
+static int read_health(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
+		       struct cxlmi_cmd_memdev_get_health_info_rsp *health,
+		       bool *valid)
+{
+	struct cxlmi_cmd_memdev_get_health_info_rsp rsp = { 0 };
+	int rc = cxlmi_cmd_memdev_get_health_info(ep, ti, &rsp);
+
+	*valid = !rc;
+	if (!rc)
+		*health = rsp;
+	return rc;
+}
+
+/*
  * Discover SLD - Simple memory device with single LD
  *
  * Commands: Get Supported Logs (0400h), Get Log/CEL (0401h),
@@ -371,8 +388,7 @@ static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld)
 		fmd_dbg(ctx, "%s: get partition info failed: %d", sld->base.id, rc);
 
 	/* Get Health Info (4200h) - no tunneling for SLD */
-	rc = cxlmi_cmd_memdev_get_health_info(ep, CXLMI_NO_TUNNEL, &sld->health);
-	sld->health_valid = !rc;	/* not read: no Health is reported */
+	rc = read_health(ep, CXLMI_NO_TUNNEL, &sld->health, &sld->health_valid);
 	if (rc)
 		fmd_warn(ctx, "%s: get health info failed: %d", sld->base.id, rc);
 
@@ -429,8 +445,7 @@ static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 			mld->base.id, ld->ld_id, rc);
 
 	/* Get Health Info (4200h) */
-	rc = cxlmi_cmd_memdev_get_health_info(ep, ti, &ld->health);
-	ld->health_valid = !rc;
+	rc = read_health(ep, ti, &ld->health, &ld->health_valid);
 	if (rc)
 		fmd_warn(ctx, "%s: LD%d get health info failed: %d",
 			mld->base.id, ld->ld_id, rc);
@@ -1070,9 +1085,8 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 		if (rc)
 			fmd_dbg(ctx, "%s: pool LD %d get partition info failed: %d",
 				mhd->base.id, i, rc);
-		rc = cxlmi_cmd_memdev_get_health_info(ep, CXLMI_TUNNEL_MLD(i),
-						      &ld->health);
-		ld->health_valid = !rc;
+		rc = read_health(ep, CXLMI_TUNNEL_MLD(i), &ld->health,
+				 &ld->health_valid);
 		if (rc)
 			fmd_warn(ctx, "%s: pool LD %d get health info failed: %d",
 				mhd->base.id, i, rc);
@@ -2807,23 +2821,6 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 int fmd_switch_rediscover(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	return sw->base.ep ? discover_switch(ctx, sw) : 0;
-}
-
-/*
- * Get Health Info into @health, @valid saying whether it was read: what
- * was read before is not kept for a read that failed.
- */
-static int read_health(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
-		       struct cxlmi_cmd_memdev_get_health_info_rsp *health,
-		       bool *valid)
-{
-	struct cxlmi_cmd_memdev_get_health_info_rsp rsp = { 0 };
-	int rc = cxlmi_cmd_memdev_get_health_info(ep, ti, &rsp);
-
-	*valid = !rc;
-	if (!rc)
-		*health = rsp;
-	return rc;
 }
 
 /* the LD of an MLD or Multi-Headed device, as discovery read its health */
