@@ -81,7 +81,7 @@ struct fmd_task *fmd_task_alloc(struct fmd_ctx *ctx, enum fmd_task_kind kind,
 	if (!task) {
 		fmd_err(ctx, "%s: no task for the %s of vPPB %d in VCS %d: "
 			"nothing is sent", sw->base.id,
-			kind == FMD_TASK_BIND ? "bind" : "unbind",
+			fmd_task_bind_verb(kind),
 			key->vppb_id, key->vcs_id);
 		return NULL;
 	}
@@ -181,7 +181,7 @@ struct fmd_task *fmd_task_activate(struct fmd_ctx *ctx, struct fmd_task *task,
 	if (!op) {
 		/* nothing would say what the vPPB is becoming: the vPPB says */
 		fmd_err(ctx, "%s: no task for the %s of vPPB %d in VCS %d",
-			task->switch_id, task->kind == FMD_TASK_BIND ? "bind" : "unbind",
+			task->switch_id, fmd_task_bind_verb(task->kind),
 			task->vppb_id, task->vcs_id);
 		free(task);
 		return NULL;
@@ -199,14 +199,14 @@ struct fmd_task *fmd_task_activate(struct fmd_ctx *ctx, struct fmd_task *task,
 		fmd_info(ctx, "Task %s: %s of vPPB %d in VCS %d of %s started "
 			 "(connection %s); the vPPB read %02xh, port %d, LD %d "
 			 "before", task->id,
-			 task->kind == FMD_TASK_BIND ? "bind" : "unbind",
+			 fmd_task_bind_verb(task->kind),
 			 task->vppb_id, task->vcs_id, task->switch_id,
 			 task->connection_id, task->before.status,
 			 task->before.port_id, task->before.ld_id);
 	else
 		fmd_info(ctx, "Task %s: %s of vPPB %d in VCS %d of %s started "
 			 "(connection %s); the vPPB was not read before",
-			 task->id, task->kind == FMD_TASK_BIND ? "bind" : "unbind",
+			 task->id, fmd_task_bind_verb(task->kind),
 			 task->vppb_id, task->vcs_id, task->switch_id,
 			 task->connection_id);
 	return task;
@@ -342,7 +342,7 @@ struct fmd_task *fmd_task_recover_vppb(struct fmd_ctx *ctx, const char *id,
 	snprintf(task->message, sizeof(task->message), "Outcome unknown: cxl-fmd "
 		 "restarted while this %s was under way, and %s; the vPPB is read "
 		 "again until it settles, or a DELETE of the task monitor ends it",
-		 kind == FMD_TASK_BIND ? "bind" : "unbind", unseen ?
+		 fmd_task_bind_verb(kind), unseen ?
 		 "the switch has not been seen since" :
 		 "whether the switch carried it out is not known");
 	task_list_recovered(ctx, task, id, unseen);
@@ -444,7 +444,7 @@ static void task_unseen(struct fmd_ctx *ctx, struct fmd_task *task,
 {
 	fmd_warn(ctx, "Task %s: the switch says the %s is over, and vPPB %d of "
 		 "VCS %d %s", task->id,
-		 task->kind == FMD_TASK_BIND ? "bind" : "unbind", task->vppb_id,
+		 fmd_task_bind_verb(task->kind), task->vppb_id,
 		 task->vcs_id, busy ? "still reads 01h (bind or unbind in progress)" :
 		 "could not be read");
 	if (++task->unobserved >= FMD_TASK_TRIES)
@@ -474,7 +474,7 @@ static void task_unproven(struct fmd_ctx *ctx, struct fmd_task *task,
 		 "carried out the %s is not known", what,
 		 task->before.read ? "was" : "may have been (it was not read)",
 		 task->kind == FMD_TASK_BIND ? "Bind vPPB" : "Unbind vPPB",
-		 task->kind == FMD_TASK_BIND ? "bind" : "unbind");
+		 fmd_task_bind_verb(task->kind));
 	task_finish(ctx, task, false, msg);
 }
 
@@ -683,7 +683,7 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
 				 "VCS %d (%02xh, port %d, LD %d) that is not "
 				 "the end of its %s", task->id, vppb_id, vcs_id,
 				 status, port_id, ld_id,
-				 task->kind == FMD_TASK_BIND ? "bind" : "unbind");
+				 fmd_task_bind_verb(task->kind));
 			return false;
 		}
 		/*
@@ -698,7 +698,7 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
 				 task->id, vppb_id, vcs_id, status, port_id,
 				 ld_id, task->before.read ? "showed" :
 				 "may have shown (it was not read)",
-				 task->kind == FMD_TASK_BIND ? "bind" : "unbind");
+				 fmd_task_bind_verb(task->kind));
 			return false;
 		}
 		if (failed) {

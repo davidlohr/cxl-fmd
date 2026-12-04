@@ -716,7 +716,7 @@ int fmd_journal_vppb(struct fmd_ctx *ctx, const struct fmd_task *task,
 		 task->connection_id);
 	return journal_intent(ctx, task->id, json_pack(
 		"{s:s, s:o, s:{s:i, s:i, s:i, s:i, s:i}, s:o, s:{s:s, s:i, s:i}, s:s}",
-		"kind", task->kind == FMD_TASK_BIND ? "bind" : "unbind",
+		"kind", fmd_task_bind_verb(task->kind),
 		"dev", dev_json(&sw->base),
 		"scope", "vcs", task->vcs_id, "vppb", task->vppb_id,
 			 "port", task->port_id, "ld", task->ld_id,

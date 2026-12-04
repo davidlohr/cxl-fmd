@@ -2168,6 +2168,12 @@ static inline bool fmd_task_is_dc(const struct fmd_task *task)
 	return task->kind == FMD_TASK_DC_ADD || task->kind == FMD_TASK_DC_RELEASE;
 }
 
+/* What a bind or unbind task does, as its messages and journal name it */
+static inline const char *fmd_task_bind_verb(enum fmd_task_kind kind)
+{
+	return kind == FMD_TASK_BIND ? "bind" : "unbind";
+}
+
 /*
  * A task for the bind or unbind of @key on @sw, made before the command is
  * sent, so that nothing has to be allocated once the switch has started it:
