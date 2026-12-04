@@ -284,11 +284,21 @@ void fmd_dcd_info_free(struct fmd_dcd_info *dcd)
  * ============================================================================
  */
 
-void fmd_dc_tag_to_str(const uint8_t tag[FMD_DC_TAG_LEN], char *buf, size_t len)
+/*
+ * An all-zero tag, which cxl-fmd shows as the empty string and takes for
+ * no tag. The specification calls the Tag "Optional" (Table 8-230) and does
+ * not say which value means none: this is cxl-fmd's convention.
+ */
+static bool dc_tag_is_zero(const uint8_t *tag)
 {
 	static const uint8_t zero[FMD_DC_TAG_LEN];
 
-	if (memcmp(tag, zero, FMD_DC_TAG_LEN) == 0) {
+	return !tag || memcmp(tag, zero, FMD_DC_TAG_LEN) == 0;
+}
+
+void fmd_dc_tag_to_str(const uint8_t tag[FMD_DC_TAG_LEN], char *buf, size_t len)
+{
+	if (dc_tag_is_zero(tag)) {
 		if (len)
 			buf[0] = '\0';
 		return;
@@ -309,18 +319,6 @@ static int hexval(char c)
 	if (c >= 'A' && c <= 'F')
 		return c - 'A' + 10;
 	return -1;
-}
-
-/*
- * An all-zero tag, which cxl-fmd shows as the empty string and takes for
- * no tag. The specification calls the Tag "Optional" (Table 8-230) and does
- * not say which value means none: this is cxl-fmd's convention.
- */
-static bool dc_tag_is_zero(const uint8_t *tag)
-{
-	static const uint8_t zero[FMD_DC_TAG_LEN];
-
-	return !tag || memcmp(tag, zero, FMD_DC_TAG_LEN) == 0;
 }
 
 /*
