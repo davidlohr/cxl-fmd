@@ -3259,6 +3259,23 @@ json_t *fmd_redfish_pcie_devices(struct fmd_ctx *ctx, const char *chassis_id)
 }
 
 /*
+ * The QoS Telemetry Capability of the first LD of @dev, an MLD or a
+ * Multi-Headed device; 0 if it has none. Topology read lock held.
+ */
+static uint8_t first_ld_qos_caps(struct fmd_component *dev)
+{
+	struct fmd_component *ld = fmd_first_child_type(dev, FMD_COMPONENT_LD);
+
+	return ld ? fmd_to_ld(ld)->memdev.qos_telemetry_caps : 0;
+}
+
+/* A bandwidth in CXL format (fraction * 256) as a percentage, rounded */
+static uint8_t bw_percent(uint8_t bw)
+{
+	return (bw * 100 + 128) / 256;
+}
+
+/*
  * PCIeDevice - /redfish/v1/Chassis/{id}/PCIeDevices/{dev}
  */
 json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
@@ -3390,17 +3407,9 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 		 * topology may give them only on its LDs.
 		 */
 		qos_telemetry_caps = mld->qos_telemetry_capability;
-		struct fmd_component *child;
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mld->base, child) {
-			if (qos_telemetry_caps)
-				break;
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				qos_telemetry_caps = ld->memdev.qos_telemetry_caps;
-				break;
-			}
-		}
+		if (!qos_telemetry_caps)
+			qos_telemetry_caps = first_ld_qos_caps(&mld->base);
 		fmd_topology_rdunlock(&ctx->topology);
 	} else if (comp->type == FMD_COMPONENT_MHD) {
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
@@ -3409,15 +3418,8 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 		temp_throughput_reduction_enabled = mhd->qos_control.temp_throughput_reduction_enabled;
 
 		/* Get QoS telemetry caps from first LD in pool */
-		struct fmd_component *child;
 		fmd_topology_rdlock(&ctx->topology);
-		fmd_for_each_child(&mhd->base, child) {
-			if (child->type == FMD_COMPONENT_LD) {
-				struct fmd_ld *ld = fmd_to_ld(child);
-				qos_telemetry_caps = ld->memdev.qos_telemetry_caps;
-				break;
-			}
-		}
+		qos_telemetry_caps = first_ld_qos_caps(&mhd->base);
 		fmd_topology_rdunlock(&ctx->topology);
 	} else {
 		max_ld = 1;
@@ -3699,9 +3701,8 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 
 		mem_size_bytes = ld->memory_size;
 		fmd_rollup_add(&r, &ld->health, ld->health_valid);
-		/* Convert CXL format (fraction * 256) back to percentage with rounding */
-		qos_allocated = (ld->qos_allocated_bw * 100 + 128) / 256;
-		qos_limit = (ld->qos_limit_bw * 100 + 128) / 256;
+		qos_allocated = bw_percent(ld->qos_allocated_bw);
+		qos_limit = bw_percent(ld->qos_limit_bw);
 		has_qos = true;
 		qos_caps = ld->memdev.qos_telemetry_caps ?
 			   ld->memdev.qos_telemetry_caps : mld->qos_telemetry_capability;
@@ -3735,9 +3736,8 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 
 		mem_size_bytes = ld->memory_size;
 		fmd_rollup_add(&r, &ld->health, ld->health_valid);
-		/* Convert CXL format (fraction * 256) back to percentage with rounding */
-		qos_allocated = (ld->qos_allocated_bw * 100 + 128) / 256;
-		qos_limit = (ld->qos_limit_bw * 100 + 128) / 256;
+		qos_allocated = bw_percent(ld->qos_allocated_bw);
+		qos_limit = bw_percent(ld->qos_limit_bw);
 		has_qos = true;
 		qos_caps = ld->memdev.qos_telemetry_caps ?
 			   ld->memdev.qos_telemetry_caps : mhd->qos_telemetry_capability;
