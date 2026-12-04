@@ -7,7 +7,7 @@
  * Resource Hierarchy:
  * - ServiceRoot
  * - Fabrics Collection / Fabric / Switches / Ports
- * - Chassis Collection / Chassis (SLD/MLD)
+ * - Chassis Collection / Chassis (SLD/MLD/MHD)
  * - PCIeDevices Collection / PCIeDevice
  * - CXLLogicalDevices Collection / CXLLogicalDevice
  * - MemoryDomains Collection / MemoryDomain
@@ -797,34 +797,12 @@ unsigned int fmd_redfish_vppb_failure(enum fmd_task_kind kind, int err,
 }
 
 /*
- * Task monitor - /redfish/v1/TaskService/TaskMonitors/{id}
- *
- * Returns the HTTP status to answer with, and for all but 204 a body in
- * @response. @location is the monitor while the task runs, and the
- * connection once a bind has made it.
- *
- * Once the task is over, "the task monitor shall return: • The appropriate
- * HTTP status code ... • The headers and response body of the initial
- * operation, as if it had completed synchronously. If the initial
- * operation fails, the response body shall contain an error response"
- * (DSP0266 1.25.0 Section 12.2). An unbind is answered as its DELETE,
- * which the Task's Payload names, even when #Cxl.ForceUnbind sent it
- * (cxl-fmd's choice). A failure with the switch's return code is answered
- * as the request would have been had the switch answered with it at once
- * (fmd_redfish_vppb_failure()); one with none (the switch logged the
- * operation failed, or the vPPB is not what was asked) is 500 with what
- * the vPPB showed; and one whose switch is gone, or whose vPPB, the switch
- * not asked, reads what was asked as it did before the command
- * (FMD_TASK_UNPROVEN), is 500 "Outcome unknown", as whether the switch did
- * it is not known (cxl-fmd's choices).
- */
-/*
  * The monitor of a DC task that is over answers as the request would have,
  * had what the host did been known at once (DSP0266 1.25.0 Section 12.2,
- * quoted above): a DELETE 204, an action 200 with a Success message that
- * says what the host accepted or released. A host seen to accept none of
- * an add is 409 (the host's state does not allow it; cxl-fmd's choice); a
- * device that is gone is 500 "Outcome unknown".
+ * quoted at fmd_redfish_task_monitor()): a DELETE 204, an action 200 with
+ * a Success message that says what the host accepted or released. A host
+ * seen to accept none of an add is 409 (the host's state does not allow
+ * it; cxl-fmd's choice); a device that is gone is 500 "Outcome unknown".
  */
 static int dc_task_monitor(const struct fmd_task *task, json_t **response)
 {
@@ -889,6 +867,28 @@ int fmd_redfish_task_monitor_delete(struct fmd_ctx *ctx, const char *id)
 	return status;
 }
 
+/*
+ * Task monitor - /redfish/v1/TaskService/TaskMonitors/{id}
+ *
+ * Returns the HTTP status to answer with, and for all but 204 a body in
+ * @response. @location is the monitor while the task runs, and the
+ * connection once a bind has made it.
+ *
+ * Once the task is over, "the task monitor shall return: • The appropriate
+ * HTTP status code ... • The headers and response body of the initial
+ * operation, as if it had completed synchronously. If the initial
+ * operation fails, the response body shall contain an error response"
+ * (DSP0266 1.25.0 Section 12.2). An unbind is answered as its DELETE,
+ * which the Task's Payload names, even when #Cxl.ForceUnbind sent it
+ * (cxl-fmd's choice). A failure with the switch's return code is answered
+ * as the request would have been had the switch answered with it at once
+ * (fmd_redfish_vppb_failure()); one with none (the switch logged the
+ * operation failed, or the vPPB is not what was asked) is 500 with what
+ * the vPPB showed; and one whose switch is gone, or whose vPPB, the switch
+ * not asked, reads what was asked as it did before the command
+ * (FMD_TASK_UNPROVEN), is 500 "Outcome unknown", as whether the switch did
+ * it is not known (cxl-fmd's choices).
+ */
 int fmd_redfish_task_monitor(struct fmd_ctx *ctx, const char *id, json_t **response,
 			     char *location, size_t len)
 {
@@ -952,7 +952,7 @@ int fmd_redfish_task_monitor(struct fmd_ctx *ctx, const char *id, json_t **respo
 /*
  * Sessions Collection - /redfish/v1/SessionService/Sessions
  *
- * TODO: Empty collection - we don't use session-based auth.
+ * Always empty: cxl-fmd does not use session-based authentication.
  */
 json_t *fmd_redfish_sessions_collection(struct fmd_ctx *ctx)
 {
@@ -1062,12 +1062,12 @@ json_t *fmd_redfish_fabric(struct fmd_ctx *ctx, const char *fabric_id)
  * an LD of that head is shown to reach.
  */
 
-/* Whether @comp has a target Endpoint of its own */
 /*
  * The URIs Endpoints and memory chunks are served at. The GET handlers
  * build them here, and a request's links are held to them (see
  * resolve_endpoint() and resolve_chunk()). Each returns 0, or
- * -ENAMETOOLONG if @len is too short for it.
+ * -ENAMETOOLONG if @len is too short for it; chunk_uri() also returns
+ * -ENOENT if the chunk is in no MemoryDomain, or the domain in no device.
  */
 #define RF_ENDPOINTS "/redfish/v1/Fabrics/CXL/Endpoints/"
 #define RF_CHUNK_URI_LEN (sizeof("/redfish/v1/Chassis//MemoryDomains//MemoryChunks/") + \
@@ -1091,6 +1091,7 @@ static int chunk_uri(char *buf, size_t len, const struct fmd_mem_chunk *chunk)
 		0 : -ENAMETOOLONG;
 }
 
+/* Whether @comp has a target Endpoint of its own */
 static bool is_target_endpoint(const struct fmd_component *comp)
 {
 	if (!comp)
@@ -1323,19 +1324,6 @@ static const char *conn_access_state(enum fmd_conn_state state)
 }
 
 /*
- * A Connection, from the view. Its Status is cxl-fmd's choice of meaning
- * for the standard states:
- *  - Starting: a bind of it is under way;
- *  - Updating: an unbind of it is under way;
- *  - Enabled, OK: bound, and what it reaches is known;
- *  - Absent: bound, and no device is on the port. "This function or device
- *    is not currently present or detected" (Resource_v1); it has no target
- *    nor memory to link to;
- *  - Enabled, Warning: bound, and what it reaches is not known; or a
- *    direct-attached Connection that is inferred (direct_origin()).
- * Topology read lock held.
- */
-/*
  * Where a direct-attached Connection comes from (cxl-fmd's Oem.Cxl.Origin):
  * "Configured" for a head of a Multi-Headed device whose host the topology
  * names (attached_host_id, which only a mock topology sets), "Inferred"
@@ -1350,6 +1338,19 @@ static const char *direct_origin(const struct fmd_conn_view *v)
 	return v->head ? "Configured" : "Inferred";
 }
 
+/*
+ * A Connection, from the view. Its Status is cxl-fmd's choice of meaning
+ * for the standard states:
+ *  - Starting: a bind of it is under way;
+ *  - Updating: an unbind of it is under way;
+ *  - Enabled, OK: bound, and what it reaches is known;
+ *  - Absent: bound, and no device is on the port. "This function or device
+ *    is not currently present or detected" (Resource_v1); it has no target
+ *    nor memory to link to;
+ *  - Enabled, Warning: bound, and what it reaches is not known; or a
+ *    direct-attached Connection that is inferred (direct_origin()).
+ * Topology read lock held.
+ */
 static json_t *conn_json(const struct fmd_conn_view *v)
 {
 	json_t *targets = json_array(), *chunks = json_array(), *links, *result;
@@ -2813,7 +2814,8 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
  *
  * Per OCP CMS Figure 7:
  * - Each Switch is represented as a Chassis (ChassisType: Module)
- * - Each SLD and MLD is represented as a Chassis (ChassisType: Component)
+ * - Each SLD, MLD and Multi-Headed device is represented as a Chassis
+ *   (ChassisType: Component)
  */
 json_t *fmd_redfish_chassis_collection(struct fmd_ctx *ctx)
 {
@@ -3144,7 +3146,7 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 		return result;
 	}
 
-	/* Device Chassis (SLD or MLD) */
+	/* Device Chassis (SLD, MLD or MHD) */
 	char pcie_uri[256];
 	char memory_uri[256];
 	snprintf(pcie_uri, sizeof(pcie_uri), "/redfish/v1/Chassis/%s/PCIeDevices", id);
@@ -3252,7 +3254,7 @@ json_t *fmd_redfish_pcie_devices(struct fmd_ctx *ctx, const char *chassis_id)
 
 	json_t *members = json_array();
 
-	/* For direct-attached devices, each chassis has exactly one PCIe device */
+	/* Each device chassis has exactly one PCIe device */
 	json_array_append_new(members,
 		rf_link("/redfish/v1/Chassis/%s/PCIeDevices/%s", chassis_id, chassis_id));
 
@@ -3594,7 +3596,7 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
  * CXLLogicalDevices Collection
  *
  * For SLD: returns single LD
- * For MLD: returns all fmd_ld children
+ * For MLD or MHD: returns all fmd_ld children
  */
 json_t *fmd_redfish_cxl_logical_devices(struct fmd_ctx *ctx,
 					const char *chassis_id,
@@ -3616,7 +3618,7 @@ json_t *fmd_redfish_cxl_logical_devices(struct fmd_ctx *ctx,
 				chassis_id, pcie_id));
 		ld_count = 1;
 	} else {
-		/* MLD - enumerate fmd_ld children */
+		/* MLD or MHD - enumerate fmd_ld children */
 		struct fmd_component *child;
 		fmd_for_each_child(comp, child) {
 			if (child->type == FMD_COMPONENT_LD) {
@@ -3993,7 +3995,7 @@ json_t *fmd_redfish_memory_domains(struct fmd_ctx *ctx, const char *chassis_id)
  * Memory Collection - /redfish/v1/Chassis/{id}/Memory
  *
  * Per DSP0288, Memory resources provide access to MemoryMetrics.
- * Only available for device chassis (SLD/MLD), not switch chassis.
+ * Only available for device chassis (SLD/MLD/MHD), not switch chassis.
  */
 json_t *fmd_redfish_memory_collection(struct fmd_ctx *ctx, const char *chassis_id)
 {
@@ -4041,7 +4043,7 @@ json_t *fmd_redfish_memory_collection(struct fmd_ctx *ctx, const char *chassis_i
  *
  * Per DSP0288, provides link to MemoryMetrics for health data.
  * For SLD: mem_id = chassis_id
- * For MLD: mem_id = chassis_id_ld{n}
+ * For MLD or MHD: mem_id = chassis_id_ld{n}
  */
 json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 			   const char *chassis_id,
@@ -4199,8 +4201,9 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 		json_object_set_new(result, "VolatileSizeLimitMiB",
 				    json_integer((json_int_t)volatile_limit_mib));
 
-	/* CXL complex type for staged partition values */
 	/*
+	 * CXL complex type for staged partition values.
+	 *
 	 * "If both this field and the Next Persistent Capacity field are 0,
 	 * there is no pending change to the partitioning" (Table 8-310).
 	 * When either is not, both say what the partitioning will be, and a
@@ -5440,76 +5443,6 @@ static int chunk_plan_type(const struct fmd_component *dev, const struct fmd_ld 
 }
 
 /*
- * POST /redfish/v1/Chassis/{id}/MemoryDomains/{dom}/MemoryChunks
- *
- * Create a new memory chunk in the specified domain.
- *
- * Request body:
- * {
- *   "MemoryChunkSizeMiB": 4096,        // > 0; or InterleaveSets[0].SizeMiB
- *   "AddressRangeType": "PMEM",        // "PMEM" or "Volatile"; optional if
- *                                      // all of the memory is of one type
- *   "AddressRangeOffsetMiB": 0,        // optional, auto-assigned if omitted
- *   "InterleaveSets": [{"Memory": {"@odata.id": <the LD's Memory>}}],
- *   "Links": {"CXLLogicalDevices": [{"@odata.id": <the LD>}]}
- * }
- *
- * A chunk of an MLD or a Multi-Headed device grows the allocation of one
- * of its LDs, which the request names (see parse_chunk_plan()); one of an
- * SLD is of its one LD.
- *
- * Sizes and offsets in MiB are integers from 0 to RF_MIB_MAX. A chunk lies
- * within its domain: an offset given is at most MemorySizeMiB less the
- * size, and one assigned is the lowest offset where the chunk fits.
- *
- * Returns:
- *   0 = success, *response contains the new chunk JSON
- *  -1 = chassis/domain not found
- *  -2 = invalid request body
- *  -3 = insufficient capacity
- *  -4 = address overlap
- *  -5 = CCI command failed
- *  -6 = the device cannot be given that size (allocation granularity,
- *       partition alignment, or no partitionable capacity)
- *  -7 = the chunk would change an LD or an SLD a Connection binds, or a
- *       vPPB as the switch reads now binds, or is Busy (binding_coverage())
- *  -8 = AddressRangeType is not PMEM or Volatile
- *  -9 = AddressRangeOffsetMiB is not an integer of RF_MIB_MAX or less, or
- *       the chunk would not lie within the domain at it
- * -10 = a size or offset in MiB is not an integer of RF_MIB_MAX or less,
- *       or MemoryChunkSizeMiB is 0
- * -11 = the request names no LD of the device (an MLD's or a Multi-Headed
- *       device's chunk needs one), names one by anything but its URI, or
- *       names several
- * -12 = an InterleaveSets entry asks for what an allocation cannot be: an
- *       OffsetMiB, RegionId or MemoryLevel, or a SizeMiB that is not
- *       MemoryChunkSizeMiB
- * -13 = cxl-fmd knows no route to the LD Pool CCI of the Multi-Headed
- *       device (fmd_mhd_pool_route()): nothing was sent
- * -14 = Set LD Allocations had an outcome that could not be told, and the
- *       LD could not be read back (fmd_ld_alloc_set()): the chunk is kept,
- *       and no chunk of the device is changed until the LD is read
- * -15 = no AddressRangeType, and the SLD's memory is of both types, or of
- *       none known (chunk_plan_type())
- * -16 = an AddressRangeType the device or LD has no memory of, and cannot
- *       be partitioned to
- * -17 = a VCS of a switch that can expose the LD or SLD could not be read
- *       just now (binding_coverage())
- * -18 = a switch that can expose the LD or SLD is not read whole, or which
- *       head of its Multi-Headed device a binding reaches cannot be told
- *       (binding_coverage())
- * -19 = Set Partition Info had an outcome that could not be told, and the
- *       partition could not be read back (fmd_memdev_set_partition()): the
- *       chunk is kept, staged, and no chunk that changes the partition is
- *       created or deleted until it is read (-5 while it cannot be)
- * FMD_MCTP_RESTRICTED = a chunk that changes the partition of an SLD that
- *       Set Partition Info may not be sent to (mctp_refused())
- * FMD_JOURNAL_UNAVAILABLE = the journal's record of the command could not
- *       be written (src/journal.c): nothing was sent or changed
- * Every one of -2, -6, -8 to -12, -15 to -18 and FMD_MCTP_RESTRICTED is
- * answered before anything is changed or sent, as is -7.
- */
-/*
  * The journal's record of a Set LD Allocations (5402h) of @ld of @dev, from
  * @old to @new bytes, for @chunk, written before it is sent (src/journal.c):
  * its Id in @id ("" with no journal). -EIO if it could not be written.
@@ -5578,7 +5511,7 @@ static void journal_partition_done(struct fmd_ctx *ctx, const char *id,
 
 /*
  * Issue CCI command for hardware mode.
- * For MLD: resize LD allocation via Set LD Allocations (5402h)
+ * For MLD or MHD: resize LD allocation via Set LD Allocations (5402h)
  * For SLD: adjust partition via Set Partition Info (4101h)
  * In mock mode the LD-allocation calls change the mock's LDs, as a
  * device's would be (fmd_ld_alloc_set() sends nothing then); an
@@ -5687,6 +5620,76 @@ static int chunk_allocate(struct fmd_ctx *ctx, struct fmd_component *chassis,
 	return 0;
 }
 
+/*
+ * POST /redfish/v1/Chassis/{id}/MemoryDomains/{dom}/MemoryChunks
+ *
+ * Create a new memory chunk in the specified domain.
+ *
+ * Request body:
+ * {
+ *   "MemoryChunkSizeMiB": 4096,        // > 0; or InterleaveSets[0].SizeMiB
+ *   "AddressRangeType": "PMEM",        // "PMEM" or "Volatile"; optional if
+ *                                      // all of the memory is of one type
+ *   "AddressRangeOffsetMiB": 0,        // optional, auto-assigned if omitted
+ *   "InterleaveSets": [{"Memory": {"@odata.id": <the LD's Memory>}}],
+ *   "Links": {"CXLLogicalDevices": [{"@odata.id": <the LD>}]}
+ * }
+ *
+ * A chunk of an MLD or a Multi-Headed device grows the allocation of one
+ * of its LDs, which the request names (see parse_chunk_plan()); one of an
+ * SLD is of its one LD.
+ *
+ * Sizes and offsets in MiB are integers from 0 to RF_MIB_MAX. A chunk lies
+ * within its domain: an offset given is at most MemorySizeMiB less the
+ * size, and one assigned is the lowest offset where the chunk fits.
+ *
+ * Returns:
+ *   0 = success, *response contains the new chunk JSON
+ *  -1 = chassis/domain not found
+ *  -2 = invalid request body
+ *  -3 = insufficient capacity
+ *  -4 = address overlap
+ *  -5 = CCI command failed
+ *  -6 = the device cannot be given that size (allocation granularity,
+ *       partition alignment, or no partitionable capacity)
+ *  -7 = the chunk would change an LD or an SLD a Connection binds, or a
+ *       vPPB as the switch reads now binds, or is Busy (binding_coverage())
+ *  -8 = AddressRangeType is not PMEM or Volatile
+ *  -9 = AddressRangeOffsetMiB is not an integer of RF_MIB_MAX or less, or
+ *       the chunk would not lie within the domain at it
+ * -10 = a size or offset in MiB is not an integer of RF_MIB_MAX or less,
+ *       or MemoryChunkSizeMiB is 0
+ * -11 = the request names no LD of the device (an MLD's or a Multi-Headed
+ *       device's chunk needs one), names one by anything but its URI, or
+ *       names several
+ * -12 = an InterleaveSets entry asks for what an allocation cannot be: an
+ *       OffsetMiB, RegionId or MemoryLevel, or a SizeMiB that is not
+ *       MemoryChunkSizeMiB
+ * -13 = cxl-fmd knows no route to the LD Pool CCI of the Multi-Headed
+ *       device (fmd_mhd_pool_route()): nothing was sent
+ * -14 = Set LD Allocations had an outcome that could not be told, and the
+ *       LD could not be read back (fmd_ld_alloc_set()): the chunk is kept,
+ *       and no chunk of the device is changed until the LD is read
+ * -15 = no AddressRangeType, and the SLD's memory is of both types, or of
+ *       none known (chunk_plan_type())
+ * -16 = an AddressRangeType the device or LD has no memory of, and cannot
+ *       be partitioned to
+ * -17 = a VCS of a switch that can expose the LD or SLD could not be read
+ *       just now (binding_coverage())
+ * -18 = a switch that can expose the LD or SLD is not read whole, or which
+ *       head of its Multi-Headed device a binding reaches cannot be told
+ *       (binding_coverage())
+ * -19 = Set Partition Info had an outcome that could not be told, and the
+ *       partition could not be read back (fmd_memdev_set_partition()): the
+ *       chunk is kept, staged, and no chunk that changes the partition is
+ *       created or deleted until it is read (-5 while it cannot be)
+ * FMD_MCTP_RESTRICTED = a chunk that changes the partition of an SLD that
+ *       Set Partition Info may not be sent to (mctp_refused())
+ * FMD_JOURNAL_UNAVAILABLE = the journal's record of the command could not
+ *       be written (src/journal.c): nothing was sent or changed
+ * Every one of -2, -6, -8 to -12, -15 to -18 and FMD_MCTP_RESTRICTED is
+ * answered before anything is changed or sent, as is -7.
+ */
 int fmd_redfish_post_memory_chunk(struct fmd_ctx *ctx,
 				  const char *chassis_id,
 				  const char *domain_id,
@@ -5951,21 +5954,21 @@ static int chunk_give_back(struct fmd_ctx *ctx, struct fmd_component *dev,
  *  -2 = chunk not in specified domain
  *  -3 = CCI command failed
  *  -4 = the device cannot be given the partition left
- *  -5 = a Connection exposes the chunk (see chunk_connected())
+ *  -5 = a Connection exposes the chunk (see chunk_connected()), or a vPPB
+ *       exposes it as the switch reads now, or is Busy, whether or not its
+ *       VCS has a host (binding_coverage()); nothing was sent
  *  -6 = cxl-fmd cannot give back the chunk's allocation: it has no LD, its
  *       device is not one whose allocation it changes, or no LD Pool CCI
  *       of its Multi-Headed device is known; nothing was sent
  *  -7 = the chunk's LD has less allocated than the chunk; nothing was sent
  *  -8 = as -14 of fmd_redfish_post_memory_chunk(): the chunk is kept
- * -11 = as -19 of fmd_redfish_post_memory_chunk(): the chunk is kept as it
- *       was, until a read of the partition shows whether it was deleted
  *  -9 = a VCS of a switch that can expose the chunk could not be read just
  *       now (binding_coverage()); nothing was sent
  * -10 = a switch that can expose the chunk is not read whole, or which
  *       head of its Multi-Headed device a binding reaches cannot be told
  *       (binding_coverage()); nothing was sent
- *  -5 is also a vPPB that exposes the chunk as the switch reads now, or
- *       is Busy, whether or not its VCS has a host; nothing was sent
+ * -11 = as -19 of fmd_redfish_post_memory_chunk(): the chunk is kept as it
+ *       was, until a read of the partition shows whether it was deleted
  *  FMD_MCTP_RESTRICTED = the chunk changes the partition of an SLD that
  *       Set Partition Info may not be sent to (mctp_refused()); nothing
  *       was sent or changed
@@ -6411,6 +6414,9 @@ static int memory_action_check(struct fmd_ctx *ctx, const char *chassis_id,
  *  -3 on CCI command failure
  *  -4 if the device cannot be reached: an SLD on a switch port
  *  -5 if the device cannot be partitioned (Partition Alignment 0)
+ *  -6 if Set Partition Info had an outcome that could not be told, and the
+ *  partition could not be read back (fmd_memdev_set_partition()); an SLD
+ *  has it read again on the next --rescan
  *  FMD_MCTP_RESTRICTED if Set Partition Info may not be sent to it
  *  (mctp_refused()), before the body is read
  *  FMD_JOURNAL_UNAVAILABLE if the journal's record of it could not be
@@ -8062,16 +8068,16 @@ static int unbind_connection(struct fmd_ctx *ctx, const char *connection_id,
 		fmd_info(ctx, "Connection %s: forcing the unbind of vPPB %d of VCS %d",
 			 connection_id, key.vppb_id, key.vcs_id);
 		/*
-		 * An Interrupted task is followed again from here: the reads
-		 * of the VCSs around the command must not end it, and free
-		 * its op, under this one.
-		 */
-		/*
 		 * a second Unbind vPPB of the same operation: its record, of
 		 * the same Id, says so before it is sent
 		 */
 		if (fmd_journal_vppb(ctx, task, option))
 			return FMD_JOURNAL_UNAVAILABLE;
+		/*
+		 * An Interrupted task is followed again from here: the reads
+		 * of the VCSs around the command must not end it, and free
+		 * its op, under this one.
+		 */
 		was = task->state;
 		lost = op->lost;
 		task->state = FMD_TASK_RUNNING;
