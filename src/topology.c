@@ -411,6 +411,22 @@ struct fmd_head *fmd_mhd_find_head(struct fmd_mhd *mhd, int head_id)
 	return NULL;
 }
 
+uint64_t fmd_component_serial(const struct fmd_component *c)
+{
+	switch (c->type) {
+	case FMD_COMPONENT_SWITCH:
+		return fmd_to_switch(c)->identify.serial_num;
+	case FMD_COMPONENT_SLD:
+		return fmd_to_sld(c)->identify.serial_num;
+	case FMD_COMPONENT_MLD:
+		return fmd_to_mld(c)->identify.serial_num;
+	case FMD_COMPONENT_MHD:
+		return fmd_to_mhd(c)->identify.serial_num;
+	default:
+		return 0;
+	}
+}
+
 struct fmd_switch *fmd_topology_find_switch(struct fmd_topology *topo, const char *id)
 {
 	struct fmd_component *comp =

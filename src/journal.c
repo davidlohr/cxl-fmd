@@ -129,22 +129,6 @@ static const char *get_str(const json_t *o, const char *key)
 	return s ? s : "";
 }
 
-static uint64_t comp_serial(const struct fmd_component *c)
-{
-	switch (c->type) {
-	case FMD_COMPONENT_SWITCH:
-		return fmd_to_switch(c)->identify.serial_num;
-	case FMD_COMPONENT_SLD:
-		return fmd_to_sld(c)->identify.serial_num;
-	case FMD_COMPONENT_MLD:
-		return fmd_to_mld(c)->identify.serial_num;
-	case FMD_COMPONENT_MHD:
-		return fmd_to_mhd(c)->identify.serial_num;
-	default:
-		return 0;
-	}
-}
-
 static const char *comp_type(const struct fmd_component *c)
 {
 	switch (c->type) {
@@ -171,7 +155,7 @@ static json_t *dev_json(const struct fmd_component *c)
 {
 	return json_pack("{s:s, s:o, s:s, s:{s:s?, s:b}}",
 			 "type", comp_type(c),
-			 "serial", hex64(comp_serial(c)),
+			 "serial", hex64(fmd_component_serial(c)),
 			 "id", c->id,
 			 "route", "parent", c->parent ? c->parent->id : NULL,
 			 "endpoint", c->ep != NULL);
@@ -193,7 +177,7 @@ static struct fmd_component *find_dev(struct fmd_ctx *ctx, const json_t *rec)
 	c = fmd_topology_find(&ctx->topology, get_str(dev, "id"));
 	if (!c || strcmp(comp_type(c), get_str(dev, "type")))
 		return NULL;
-	if (serial && comp_serial(c) != serial)
+	if (serial && fmd_component_serial(c) != serial)
 		return NULL;
 	if (!serial && !fmd_is_mock(ctx))
 		return NULL;

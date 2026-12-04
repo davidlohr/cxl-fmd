@@ -880,24 +880,8 @@ static void check_serials(struct validation *v)
 
 	for (size_t t = 0; t < ARRAY_SIZE(types); t++) {
 		fmd_for_each_type(&v->ctx->topology, comp, types[t]) {
-			uint64_t serial = 0;
+			uint64_t serial = fmd_component_serial(comp);
 
-			switch (comp->type) {
-			case FMD_COMPONENT_SWITCH:
-				serial = fmd_to_switch(comp)->identify.serial_num;
-				break;
-			case FMD_COMPONENT_SLD:
-				serial = fmd_to_sld(comp)->identify.serial_num;
-				break;
-			case FMD_COMPONENT_MLD:
-				serial = fmd_to_mld(comp)->identify.serial_num;
-				break;
-			case FMD_COMPONENT_MHD:
-				serial = fmd_to_mhd(comp)->identify.serial_num;
-				break;
-			default:
-				break;
-			}
 			if (!serial)
 				continue;
 

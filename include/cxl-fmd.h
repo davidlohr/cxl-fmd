@@ -1802,6 +1802,9 @@ struct fmd_port *fmd_switch_find_port(const struct fmd_switch *sw, int port_numb
 struct fmd_ld *fmd_device_find_ld(const struct fmd_component *dev, int ld_id);
 struct fmd_head *fmd_mhd_find_head(struct fmd_mhd *mhd, int head_id);
 
+/* The Identify Serial Number of a switch or memory device, 0 for others */
+uint64_t fmd_component_serial(const struct fmd_component *c);
+
 /* Count children of specific type */
 int fmd_component_count_children(struct fmd_component *comp, enum fmd_component_type type);
 
