@@ -44,10 +44,14 @@ int fmd_sysfs_parse_u64(const char *s, uint64_t *v)
 	return 0;
 }
 
-/* @dir/@file, a number as sysfs prints it: 0, or -1 if missing or not one */
-static int sysfs_read_u64(const char *dir, const char *file, uint64_t *v)
+/*
+ * @dir/@file into @buf of @size bytes, NUL-terminated: how many bytes were
+ * read, 0 if it could not be read, or -1 if it could not be opened
+ */
+static ssize_t sysfs_read(const char *dir, const char *file, char *buf,
+			  size_t size)
 {
-	char path[PATH_MAX], buf[32];
+	char path[PATH_MAX];
 	ssize_t len;
 	int fd;
 
@@ -56,19 +60,28 @@ static int sysfs_read_u64(const char *dir, const char *file, uint64_t *v)
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
-	len = read(fd, buf, sizeof(buf) - 1);
+	len = read(fd, buf, size - 1);
 	close(fd);
-	if (len <= 0)
-		return -1;
+	if (len < 0)
+		len = 0;
 	buf[len] = '\0';
+	return len;
+}
+
+/* @dir/@file, a number as sysfs prints it: 0, or -1 if missing or not one */
+static int sysfs_read_u64(const char *dir, const char *file, uint64_t *v)
+{
+	char buf[32];
+
+	if (sysfs_read(dir, file, buf, sizeof(buf)) <= 0)
+		return -1;
 	return fmd_sysfs_parse_u64(buf, v);
 }
 
 char *fmd_sysfs_char_dir(const char *root, dev_t rdev)
 {
-	char path[PATH_MAX], want[32];
+	char path[PATH_MAX], want[32], buf[32];
 	char *dir;
-	int fd;
 
 	/*
 	 * The driver core links /sys/dev/char/MAJ:MIN to every character
@@ -87,21 +100,9 @@ char *fmd_sysfs_char_dir(const char *root, dev_t rdev)
 
 	/* and the device says so, in its dev file, where it has one */
 	(void)snprintf(want, sizeof(want), "%u:%u\n", major(rdev), minor(rdev));
-	if (snprintf(path, sizeof(path), "%s/dev", dir) < (int)sizeof(path)) {
-		fd = open(path, O_RDONLY | O_CLOEXEC);
-		if (fd >= 0) {
-			char buf[32];
-			ssize_t len = read(fd, buf, sizeof(buf) - 1);
-
-			close(fd);
-			if (len < 0)
-				len = 0;
-			buf[len] = '\0';
-			if (strcmp(buf, want)) {
-				free(dir);
-				return NULL;
-			}
-		}
+	if (sysfs_read(dir, "dev", buf, sizeof(buf)) >= 0 && strcmp(buf, want)) {
+		free(dir);
+		return NULL;
 	}
 	return dir;
 }
