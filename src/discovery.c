@@ -2927,50 +2927,47 @@ int fmd_refresh_health(struct fmd_ctx *ctx, struct fmd_component *dev)
 }
 
 /*
- * The IDs of the memory devices there are, in *@ids (to be freed);
- * returns how many, or -1 if there is no memory for them.
+ * The IDs of the components of the @ntypes types of @types there are, one
+ * type after the other, in *@ids (to be freed); returns how many, or -1 if
+ * there is no memory for them.
  */
+static int component_ids(struct fmd_ctx *ctx,
+			 const enum fmd_component_type *types, size_t ntypes,
+			 char (**ids)[FMD_MAX_ID_LEN])
+{
+	struct fmd_component *comp;
+	int n = 0, max = 0;
+
+	for (size_t t = 0; t < ntypes; t++)
+		fmd_for_each_type(&ctx->topology, comp, types[t])
+			max++;
+	*ids = calloc(max ? max : 1, sizeof(**ids));
+	if (!*ids)
+		return -1;
+	for (size_t t = 0; t < ntypes; t++)
+		fmd_for_each_type(&ctx->topology, comp, types[t])
+			snprintf((*ids)[n++], FMD_MAX_ID_LEN, "%s", comp->id);
+	return n;
+}
+
+/* The IDs of the memory devices there are, as component_ids() */
 static int memdevs(struct fmd_ctx *ctx, char (**ids)[FMD_MAX_ID_LEN])
 {
 	static const enum fmd_component_type types[] = {
 		FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
 	};
-	struct fmd_component *comp;
-	int n = 0, max = ctx->topology.root->device_count;
 
-	*ids = calloc(max ? max : 1, sizeof(**ids));
-	if (!*ids)
-		return -1;
-	for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
-		fmd_for_each_type(&ctx->topology, comp, types[t]) {
-			if (n < max)
-				snprintf((*ids)[n++], FMD_MAX_ID_LEN, "%s", comp->id);
-		}
-	}
-	return n;
+	return component_ids(ctx, types, sizeof(types) / sizeof(types[0]), ids);
 }
 
-/*
- * The IDs of the MLDs and Multi-Headed devices there are, in *@ids (to be
- * freed); returns how many, or -1 if there is no memory for them.
- */
+/* The IDs of the MLDs and Multi-Headed devices there are, as component_ids() */
 static int ld_devices(struct fmd_ctx *ctx, char (**ids)[FMD_MAX_ID_LEN])
 {
-	struct fmd_component *comp;
-	int n = 0, max = 0;
+	static const enum fmd_component_type types[] = {
+		FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
+	};
 
-	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_MLD)
-		max++;
-	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_MHD)
-		max++;
-	*ids = calloc(max ? max : 1, sizeof(**ids));
-	if (!*ids)
-		return -1;
-	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_MLD)
-		snprintf((*ids)[n++], FMD_MAX_ID_LEN, "%s", comp->id);
-	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_MHD)
-		snprintf((*ids)[n++], FMD_MAX_ID_LEN, "%s", comp->id);
-	return n;
+	return component_ids(ctx, types, sizeof(types) / sizeof(types[0]), ids);
 }
 
 /*
