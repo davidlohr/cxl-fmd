@@ -1166,6 +1166,26 @@ int fmd_create_sld_memory_resources(struct fmd_ctx *ctx, struct fmd_sld *sld)
 }
 
 /*
+ * A chunk of Id @id for LD @ld: @size bytes at @offset of its device's
+ * domain, of the memory type the LD reports. NULL if there is no memory
+ * for it, or the Id is too long.
+ */
+static struct fmd_mem_chunk *ld_chunk_create(const char *id,
+					     const struct fmd_ld *ld,
+					     uint64_t offset, uint64_t size)
+{
+	struct fmd_mem_chunk *chunk = fmd_chunk_create(id);
+
+	if (!chunk)
+		return NULL;
+	chunk->base_address = offset;
+	chunk->size = size;
+	set_range_type(chunk, &ld->memdev, &ld->partition);
+	chunk->backing_ld = ld->ld_id;
+	return chunk;
+}
+
+/*
  * The capacity of the domain of an MLD or Multi-Headed device @dev, and
  * what its LDs have allocated of it. The capacity is the device's Memory
  * Size (Get LD Info, struct fmd_mld and fmd_mhd), or if it is not known
@@ -1244,16 +1264,9 @@ static int create_ld_memory_resources(struct fmd_ctx *ctx, struct fmd_component 
 			continue;
 
 		(void)snprintf(id, sizeof(id), "%.50s_ld%u_chunk", dev->id, ld->ld_id);
-		chunk = fmd_chunk_create(id);
+		chunk = ld_chunk_create(id, ld, base_addr, ld->memory_size);
 		if (!chunk)
 			return -1;
-
-		chunk->base_address = base_addr;
-		chunk->size = ld->memory_size;
-
-		set_range_type(chunk, &ld->memdev, &ld->partition);
-
-		chunk->backing_ld = ld->ld_id;
 
 		rc = add_resource(ctx, &chunk->base, &domain->base);
 		if (rc)
@@ -1312,13 +1325,9 @@ static int sync_add_chunk(struct fmd_ctx *ctx, struct fmd_component *dev,
 	(void)snprintf(id, sizeof(id), "%.50s_ld%u_chunk", dev->id, ld->ld_id);
 	if (fmd_topology_find(&ctx->topology, id))
 		generate_chunk_id(&ctx->topology, domain, id, sizeof(id));
-	chunk = fmd_chunk_create(id);
+	chunk = ld_chunk_create(id, ld, offset, size);
 	if (!chunk)
 		return -ENOMEM;
-	chunk->base_address = offset;
-	chunk->size = size;
-	set_range_type(chunk, &ld->memdev, &ld->partition);
-	chunk->backing_ld = ld->ld_id;
 	return add_resource(ctx, &chunk->base, &domain->base);
 }
 
