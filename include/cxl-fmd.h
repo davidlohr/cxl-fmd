@@ -462,6 +462,16 @@ struct fmd_vppb {
 	uint8_t mock_next_ld_id;
 };
 
+/* @vppb is unbound: it holds no port or LD. Its PBR ID is left as it is. */
+static inline void fmd_vppb_set_unbound(struct fmd_vppb *vppb)
+{
+	vppb->binding_status = FMD_VPPB_UNBOUND;
+	vppb->bound_port_id = 0;
+	vppb->bound_ld_id = FMD_VPPB_NO_LD;
+	vppb->port = NULL;
+	vppb->ld = NULL;
+}
+
 /*
  * Virtual CXL Switch (VCS) - Configuration State
  *

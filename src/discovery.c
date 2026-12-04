@@ -3605,12 +3605,8 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		if (rc)
 			return rc;
 
-		vppb->binding_status = FMD_VPPB_UNBOUND;
-		vppb->bound_port_id = 0;
-		vppb->bound_ld_id = FMD_VPPB_NO_LD;
+		fmd_vppb_set_unbound(vppb);
 		vppb->bound_pbr_id = 0;
-		vppb->port = NULL;
-		vppb->ld = NULL;
 
 		return 0;
 	}
