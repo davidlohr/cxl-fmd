@@ -2719,6 +2719,16 @@ int fmd_dcd_poll_events_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 }
 
 /*
+ * Whether host @host_id of @dev is read again: STALE or DIRTY, or followed
+ * by a Dynamic Capacity task. Caller holds ctx->dcd_lock.
+ */
+static bool dc_host_retry(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id)
+{
+	return fmd_dc_sync_behind(fmd_dc_host_sync(dev, host_id)) ||
+	       dc_task_host_open(ctx, dev, host_id);
+}
+
+/*
  * Whether some host of @devs is STALE or DIRTY, or some tag list could not
  * be read: what fmd_dcd_retry_stale() reads again. fabric_lock is held,
  * shared is enough.
@@ -2734,8 +2744,7 @@ static bool dc_retry_any(struct fmd_ctx *ctx, struct fmd_component **devs, int n
 
 		any = fmd_dc_tags_failed(&fmd_memdev_dcd(devs[i])->tags);
 		for (int h = 0; h < nall && !any; h++)
-			any = fmd_dc_sync_behind(fmd_dc_host_sync(devs[i], all[h])) ||
-			      dc_task_host_open(ctx, devs[i], all[h]);
+			any = dc_host_retry(ctx, devs[i], all[h]);
 	}
 	pthread_mutex_unlock(&ctx->dcd_lock);
 	return any;
@@ -2799,8 +2808,7 @@ int fmd_dcd_retry_stale(struct fmd_ctx *ctx)
 		pthread_mutex_lock(&ctx->dcd_lock);
 		nall = dc_hosts(dev, all, FMD_DC_MAX_HOST_ID + 1);
 		for (int h = 0; h < nall; h++) {
-			if (fmd_dc_sync_behind(fmd_dc_host_sync(dev, all[h])) ||
-			    dc_task_host_open(ctx, dev, all[h]))
+			if (dc_host_retry(ctx, dev, all[h]))
 				list[m++] = all[h];
 		}
 		if (m) {
