@@ -875,6 +875,12 @@ static inline const char *fmd_head_presentation_name(enum fmd_head_type p)
 	return p == FMD_HEAD_SLD ? "SLD" : p == FMD_HEAD_MLD ? "MLD" : "unknown";
 }
 
+/* The Connected Device Type of the port of a head that presents @p, known */
+static inline enum fmd_conn_dev_type fmd_head_conn_type(enum fmd_head_type p)
+{
+	return p == FMD_HEAD_MLD ? FMD_CONN_MLD : FMD_CONN_SLD;
+}
+
 /*
  * Head State
  */

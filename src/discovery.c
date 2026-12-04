@@ -1839,8 +1839,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	if (port->head) {
 		if (port->state == FMD_PORT_DSP &&
 		    port->head->presentation != FMD_HEAD_UNKNOWN &&
-		    port->conn_dev_type == (port->head->presentation == FMD_HEAD_MLD ?
-					    FMD_CONN_MLD : FMD_CONN_SLD))
+		    port->conn_dev_type == fmd_head_conn_type(port->head->presentation))
 			return;
 		head_left_port(ctx, sw, port);
 	}

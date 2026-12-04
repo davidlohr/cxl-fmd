@@ -638,8 +638,7 @@ static void check_switch(struct validation *v, struct fmd_switch *sw)
 					port->port_number, head->head_id, mhd_id);
 			/* not known: no type to check against */
 			if (head->presentation != FMD_HEAD_UNKNOWN &&
-			    port->conn_dev_type != (head->presentation == FMD_HEAD_MLD ?
-						    FMD_CONN_MLD : FMD_CONN_SLD))
+			    port->conn_dev_type != fmd_head_conn_type(head->presentation))
 				invalid(v, port_rule, "%s: port %d has head %d of "
 					"%s, which presents an %s, and Connected "
 					"Device Type %d", sw->base.id,
