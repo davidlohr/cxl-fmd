@@ -700,16 +700,6 @@ static void mock_orphans_drop(struct fmd_dcd_info *dcd, const uint8_t *tag)
 	}
 }
 
-/*
- * The mock's Number of Available Extents and Tags of each host: "its total
- * capacity minus all extents and tags tracked for capacity in the Pending,
- * Added, and FM-referenced states, respectively" (Section 9.13.3.3). The
- * counts are "on this LD" (Table 7-67). An extent a host holds, pending or
- * not, counts against that host, and each distinct non-zero tag among them
- * once. Which LD an FM-referenced extent that no host holds any more counts
- * against the specification does not say: the mock counts it, and its tag,
- * against every host that sees its region.
- */
 /* A mock host's regions and extents are as the mock has just set them */
 static void mock_host_read_now(struct fmd_component *dev, int host_id)
 {
@@ -726,6 +716,16 @@ static void mock_host_read_now(struct fmd_component *dev, int host_id)
 	}
 }
 
+/*
+ * The mock's Number of Available Extents and Tags of each host: "its total
+ * capacity minus all extents and tags tracked for capacity in the Pending,
+ * Added, and FM-referenced states, respectively" (Section 9.13.3.3). The
+ * counts are "on this LD" (Table 7-67). An extent a host holds, pending or
+ * not, counts against that host, and each distinct non-zero tag among them
+ * once. Which LD an FM-referenced extent that no host holds any more counts
+ * against the specification does not say: the mock counts it, and its tag,
+ * against every host that sees its region.
+ */
 void fmd_dc_mock_recount(struct fmd_component *dev)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
@@ -1612,10 +1612,6 @@ static void dc_cmd_failed(struct fmd_ctx *ctx, struct fmd_component *dev,
 			 cxlmi_cmd_retcode_tostr(rc));
 }
 
-/*
- * The refresh after a command the device accepted, or whose outcome is not
- * known: see dc_refresh_after().
- */
 static int dc_refresh_after(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 			    const char *what);
 static void dc_hosts_dirty(struct fmd_component *dev, int host_id);
@@ -2694,23 +2690,6 @@ int fmd_dcd_poll_events_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	return rc ? -1 : n;
 }
 
-/*
- * Nothing else reads a host again once the record that named it has been
- * cleared (CXL r4.0 Section 8.2.10.2.3: "Clear Event Records provides a
- * mechanism for the host to clear events that it has consumed from the
- * device's Event Log"), nor once a command to it was accepted and the read
- * after it failed: a GET serves what was read last. The hosts whose read
- * failed (STALE), or is owed (DIRTY), are read here, with the tag list,
- * and so is a tag list that could not be read. The event thread calls this
- * on every --event-poll tick, one attempt each; with --event-poll 0 there
- * is no retry, and a host stays stale until something else reads it. The
- * devices whose DC event log is the host's are read too: their staleness
- * comes from cxl-fmd's own reads. A host a Dynamic Capacity task follows
- * is read on every tick too, current or not, so that its task sees what
- * the host does when no record says so. All of it is cxl-fmd's choice; the
- * specification has no retry policy for an FM. A host never read (NEVER)
- * is not retried.
- */
 static const enum fmd_component_type dc_retry_types[] = {
 	FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
 };
@@ -2768,6 +2747,23 @@ static bool dc_retry_any(struct fmd_ctx *ctx, struct fmd_component **devs, int n
 	return any;
 }
 
+/*
+ * Nothing else reads a host again once the record that named it has been
+ * cleared (CXL r4.0 Section 8.2.10.2.3: "Clear Event Records provides a
+ * mechanism for the host to clear events that it has consumed from the
+ * device's Event Log"), nor once a command to it was accepted and the read
+ * after it failed: a GET serves what was read last. The hosts whose read
+ * failed (STALE), or is owed (DIRTY), are read here, with the tag list,
+ * and so is a tag list that could not be read. The event thread calls this
+ * on every --event-poll tick, one attempt each; with --event-poll 0 there
+ * is no retry, and a host stays stale until something else reads it. The
+ * devices whose DC event log is the host's are read too: their staleness
+ * comes from cxl-fmd's own reads. A host a Dynamic Capacity task follows
+ * is read on every tick too, current or not, so that its task sees what
+ * the host does when no record says so. All of it is cxl-fmd's choice; the
+ * specification has no retry policy for an FM. A host never read (NEVER)
+ * is not retried.
+ */
 int fmd_dcd_retry_stale(struct fmd_ctx *ctx)
 {
 	struct fmd_component **devs;
