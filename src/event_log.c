@@ -463,6 +463,25 @@ static void device_record_count(struct fmd_ctx *ctx, struct fmd_component *dev,
 }
 
 /*
+ * Log @which of @dev overflowed: records were lost, to the device and so to
+ * every LD. An SLD is its own LD 0; any other device, an MLD as its callers
+ * pass, has each of its LDs given the overflow.
+ */
+static void device_log_overflowed(struct fmd_component *dev, int which,
+				  uint16_t count, uint64_t first_ns, uint64_t last_ns,
+				  const struct cxlmi_event_record *before)
+{
+	struct fmd_component *child;
+
+	if (dev->type == FMD_COMPONENT_SLD) {
+		fmd_log_overflowed(dev, which, count, first_ns, last_ns, before);
+		return;
+	}
+	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)
+		fmd_log_overflowed(child, which, count, first_ns, last_ns, before);
+}
+
+/*
  * The four logs of @dev. A record in the Warning, Failure or Fatal Event
  * Log, or an overflow of one, has its health read again: a change of
  * Health Status or Media Status adds an event to one of them (Table 8-315,
@@ -491,7 +510,6 @@ static void device_logs(struct fmd_ctx *ctx, struct fmd_component *dev)
 	/* Informational, Warning, Failure, Fatal */
 	for (int which = 0; which <= 3; which++) {
 		struct fmd_overflow o;
-		struct fmd_component *child;
 		int records = 0;
 
 		fmd_event_log_drain(ctx, dev, ti, which, device_record_count,
@@ -500,18 +518,9 @@ static void device_logs(struct fmd_ctx *ctx, struct fmd_component *dev)
 			health = true;
 		if (records || o.set)
 			any = true;
-		if (!o.set)
-			continue;
-
-		/* records were lost, to the device and so to every LD */
-		if (dev->type == FMD_COMPONENT_SLD) {
-			fmd_log_overflowed(dev, which, o.count, o.first_ns, o.last_ns,
-					   o.marked ? &o.before : NULL);
-			continue;
-		}
-		fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)
-			fmd_log_overflowed(child, which, o.count, o.first_ns, o.last_ns,
-					   o.marked ? &o.before : NULL);
+		if (o.set)
+			device_log_overflowed(dev, which, o.count, o.first_ns,
+					      o.last_ns, o.marked ? &o.before : NULL);
 	}
 
 	if (health)
@@ -633,18 +642,10 @@ void fmd_dc_record_keep(struct fmd_component *dev,
 void fmd_dc_log_overflowed(struct fmd_component *dev, uint16_t count,
 			   uint64_t first_ns, uint64_t last_ns)
 {
-	struct fmd_component *child;
-
-	if (dev->type == FMD_COMPONENT_SLD) {
-		fmd_log_overflowed(dev, FMD_LOG_DYNAMIC_CAPACITY, count,
-				   first_ns, last_ns, NULL);
+	if (dev->type != FMD_COMPONENT_SLD && dev->type != FMD_COMPONENT_MLD)
 		return;
-	}
-	if (dev->type != FMD_COMPONENT_MLD)
-		return;
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)
-		fmd_log_overflowed(child, FMD_LOG_DYNAMIC_CAPACITY, count,
-				   first_ns, last_ns, NULL);
+	device_log_overflowed(dev, FMD_LOG_DYNAMIC_CAPACITY, count, first_ns,
+			      last_ns, NULL);
 }
 
 /*
