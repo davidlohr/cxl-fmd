@@ -625,6 +625,14 @@ static uint64_t parse_cel_commands(json_t *jcel)
 	return cmds;
 }
 
+/* Identify (0001h): the Vendor ID, Device ID and Serial Number @j gives */
+static void parse_identify(json_t *j, struct cxlmi_cmd_identify_rsp *id)
+{
+	id->vendor_id = parse_hex16(json_object_get(j, "vendor_id"));
+	id->device_id = parse_hex16(json_object_get(j, "device_id"));
+	id->serial_num = parse_hex64(json_object_get(j, "serial_number"));
+}
+
 
 static struct fmd_sld *parse_sld(json_t *jdev, const char *dev_id)
 {
@@ -637,9 +645,7 @@ static struct fmd_sld *parse_sld(json_t *jdev, const char *dev_id)
 	sld->health_valid = true;	/* a mock answers Get Health Info */
 
 	/* Identify info */
-	sld->identify.vendor_id = parse_hex16(json_object_get(jdev, "vendor_id"));
-	sld->identify.device_id = parse_hex16(json_object_get(jdev, "device_id"));
-	sld->identify.serial_num = parse_hex64(json_object_get(jdev, "serial_number"));
+	parse_identify(jdev, &sld->identify);
 	sld->identify.component_type = CXL_COMPONENT_TYPE3;
 
 	/* SLDs don't store any access info - uses fabric's ep, no tunneling */
@@ -737,9 +743,7 @@ static struct fmd_mld *parse_mld(json_t *jdev, const char *dev_id)
 		return NULL;
 
 	/* Identify info */
-	mld->identify.vendor_id = parse_hex16(json_object_get(jdev, "vendor_id"));
-	mld->identify.device_id = parse_hex16(json_object_get(jdev, "device_id"));
-	mld->identify.serial_num = parse_hex64(json_object_get(jdev, "serial_number"));
+	parse_identify(jdev, &mld->identify);
 	mld->identify.component_type = CXL_COMPONENT_TYPE3;
 
 	/* LD count and allocation granularity (from Get LD Info 5400h) */
@@ -929,9 +933,7 @@ static struct fmd_mhd *parse_mhd(json_t *jdev, const char *dev_id)
 	mhd->ld_map_complete = true;
 
 	/* Identify info */
-	mhd->identify.vendor_id = parse_hex16(json_object_get(jdev, "vendor_id"));
-	mhd->identify.device_id = parse_hex16(json_object_get(jdev, "device_id"));
-	mhd->identify.serial_num = parse_hex64(json_object_get(jdev, "serial_number"));
+	parse_identify(jdev, &mhd->identify);
 	mhd->identify.component_type = CXL_COMPONENT_TYPE3;
 
 	/* MHD configuration */
@@ -2142,9 +2144,7 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 		return -1;
 
 	/* Identify info */
-	sw->identify.vendor_id = parse_hex16(json_object_get(jsw, "vendor_id"));
-	sw->identify.device_id = parse_hex16(json_object_get(jsw, "device_id"));
-	sw->identify.serial_num = parse_hex64(json_object_get(jsw, "serial_number"));
+	parse_identify(jsw, &sw->identify);
 	sw->identify.component_type = CXL_COMPONENT_SWITCH;
 
 	/* VCS configuration: none until a vcs array is parsed */
