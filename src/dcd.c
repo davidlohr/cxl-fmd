@@ -820,6 +820,13 @@ void fmd_dc_mock_recount(struct fmd_component *dev)
 	free(tags);
 }
 
+/* The mock's state changed: its hosts' counters and its tag list follow */
+static void mock_dc_changed(struct fmd_component *dev)
+{
+	fmd_dc_mock_recount(dev);
+	fmd_dc_mock_retag(dev);
+}
+
 struct dpa_range {
 	uint64_t start;
 	uint64_t end;
@@ -3031,8 +3038,7 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		int rc = mock_dc_add(ctx, dev, host_id, policy, region_id, length,
 				     tag, extents, ext_count);
 
-		fmd_dc_mock_recount(dev);
-		fmd_dc_mock_retag(dev);
+		mock_dc_changed(dev);
 		return rc;
 	}
 
@@ -3143,8 +3149,7 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		int rc = mock_dc_release(ctx, dev, host_id, policy, forced, length,
 					 tag, extents, ext_count);
 
-		fmd_dc_mock_recount(dev);
-		fmd_dc_mock_retag(dev);
+		mock_dc_changed(dev);
 		return rc;
 	}
 
@@ -3205,8 +3210,7 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (unlikely(!dev_is_hw(dev))) {
 		int rc = mock_dc_reference(dev, tag, add);
 
-		fmd_dc_mock_recount(dev);
-		fmd_dc_mock_retag(dev);
+		mock_dc_changed(dev);
 		return rc;
 	}
 
@@ -4029,8 +4033,6 @@ void fmd_dc_mock_tick(struct fmd_ctx *ctx, struct fmd_component *dev)
 		changed = true;
 	}
 
-	if (changed) {
-		fmd_dc_mock_recount(dev);
-		fmd_dc_mock_retag(dev);
-	}
+	if (changed)
+		mock_dc_changed(dev);
 }
