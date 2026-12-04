@@ -2254,18 +2254,25 @@ static int dcd_refresh_hosts_locked(struct fmd_ctx *ctx, struct fmd_component *d
 	return rc;
 }
 
+/*
+ * @host_id in @hosts, or every host of @dev for @host_id -1: how many.
+ * @hosts has room for FMD_DC_MAX_HOST_ID + 1.
+ */
+static int dc_host_list(struct fmd_component *dev, int host_id, int *hosts)
+{
+	if (host_id >= 0) {
+		hosts[0] = host_id;
+		return 1;
+	}
+	return dc_hosts(dev, hosts, FMD_DC_MAX_HOST_ID + 1);
+}
+
 /* Caller holds ctx->dcd_lock: one host, or every host for @host_id -1 */
 static int dcd_refresh_locked(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id)
 {
 	int hosts[FMD_DC_MAX_HOST_ID + 1];
-	int n;
+	int n = dc_host_list(dev, host_id, hosts);
 
-	if (host_id >= 0) {
-		hosts[0] = host_id;
-		n = 1;
-	} else {
-		n = dc_hosts(dev, hosts, FMD_DC_MAX_HOST_ID + 1);
-	}
 	return dcd_refresh_hosts_locked(ctx, dev, hosts, n);
 }
 
@@ -2273,13 +2280,8 @@ static int dcd_refresh_locked(struct fmd_ctx *ctx, struct fmd_component *dev, in
 static void dc_hosts_dirty(struct fmd_component *dev, int host_id)
 {
 	int hosts[FMD_DC_MAX_HOST_ID + 1];
-	int n;
+	int n = dc_host_list(dev, host_id, hosts);
 
-	if (host_id >= 0) {
-		dc_host_dirty(dev, host_id);
-		return;
-	}
-	n = dc_hosts(dev, hosts, FMD_DC_MAX_HOST_ID + 1);
 	for (int i = 0; i < n; i++)
 		dc_host_dirty(dev, hosts[i]);
 }
@@ -2554,12 +2556,8 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 			break;
 		}
 		if (rsp->flags & FMD_EVENT_FLAG_OVERFLOW) {
-			int all[FMD_DC_MAX_HOST_ID + 1];
-			int nall = dc_hosts(dev, all, FMD_DC_MAX_HOST_ID + 1);
-
 			/* records were lost: any host may have changed */
-			for (int h = 0; h < nall; h++)
-				dc_host_dirty(dev, all[h]);
+			dc_hosts_dirty(dev, -1);
 			overflow = true;
 			overflow_count = rsp->overflow_err_count;
 			first_ns = rsp->first_overflow_timestamp;
