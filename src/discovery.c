@@ -411,7 +411,7 @@ static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 			struct fmd_mld *mld)
 {
 	struct cxlmi_endpoint *ep;
-	struct cxlmi_tunnel_info *ti;
+	struct cxlmi_tunnel_info ti_buf, *ti;
 	int rc;
 
 	ep = mld->base.ep;
@@ -419,9 +419,7 @@ static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 		return;
 
 	/* Select tunnel based on MLD topology */
-	ti = (mld->switch_port < 0)
-		? CXLMI_TUNNEL_MLD(ld->ld_id)
-		: CXLMI_TUNNEL_SWITCH_MLD(mld->switch_port, ld->ld_id);
+	ti = fmd_mld_ld_tunnel(mld, ld->ld_id, &ti_buf);
 
 	/* Identify (0001h) */
 	rc = cxlmi_cmd_identify(ep, ti, &ld->identify);
@@ -2845,23 +2843,15 @@ static int refresh_ld_health(struct fmd_ctx *ctx, struct fmd_ld *ld)
 	if (!dev || !dev->ep)
 		return 0;
 	if (dev->type == FMD_COMPONENT_MLD) {
-		struct fmd_mld *mld = fmd_to_mld(dev);
-
-		if (mld->switch_port < 0) {
-			DEFINE_CXLMI_TUNNEL_MLD(t, ld->ld_id);
-			tbuf = t;
-		} else {
-			DEFINE_CXLMI_TUNNEL_SWITCH_MLD(t, mld->switch_port, ld->ld_id);
-			tbuf = t;
-		}
+		ti = fmd_mld_ld_tunnel(fmd_to_mld(dev), ld->ld_id, &tbuf);
 	} else if (dev->type == FMD_COMPONENT_MHD) {
 		/* the pool LD, through the LD Pool CCI, as discover_mhd() */
 		DEFINE_CXLMI_TUNNEL_MLD(t, ld->ld_id);
 		tbuf = t;
+		ti = &tbuf;
 	} else {
 		return 0;
 	}
-	ti = &tbuf;
 
 	rc = read_health(dev->ep, ti, &ld->health, &ld->health_valid);
 	if (rc)
