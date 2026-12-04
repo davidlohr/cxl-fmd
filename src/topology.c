@@ -1107,6 +1107,27 @@ static void set_range_type(struct fmd_mem_chunk *chunk,
  * Used by both hardware discovery and mock topology loading.
  */
 
+/*
+ * The domain of memory device @dev, of @capacity bytes with all of it
+ * remaining, in *@domain, added under @dev. Returns 0, -1 if there is no
+ * memory for it, or add_resource()'s error.
+ */
+static int add_domain(struct fmd_ctx *ctx, struct fmd_component *dev,
+		      uint64_t capacity, struct fmd_mem_domain **domain)
+{
+	char id[128];
+
+	(void)snprintf(id, sizeof(id), "%.50s_domain0", dev->id);
+	*domain = fmd_domain_create(id);
+	if (!*domain)
+		return -1;
+
+	(*domain)->capacity = capacity;
+	(*domain)->remaining = capacity;
+
+	return add_resource(ctx, &(*domain)->base, dev);
+}
+
 int fmd_create_sld_memory_resources(struct fmd_ctx *ctx, struct fmd_sld *sld)
 {
 	struct fmd_mem_domain *domain;
@@ -1118,15 +1139,7 @@ int fmd_create_sld_memory_resources(struct fmd_ctx *ctx, struct fmd_sld *sld)
 		return 0;
 
 	/* Create domain */
-	(void)snprintf(id, sizeof(id), "%.50s_domain0", sld->base.id);
-	domain = fmd_domain_create(id);
-	if (!domain)
-		return -1;
-
-	domain->capacity = sld->memory_size;
-	domain->remaining = sld->memory_size;
-
-	rc = add_resource(ctx, &domain->base, &sld->base);
+	rc = add_domain(ctx, &sld->base, sld->memory_size, &domain);
 	if (rc)
 		return rc;
 
@@ -1218,15 +1231,7 @@ static int create_ld_memory_resources(struct fmd_ctx *ctx, struct fmd_component 
 		return 0;
 
 	/* Create domain (MLD or MHD = MemoryDomain per OCP model) */
-	(void)snprintf(id, sizeof(id), "%.50s_domain0", dev->id);
-	domain = fmd_domain_create(id);
-	if (!domain)
-		return -1;
-
-	domain->capacity = capacity;
-	domain->remaining = capacity;
-
-	rc = add_resource(ctx, &domain->base, dev);
+	rc = add_domain(ctx, dev, capacity, &domain);
 	if (rc)
 		return rc;
 
