@@ -2665,6 +2665,16 @@ void fmd_mock_free(struct fmd_mock_fabric *fabric)
 	free(fabric);
 }
 
+/* The vPPB of a mock switch is unbound: it holds no port or LD */
+static void mock_vppb_unbind(struct fmd_vppb *vppb)
+{
+	vppb->binding_status = FMD_VPPB_UNBOUND;
+	vppb->bound_port_id = 0;
+	vppb->bound_ld_id = FMD_VPPB_NO_LD;
+	vppb->port = NULL;
+	vppb->ld = NULL;
+}
+
 /*
  * A device pulled out of a switch port: the port links down and reports no
  * device (Connected Device Type 00h). This is a surprise removal, and for
@@ -2713,11 +2723,7 @@ int fmd_mock_unplug_next(struct fmd_ctx *ctx)
 				if (vppb->binding_status != FMD_VPPB_BOUND_LD ||
 				    vppb->bound_port_id != port->port_number)
 					continue;
-				vppb->binding_status = FMD_VPPB_UNBOUND;
-				vppb->bound_port_id = 0;
-				vppb->bound_ld_id = FMD_VPPB_NO_LD;
-				vppb->port = NULL;
-				vppb->ld = NULL;
+				mock_vppb_unbind(vppb);
 			}
 		}
 	}
@@ -2775,11 +2781,7 @@ int fmd_mock_external_next(struct fmd_ctx *ctx)
 		vppb->bound_ld_id = e->ld_id != 0xFFFF ? (uint8_t)e->ld_id :
 							 FMD_VPPB_NO_LD;
 	} else {
-		vppb->binding_status = FMD_VPPB_UNBOUND;
-		vppb->bound_port_id = 0;
-		vppb->bound_ld_id = FMD_VPPB_NO_LD;
-		vppb->port = NULL;
-		vppb->ld = NULL;
+		mock_vppb_unbind(vppb);
 	}
 	vppb->bound_pbr_id = 0;
 	fmd_switch_resolve_vppb_bindings(&ctx->topology, sw);
