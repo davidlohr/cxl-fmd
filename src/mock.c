@@ -625,6 +625,19 @@ static uint64_t parse_cel_commands(json_t *jcel)
 	return cmds;
 }
 
+/*
+ * The commands a memory device answers: those @jdev's cel_commands list,
+ * else the ones every mock memory device has
+ */
+static uint64_t parse_supported_cmds(json_t *jdev)
+{
+	json_t *jcel = json_object_get(jdev, "cel_commands");
+
+	if (jcel && json_is_array(jcel))
+		return parse_cel_commands(jcel);
+	return FMD_CMD_DEFAULT_MEMDEV;
+}
+
 /* Identify (0001h): the Vendor ID, Device ID and Serial Number @j gives */
 static void parse_identify(json_t *j, struct cxlmi_cmd_identify_rsp *id)
 {
@@ -721,12 +734,7 @@ static struct fmd_sld *parse_sld(json_t *jdev, const char *dev_id)
 	}
 
 	/* Supported Commands (CEL) */
-	json_t *jcel = json_object_get(jdev, "cel_commands");
-	if (jcel && json_is_array(jcel)) {
-		sld->supported_cmds = parse_cel_commands(jcel);
-	} else {
-		sld->supported_cmds = FMD_CMD_DEFAULT_MEMDEV;
-	}
+	sld->supported_cmds = parse_supported_cmds(jdev);
 
 	return sld;
 }
@@ -736,7 +744,6 @@ static struct fmd_mld *parse_mld(json_t *jdev, const char *dev_id)
 {
 	struct fmd_mld *mld;
 	json_t *obj;
-	json_t *jcel;
 
 	mld = fmd_mld_create(dev_id);
 	if (!mld)
@@ -762,12 +769,7 @@ static struct fmd_mld *parse_mld(json_t *jdev, const char *dev_id)
 	mld->pool_capacity_valid = mld->pool_capacity != 0;
 
 	/* Supported Commands (CEL) */
-	jcel = json_object_get(jdev, "cel_commands");
-	if (jcel && json_is_array(jcel)) {
-		mld->supported_cmds = parse_cel_commands(jcel);
-	} else {
-		mld->supported_cmds = FMD_CMD_DEFAULT_MEMDEV;
-	}
+	mld->supported_cmds = parse_supported_cmds(jdev);
 
 	/* QoS Control (5403h) */
 	obj = json_object_get(jdev, "qos_control");
@@ -924,7 +926,6 @@ static struct fmd_mhd *parse_mhd(json_t *jdev, const char *dev_id)
 {
 	struct fmd_mhd *mhd;
 	json_t *obj;
-	json_t *jcel;
 
 	mhd = fmd_mhd_create(dev_id);
 	if (!mhd)
@@ -951,12 +952,7 @@ static struct fmd_mhd *parse_mhd(json_t *jdev, const char *dev_id)
 	mhd->pool_capacity_valid = mhd->pool_capacity != 0;
 
 	/* Supported Commands (CEL) */
-	jcel = json_object_get(jdev, "cel_commands");
-	if (jcel && json_is_array(jcel)) {
-		mhd->supported_cmds = parse_cel_commands(jcel);
-	} else {
-		mhd->supported_cmds = FMD_CMD_DEFAULT_MEMDEV;
-	}
+	mhd->supported_cmds = parse_supported_cmds(jdev);
 
 	/* QoS Control */
 	obj = json_object_get(jdev, "qos_control");
