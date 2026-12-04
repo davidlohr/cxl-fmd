@@ -1177,8 +1177,6 @@ static const char *const delete_routes[] = {
 	"/redfish/v1/TaskService/TaskMonitors/{task}",
 };
 
-#define ROUTES(a) (sizeof(a) / sizeof((a)[0]))
-
 static bool matches_any(const char *const *routes, size_t n, const char *url)
 {
 	const char *params[ROUTE_PARAMS] = {0};
@@ -1232,9 +1230,9 @@ static void allow_header(struct fmd_ctx *ctx, const char *url, char *buf, size_t
 	const char *u = norm_url ? norm_url : url;
 
 	snprintf(buf, len, "GET%s%s%s",
-		 matches_any(post_routes, ROUTES(post_routes), u) ? ", POST" : "",
-		 matches_any(patch_routes, ROUTES(patch_routes), u) ? ", PATCH" : "",
-		 matches_any(delete_routes, ROUTES(delete_routes), u) &&
+		 matches_any(post_routes, ARRAY_SIZE(post_routes), u) ? ", POST" : "",
+		 matches_any(patch_routes, ARRAY_SIZE(patch_routes), u) ? ", PATCH" : "",
+		 matches_any(delete_routes, ARRAY_SIZE(delete_routes), u) &&
 		 deletable(ctx, u) ? ", DELETE" : "");
 	free(norm_url);
 }
@@ -1275,14 +1273,14 @@ static bool takes_method(struct fmd_ctx *ctx, const char *method,
 		if (cut_actions(norm_url)) {
 			takes = route_exists(ctx, norm_url);
 		} else {
-			takes = matches_any(post_routes, ROUTES(post_routes), norm_url) &&
+			takes = matches_any(post_routes, ARRAY_SIZE(post_routes), norm_url) &&
 				route_exists(ctx, norm_url);
 		}
 	} else if (!strcmp(method, "PATCH")) {
-		takes = matches_any(patch_routes, ROUTES(patch_routes), norm_url) &&
+		takes = matches_any(patch_routes, ARRAY_SIZE(patch_routes), norm_url) &&
 			route_exists(ctx, norm_url);
 	} else if (!strcmp(method, "DELETE")) {
-		takes = matches_any(delete_routes, ROUTES(delete_routes), norm_url) &&
+		takes = matches_any(delete_routes, ARRAY_SIZE(delete_routes), norm_url) &&
 			route_exists(ctx, norm_url) && deletable(ctx, norm_url);
 	}
 	free(norm_url);
@@ -2353,7 +2351,7 @@ static char *members_collection(const char *url)
 
 	if (len > suffix && !strcmp(norm_url + len - suffix, "/Members")) {
 		norm_url[len - suffix] = '\0';
-		if (matches_any(post_routes, ROUTES(post_routes), norm_url))
+		if (matches_any(post_routes, ARRAY_SIZE(post_routes), norm_url))
 			return norm_url;
 	}
 	free(norm_url);

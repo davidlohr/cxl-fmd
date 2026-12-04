@@ -106,8 +106,8 @@ uint8_t fmd_worse_media_status(uint8_t a, uint8_t b)
 		[STATE_DEGRADED] = 2, [STATE_UNAVAILABLE_OFFLINE] = 3,
 	};
 	enum rf_state sa = fmd_map_media_status(a), sb = fmd_map_media_status(b);
-	int ra = (unsigned int)sa < sizeof(rank) / sizeof(rank[0]) ? rank[sa] : 0;
-	int rb = (unsigned int)sb < sizeof(rank) / sizeof(rank[0]) ? rank[sb] : 0;
+	int ra = (unsigned int)sa < ARRAY_SIZE(rank) ? rank[sa] : 0;
+	int rb = (unsigned int)sb < ARRAY_SIZE(rank) ? rank[sb] : 0;
 
 	if (ra != rb)
 		return ra > rb ? a : b;

@@ -585,7 +585,7 @@ static json_t *dc_add_allowable(const struct fmd_dcd_info *dcd)
 	};
 	json_t *values = json_array();
 
-	for (size_t i = 0; i < sizeof(offered) / sizeof(offered[0]); i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(offered); i++) {
 		int v = offered[i];
 
 		if (v == FMD_DC_POLICY_SHARED_ACCESS ||

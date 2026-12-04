@@ -45,11 +45,9 @@ static const struct served_registry registries[] = {
 	  fmd_file_cxl_health_registry, &fmd_file_cxl_health_registry_len },
 };
 
-#define N_REGISTRIES (sizeof(registries) / sizeof(registries[0]))
-
 const char *fmd_redfish_registry_file(const char *file, size_t *len)
 {
-	for (size_t i = 0; i < N_REGISTRIES; i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(registries); i++) {
 		if (!strcmp(file, registries[i].file)) {
 			*len = *registries[i].len;
 			return registries[i].data;
@@ -67,7 +65,7 @@ json_t *fmd_redfish_registries(struct fmd_ctx *ctx)
 	rf_collection_init(&coll, "/redfish/v1/Registries",
 			   "#MessageRegistryFileCollection.MessageRegistryFileCollection",
 			   "Registry File Collection");
-	for (size_t i = 0; i < N_REGISTRIES; i++)
+	for (size_t i = 0; i < ARRAY_SIZE(registries); i++)
 		rf_collection_add(&coll, "/redfish/v1/Registries/%s", registries[i].id);
 	return rf_collection_finish(&coll);
 }
@@ -76,7 +74,7 @@ json_t *fmd_redfish_registries(struct fmd_ctx *ctx)
 json_t *fmd_redfish_registry(struct fmd_ctx *ctx, const char *id)
 {
 	(void)ctx;
-	for (size_t i = 0; i < N_REGISTRIES; i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(registries); i++) {
 		const struct served_registry *r = &registries[i];
 
 		if (strcmp(id, r->id))

@@ -2940,7 +2940,7 @@ static int memdevs(struct fmd_ctx *ctx, char (**ids)[FMD_MAX_ID_LEN])
 		FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
 	};
 
-	return component_ids(ctx, types, sizeof(types) / sizeof(types[0]), ids);
+	return component_ids(ctx, types, ARRAY_SIZE(types), ids);
 }
 
 /* The IDs of the MLDs and Multi-Headed devices there are, as component_ids() */
@@ -2950,7 +2950,7 @@ static int ld_devices(struct fmd_ctx *ctx, char (**ids)[FMD_MAX_ID_LEN])
 		FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
 	};
 
-	return component_ids(ctx, types, sizeof(types) / sizeof(types[0]), ids);
+	return component_ids(ctx, types, ARRAY_SIZE(types), ids);
 }
 
 /*

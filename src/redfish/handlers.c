@@ -2241,7 +2241,7 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 	 * Reserved. A speed that is not known is left out.
 	 */
 	static const double pcie_gts[] = { 0, 2.5, 5, 8, 16, 32, 64, 128 };
-	const int nspeeds = sizeof(pcie_gts) / sizeof(pcie_gts[0]);
+	const int nspeeds = ARRAY_SIZE(pcie_gts);
 	const int vector_bits = 6;
 
 	if (port->max_link_speed > 0 && port->max_link_speed < nspeeds)
@@ -3380,7 +3380,7 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 			json_t *pcie = json_object();
 
 			if (port->current_link_speed > 0 &&
-			    port->current_link_speed < sizeof(gen) / sizeof(gen[0]))
+			    port->current_link_speed < ARRAY_SIZE(gen))
 				json_object_set_new(pcie, "PCIeType",
 					json_string(gen[port->current_link_speed]));
 			if (port->negotiated_link_width)
@@ -6672,8 +6672,6 @@ static const struct sec_action {
 	[SEC_SECURE_ERASE] = { "PassphraseSecureErase", 0x4505, true, false },
 };
 
-#define SEC_ACTIONS (sizeof(sec_actions) / sizeof(sec_actions[0]))
-
 /* A passphrase field: "Current Passphrase", "New Passphrase" (Table 8-336) */
 #define SEC_PASSPHRASE_LEN 0x20
 
@@ -6959,7 +6957,7 @@ static void sec_ld_actions(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 	if (sec_target(ctx, dev, ld_idx, &cmds))
 		return;
-	for (size_t i = 0; i < SEC_ACTIONS; i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(sec_actions); i++) {
 		char key[64];
 
 		if (!sec_served(ctx, dev, cmds, &sec_actions[i]))
@@ -6981,7 +6979,7 @@ int fmd_redfish_ld_security_action(struct fmd_ctx *ctx, const char *chassis_id,
 	*msg = NULL;
 	if (!dev || strcmp(chassis_id, dev_id) != 0 || !fmd_is_memdev(dev))
 		return -ENOENT;
-	for (size_t i = 0; i < SEC_ACTIONS; i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(sec_actions); i++) {
 		if (!strcmp(action, sec_actions[i].name))
 			return sec_action(ctx, dev, parse_ld_id(ld_id), &sec_actions[i],
 					  -1, body, body_size, msg);
@@ -7092,7 +7090,7 @@ static void sec_memory_actions(struct fmd_ctx *ctx, const char *chassis_id,
 		ld_idx = memory_ld_id(chassis_id, mem_id);
 	if (sec_target(ctx, dev, ld_idx, &cmds))
 		return;
-	for (size_t i = 0; i < sizeof(memory_sec_aliases) / sizeof(memory_sec_aliases[0]); i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(memory_sec_aliases); i++) {
 		char key[64];
 
 		if (!sec_served(ctx, dev, cmds, &sec_actions[memory_sec_aliases[i].op]))

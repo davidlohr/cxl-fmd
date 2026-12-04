@@ -886,7 +886,7 @@ static void check_serials(struct validation *v)
 	struct fmd_component *comp;
 	int n = 0;
 
-	for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+	for (size_t t = 0; t < ARRAY_SIZE(types); t++) {
 		fmd_for_each_type(&v->ctx->topology, comp, types[t]) {
 			uint64_t serial = 0;
 
@@ -915,7 +915,7 @@ static void check_serials(struct validation *v)
 						"the same serial number %#" PRIx64,
 						seen[i].id, comp->id, serial);
 			}
-			if (n < (int)(sizeof(seen) / sizeof(seen[0]))) {
+			if (n < (int)ARRAY_SIZE(seen)) {
 				seen[n].serial = serial;
 				seen[n].id = comp->id;
 				n++;

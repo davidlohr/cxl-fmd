@@ -215,7 +215,7 @@ static const char *const log_names[] = {
 
 static int log_from_name(const char *name)
 {
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < (int)ARRAY_SIZE(log_names); i++) {
 		if (!strcmp(name, log_names[i]))
 			return i;
 	}
@@ -1980,7 +1980,7 @@ static uint16_t parse_bind_result(json_t *jsw, const char *key)
 	};
 	const char *str = json_str_or(jsw, key, "success");
 
-	for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(results); i++) {
 		if (!strcmp(str, results[i].name))
 			return results[i].rc;
 	}
