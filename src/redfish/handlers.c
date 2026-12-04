@@ -1130,6 +1130,13 @@ static struct fmd_component *vppb_target(const struct fmd_vppb *vppb)
 	return NULL;
 }
 
+/* The @odata.id of link @v, NULL if @v is not an object with one */
+static const char *link_odata_id(const json_t *v)
+{
+	return json_is_object(v) ?
+	       json_string_value(json_object_get(v, "@odata.id")) : NULL;
+}
+
 /* Append to @arr the link to Endpoint @id unless @arr has it */
 static void append_endpoint_once(json_t *arr, const char *id)
 {
@@ -1139,7 +1146,7 @@ static void append_endpoint_once(json_t *arr, const char *id)
 
 	snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Endpoints/%s", id);
 	json_array_foreach(arr, i, v) {
-		if (!strcmp(json_string_value(json_object_get(v, "@odata.id")), uri))
+		if (!strcmp(link_odata_id(v), uri))
 			return;
 	}
 	json_array_append_new(arr, rf_link("%s", uri));
@@ -1468,7 +1475,7 @@ static int endpoint_conn(const struct fmd_conn_view *v, void *arg)
 		append_conn_targets(targets, v);
 		snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Endpoints/%s", e->id);
 		json_array_foreach(targets, i, t) {
-			if (!strcmp(json_string_value(json_object_get(t, "@odata.id")), uri))
+			if (!strcmp(link_odata_id(t), uri))
 				member = true;
 		}
 		json_decref(targets);
@@ -5139,13 +5146,6 @@ static int resolve_ld(struct fmd_ctx *ctx, const struct fmd_component *dev,
 	return found;
 }
 
-/* The @odata.id of link @v, NULL if @v is not an object with one */
-static const char *link_odata_id(const json_t *v)
-{
-	return json_is_object(v) ?
-	       json_string_value(json_object_get(v, "@odata.id")) : NULL;
-}
-
 /*
  * A chunk POST, checked before anything is created or sent: its size and
  * offset in bytes, its type, and the LD whose allocation it grows.
@@ -7176,12 +7176,6 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
  * served.
  */
 
-/* The @odata.id of link object @link, NULL if it has none */
-static const char *link_uri(json_t *link)
-{
-	return json_string_value(json_object_get(link, "@odata.id"));
-}
-
 #define POST_MAX_CHUNKS 64
 
 struct post_request {
@@ -7199,7 +7193,7 @@ static const char *only_link(json_t *arr)
 {
 	if (!json_is_array(arr) || json_array_size(arr) != 1)
 		return NULL;
-	return link_uri(json_array_get(arr, 0));
+	return link_odata_id(json_array_get(arr, 0));
 }
 
 /*
@@ -7346,7 +7340,7 @@ static int parse_post(struct fmd_ctx *ctx, const char *body, size_t body_size,
 		json_t *access = json_object_get(entry, "AccessCapabilities");
 		json_t *state = json_object_get(entry, "AccessState");
 		struct fmd_mem_chunk *chunk = NULL;
-		const char *uri = link_uri(json_object_get(entry, "MemoryChunk"));
+		const char *uri = link_odata_id(json_object_get(entry, "MemoryChunk"));
 
 		if (!uri || req->nchunks == POST_MAX_CHUNKS) {
 			rc = -2;
