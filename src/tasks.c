@@ -51,6 +51,12 @@ static void task_key(const struct fmd_task *task, struct fmd_bind_key *key)
 	key->ld_id = task->ld_id;
 }
 
+/* The opcode of the task's command: Bind vPPB (5201h) or Unbind vPPB (5202h) */
+static uint16_t task_opcode(const struct fmd_task *task)
+{
+	return task->kind == FMD_TASK_BIND ? 0x5201 : 0x5202;
+}
+
 void *(*fmd_task_calloc)(size_t nmemb, size_t size) = calloc;
 
 /*
@@ -704,8 +710,8 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		if (failed) {
 			int percent;
 
-			if (fmd_switch_bg_status(ctx, sw, task->kind == FMD_TASK_BIND ?
-						 0x5201 : 0x5202, &percent, &rc) != 0)
+			if (fmd_switch_bg_status(ctx, sw, task_opcode(task),
+						 &percent, &rc) != 0)
 				rc = CXLMI_RET_SUCCESS;
 		}
 		task_complete(ctx, task, sw, rc, failed);
@@ -848,9 +854,8 @@ void fmd_tasks_poll(struct fmd_ctx *ctx)
 		if (task->state == FMD_TASK_INTERRUPTED)
 			continue;
 
-		status = fmd_switch_bg_status(ctx, sw,
-				task->kind == FMD_TASK_BIND ? 0x5201 : 0x5202,
-				&percent, &rc);
+		status = fmd_switch_bg_status(ctx, sw, task_opcode(task),
+					      &percent, &rc);
 		if (status < 0) {
 			/* a switch that cannot be asked, several times over */
 			if (++task->failed_polls >= FMD_TASK_TRIES)
