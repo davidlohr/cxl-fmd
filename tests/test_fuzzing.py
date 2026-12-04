@@ -4,13 +4,6 @@ Fuzzing and edge-case tests for cxl-fmd.
 
 These tests check for crashes, bugs, and unexpected behavior when the daemon
 receives malformed or edge-case inputs.
-
-Bugs found during fuzzing:
-1. Body size >= 65536 bytes closes connection (Status 000) instead of returning error
-2. Negative capacity in mock JSON causes integer underflow (becomes huge value)
-3. Empty device ID in mock JSON is accepted, creating unnamed devices
-
-Tests marked xfail are known issues that need to be fixed.
 """
 
 import pytest
