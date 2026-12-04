@@ -2603,6 +2603,25 @@ json_t *fmd_redfish_vppb_collection(struct fmd_ctx *ctx, const char *fabric_id,
 }
 
 /*
+ * The GCXLID of LD @ld_id of the device with PCIe Device Serial Number
+ * @serial, XX-XX-XX-XX-XX-XX-XX-XX:XXXX: the serial number "where the most
+ * significant octet is first", and the LD-ID (Resource schema,
+ * DurableNameFormat GCXLID)
+ */
+static void format_gcxlid(char *buf, size_t len, uint64_t serial, unsigned int ld_id)
+{
+	snprintf(buf, len, "%02X-%02X-%02X-%02X-%02X-%02X-%02X-%02X:%04X",
+		 (unsigned)((serial >> 56) & 0xFF),
+		 (unsigned)((serial >> 48) & 0xFF),
+		 (unsigned)((serial >> 40) & 0xFF),
+		 (unsigned)((serial >> 32) & 0xFF),
+		 (unsigned)((serial >> 24) & 0xFF),
+		 (unsigned)((serial >> 16) & 0xFF),
+		 (unsigned)((serial >> 8) & 0xFF),
+		 (unsigned)(serial & 0xFF), ld_id);
+}
+
+/*
  * vPPB - /redfish/v1/Fabrics/{fabric_id}/Switches/{switch_id}/VCSs/{vcs_id}/VPPBs/{vppb_id}
  */
 json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
@@ -2706,17 +2725,9 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 			}
 			if (serial != 0) {
 				char gcxlid[32];
-				snprintf(gcxlid, sizeof(gcxlid),
-					 "%02X-%02X-%02X-%02X-%02X-%02X-%02X-%02X:%04X",
-					 (unsigned)((serial >> 56) & 0xFF),
-					 (unsigned)((serial >> 48) & 0xFF),
-					 (unsigned)((serial >> 40) & 0xFF),
-					 (unsigned)((serial >> 32) & 0xFF),
-					 (unsigned)((serial >> 24) & 0xFF),
-					 (unsigned)((serial >> 16) & 0xFF),
-					 (unsigned)((serial >> 8) & 0xFF),
-					 (unsigned)(serial & 0xFF),
-					 vppb->bound_ld_id);
+
+				format_gcxlid(gcxlid, sizeof(gcxlid), serial,
+					      vppb->bound_ld_id);
 				json_object_set_new(result, "GCXLID",
 						    json_string(gcxlid));
 			}
@@ -3801,16 +3812,7 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 	if (comp->type == FMD_COMPONENT_MLD && serial) {
 		char durable_name[64];
 
-		snprintf(durable_name, sizeof(durable_name),
-			 "%02X-%02X-%02X-%02X-%02X-%02X-%02X-%02X:%04X",
-			 (unsigned)((serial >> 56) & 0xFF),
-			 (unsigned)((serial >> 48) & 0xFF),
-			 (unsigned)((serial >> 40) & 0xFF),
-			 (unsigned)((serial >> 32) & 0xFF),
-			 (unsigned)((serial >> 24) & 0xFF),
-			 (unsigned)((serial >> 16) & 0xFF),
-			 (unsigned)((serial >> 8) & 0xFF),
-			 (unsigned)(serial & 0xFF), ld_idx);
+		format_gcxlid(durable_name, sizeof(durable_name), serial, ld_idx);
 		json_object_set_new(result, "Identifiers",
 			json_pack("[{s:s, s:s}]",
 				  "DurableNameFormat", "GCXLID",
