@@ -285,20 +285,22 @@ static enum MHD_Result send_dc_accepted_stale(struct MHD_Connection *conn,
 }
 
 /*
- * A Dynamic Capacity add or release the device accepted (FMD_OP_STARTED):
- * 202 Accepted, the Task, and its monitor in Location. "The response to an
- * asynchronous operation shall return the HTTP 202 Accepted status code
- * and set the Location response header to the URI of a task monitor
- * associated with the task ... If a response body is provided, it shall
- * contain a representation of the Task resource" (DSP0266 1.25.0 Section
- * 12.2). A task that could not be shown (out of memory) is 202 with no
- * body and no Location; it is in the Tasks collection all the same.
+ * An operation started in the background (FMD_OP_STARTED), a Dynamic
+ * Capacity add or release the device accepted or a bind or unbind the
+ * switch is carrying out: 202 Accepted, the Task, and its monitor in
+ * Location. "The response to an asynchronous operation shall return the
+ * HTTP 202 Accepted status code and set the Location response header to
+ * the URI of a task monitor associated with the task ... If a response
+ * body is provided, it shall contain a representation of the Task
+ * resource" (DSP0266 1.25.0 Section 12.2). A task that could not be shown
+ * (out of memory) is 202 with no body and no Location; it is in the Tasks
+ * collection all the same.
  */
 static enum MHD_Result send_json_response_with_location(struct MHD_Connection *conn,
 							unsigned int status, json_t *json,
 							const char *location);
 
-static enum MHD_Result send_dc_started(struct MHD_Connection *conn, json_t *task)
+static enum MHD_Result send_task_started(struct MHD_Connection *conn, json_t *task)
 {
 	char location[256];
 
@@ -308,6 +310,17 @@ static enum MHD_Result send_dc_started(struct MHD_Connection *conn, json_t *task
 		 json_string_value(json_object_get(task, "TaskMonitor")));
 	return send_json_response_with_location(conn, MHD_HTTP_ACCEPTED, task,
 						location);
+}
+
+/* The @odata.id of @json into @location, for a Location; "" if it has none */
+static void odata_id_location(json_t *json, char *location, size_t len)
+{
+	json_t *odata_id = json_object_get(json, "@odata.id");
+
+	if (odata_id && json_is_string(odata_id))
+		snprintf(location, len, "%s", json_string_value(odata_id));
+	else
+		location[0] = '\0';
 }
 
 /*
@@ -1777,7 +1790,7 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 		free(norm_url);
 
 		if (rc == FMD_OP_STARTED)
-			return send_dc_started(conn, task);
+			return send_task_started(conn, task);
 		if (rc == FMD_JOURNAL_UNAVAILABLE)
 			return send_journal_unavailable(conn);
 		return send_errno(ctx, conn, rc, msg, url, action_of(url),
@@ -1796,7 +1809,7 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 		free(norm_url);
 
 		if (rc == FMD_OP_STARTED)
-			return send_dc_started(conn, task);
+			return send_task_started(conn, task);
 		if (rc == FMD_JOURNAL_UNAVAILABLE)
 			return send_journal_unavailable(conn);
 		return send_errno(ctx, conn, rc, msg, url, action_of(url),
@@ -1853,14 +1866,7 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 
 		/* made: 201, and where it is */
 		if (rc == 0 && response) {
-			/* Extract @odata.id for Location header */
-			json_t *odata_id = json_object_get(response, "@odata.id");
-			if (odata_id && json_is_string(odata_id)) {
-				snprintf(location, sizeof(location), "%s",
-					 json_string_value(odata_id));
-			} else {
-				location[0] = '\0';
-			}
+			odata_id_location(response, location, sizeof(location));
 
 			free_params(params, 8);
 			free(norm_url);
@@ -1978,14 +1984,8 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 		free_params(params, 8);
 		free(norm_url);
 
-		if (rc == FMD_OP_STARTED && task) {
-			char location[256];
-
-			snprintf(location, sizeof(location), "%s",
-				 json_string_value(json_object_get(task, "TaskMonitor")));
-			return send_json_response_with_location(conn, MHD_HTTP_ACCEPTED,
-								task, location);
-		}
+		if (rc == FMD_OP_STARTED && task)
+			return send_task_started(conn, task);
 		json_decref(task);
 		if (rc == 0)
 			return send_no_content(conn);
@@ -2034,24 +2034,14 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 		 * task, and where to ask how it went.
 		 */
 		if (rc == FMD_OP_STARTED && response) {
-			snprintf(location, sizeof(location), "%s",
-				 json_string_value(json_object_get(response, "TaskMonitor")));
 			free_params(params, 8);
 			free(norm_url);
-			return send_json_response_with_location(conn, MHD_HTTP_ACCEPTED,
-								response, location);
+			return send_task_started(conn, response);
 		}
 
 		/* made now (201), or there already (200): where it is */
 		if ((rc == 0 || rc == FMD_CONN_EXISTS) && response) {
-			/* Extract @odata.id for Location header */
-			json_t *odata_id = json_object_get(response, "@odata.id");
-			if (odata_id && json_is_string(odata_id)) {
-				snprintf(location, sizeof(location), "%s",
-					 json_string_value(odata_id));
-			} else {
-				location[0] = '\0';
-			}
+			odata_id_location(response, location, sizeof(location));
 
 			free_params(params, 8);
 			free(norm_url);
@@ -2412,14 +2402,8 @@ static enum MHD_Result handle_request_delete(struct fmd_ctx *ctx,
 		free(norm_url);
 
 		/* the switch is unbinding in the background */
-		if (rc == FMD_OP_STARTED && task) {
-			char location[256];
-
-			snprintf(location, sizeof(location), "%s",
-				 json_string_value(json_object_get(task, "TaskMonitor")));
-			return send_json_response_with_location(conn, MHD_HTTP_ACCEPTED,
-								task, location);
-		}
+		if (rc == FMD_OP_STARTED && task)
+			return send_task_started(conn, task);
 		json_decref(task);
 		if (rc == FMD_JOURNAL_UNAVAILABLE)
 			return send_journal_unavailable(conn);
@@ -2459,7 +2443,7 @@ static enum MHD_Result handle_request_delete(struct fmd_ctx *ctx,
 		free(norm_url);
 
 		if (rc == FMD_OP_STARTED)
-			return send_dc_started(conn, task);
+			return send_task_started(conn, task);
 		if (rc == FMD_JOURNAL_UNAVAILABLE)
 			return send_journal_unavailable(conn);
 		return send_errno(ctx, conn, rc, msg, url, NULL, NULL, 0);
