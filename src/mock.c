@@ -111,7 +111,10 @@ static bool json_number(json_t *val, const char *what, bool is_signed,
 	return true;
 }
 
-/* Helper: parse hex string to uint16_t */
+/*
+ * A 16-bit value: a JSON integer, or a string strtoull() reads (decimal,
+ * 0x hex or octal); 0 if not given
+ */
 static uint16_t parse_hex16(json_t *val)
 {
 	uint64_t n;
@@ -122,7 +125,10 @@ static uint16_t parse_hex16(json_t *val)
 	return (uint16_t)n;
 }
 
-/* Helper: parse hex string to uint64_t */
+/*
+ * A 64-bit value: a JSON integer, or a string strtoull() reads (decimal,
+ * 0x hex or octal); 0 if not given
+ */
 static uint64_t parse_hex64(json_t *val)
 {
 	uint64_t n;
@@ -840,12 +846,6 @@ static struct fmd_ld *parse_ld(json_t *jld, const char *mld_id, int ld_idx,
 	limit_cxl = (limit_pct * 256 + 50) / 100;
 	ld->qos_allocated_bw = (uint8_t)(alloc_cxl > 255 ? 255 : alloc_cxl);
 	ld->qos_limit_bw = (uint8_t)(limit_cxl > 255 ? 255 : limit_cxl);
-
-	/*
-	 * Note: is_fm_owned field removed. All LDs (0-15) are host-bindable.
-	 * The FMLD at LD-ID FFFFh is separate and accessed implicitly via
-	 * MLD component commands.
-	 */
 
 	/* Per-LD health */
 	obj = json_object_get(jld, "health_info");
@@ -2327,14 +2327,10 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 
 			if (port) {
 				/*
-				 * A port the file describes is as the file
-				 * describes it: whether that agrees with the
-				 * device on it is for the validator to say.
-				 */
-
-				/*
-				 * Only update conn_dev_type if not already set from explicit
-				 * port configuration. MHD devices use ld_pool, not ld_count.
+				 * A port the file describes keeps the Connected
+				 * Device Type it gives: whether that agrees with
+				 * the device on it is for the validator to say.
+				 * One it gives none gets it from ld_count.
 				 */
 				if (port->conn_dev_type == FMD_CONN_NONE) {
 					int ld_count = (int)json_int_or(jdev, "ld_count", 1);
@@ -2416,9 +2412,6 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 
 
 /*
- * Parse a host system from JSON
- */
-/*
  * The heads of a Multi-Headed device that are on switch ports: each head
  * that gives a parent_switch and parent_port is put on that port.
  *
@@ -2485,6 +2478,9 @@ static void place_heads(struct fmd_ctx *ctx, json_t *jdev)
 	}
 }
 
+/*
+ * Parse a host system from JSON
+ */
 static int parse_host(struct fmd_ctx *ctx, json_t *jhost)
 {
 	const char *id;
