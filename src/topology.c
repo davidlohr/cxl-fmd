@@ -540,50 +540,44 @@ static int component_init(struct fmd_component *comp, const char *id,
 	return 0;
 }
 
-struct fmd_fabric *fmd_fabric_create(const char *id)
+/*
+ * A zeroed component of @size bytes, of type @type and Id @id: NULL if
+ * there is no memory, or the Id is too long. Every component type has its
+ * struct fmd_component base first, as fmd_component_free() relies on.
+ */
+static void *component_alloc(size_t size, const char *id,
+			     enum fmd_component_type type)
 {
-	struct fmd_fabric *fabric;
+	struct fmd_component *comp = calloc(1, size);
 
-	fabric = calloc(1, sizeof(*fabric));
-	if (!fabric)
+	if (!comp)
 		return NULL;
-
-	if (component_init(&fabric->base, id, FMD_COMPONENT_ROOT) < 0) {
-		free(fabric);
+	if (component_init(comp, id, type) < 0) {
+		free(comp);
 		return NULL;
 	}
+	return comp;
+}
 
-	return fabric;
+struct fmd_fabric *fmd_fabric_create(const char *id)
+{
+	return component_alloc(sizeof(struct fmd_fabric), id,
+			       FMD_COMPONENT_ROOT);
 }
 
 struct fmd_switch *fmd_switch_create(const char *id)
 {
-	struct fmd_switch *sw;
-
-	sw = calloc(1, sizeof(*sw));
-	if (!sw)
-		return NULL;
-
-	if (component_init(&sw->base, id, FMD_COMPONENT_SWITCH) < 0) {
-		free(sw);
-		return NULL;
-	}
-
-	return sw;
+	return component_alloc(sizeof(struct fmd_switch), id,
+			       FMD_COMPONENT_SWITCH);
 }
 
 struct fmd_port *fmd_port_create(const char *id, uint8_t port_number)
 {
 	struct fmd_port *port;
 
-	port = calloc(1, sizeof(*port));
+	port = component_alloc(sizeof(*port), id, FMD_COMPONENT_PORT);
 	if (!port)
 		return NULL;
-
-	if (component_init(&port->base, id, FMD_COMPONENT_PORT) < 0) {
-		free(port);
-		return NULL;
-	}
 	port->port_number = port_number;
 	port->state = FMD_PORT_DSP;
 
@@ -592,32 +586,16 @@ struct fmd_port *fmd_port_create(const char *id, uint8_t port_number)
 
 struct fmd_sld *fmd_sld_create(const char *id)
 {
-	struct fmd_sld *sld;
-
-	sld = calloc(1, sizeof(*sld));
-	if (!sld)
-		return NULL;
-
-	if (component_init(&sld->base, id, FMD_COMPONENT_SLD) < 0) {
-		free(sld);
-		return NULL;
-	}
-
-	return sld;
+	return component_alloc(sizeof(struct fmd_sld), id, FMD_COMPONENT_SLD);
 }
 
 struct fmd_mld *fmd_mld_create(const char *id)
 {
 	struct fmd_mld *mld;
 
-	mld = calloc(1, sizeof(*mld));
+	mld = component_alloc(sizeof(*mld), id, FMD_COMPONENT_MLD);
 	if (!mld)
 		return NULL;
-
-	if (component_init(&mld->base, id, FMD_COMPONENT_MLD) < 0) {
-		free(mld);
-		return NULL;
-	}
 	mld->switch_port = -1;  /* Direct-attached by default */
 
 	return mld;
@@ -627,14 +605,9 @@ struct fmd_ld *fmd_ld_create(const char *id, uint8_t ld_id)
 {
 	struct fmd_ld *ld;
 
-	ld = calloc(1, sizeof(*ld));
+	ld = component_alloc(sizeof(*ld), id, FMD_COMPONENT_LD);
 	if (!ld)
 		return NULL;
-
-	if (component_init(&ld->base, id, FMD_COMPONENT_LD) < 0) {
-		free(ld);
-		return NULL;
-	}
 	ld->ld_id = ld_id;
 	ld->binding_point_id = 0xFF;  /* Unbound by default */
 	ld->visible_ld_id = ld_id;    /* Default: visible ID equals internal ID */
@@ -644,32 +617,17 @@ struct fmd_ld *fmd_ld_create(const char *id, uint8_t ld_id)
 
 struct fmd_mem_domain *fmd_domain_create(const char *id)
 {
-	struct fmd_mem_domain *domain;
-
-	domain = calloc(1, sizeof(*domain));
-	if (!domain)
-		return NULL;
-
-	if (component_init(&domain->base, id, FMD_COMPONENT_DOMAIN) < 0) {
-		free(domain);
-		return NULL;
-	}
-
-	return domain;
+	return component_alloc(sizeof(struct fmd_mem_domain), id,
+			       FMD_COMPONENT_DOMAIN);
 }
 
 struct fmd_mem_chunk *fmd_chunk_create(const char *id)
 {
 	struct fmd_mem_chunk *chunk;
 
-	chunk = calloc(1, sizeof(*chunk));
+	chunk = component_alloc(sizeof(*chunk), id, FMD_COMPONENT_CHUNK);
 	if (!chunk)
 		return NULL;
-
-	if (component_init(&chunk->base, id, FMD_COMPONENT_CHUNK) < 0) {
-		free(chunk);
-		return NULL;
-	}
 
 	/* address_range_type empty: not known (fmd_chunk_range_type()) */
 	chunk->backing_ld = -1;		/* not LD 0 */
@@ -869,14 +827,9 @@ struct fmd_host *fmd_host_create(const char *id)
 {
 	struct fmd_host *host;
 
-	host = calloc(1, sizeof(*host));
+	host = component_alloc(sizeof(*host), id, FMD_COMPONENT_HOST);
 	if (!host)
 		return NULL;
-
-	if (component_init(&host->base, id, FMD_COMPONENT_HOST) < 0) {
-		free(host);
-		return NULL;
-	}
 	host->direct_attached = true;  /* Default to direct-attached */
 
 	return host;
@@ -884,32 +837,16 @@ struct fmd_host *fmd_host_create(const char *id)
 
 struct fmd_mhd *fmd_mhd_create(const char *id)
 {
-	struct fmd_mhd *mhd;
-
-	mhd = calloc(1, sizeof(*mhd));
-	if (!mhd)
-		return NULL;
-
-	if (component_init(&mhd->base, id, FMD_COMPONENT_MHD) < 0) {
-		free(mhd);
-		return NULL;
-	}
-
-	return mhd;
+	return component_alloc(sizeof(struct fmd_mhd), id, FMD_COMPONENT_MHD);
 }
 
 struct fmd_head *fmd_head_create(const char *id, uint8_t head_id)
 {
 	struct fmd_head *head;
 
-	head = calloc(1, sizeof(*head));
+	head = component_alloc(sizeof(*head), id, FMD_COMPONENT_HEAD);
 	if (!head)
 		return NULL;
-
-	if (component_init(&head->base, id, FMD_COMPONENT_HEAD) < 0) {
-		free(head);
-		return NULL;
-	}
 	head->head_id = head_id;
 	head->state = FMD_HEAD_DISABLED;
 
@@ -921,14 +858,9 @@ struct fmd_dc_region *fmd_dc_region_create(const char *id, uint8_t region_id,
 {
 	struct fmd_dc_region *region;
 
-	region = calloc(1, sizeof(*region));
+	region = component_alloc(sizeof(*region), id, FMD_COMPONENT_DC_REGION);
 	if (!region)
 		return NULL;
-
-	if (component_init(&region->base, id, FMD_COMPONENT_DC_REGION) < 0) {
-		free(region);
-		return NULL;
-	}
 	region->region_id = region_id;
 	region->host_id = host_id;
 
@@ -937,18 +869,8 @@ struct fmd_dc_region *fmd_dc_region_create(const char *id, uint8_t region_id,
 
 struct fmd_dc_extent *fmd_dc_extent_create(const char *id)
 {
-	struct fmd_dc_extent *ext;
-
-	ext = calloc(1, sizeof(*ext));
-	if (!ext)
-		return NULL;
-
-	if (component_init(&ext->base, id, FMD_COMPONENT_DC_EXTENT) < 0) {
-		free(ext);
-		return NULL;
-	}
-
-	return ext;
+	return component_alloc(sizeof(struct fmd_dc_extent), id,
+			       FMD_COMPONENT_DC_EXTENT);
 }
 
 struct fmd_host *fmd_topology_find_host(struct fmd_topology *topo, const char *id)
