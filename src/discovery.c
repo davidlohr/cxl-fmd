@@ -4013,6 +4013,20 @@ static void ld_alloc_known(struct fmd_ctx *ctx, struct fmd_ld *ld)
 }
 
 /*
+ * What Get LD Allocations said of @ld of @dev: @bytes allocated, with
+ * Range 2 Allocation Multiplier @range2. A change of size is logged.
+ */
+static void ld_alloc_read(struct fmd_ctx *ctx, struct fmd_component *dev,
+			  struct fmd_ld *ld, uint64_t bytes, uint64_t range2)
+{
+	ld->alloc_range2 = range2;
+	if (ld->memory_size != bytes)
+		fmd_info(ctx, "%s: LD %u has %" PRIu64 " MB allocated, not %" PRIu64
+			 " MB", dev->id, ld->ld_id, bytes >> 20, ld->memory_size >> 20);
+	ld->memory_size = bytes;
+}
+
+/*
  * Get LD Allocations for @ld alone, on @ep through @ti: @ld takes what it
  * says, and is known again. Returns 0 or the error of get_ld_allocations().
  */
@@ -4029,11 +4043,7 @@ static int read_ld(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (rc < 0)
 		return rc;
 	ld_alloc_set_granularity(dev, code);
-	ld->alloc_range2 = range2;
-	if (ld->memory_size != bytes)
-		fmd_info(ctx, "%s: LD %u has %" PRIu64 " MB allocated, not %" PRIu64
-			 " MB", dev->id, ld->ld_id, bytes >> 20, ld->memory_size >> 20);
-	ld->memory_size = bytes;
+	ld_alloc_read(ctx, dev, ld, bytes, range2);
 	if (ld->alloc_unknown)
 		fmd_info(ctx, "%s: LD %u allocation known again", dev->id, ld->ld_id);
 	ld_alloc_known(ctx, ld);
@@ -4122,12 +4132,7 @@ int fmd_ld_alloc_refresh(struct fmd_ctx *ctx, struct fmd_component *dev)
 
 		if (!ld)
 			continue;
-		if (ld->memory_size != bytes[i])
-			fmd_info(ctx, "%s: LD %d has %" PRIu64 " MB allocated, not %"
-				 PRIu64 " MB", dev->id, i, bytes[i] >> 20,
-				 ld->memory_size >> 20);
-		ld->memory_size = bytes[i];
-		ld->alloc_range2 = range2[i];
+		ld_alloc_read(ctx, dev, ld, bytes[i], range2[i]);
 		ld_alloc_known(ctx, ld);
 	}
 	/*
