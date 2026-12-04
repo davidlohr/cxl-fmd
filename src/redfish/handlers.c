@@ -1168,40 +1168,6 @@ static void append_device_endpoints(json_t *arr, struct fmd_component *dev)
 	}
 }
 
-/*
- * The target Endpoints at the other end of switch port @port: the SLD on
- * it, each LD of the MLD on it, or for a head of a Multi-Headed device the
- * head if it presents an MLD, the pool LDs mapped to it if it presents an
- * SLD, and none if what it presents is not known.
- * Caller holds the topology read lock.
- */
-static void append_port_endpoints(json_t *arr, struct fmd_port *port)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child(&port->base, child) {
-		if (child->type == FMD_COMPONENT_SLD || child->type == FMD_COMPONENT_MLD)
-			append_device_endpoints(arr, child);
-	}
-	if (port->head && port->head->base.parent) {
-		if (port->head->presentation == FMD_HEAD_MLD) {
-			append_endpoint_once(arr, port->head->base.id);
-		} else if (port->head->presentation == FMD_HEAD_SLD) {
-			struct fmd_component *by_id[256] = { NULL };
-
-			fmd_for_each_child_type(port->head->base.parent, child,
-						FMD_COMPONENT_LD) {
-				if (fmd_to_ld(child)->binding_point_id == port->head->head_id)
-					by_id[fmd_to_ld(child)->ld_id] = child;
-			}
-			for (size_t i = 0; i < 256; i++) {
-				if (by_id[i])
-					append_endpoint_once(arr, by_id[i]->id);
-			}
-		}
-	}
-}
-
 /* The pool LDs of a Multi-Headed device mapped to @head, in LD-ID order */
 static void append_head_lds(json_t *arr, const struct fmd_head *head, bool endpoints)
 {
@@ -1223,6 +1189,29 @@ static void append_head_lds(json_t *arr, const struct fmd_head *head, bool endpo
 			json_array_append_new(arr,
 				rf_link("/redfish/v1/Chassis/%s/PCIeDevices/%s/CXLLogicalDevices/%zu",
 					mhd->id, mhd->id, i));
+	}
+}
+
+/*
+ * The target Endpoints at the other end of switch port @port: the SLD on
+ * it, each LD of the MLD on it, or for a head of a Multi-Headed device the
+ * head if it presents an MLD, the pool LDs mapped to it if it presents an
+ * SLD, and none if what it presents is not known.
+ * Caller holds the topology read lock.
+ */
+static void append_port_endpoints(json_t *arr, struct fmd_port *port)
+{
+	struct fmd_component *child;
+
+	fmd_for_each_child(&port->base, child) {
+		if (child->type == FMD_COMPONENT_SLD || child->type == FMD_COMPONENT_MLD)
+			append_device_endpoints(arr, child);
+	}
+	if (port->head && port->head->base.parent) {
+		if (port->head->presentation == FMD_HEAD_MLD)
+			append_endpoint_once(arr, port->head->base.id);
+		else if (port->head->presentation == FMD_HEAD_SLD)
+			append_head_lds(arr, port->head, true);
 	}
 }
 
