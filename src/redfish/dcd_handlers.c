@@ -848,6 +848,26 @@ static int whole_tag_members(struct fmd_component *dev, int host_id, const uint8
 }
 
 /*
+ * Start @task, its add or release sent with outcome @rc, and its id into
+ * @task_id, if the device took it or may have: true then. A response not
+ * read (-EREMOTEIO): the device may have the command, so the task, and
+ * its hold on the host and Tag, stay. Else its journal record is ended as
+ * Failed, and false; the caller discards it.
+ */
+static bool dc_task_started(struct fmd_ctx *ctx, struct fmd_component *dev,
+			    struct fmd_task *task, int rc, char *task_id)
+{
+	if (rc != 0 && rc != FMD_DC_ACCEPTED_STALE && rc != -EREMOTEIO) {
+		fmd_journal_end(ctx, task->id, "Failed");
+		return false;
+	}
+	task->dc->unknown_send = rc == -EREMOTEIO;
+	fmd_dc_task_start(ctx, dev, task, rc != 0);
+	snprintf(task_id, FMD_TASK_ID_LEN, "%s", task->id);
+	return true;
+}
+
+/*
  * DELETE on an extent releases it from the host whose extent it is, and
  * from no other host (cxl-fmd's meaning of DELETE: DMTF does not say).
  *
@@ -974,15 +994,10 @@ static int delete_dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chass
 			    policy == FMD_DC_REL_POLICY_TAG_BASED ? length : 0, tag,
 			    policy == FMD_DC_REL_POLICY_TAG_BASED ? NULL : extents,
 			    policy == FMD_DC_REL_POLICY_TAG_BASED ? 0 : n);
-	if (rc == 0 || rc == FMD_DC_ACCEPTED_STALE || rc == -EREMOTEIO) {
-		/* a response not read: the task follows it all the same */
-		task->dc->unknown_send = rc == -EREMOTEIO;
-		fmd_dc_task_start(ctx, dev, task, rc != 0);
-		snprintf(task_id, FMD_TASK_ID_LEN, "%s", task->id);
+	if (dc_task_started(ctx, dev, task, rc, task_id)) {
 		free(extents);
 		return FMD_OP_STARTED;
 	}
-	fmd_journal_end(ctx, task->id, "Failed");
 	*msg = dc_common_msg(rc);
 	if (!*msg)
 		*msg = "Dynamic capacity release failed";
@@ -1419,17 +1434,8 @@ static int action_dc_add_locked(struct fmd_ctx *ctx, const char *chassis_id,
 	rc = fmd_dc_add(ctx, dev, host_id, (uint8_t)policy, (uint8_t)(region < 0 ? 0 : region),
 			length, tag, extents, ext_count);
 	free(extents);
-	if (rc == 0 || rc == FMD_DC_ACCEPTED_STALE || rc == -EREMOTEIO) {
-		/*
-		 * A response not read: the device may have the command, so
-		 * the task, and its hold on the host and Tag, stay
-		 */
-		task->dc->unknown_send = rc == -EREMOTEIO;
-		fmd_dc_task_start(ctx, dev, task, rc != 0);
-		snprintf(task_id, FMD_TASK_ID_LEN, "%s", task->id);
+	if (dc_task_started(ctx, dev, task, rc, task_id))
 		return FMD_OP_STARTED;
-	}
-	fmd_journal_end(ctx, task->id, "Failed");
 	fmd_task_discard(task);
 
 	if (dc_common_msg(rc)) {
@@ -1579,17 +1585,8 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 	rc = fmd_dc_release(ctx, dev, host_id, (uint8_t)policy, forced, sanitize,
 			    length, tag, extents, ext_count);
 	free(extents);
-	if (rc == 0 || rc == FMD_DC_ACCEPTED_STALE || rc == -EREMOTEIO) {
-		/*
-		 * A response not read: the device may have the command, so
-		 * the task, and its hold on the host and Tag, stay
-		 */
-		task->dc->unknown_send = rc == -EREMOTEIO;
-		fmd_dc_task_start(ctx, dev, task, rc != 0);
-		snprintf(task_id, FMD_TASK_ID_LEN, "%s", task->id);
+	if (dc_task_started(ctx, dev, task, rc, task_id))
 		return FMD_OP_STARTED;
-	}
-	fmd_journal_end(ctx, task->id, "Failed");
 	fmd_task_discard(task);
 
 	if (dc_common_msg(rc)) {
