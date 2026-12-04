@@ -61,7 +61,9 @@ class TestVCSRules:
 
 @pytest.mark.mock_topology("mock/multi-host-vcs.json")
 class TestMultiVCSRules:
-    """Tests for multi-VCS configuration rules."""
+    """Tests for multi-VCS configuration rules, and, on the same topology,
+    for what the switch reports (GCXLID, ports, PCIeDevice and LDs of an
+    MLD, chunk offsets) and for binding ports and LDs to the VCSs."""
 
     def test_multi_vcs_has_multiple_vcs(self, api_client):
         """Verify multi-VCS configuration has multiple VCSes."""
@@ -91,7 +93,6 @@ class TestMultiVCSRules:
                     bound_count += 1
         # Each VCS should have vPPB#0 bound in this mock topology
         assert bound_count >= 2
-
 
     # Binding, CXL r4.0 Section 7.2.3.1: "The Fabric Manager can bind any unused
     # physical port to the unbound vPPB". An SLD port is bound to only one
