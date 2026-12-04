@@ -274,6 +274,17 @@ struct fmd_component {
 #define fmd_to_dc_region(c) fmd_container_of(c, struct fmd_dc_region, base)
 #define fmd_to_dc_extent(c) fmd_container_of(c, struct fmd_dc_extent, base)
 
+/*
+ * Field @field of MLD or MHD @c, which both have one of that name: the
+ * MLD's if @c is an MLD, else the MHD's. @c is evaluated once, and the
+ * field can be assigned to.
+ */
+#define fmd_ld_pool_field(c, field) \
+	(*({ __typeof__(c) _fmd_pool_c = (c); \
+	     _fmd_pool_c->type == FMD_COMPONENT_MLD ? \
+		&fmd_to_mld(_fmd_pool_c)->field : \
+		&fmd_to_mhd(_fmd_pool_c)->field; }))
+
 /* Tree iteration macros */
 #define fmd_for_each_child(parent, child) \
 	for ((child) = (parent)->first_child; (child); (child) = (child)->next_sibling)

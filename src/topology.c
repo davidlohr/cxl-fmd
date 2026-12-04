@@ -1217,13 +1217,8 @@ static int ld_pool_sizes(struct fmd_ctx *ctx, struct fmd_component *dev,
 		}
 	}
 
-	if (dev->type == FMD_COMPONENT_MLD) {
-		pool = fmd_to_mld(dev)->pool_capacity;
-		valid = fmd_to_mld(dev)->pool_capacity_valid;
-	} else {
-		pool = fmd_to_mhd(dev)->pool_capacity;
-		valid = fmd_to_mhd(dev)->pool_capacity_valid;
-	}
+	pool = fmd_ld_pool_field(dev, pool_capacity);
+	valid = fmd_ld_pool_field(dev, pool_capacity_valid);
 	*capacity = valid ? pool : *allocated > floor ? *allocated : floor;
 	if (*allocated > *capacity) {
 		fmd_warn(ctx, "%s: LDs have %" PRIu64 " MiB allocated, more than "

@@ -3899,9 +3899,8 @@ static int ld_alloc_route(struct fmd_ctx *ctx, struct fmd_component *dev,
 /* The Memory Granularity of @dev in bytes, as last read; 0 if not read */
 static uint64_t ld_alloc_granularity(const struct fmd_component *dev)
 {
-	uint8_t units = dev->type == FMD_COMPONENT_MLD ?
-			fmd_to_mld((struct fmd_component *)dev)->memory_granularity :
-			fmd_to_mhd((struct fmd_component *)dev)->memory_granularity;
+	uint8_t units = fmd_ld_pool_field((struct fmd_component *)dev,
+					  memory_granularity);
 
 	return (uint64_t)units * CXL_CAPACITY_UNIT;
 }
@@ -3909,10 +3908,7 @@ static uint64_t ld_alloc_granularity(const struct fmd_component *dev)
 static void ld_alloc_set_granularity(struct fmd_component *dev, uint8_t code)
 {
 	/* Memory Granularity: 0h = 256 MB, 1h = 512 MB, 2h = 1 GB */
-	if (dev->type == FMD_COMPONENT_MLD)
-		fmd_to_mld(dev)->memory_granularity = 1 << code;
-	else
-		fmd_to_mhd(dev)->memory_granularity = 1 << code;
+	fmd_ld_pool_field(dev, memory_granularity) = 1 << code;
 }
 
 /*
@@ -4098,13 +4094,8 @@ int fmd_ld_alloc_refresh(struct fmd_ctx *ctx, struct fmd_component *dev)
 
 	/* Memory Size, as discovery reads it: kept if it cannot be read */
 	if (!cxlmi_cmd_fmapi_get_ld_info(ep, ti, &ld_info) && ld_info.memory_size) {
-		if (dev->type == FMD_COMPONENT_MLD) {
-			fmd_to_mld(dev)->pool_capacity = ld_info.memory_size;
-			fmd_to_mld(dev)->pool_capacity_valid = true;
-		} else {
-			fmd_to_mhd(dev)->pool_capacity = ld_info.memory_size;
-			fmd_to_mhd(dev)->pool_capacity_valid = true;
-		}
+		fmd_ld_pool_field(dev, pool_capacity) = ld_info.memory_size;
+		fmd_ld_pool_field(dev, pool_capacity_valid) = true;
 	}
 
 	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)

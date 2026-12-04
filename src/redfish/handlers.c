@@ -5668,9 +5668,8 @@ int fmd_redfish_post_memory_chunk(struct fmd_ctx *ctx,
 			return -13;	/* no route to the LD Pool CCI: nothing sent */
 		if (rc)
 			return -5;
-		gran = (uint64_t)(chassis->type == FMD_COMPONENT_MLD ?
-				  fmd_to_mld(chassis)->memory_granularity :
-				  fmd_to_mhd(chassis)->memory_granularity) * CXL_CAPACITY_UNIT;
+		gran = (uint64_t)fmd_ld_pool_field(chassis, memory_granularity) *
+		       CXL_CAPACITY_UNIT;
 		/* 0 if not known, as in parse_chunk_plan() */
 		if (__builtin_add_overflow(ld->memory_size, plan.size, &total) ||
 		    (gran && total % gran))
