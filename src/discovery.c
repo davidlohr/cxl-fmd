@@ -1527,6 +1527,12 @@ struct fmd_vppb *fmd_vcs_find_vppb(struct fmd_vcs *vcs, uint8_t vppb_id)
 	return NULL;
 }
 
+/* Whether ID @id is set in a 256-bit bitmask of Identify Switch Device */
+static bool id_active(const uint8_t *bitmask, int id)
+{
+	return bitmask[id / 8] & (1 << (id % 8));
+}
+
 /*
  * Read the VCSs of a switch: every VCS set in the Active VCS Bitmask of
  * Identify Switch Device.
@@ -1571,7 +1577,7 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		struct fmd_vcs *old;
 		int rc;
 
-		if (!(sw->sw_identify.active_vcs_bitmask[id / 8] & (1 << (id % 8))))
+		if (!id_active(sw->sw_identify.active_vcs_bitmask, id))
 			continue;
 
 		rc = query_vcs(ctx, sw, id, &table[n]);
@@ -1598,7 +1604,7 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	for (int id = 0; id < 256; id++) {
 		bool have = false;
 
-		if (!(sw->sw_identify.active_vcs_bitmask[id / 8] & (1 << (id % 8))))
+		if (!id_active(sw->sw_identify.active_vcs_bitmask, id))
 			continue;
 		for (int i = 0; i < n; i++)
 			have |= table[i].vcs_id == id;
@@ -1998,7 +2004,7 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	 */
 	nports = 0;
 	for (int id = 0; id < 256 && nports < num_ports; id++) {
-		if (sw->sw_identify.active_port_bitmask[id / 8] & (1 << (id % 8)))
+		if (id_active(sw->sw_identify.active_port_bitmask, id))
 			port_ids[nports++] = id;
 	}
 
