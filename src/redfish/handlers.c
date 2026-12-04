@@ -2996,6 +2996,25 @@ static void rollup_memdev(struct fmd_status_rollup *r, const struct fmd_componen
 }
 
 /*
+ * The capacity of memory device @dev in MiB, as a switch's sums it: an
+ * SLD's, or for an MLD the sum of its LDs', each in whole MiB; 0 for any
+ * other (a Multi-Headed device)
+ */
+static uint64_t memdev_capacity_mib(struct fmd_component *dev)
+{
+	struct fmd_component *child;
+	uint64_t mib = 0;
+
+	if (dev->type == FMD_COMPONENT_SLD)
+		return fmd_to_sld(dev)->memory_size / (1024ULL * 1024);
+	if (dev->type == FMD_COMPONENT_MLD) {
+		fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)
+			mib += fmd_to_ld(child)->memory_size / (1024ULL * 1024);
+	}
+	return mib;
+}
+
+/*
  * Chassis - /redfish/v1/Chassis/{id}
  *
  * Per OCP CMS Figure 7:
@@ -3058,20 +3077,7 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 
 				/* Aggregate capacity and health */
 				rollup_memdev(&r, dev_child);
-				if (dev_child->type == FMD_COMPONENT_SLD) {
-					struct fmd_sld *sld = fmd_to_sld(dev_child);
-					total_capacity_mb += sld->memory_size / (1024ULL * 1024);
-				} else if (dev_child->type == FMD_COMPONENT_MLD) {
-					struct fmd_mld *mld = fmd_to_mld(dev_child);
-					/* Sum LD capacities for MLD */
-					struct fmd_component *ld_child;
-					fmd_for_each_child(&mld->base, ld_child) {
-						if (ld_child->type == FMD_COMPONENT_LD) {
-							struct fmd_ld *ld = fmd_to_ld(ld_child);
-							total_capacity_mb += ld->memory_size / (1024ULL * 1024);
-						}
-					}
-				}
+				total_capacity_mb += memdev_capacity_mib(dev_child);
 			}
 		}
 		fmd_topology_rdunlock(&ctx->topology);
@@ -4270,19 +4276,7 @@ json_t *fmd_redfish_memory_domain(struct fmd_ctx *ctx,
 					continue;
 
 				rollup_memdev(&r, dev_child);
-				if (dev_child->type == FMD_COMPONENT_SLD) {
-					struct fmd_sld *sld = fmd_to_sld(dev_child);
-					capacity_mib += sld->memory_size / (1024ULL * 1024);
-				} else if (dev_child->type == FMD_COMPONENT_MLD) {
-					struct fmd_mld *mld = fmd_to_mld(dev_child);
-					struct fmd_component *ld_child;
-					fmd_for_each_child(&mld->base, ld_child) {
-						if (ld_child->type == FMD_COMPONENT_LD) {
-							struct fmd_ld *ld = fmd_to_ld(ld_child);
-							capacity_mib += ld->memory_size / (1024ULL * 1024);
-						}
-					}
-				}
+				capacity_mib += memdev_capacity_mib(dev_child);
 			}
 		}
 		fmd_topology_rdunlock(&ctx->topology);
