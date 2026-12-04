@@ -368,6 +368,16 @@ struct fmd_component *fmd_topology_find(struct fmd_topology *topo, const char *i
 	return comp;
 }
 
+/* The component of Id @id if it is of type @type, or NULL */
+static struct fmd_component *find_of_type(struct fmd_topology *topo,
+					  const char *id,
+					  enum fmd_component_type type)
+{
+	struct fmd_component *comp = fmd_topology_find(topo, id);
+
+	return comp && comp->type == type ? comp : NULL;
+}
+
 struct fmd_port *fmd_switch_find_port(struct fmd_switch *sw, int port_number)
 {
 	struct fmd_component *child;
@@ -403,12 +413,10 @@ struct fmd_head *fmd_mhd_find_head(struct fmd_mhd *mhd, int head_id)
 
 struct fmd_switch *fmd_topology_find_switch(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp =
+		find_of_type(topo, id, FMD_COMPONENT_SWITCH);
 
-	if (comp && comp->type == FMD_COMPONENT_SWITCH)
-		return fmd_to_switch(comp);
-
-	return NULL;
+	return comp ? fmd_to_switch(comp) : NULL;
 }
 
 struct fmd_port *fmd_topology_find_port(struct fmd_topology *topo,
@@ -424,8 +432,9 @@ struct fmd_port *fmd_topology_find_port(struct fmd_topology *topo,
 
 	/* Try direct ID lookup first */
 	snprintf(port_id, sizeof(port_id), "%s_dsp%u", switch_id, port_num);
-	struct fmd_component *comp = fmd_topology_find(topo, port_id);
-	if (comp && comp->type == FMD_COMPONENT_PORT)
+	struct fmd_component *comp =
+		find_of_type(topo, port_id, FMD_COMPONENT_PORT);
+	if (comp)
 		return fmd_to_port(comp);
 
 	/* Fall back to iterating children */
@@ -438,22 +447,16 @@ struct fmd_port *fmd_topology_find_port(struct fmd_topology *topo,
 
 struct fmd_sld *fmd_topology_find_sld(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp = find_of_type(topo, id, FMD_COMPONENT_SLD);
 
-	if (comp && comp->type == FMD_COMPONENT_SLD)
-		return fmd_to_sld(comp);
-
-	return NULL;
+	return comp ? fmd_to_sld(comp) : NULL;
 }
 
 struct fmd_mld *fmd_topology_find_mld(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp = find_of_type(topo, id, FMD_COMPONENT_MLD);
 
-	if (comp && comp->type == FMD_COMPONENT_MLD)
-		return fmd_to_mld(comp);
-
-	return NULL;
+	return comp ? fmd_to_mld(comp) : NULL;
 }
 
 struct fmd_ld *fmd_topology_find_ld(struct fmd_topology *topo,
@@ -465,8 +468,8 @@ struct fmd_ld *fmd_topology_find_ld(struct fmd_topology *topo,
 
 	/* Try direct ID lookup first */
 	snprintf(id, sizeof(id), "%s_ld%u", device_id, ld_id);
-	struct fmd_component *comp = fmd_topology_find(topo, id);
-	if (comp && comp->type == FMD_COMPONENT_LD)
+	struct fmd_component *comp = find_of_type(topo, id, FMD_COMPONENT_LD);
+	if (comp)
 		return fmd_to_ld(comp);
 
 	/* Find the parent device (MLD or MHD) */
@@ -488,22 +491,18 @@ struct fmd_ld *fmd_topology_find_ld(struct fmd_topology *topo,
 
 struct fmd_mem_domain *fmd_topology_find_domain(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp =
+		find_of_type(topo, id, FMD_COMPONENT_DOMAIN);
 
-	if (comp && comp->type == FMD_COMPONENT_DOMAIN)
-		return fmd_to_domain(comp);
-
-	return NULL;
+	return comp ? fmd_to_domain(comp) : NULL;
 }
 
 struct fmd_mem_chunk *fmd_topology_find_chunk(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp =
+		find_of_type(topo, id, FMD_COMPONENT_CHUNK);
 
-	if (comp && comp->type == FMD_COMPONENT_CHUNK)
-		return fmd_to_chunk(comp);
-
-	return NULL;
+	return comp ? fmd_to_chunk(comp) : NULL;
 }
 
 
@@ -875,22 +874,16 @@ struct fmd_dc_extent *fmd_dc_extent_create(const char *id)
 
 struct fmd_host *fmd_topology_find_host(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp = find_of_type(topo, id, FMD_COMPONENT_HOST);
 
-	if (comp && comp->type == FMD_COMPONENT_HOST)
-		return fmd_to_host(comp);
-
-	return NULL;
+	return comp ? fmd_to_host(comp) : NULL;
 }
 
 struct fmd_mhd *fmd_topology_find_mhd(struct fmd_topology *topo, const char *id)
 {
-	struct fmd_component *comp = fmd_topology_find(topo, id);
+	struct fmd_component *comp = find_of_type(topo, id, FMD_COMPONENT_MHD);
 
-	if (comp && comp->type == FMD_COMPONENT_MHD)
-		return fmd_to_mhd(comp);
-
-	return NULL;
+	return comp ? fmd_to_mhd(comp) : NULL;
 }
 
 struct fmd_head *fmd_topology_find_head(struct fmd_topology *topo,
@@ -906,8 +899,8 @@ struct fmd_head *fmd_topology_find_head(struct fmd_topology *topo,
 
 	/* Try direct ID lookup first */
 	snprintf(id, sizeof(id), "%s_head%u", mhd_id, head_id);
-	struct fmd_component *comp = fmd_topology_find(topo, id);
-	if (comp && comp->type == FMD_COMPONENT_HEAD)
+	struct fmd_component *comp = find_of_type(topo, id, FMD_COMPONENT_HEAD);
+	if (comp)
 		return fmd_to_head(comp);
 
 	/* Fall back to iterating children */
