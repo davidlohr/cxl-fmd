@@ -1043,6 +1043,19 @@ static uint16_t parse_policies(json_t *arr, bool release, uint16_t def)
 	return mask;
 }
 
+/* Host @v of the file goes in @set, if it is one of the @num_hosts hosts */
+static void host_set_add(const char *what, json_t *v, int num_hosts,
+			 bool set[FMD_DC_MAX_HOST_ID + 1])
+{
+	json_int_t h = json_is_integer(v) ? json_integer_value(v) : -1;
+
+	if (h < 0 || h >= num_hosts)
+		load_error("%s: host %" JSON_INTEGER_FORMAT " is not one of "
+			   "the %d hosts", what, h, num_hosts);
+	else
+		set[h] = true;
+}
+
 /*
  * "hosts": [..] or "host_id": N into @set, one byte per Host ID below
  * @num_hosts; with neither, the hosts below @def_count. A Host ID past
@@ -1058,25 +1071,12 @@ static void parse_host_set(const char *what, json_t *obj, int num_hosts,
 
 	memset(set, 0, (FMD_DC_MAX_HOST_ID + 1) * sizeof(set[0]));
 	if (jhosts && json_is_array(jhosts)) {
-		json_array_foreach(jhosts, idx, v) {
-			json_int_t h = json_is_integer(v) ? json_integer_value(v) : -1;
-
-			if (h < 0 || h >= num_hosts)
-				load_error("%s: host %" JSON_INTEGER_FORMAT " is not one "
-					   "of the %d hosts", what, h, num_hosts);
-			else
-				set[h] = true;
-		}
+		json_array_foreach(jhosts, idx, v)
+			host_set_add(what, v, num_hosts, set);
 		return;
 	}
 	if (jhost) {
-		json_int_t h = json_is_integer(jhost) ? json_integer_value(jhost) : -1;
-
-		if (h < 0 || h >= num_hosts)
-			load_error("%s: host %" JSON_INTEGER_FORMAT " is not one of "
-				   "the %d hosts", what, h, num_hosts);
-		else
-			set[h] = true;
+		host_set_add(what, jhost, num_hosts, set);
 		return;
 	}
 	for (int h = 0; h < def_count && h < num_hosts; h++)
