@@ -165,7 +165,7 @@ int fmd_dc_host_id(struct fmd_component *dev, int ld_idx)
 
 struct fmd_component *fmd_dc_host_component(struct fmd_component *dev, int host_id)
 {
-	struct fmd_component *child;
+	struct fmd_ld *ld;
 
 	if (!dev || host_id < 0)
 		return NULL;
@@ -175,12 +175,8 @@ struct fmd_component *fmd_dc_host_component(struct fmd_component *dev, int host_
 		return host_id == 0 ? dev : NULL;
 	case FMD_COMPONENT_MLD:
 	case FMD_COMPONENT_MHD:
-		fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-			struct fmd_ld *ld = fmd_to_ld(child);
-			if (ld->ld_id == host_id)
-				return child;
-		}
-		return NULL;
+		ld = find_ld(dev, host_id);
+		return ld ? &ld->base : NULL;
 	default:
 		return NULL;
 	}
