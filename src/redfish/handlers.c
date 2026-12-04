@@ -619,7 +619,7 @@ static json_t *dc_task(struct fmd_ctx *ctx, const struct fmd_task *task,
 	result = json_pack("{s:s, s:s, s:s, s:s, s:s, s:s, s:s, s:o, s:o}",
 		"@odata.id", uri,
 		"@odata.type", "#Task.v1_7_4.Task",
-		"Id", uri + strlen("/redfish/v1/TaskService/Tasks/"),
+		"Id", task->id,
 		"Name", task->kind == FMD_TASK_DC_ADD ? "Dynamic Capacity Add" :
 			"Dynamic Capacity Release",
 		"TaskState", task->state == FMD_TASK_RUNNING ?
@@ -661,22 +661,18 @@ json_t *fmd_redfish_task(struct fmd_ctx *ctx, const char *id)
 
 	if (!task)
 		return NULL;
-	if (fmd_task_is_dc(task)) {
-		snprintf(uri, sizeof(uri), "/redfish/v1/TaskService/Tasks/%s", task->id);
-		snprintf(monitor, sizeof(monitor), "/redfish/v1/TaskService/TaskMonitors/%s", task->id);
-		rf_date_time(task->start, start, sizeof(start));
-		return dc_task(ctx, task, uri, monitor, start);
-	}
-
 	snprintf(uri, sizeof(uri), "/redfish/v1/TaskService/Tasks/%s", task->id);
 	snprintf(monitor, sizeof(monitor), "/redfish/v1/TaskService/TaskMonitors/%s", task->id);
 	rf_date_time(task->start, start, sizeof(start));
+	if (fmd_task_is_dc(task))
+		return dc_task(ctx, task, uri, monitor, start);
+
 	task_connection_uri(task, conn_uri, sizeof(conn_uri));
 
 	result = json_pack("{s:s, s:s, s:s, s:s, s:s, s:i, s:s, s:s, s:{s:s, s:s}}",
 		"@odata.id", uri,
 		"@odata.type", "#Task.v1_7_4.Task",
-		"Id", uri + strlen("/redfish/v1/TaskService/Tasks/"),
+		"Id", task->id,
 		"Name", task->kind == FMD_TASK_BIND ? "Bind vPPB" : "Unbind vPPB",
 		"TaskState", task->state == FMD_TASK_RUNNING ? "Running" :
 			     task->state == FMD_TASK_COMPLETED ? "Completed" :
