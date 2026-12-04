@@ -38,7 +38,7 @@ The project includes pre-built mock topologies for testing:
 
 ### Unit Test Topologies (`mock/unit/`)
 
-Minimal topologies covering all 8 CXL device type combinations:
+Minimal topologies covering 7 of the 8 CXL device type combinations (there is no MH-MLD on a switch):
 
 | File | Description |
 |------|-------------|

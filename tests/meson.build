@@ -542,7 +542,7 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
-    # Unit topology tests (all 8 CXL combinations)
+    # Unit topology tests (7 of the 8 CXL combinations: no MH-MLD on a switch)
     test(
         'unit-topologies',
         python,
