@@ -333,16 +333,7 @@ static inline json_t *rf_link(const char *fmt, ...)
  *   json_object_set_new(result, "Ports", rf_nav("/redfish/v1/.../Ports"));
  *   // Result: "Ports": {"@odata.id": "/redfish/v1/.../Ports"}
  */
-static inline json_t *rf_nav(const char *fmt, ...)
-{
-	va_list ap;
-	json_t *link;
-
-	va_start(ap, fmt);
-	link = rf_vlink(fmt, ap);
-	va_end(ap);
-	return link;
-}
+#define rf_nav rf_link
 
 /*
  * Build standard Links object with single reference.
