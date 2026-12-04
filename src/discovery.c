@@ -2448,37 +2448,39 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	return rc;
 }
 
-/* The endpoints that have been discovered, or found to be a known device */
-static bool endpoint_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+/* Whether @ep is one of the @n endpoints of @eps */
+static bool endpoint_in(struct cxlmi_endpoint *const *eps, int n,
+			const struct cxlmi_endpoint *ep)
 {
-	for (int i = 0; i < ctx->nknown_eps; i++) {
-		if (ctx->known_eps[i] == ep)
+	for (int i = 0; i < n; i++) {
+		if (eps[i] == ep)
 			return true;
 	}
 	return false;
 }
 
-static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+/* @ep added at the end of the *@n endpoints of *@eps: 0, or -1 if no memory */
+static int endpoint_append(struct cxlmi_endpoint ***eps, int *n,
+			   struct cxlmi_endpoint *ep)
 {
-	struct cxlmi_endpoint **tmp = realloc(ctx->known_eps,
-			(ctx->nknown_eps + 1) * sizeof(*tmp));
-
-	if (!tmp)
-		return;
-	ctx->known_eps = tmp;
-	ctx->known_eps[ctx->nknown_eps++] = ep;
-}
-
-static int endpoint_mark_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
-{
-	struct cxlmi_endpoint **tmp = realloc(ctx->ioctl_eps,
-			(ctx->nioctl_eps + 1) * sizeof(*tmp));
+	struct cxlmi_endpoint **tmp = realloc(*eps, (*n + 1) * sizeof(*tmp));
 
 	if (!tmp)
 		return -1;
-	ctx->ioctl_eps = tmp;
-	ctx->ioctl_eps[ctx->nioctl_eps++] = ep;
+	*eps = tmp;
+	tmp[(*n)++] = ep;
 	return 0;
+}
+
+/* The endpoints that have been discovered, or found to be a known device */
+static bool endpoint_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+{
+	return endpoint_in(ctx->known_eps, ctx->nknown_eps, ep);
+}
+
+static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+{
+	(void)endpoint_append(&ctx->known_eps, &ctx->nknown_eps, ep);
 }
 
 int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
@@ -2508,7 +2510,7 @@ int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	 * A node not in ioctl_eps would have its event logs taken for the
 	 * FM's (fmd_endpoint_owns_events()): recorded in both, or neither
 	 */
-	if (endpoint_mark_ioctl(ctx, ep)) {
+	if (endpoint_append(&ctx->ioctl_eps, &ctx->nioctl_eps, ep)) {
 		free(n->sysfs_dir);
 		return -1;
 	}
@@ -2531,11 +2533,7 @@ bool fmd_endpoint_owns_events(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
 	if (!ep)
 		return false;
-	for (int i = 0; i < ctx->nioctl_eps; i++) {
-		if (ctx->ioctl_eps[i] == ep)
-			return false;
-	}
-	return true;
+	return !endpoint_in(ctx->ioctl_eps, ctx->nioctl_eps, ep);
 }
 
 bool fmd_mctp_restricted(uint16_t opcode)
@@ -2592,11 +2590,7 @@ bool fmd_mctp_restricted_allowed(struct fmd_ctx *ctx,
 	if (!dev || dev->type != FMD_COMPONENT_SLD || !dev->ep ||
 	    fmd_sld_behind_switch(dev) || fmd_is_mock(ctx))
 		return false;
-	for (int i = 0; i < ctx->nioctl_eps; i++) {
-		if (ctx->ioctl_eps[i] == dev->ep)
-			return true;
-	}
-	return false;
+	return endpoint_in(ctx->ioctl_eps, ctx->nioctl_eps, dev->ep);
 }
 
 /* Whether /dev/cxl/@name has been opened */
