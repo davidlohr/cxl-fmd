@@ -1799,7 +1799,7 @@ struct fmd_head *fmd_topology_find_head(struct fmd_topology *topo,
  * component's children: NULL if there is none. No lock is taken.
  */
 struct fmd_port *fmd_switch_find_port(const struct fmd_switch *sw, int port_number);
-struct fmd_ld *fmd_device_find_ld(struct fmd_component *dev, int ld_id);
+struct fmd_ld *fmd_device_find_ld(const struct fmd_component *dev, int ld_id);
 struct fmd_head *fmd_mhd_find_head(struct fmd_mhd *mhd, int head_id);
 
 /* Count children of specific type */

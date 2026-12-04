@@ -130,18 +130,6 @@ struct fmd_dcd_info *fmd_memdev_dcd(struct fmd_component *dev)
 	}
 }
 
-static struct fmd_ld *find_ld(struct fmd_component *dev, int ld_idx)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-		struct fmd_ld *ld = fmd_to_ld(child);
-		if (ld->ld_id == ld_idx)
-			return ld;
-	}
-	return NULL;
-}
-
 int fmd_dc_host_id(struct fmd_component *dev, int ld_idx)
 {
 	struct fmd_ld *ld;
@@ -155,7 +143,7 @@ int fmd_dc_host_id(struct fmd_component *dev, int ld_idx)
 	case FMD_COMPONENT_MLD:
 	case FMD_COMPONENT_MHD:
 		/* MHD memory is managed per pool LD (Section 2.5), as in an MLD */
-		ld = find_ld(dev, ld_idx);
+		ld = fmd_device_find_ld(dev, ld_idx);
 		return ld ? ld->ld_id : -1;
 	default:
 		return -1;
@@ -174,7 +162,7 @@ struct fmd_component *fmd_dc_host_component(struct fmd_component *dev, int host_
 		return host_id == 0 ? dev : NULL;
 	case FMD_COMPONENT_MLD:
 	case FMD_COMPONENT_MHD:
-		ld = find_ld(dev, host_id);
+		ld = fmd_device_find_ld(dev, host_id);
 		return ld ? &ld->base : NULL;
 	default:
 		return NULL;

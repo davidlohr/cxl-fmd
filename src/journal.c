@@ -846,17 +846,6 @@ static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 		fmd_vcs_refresh(ctx, fmd_to_switch(c));
 }
 
-static struct fmd_ld *dev_ld_of(struct fmd_component *dev, int ld_id)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-		if (fmd_to_ld(child)->ld_id == ld_id)
-			return fmd_to_ld(child);
-	}
-	return NULL;
-}
-
 static void recover_ld_alloc(struct fmd_ctx *ctx, const char *id, const json_t *rec)
 {
 	const json_t *scope = json_object_get(rec, "scope");
@@ -865,7 +854,7 @@ static void recover_ld_alloc(struct fmd_ctx *ctx, const char *id, const json_t *
 	char result[64];
 
 	ld = dev && (dev->type == FMD_COMPONENT_MLD || dev->type == FMD_COMPONENT_MHD) ?
-	     dev_ld_of(dev, get_int(scope, "ld", -1)) : NULL;
+	     fmd_device_find_ld(dev, get_int(scope, "ld", -1)) : NULL;
 	if (!ld) {
 		fmd_warn(ctx, "journal: %s: Set LD Allocations of a device or LD "
 			 "not found: kept for the next start", id);

@@ -66,7 +66,8 @@ static struct fmd_component *port_device(const struct fmd_port *port)
 
 struct fmd_component *fmd_bind_target(const struct fmd_port *port, uint16_t ld_id)
 {
-	struct fmd_component *dev, *child;
+	struct fmd_component *dev;
+	struct fmd_ld *ld;
 
 	if (!port)
 		return NULL;
@@ -77,33 +78,15 @@ struct fmd_component *fmd_bind_target(const struct fmd_port *port, uint16_t ld_i
 	if (dev && dev->type == FMD_COMPONENT_MLD) {
 		if (ld_id == FMD_LD_NONE)
 			return NULL;
-		fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-			if (fmd_to_ld(child)->ld_id == ld_id)
-				return child;
-		}
-		return NULL;
+		ld = fmd_device_find_ld(dev, ld_id);
+		return ld ? &ld->base : NULL;
 	}
 	if (port->head) {
-		struct fmd_ld *ld;
-
 		if (ld_id != FMD_LD_NONE)
 			return port->head->presentation == FMD_HEAD_MLD ?
 			       &port->head->base : NULL;
 		ld = fmd_head_whole_ld(port->head);
 		return ld ? &ld->base : NULL;
-	}
-	return NULL;
-}
-
-static const struct fmd_ld *find_ld(const struct fmd_component *dev, int ld_id)
-{
-	struct fmd_component *child;
-
-	if (ld_id < 0)
-		return NULL;
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-		if (fmd_to_ld(child)->ld_id == ld_id)
-			return fmd_to_ld(child);
 	}
 	return NULL;
 }
@@ -114,7 +97,7 @@ const struct fmd_ld *fmd_chunk_ld(const struct fmd_component *dev,
 	if (!dev || !chunk ||
 	    (dev->type != FMD_COMPONENT_MLD && dev->type != FMD_COMPONENT_MHD))
 		return NULL;
-	return find_ld(dev, chunk->backing_ld);
+	return fmd_device_find_ld(dev, chunk->backing_ld);
 }
 
 bool fmd_bind_key_eq(const struct fmd_bind_key *a, const struct fmd_bind_key *b)

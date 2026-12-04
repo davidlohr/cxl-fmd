@@ -997,17 +997,12 @@ static void update_ld_bindings_for_head(struct fmd_mhd *mhd, struct fmd_head *he
 
 	json_array_foreach(jlds_array, idx, jld_idx) {
 		int pool_index = (int)json_integer_value(jld_idx);
-		struct fmd_component *child;
+		struct fmd_ld *ld = fmd_device_find_ld(&mhd->base, pool_index);
 
-		/* Find the LD with this pool index */
-		fmd_for_each_child_type(&mhd->base, child, FMD_COMPONENT_LD) {
-			struct fmd_ld *ld = fmd_to_ld(child);
-			if (ld->ld_id == pool_index) {
-				/* Bind this LD to the head */
-				ld->binding_point_id = head->head_id;
-				ld->visible_ld_id = visible_id++;
-				break;
-			}
+		/* Bind the LD with this pool index to the head */
+		if (ld) {
+			ld->binding_point_id = head->head_id;
+			ld->visible_ld_id = visible_id++;
 		}
 	}
 }

@@ -389,7 +389,7 @@ struct fmd_port *fmd_switch_find_port(const struct fmd_switch *sw, int port_numb
 	return NULL;
 }
 
-struct fmd_ld *fmd_device_find_ld(struct fmd_component *dev, int ld_id)
+struct fmd_ld *fmd_device_find_ld(const struct fmd_component *dev, int ld_id)
 {
 	struct fmd_component *child;
 
@@ -972,25 +972,12 @@ void fmd_switch_resolve_vppb_bindings(struct fmd_topology *topo, struct fmd_swit
 
 			/* Resolve LD reference for BoundLD */
 			if (vppb->binding_status == FMD_VPPB_BOUND_LD && vppb->port) {
-				struct fmd_component *child;
+				struct fmd_component *mld =
+					fmd_first_child_type(&vppb->port->base,
+							     FMD_COMPONENT_MLD);
 
-				fmd_for_each_child(&vppb->port->base, child) {
-					if (child->type == FMD_COMPONENT_MLD) {
-						struct fmd_component *ld_child;
-
-						fmd_for_each_child(child, ld_child) {
-							if (ld_child->type == FMD_COMPONENT_LD) {
-								struct fmd_ld *ld = fmd_to_ld(ld_child);
-
-								if (ld->ld_id == vppb->bound_ld_id) {
-									vppb->ld = ld;
-									break;
-								}
-							}
-						}
-						break;
-					}
-				}
+				if (mld)
+					vppb->ld = fmd_device_find_ld(mld, vppb->bound_ld_id);
 			}
 		}
 	}

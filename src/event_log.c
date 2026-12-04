@@ -412,18 +412,6 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
  * them either.
  */
 
-/* the LD of an MLD or MHD @dev with @ld_id */
-static struct fmd_ld *dev_ld(struct fmd_component *dev, int ld_id)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-		if (fmd_to_ld(child)->ld_id == ld_id)
-			return fmd_to_ld(child);
-	}
-	return NULL;
-}
-
 void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
 			    int which, const struct cxlmi_event_record *rec)
 {
@@ -440,7 +428,7 @@ void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 * to every LD (Table 8-221).
 	 */
 	if (rec->flags[0] & EVENT_RECORD_LD_ID_VALID) {
-		struct fmd_ld *ld = dev_ld(dev, rec->ld_id);
+		struct fmd_ld *ld = fmd_device_find_ld(dev, rec->ld_id);
 
 		if (ld)
 			fmd_log_add(&ld->base, which, rec);
@@ -884,7 +872,7 @@ static struct fmd_component *ld_component(struct fmd_ctx *ctx, const char *chass
 	if (dev->type == FMD_COMPONENT_SLD)
 		return ld_idx == 0 ? dev : NULL;
 
-	ld = dev_ld(dev, ld_idx);
+	ld = fmd_device_find_ld(dev, ld_idx);
 	if (!ld)
 		return NULL;
 	/* a pool LD of a Multi-Headed device: its logs are not read */
