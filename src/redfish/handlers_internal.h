@@ -131,28 +131,6 @@ static inline int parse_prefixed_id(const char *str, const char *prefix)
 }
 
 /*
- * Format CXL timestamp (nanoseconds since Unix epoch) as ISO 8601 DateTimeOffset.
- * Returns dynamically allocated string or NULL on error.
- * Caller must free the returned string.
- */
-static inline char *format_cxl_timestamp(uint64_t timestamp_ns)
-{
-	time_t secs = timestamp_ns / 1000000000ULL;
-	struct tm tm_info;
-
-	if (!gmtime_r(&secs, &tm_info))
-		return NULL;
-
-	char *buf = malloc(32);
-	if (!buf)
-		return NULL;
-
-	/* ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ */
-	strftime(buf, 32, "%Y-%m-%dT%H:%M:%SZ", &tm_info);
-	return buf;
-}
-
-/*
  * Parse ISO 8601 DateTimeOffset to CXL timestamp (nanoseconds since Unix epoch).
  * Only the leading YYYY-MM-DDTHH:MM:SS is read, and taken as UTC: whatever
  * follows it ("Z", "+00:00", any other offset or anything else) is ignored.

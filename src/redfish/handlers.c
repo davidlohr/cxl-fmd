@@ -3488,12 +3488,10 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	 */
 	uint64_t timestamp_ns = fmd_get_device_timestamp(comp);
 	if (timestamp_ns > 0) {
-		char *ts_str = format_cxl_timestamp(timestamp_ns);
-		if (ts_str) {
-			json_object_set_new(cxl_device, "Timestamp",
-					    json_string(ts_str));
-			free(ts_str);
-		}
+		char ts_str[32];
+
+		rf_date_time(timestamp_ns / 1000000000ULL, ts_str, sizeof(ts_str));
+		json_object_set_new(cxl_device, "Timestamp", json_string(ts_str));
 	}
 
 	/*
