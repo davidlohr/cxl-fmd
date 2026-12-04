@@ -73,8 +73,7 @@ static const struct dc_policy rel_policies[] = {
 static const struct dc_policy *dc_policy(bool release, int value)
 {
 	const struct dc_policy *tbl = release ? rel_policies : add_policies;
-	size_t n = release ? sizeof(rel_policies) / sizeof(rel_policies[0])
-			   : sizeof(add_policies) / sizeof(add_policies[0]);
+	size_t n = release ? ARRAY_SIZE(rel_policies) : ARRAY_SIZE(add_policies);
 
 	if (value < 0 || (size_t)value >= n)
 		return NULL;
@@ -2684,7 +2683,7 @@ static int dc_hw_devs(struct fmd_ctx *ctx, bool drain, struct cxlmi_endpoint *ep
 	int n = 0, max = 0;
 
 	fmd_topology_rdlock(&ctx->topology);
-	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, dcd_types[t])
 			max++;
 	}
@@ -2693,7 +2692,7 @@ static int dc_hw_devs(struct fmd_ctx *ctx, bool drain, struct cxlmi_endpoint *ep
 		fmd_topology_rdunlock(&ctx->topology);
 		return -ENOMEM;
 	}
-	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
 			/* a log that is the host's is not drained */
 			if (likely(dev_is_hw(comp)) && fmd_memdev_dcd(comp) &&
@@ -3223,7 +3222,7 @@ void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
 	ids = calloc(max ? max : 1, sizeof(*ids));
 	if (!ids)
 		return;
-	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
 			struct fmd_retry *retry;
 			bool *pending = dcd_pending_of(comp, &retry);
@@ -3889,7 +3888,7 @@ void fmd_dc_tasks_poll(struct fmd_ctx *ctx)
 
 	pthread_mutex_lock(&ctx->dcd_lock);
 	/* a turn of the loop for the mock's hosts, then what they did is judged */
-	for (size_t t = 0; t < sizeof(dcd_types) / sizeof(dcd_types[0]); t++) {
+	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
 			if (!dev_is_hw(comp))
 				fmd_dc_mock_tick(ctx, comp);

@@ -104,7 +104,7 @@ static const struct {
 
 static int record_kind(const uint8_t uuid[16])
 {
-	for (size_t i = 0; i < sizeof(record_kinds) / sizeof(record_kinds[0]); i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(record_kinds); i++) {
 		if (!memcmp(uuid, record_kinds[i].uuid, 16))
 			return (int)i;
 	}
@@ -113,7 +113,7 @@ static int record_kind(const uint8_t uuid[16])
 
 int fmd_event_record_kind_from_name(const char *name, uint8_t uuid[16])
 {
-	for (size_t i = 0; i < sizeof(record_kinds) / sizeof(record_kinds[0]); i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(record_kinds); i++) {
 		if (!strcmp(name, record_kinds[i].key)) {
 			memcpy(uuid, record_kinds[i].uuid, 16);
 			return 0;
@@ -676,7 +676,7 @@ int fmd_device_logs_poll(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	devs = calloc(max ? max : 1, sizeof(*devs));
 	if (!devs)
 		return 0;
-	for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+	for (size_t t = 0; t < ARRAY_SIZE(types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, types[t]) {
 			if (fmd_device_logs_read(ctx, comp) &&
 			    fmd_component_on_ep(comp, ep) && n < max)

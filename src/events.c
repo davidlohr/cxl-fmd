@@ -77,7 +77,7 @@ int fmd_events_init(struct fmd_ctx *ctx)
 
 void fmd_events_cleanup(struct fmd_ctx *ctx)
 {
-	for (int i = 0; i < 2; i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
 		if (ctx->notify_sd[i] >= 0)
 			close(ctx->notify_sd[i]);
 		ctx->notify_sd[i] = -1;
@@ -290,7 +290,7 @@ int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 	if (timeout_ms < 0)
 		timeout_ms = 0;
 
-	for (int i = 0; i < 2; i++) {
+	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
 		if (ctx->notify_sd[i] < 0)
 			continue;
 		fds[n].fd = ctx->notify_sd[i];
