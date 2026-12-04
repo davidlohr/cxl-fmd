@@ -45,8 +45,6 @@
 #include "cxl-fmd.h"
 #include "redfish/handlers_internal.h"
 
-/* Get Event Records, Table 8-232 */
-#define EVENT_FLAG_OVERFLOW	(1 << 0)
 /*
  * Pages read in one drain: 32 to 224 records at 1 to 7 a page (Response
  * Message Limit 256 to 1024 bytes, Table 8-218). A log with more is read
@@ -83,8 +81,7 @@ static const struct {
 	    0xa5, 0xda, 0x3d, 0x47, 0x26, 0x3a, 0xf4, 0x25 }, "Virtual Switch Event Record" },
 	{ { 0x8d, 0xc4, 0x43, 0x63, 0x0c, 0x96, 0x47, 0x10,
 	    0xb7, 0xbf, 0x04, 0xbb, 0x99, 0x53, 0x4c, 0x3f }, "MLD Port Event Record" },
-	{ { 0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,
-	    0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a }, "Dynamic Capacity Event Record" },
+	{ FMD_DC_EVENT_UUID, "Dynamic Capacity Event Record" },
 };
 
 enum {
@@ -337,7 +334,7 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 		rc = cxlmi_cmd_get_event_records(comp->ep, ti, &req, rsp);
 		if (rc)
 			break;
-		if (rsp->flags & EVENT_FLAG_OVERFLOW) {
+		if (rsp->flags & FMD_EVENT_FLAG_OVERFLOW) {
 			overflow->set = true;
 			overflow->count = rsp->overflow_err_count;
 			overflow->first_ns = rsp->first_overflow_timestamp;
@@ -349,7 +346,7 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 				   CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
 
 		/* see fmd_log_overflowed() */
-		if ((rsp->flags & EVENT_FLAG_OVERFLOW) && !overflow->marked) {
+		if ((rsp->flags & FMD_EVENT_FLAG_OVERFLOW) && !overflow->marked) {
 			overflow->marked = true;
 			overflow->before = rsp->records[rsp->record_count - 1];
 		}

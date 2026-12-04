@@ -34,14 +34,9 @@
 #define DC_EVENT_LOG		4
 #define DC_EVENT_ADD_RESPONSE	0x04
 #define DC_EVENT_RELEASED	0x05
-/* Flags of Get Event Records, Table 8-232: Bit[0] Overflow */
-#define EVENT_FLAG_OVERFLOW	(1 << 0)
 #define DC_EVENT_MAX_PAGES	16
 
-static const uint8_t dc_event_uuid[0x10] = {
-	0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,
-	0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a,
-};
+static const uint8_t dc_event_uuid[0x10] = FMD_DC_EVENT_UUID;
 
 static inline bool dev_is_hw(struct fmd_component *dev)
 {
@@ -2547,7 +2542,7 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 			rc = 0;
 			break;
 		}
-		if (rsp->flags & EVENT_FLAG_OVERFLOW) {
+		if (rsp->flags & FMD_EVENT_FLAG_OVERFLOW) {
 			int all[FMD_DC_MAX_HOST_ID + 1];
 			int nall = dc_hosts(dev, all, FMD_DC_MAX_HOST_ID + 1);
 

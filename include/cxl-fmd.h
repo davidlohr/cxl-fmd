@@ -2640,6 +2640,13 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 
 /* The log of a kept record that came from the Dynamic Capacity Event Log */
 #define FMD_LOG_DYNAMIC_CAPACITY	4
+/* Flags of Get Event Records, Table 8-232: Bit[0] Overflow */
+#define FMD_EVENT_FLAG_OVERFLOW		(1 << 0)
+/* Event Record Identifier of a Dynamic Capacity Event Record (Table 8-229) */
+#define FMD_DC_EVENT_UUID {						\
+	0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,			\
+	0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a,			\
+}
 void fmd_dc_record_keep(struct fmd_component *dev,
 			const struct cxlmi_event_record *rec);
 void fmd_dc_log_overflowed(struct fmd_component *dev, uint16_t count,
