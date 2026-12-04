@@ -68,17 +68,6 @@ static bool is_pow2(uint64_t x)
 	return x && !(x & (x - 1));
 }
 
-static struct fmd_port *switch_port(struct fmd_switch *sw, int port_number)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
-		if (fmd_to_port(child)->port_number == port_number)
-			return fmd_to_port(child);
-	}
-	return NULL;
-}
-
 /* the memory device on a port, and how many there are */
 static struct fmd_component *port_device(struct fmd_port *port, int *count)
 {
@@ -93,17 +82,6 @@ static struct fmd_component *port_device(struct fmd_port *port, int *count)
 		}
 	}
 	return dev;
-}
-
-static struct fmd_ld *device_ld(struct fmd_component *dev, int ld_id)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
-		if (fmd_to_ld(child)->ld_id == ld_id)
-			return fmd_to_ld(child);
-	}
-	return NULL;
 }
 
 /*
@@ -682,7 +660,7 @@ static void check_switch(struct validation *v, struct fmd_switch *sw)
 	 */
 	for (int i = 0; i < sw->num_vcs; i++) {
 		struct fmd_vcs *vcs = &sw->vcs[i];
-		struct fmd_port *usp = switch_port(sw, vcs->upstream_port_id);
+		struct fmd_port *usp = fmd_switch_find_port(sw, vcs->upstream_port_id);
 		bool enabled = vcs->state == VCS_ENABLED;
 
 		for (int j = i + 1; j < sw->num_vcs; j++) {
@@ -757,7 +735,7 @@ static void check_switch(struct validation *v, struct fmd_switch *sw)
 					 "is not enabled: it gives no Connection",
 					 sw->base.id, vppb->vppb_id, vcs->vcs_id);
 
-			port = switch_port(sw, vppb->bound_port_id);
+			port = fmd_switch_find_port(sw, vppb->bound_port_id);
 			if (!port) {
 				invalid(v, vcs_rule, "%s: vPPB %d of VCS %d is bound to "
 					"port %d, which the switch does not have",
@@ -806,7 +784,7 @@ static void check_switch(struct validation *v, struct fmd_switch *sw)
 						"LD-IDs 0 to %d", sw->base.id, vppb->vppb_id,
 						vcs->vcs_id, vppb->bound_ld_id,
 						port->port_number, port->supported_ld_count);
-				else if (dev && !device_ld(dev, vppb->bound_ld_id))
+				else if (dev && !fmd_device_find_ld(dev, vppb->bound_ld_id))
 					invalid(v, bind_rule, "%s: vPPB %d of VCS %d is "
 						"bound to LD %d of %s, which has no such LD",
 						sw->base.id, vppb->vppb_id, vcs->vcs_id,

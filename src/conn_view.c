@@ -26,15 +26,10 @@
 struct fmd_head *fmd_ld_head(const struct fmd_ld *ld)
 {
 	struct fmd_component *mhd = ld ? ld->base.parent : NULL;
-	struct fmd_component *child;
 
 	if (!mhd || mhd->type != FMD_COMPONENT_MHD || ld->binding_point_id == 0xFF)
 		return NULL;
-	fmd_for_each_child_type(mhd, child, FMD_COMPONENT_HEAD) {
-		if (fmd_to_head(child)->head_id == ld->binding_point_id)
-			return fmd_to_head(child);
-	}
-	return NULL;
+	return fmd_mhd_find_head(fmd_to_mhd(mhd), ld->binding_point_id);
 }
 
 struct fmd_ld *fmd_head_whole_ld(const struct fmd_head *head)

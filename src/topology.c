@@ -387,6 +387,39 @@ struct fmd_component *fmd_topology_find(struct fmd_topology *topo, const char *i
 	return comp;
 }
 
+struct fmd_port *fmd_switch_find_port(struct fmd_switch *sw, int port_number)
+{
+	struct fmd_component *child;
+
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
+		if (fmd_to_port(child)->port_number == port_number)
+			return fmd_to_port(child);
+	}
+	return NULL;
+}
+
+struct fmd_ld *fmd_device_find_ld(struct fmd_component *dev, int ld_id)
+{
+	struct fmd_component *child;
+
+	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
+		if (fmd_to_ld(child)->ld_id == ld_id)
+			return fmd_to_ld(child);
+	}
+	return NULL;
+}
+
+struct fmd_head *fmd_mhd_find_head(struct fmd_mhd *mhd, int head_id)
+{
+	struct fmd_component *child;
+
+	fmd_for_each_child_type(&mhd->base, child, FMD_COMPONENT_HEAD) {
+		if (fmd_to_head(child)->head_id == head_id)
+			return fmd_to_head(child);
+	}
+	return NULL;
+}
+
 struct fmd_switch *fmd_topology_find_switch(struct fmd_topology *topo, const char *id)
 {
 	struct fmd_component *comp = fmd_topology_find(topo, id);
@@ -401,7 +434,7 @@ struct fmd_port *fmd_topology_find_port(struct fmd_topology *topo,
 					const char *switch_id, uint8_t port_num)
 {
 	struct fmd_switch *sw;
-	struct fmd_component *child;
+	struct fmd_port *port;
 	char port_id[FMD_MAX_ID_LEN];
 
 	sw = fmd_topology_find_switch(topo, switch_id);
@@ -416,16 +449,10 @@ struct fmd_port *fmd_topology_find_port(struct fmd_topology *topo,
 
 	/* Fall back to iterating children */
 	pthread_rwlock_rdlock(&topo->lock);
-	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
-		struct fmd_port *port = fmd_to_port(child);
-		if (port->port_number == port_num) {
-			pthread_rwlock_unlock(&topo->lock);
-			return port;
-		}
-	}
+	port = fmd_switch_find_port(sw, port_num);
 	pthread_rwlock_unlock(&topo->lock);
 
-	return NULL;
+	return port;
 }
 
 struct fmd_sld *fmd_topology_find_sld(struct fmd_topology *topo, const char *id)
@@ -452,7 +479,7 @@ struct fmd_ld *fmd_topology_find_ld(struct fmd_topology *topo,
 				    const char *device_id, uint8_t ld_id)
 {
 	struct fmd_component *parent;
-	struct fmd_component *child;
+	struct fmd_ld *ld;
 	char id[FMD_MAX_ID_LEN];
 
 	/* Try direct ID lookup first */
@@ -472,16 +499,10 @@ struct fmd_ld *fmd_topology_find_ld(struct fmd_topology *topo,
 
 	/* Fall back to iterating children */
 	pthread_rwlock_rdlock(&topo->lock);
-	fmd_for_each_child_type(parent, child, FMD_COMPONENT_LD) {
-		struct fmd_ld *ld = fmd_to_ld(child);
-		if (ld->ld_id == ld_id) {
-			pthread_rwlock_unlock(&topo->lock);
-			return ld;
-		}
-	}
+	ld = fmd_device_find_ld(parent, ld_id);
 	pthread_rwlock_unlock(&topo->lock);
 
-	return NULL;
+	return ld;
 }
 
 struct fmd_mem_domain *fmd_topology_find_domain(struct fmd_topology *topo, const char *id)
@@ -973,7 +994,7 @@ struct fmd_head *fmd_topology_find_head(struct fmd_topology *topo,
 					const char *mhd_id, uint8_t head_id)
 {
 	struct fmd_mhd *mhd;
-	struct fmd_component *child;
+	struct fmd_head *head;
 	char id[FMD_MAX_ID_LEN];
 
 	mhd = fmd_topology_find_mhd(topo, mhd_id);
@@ -988,16 +1009,10 @@ struct fmd_head *fmd_topology_find_head(struct fmd_topology *topo,
 
 	/* Fall back to iterating children */
 	pthread_rwlock_rdlock(&topo->lock);
-	fmd_for_each_child_type(&mhd->base, child, FMD_COMPONENT_HEAD) {
-		struct fmd_head *head = fmd_to_head(child);
-		if (head->head_id == head_id) {
-			pthread_rwlock_unlock(&topo->lock);
-			return head;
-		}
-	}
+	head = fmd_mhd_find_head(mhd, head_id);
 	pthread_rwlock_unlock(&topo->lock);
 
-	return NULL;
+	return head;
 }
 
 

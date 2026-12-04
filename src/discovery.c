@@ -756,18 +756,6 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 }
 
 
-/* Head @idx of @mhd, or NULL */
-static struct fmd_head *mhd_head(struct fmd_mhd *mhd, int idx)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(&mhd->base, child, FMD_COMPONENT_HEAD) {
-		if (fmd_to_head(child)->head_id == idx)
-			return fmd_to_head(child);
-	}
-	return NULL;
-}
-
 /*
  * The LD Map of Get Multi-Headed Info (5500h) into @map, one entry for each
  * pool LD: "Port number of the head to which each LD is assigned, starting
@@ -1126,7 +1114,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			per_head[h]++;
 	}
 	for (i = 0; i < mhd->num_heads && i < FMD_MAX_HEADS; i++) {
-		struct fmd_head *head = mhd_head(mhd, i);
+		struct fmd_head *head = fmd_mhd_find_head(mhd, i);
 
 		if (!head)
 			continue;
@@ -1204,7 +1192,7 @@ static void mhd_route_found(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			    struct fmd_port *port)
 {
 	int idx = role == FMD_CCI_HEAD_FMLD ? fmld_route_head(mhd) : -1;
-	struct fmd_head *head = idx >= 0 ? mhd_head(mhd, idx) : NULL;
+	struct fmd_head *head = idx >= 0 ? fmd_mhd_find_head(mhd, idx) : NULL;
 
 	fmd_mhd_add_route(mhd, ep, ti, role, idx, msg_limit);
 	if (port && head && !port->head && !port->base.first_child) {
@@ -1744,12 +1732,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	if (state == 0xf)
 		return;
 
-	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
-		if (fmd_to_port(child)->port_number == pinfo->port_id) {
-			port = fmd_to_port(child);
-			break;
-		}
-	}
+	port = fmd_switch_find_port(sw, pinfo->port_id);
 	known = port != NULL;
 
 	if (!known) {
@@ -4015,17 +3998,6 @@ out:
 	return got ? (int)got : -EIO;
 }
 
-/* the LD of @dev whose LD-ID (pool index of a Multi-Headed device) is @id */
-static struct fmd_ld *dev_ld(struct fmd_component *dev, unsigned int id)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)
-		if (fmd_to_ld(child)->ld_id == id)
-			return fmd_to_ld(child);
-	return NULL;
-}
-
 /*
  * @ld's allocation has been read: it is known again, and the journal's
  * record of a Set LD Allocations whose outcome was not known is ended
@@ -4146,7 +4118,7 @@ int fmd_ld_alloc_refresh(struct fmd_ctx *ctx, struct fmd_component *dev)
 
 	ld_alloc_set_granularity(dev, code);
 	for (int i = 0; i < got; i++) {
-		struct fmd_ld *ld = dev_ld(dev, i);
+		struct fmd_ld *ld = fmd_device_find_ld(dev, i);
 
 		if (!ld)
 			continue;
@@ -4293,7 +4265,7 @@ int fmd_ld_alloc_set(struct fmd_ctx *ctx, struct fmd_component *dev,
 static int read_and_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_component *dev,
 				      uint8_t ld_id, uint64_t size_bytes)
 {
-	struct fmd_ld *ld = dev_ld(dev, ld_id);
+	struct fmd_ld *ld = fmd_device_find_ld(dev, ld_id);
 	int rc;
 
 	if (!ld) {
