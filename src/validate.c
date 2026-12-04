@@ -126,10 +126,12 @@ static void check_capacity(struct validation *v, const char *id, uint64_t total,
 }
 
 /*
- * Dynamic Capacity regions and extents: the region of Table 8-347 (to which
- * Table 7-68 refers) and the extent of Table 8-230 (to which Table 7-71
- * refers).
+ * Dynamic Capacity regions and extents, checked by check_dc_sharing(),
+ * check_dc_tags() and check_dcd() below: the region of Table 8-347 (to
+ * which Table 7-68 refers) and the extent of Table 8-230 (to which Table
+ * 7-71 refers).
  */
+
 /* An all-zero Tag, which cxl-fmd takes for no tag */
 static bool tag_is_zero(const uint8_t *tag)
 {
