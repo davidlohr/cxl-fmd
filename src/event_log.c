@@ -616,10 +616,10 @@ void fmd_dc_record_keep(struct fmd_component *dev,
 	uint8_t type = rec->data[0];
 
 	if (record_kind(rec->uuid) != KIND_DYNAMIC_CAPACITY ||
-	    (type != 0x04 && type != 0x05) || dev->type == FMD_COMPONENT_MHD)
+	    !fmd_dc_event_is_fm(type) || dev->type == FMD_COMPONENT_MHD)
 		return;
 
-	comp = fmd_dc_host_component(dev, rec->data[2] | (rec->data[3] << 8));
+	comp = fmd_dc_host_component(dev, fmd_dc_event_host_id(rec));
 	if (comp)
 		fmd_log_add(comp, FMD_LOG_DYNAMIC_CAPACITY, rec);
 }
@@ -735,9 +735,11 @@ static void entry_message(const struct fmd_log_entry *entry, char *buf, size_t l
 			 "event of a reserved type");
 		return;
 	case KIND_DYNAMIC_CAPACITY:	/* Table 8-229: 30h Type, 32h Host ID */
-		snprintf(buf, len, "Host %d: %s", rec->data[2] | (rec->data[3] << 8),
-			 rec->data[0] == 0x04 ? "Add Capacity Response" :
-			 rec->data[0] == 0x05 ? "Capacity Released" :
+		snprintf(buf, len, "Host %d: %s", fmd_dc_event_host_id(rec),
+			 rec->data[0] == FMD_DC_EVENT_ADD_RESPONSE ?
+				"Add Capacity Response" :
+			 rec->data[0] == FMD_DC_EVENT_RELEASED ?
+				"Capacity Released" :
 			 "Dynamic Capacity event of a type for the host");
 		return;
 	case -1:

@@ -253,7 +253,7 @@ static int parse_dc_record(struct fmd_component *comp, size_t idx,
 			   json_t *item, struct cxlmi_event_record *rec)
 {
 	static const uint8_t dc_uuid[16] = FMD_DC_EVENT_UUID;
-	int host = rec->data[2] | (rec->data[3] << 8);
+	int host = fmd_dc_event_host_id(rec);
 
 	if (!fmd_memdev_dcd(comp) || comp->type == FMD_COMPONENT_MHD) {
 		load_error("%s: event record %zu: a dynamic_capacity record of a "
@@ -265,7 +265,7 @@ static int parse_dc_record(struct fmd_component *comp, size_t idx,
 			   "dynamic_capacity kind", comp->id, idx);
 		return -1;
 	}
-	if (rec->data[0] != 0x04 && rec->data[0] != 0x05) {
+	if (!fmd_dc_event_is_fm(rec->data[0])) {
 		load_error("%s: event record %zu: type %02xh is the host's: only "
 			   "04h and 05h are reported to the FM", comp->id, idx,
 			   rec->data[0]);

@@ -32,8 +32,6 @@
 
 /* Dynamic Capacity Event Log (CXL r4.0 Section 8.2.10.2.2 and Table 8-229) */
 #define DC_EVENT_LOG		4
-#define DC_EVENT_ADD_RESPONSE	0x04
-#define DC_EVENT_RELEASED	0x05
 #define DC_EVENT_MAX_PAGES	16
 
 static const uint8_t dc_event_uuid[0x10] = FMD_DC_EVENT_UUID;
@@ -2582,14 +2580,14 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 		for (int i = 0; i < rsp->record_count; i++) {
 			struct cxlmi_event_record *rec = &rsp->records[i];
 			uint8_t type = rec->data[0];
-			int host = rec->data[2] | (rec->data[3] << 8);
+			int host = fmd_dc_event_host_id(rec);
 
 			clr->handles[i] = rec->handle;
 			/* the record is gone once cleared: kept for Redfish */
 			fmd_dc_record_keep(dev, rec);
 			if (memcmp(rec->uuid, dc_event_uuid, sizeof(dc_event_uuid)))
 				continue;
-			if (type != DC_EVENT_ADD_RESPONSE && type != DC_EVENT_RELEASED)
+			if (!fmd_dc_event_is_fm(type))
 				continue;
 			if (host > FMD_DC_MAX_HOST_ID) {
 				fmd_warn(ctx, "%s: DC event record names host %d, past LD 255",
@@ -2598,7 +2596,7 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 			}
 			hosts[host / 8] |= 1 << (host % 8);
 			named = true;
-			if (type == DC_EVENT_ADD_RESPONSE)
+			if (type == FMD_DC_EVENT_ADD_RESPONSE)
 				dc_tasks_add_response(ctx, dev, host, rec->handle,
 						      rec->data);
 			/* before the clear: the record will not name it again */

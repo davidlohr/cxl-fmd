@@ -2702,6 +2702,23 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 	0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,			\
 	0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a,			\
 }
+/* The Host ID of a Dynamic Capacity Event Record, Bytes 32h-33h (Table 8-229) */
+static inline int fmd_dc_event_host_id(const struct cxlmi_event_record *rec)
+{
+	return rec->data[2] | (rec->data[3] << 8);
+}
+/* Dynamic Capacity Event Types of the FM (Table 8-229) */
+#define FMD_DC_EVENT_ADD_RESPONSE	0x04	/* Add Capacity Response */
+#define FMD_DC_EVENT_RELEASED		0x05	/* Capacity Released */
+/*
+ * Whether a Dynamic Capacity Event Type is one of the FM's: Add Capacity
+ * Response (04h) or Capacity Released (05h)
+ */
+static inline bool fmd_dc_event_is_fm(uint8_t type)
+{
+	return type == FMD_DC_EVENT_ADD_RESPONSE ||
+	       type == FMD_DC_EVENT_RELEASED;
+}
 /* Event Record Identifiers of Physical and Virtual Switch Event Records (Table 8-221) */
 #define FMD_PHYSICAL_SWITCH_EVENT_UUID {				\
 	0x77, 0xcf, 0x92, 0x71, 0x9c, 0x02, 0x47, 0x0b,			\
