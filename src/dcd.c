@@ -3983,52 +3983,64 @@ static void mock_offer_answer(struct fmd_ctx *ctx, struct fmd_component *dev,
 	}
 }
 
+/*
+ * A release the host carries out, @o, unlinked: all of it, or "part", the
+ * first extent of it and nothing more (a host "may call Release Dynamic
+ * Capacity multiple times, returning different portions of the total
+ * capacity over time", Section 9.13.3; this one stops after one).
+ */
+static void mock_release_answer(struct fmd_ctx *ctx, struct fmd_component *dev,
+				struct fmd_dc_mock_offer *o, enum fmd_dc_mock_answer answer)
+{
+	mock_release_apply(ctx, dev, o->host_id, o->pieces,
+			   answer == FMD_DC_MOCK_PART ? 1 : o->n);
+	fmd_info(ctx, "%s: mock host %d carried out a release%s", dev->id,
+		 o->host_id, answer == FMD_DC_MOCK_PART ? ", in part" : "");
+}
+
+/*
+ * A turn of the event loop for what the mock host is to answer in @list:
+ * each one whose turns are up is unlinked, answered @answer by @act and
+ * freed; the others wait a turn less. Whether any was answered.
+ */
+static bool mock_answer_due(struct fmd_ctx *ctx, struct fmd_component *dev,
+			    struct fmd_dc_mock_offer **list, enum fmd_dc_mock_answer answer,
+			    void (*act)(struct fmd_ctx *ctx, struct fmd_component *dev,
+					struct fmd_dc_mock_offer *o,
+					enum fmd_dc_mock_answer answer))
+{
+	struct fmd_dc_mock_offer **pp, *o;
+	bool changed = false;
+
+	for (pp = list; (o = *pp); ) {
+		if (answer == FMD_DC_MOCK_NEVER || o->ticks > 0) {
+			if (o->ticks > 0)
+				o->ticks--;
+			pp = &o->next;
+			continue;
+		}
+		*pp = o->next;
+		act(ctx, dev, o, answer);
+		free(o->pieces);
+		free(o);
+		changed = true;
+	}
+	return changed;
+}
+
 void fmd_dc_mock_tick(struct fmd_ctx *ctx, struct fmd_component *dev)
 {
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
-	struct fmd_dc_mock_offer **pp, *o;
-	bool changed = false;
+	bool changed;
 
 	if (!dcd || !dcd->mock_host.set)
 		return;
 
-	for (pp = &dcd->mock_offers; (o = *pp); ) {
-		if (dcd->mock_host.add == FMD_DC_MOCK_NEVER || o->ticks > 0) {
-			if (o->ticks > 0)
-				o->ticks--;
-			pp = &o->next;
-			continue;
-		}
-		*pp = o->next;
-		mock_offer_answer(ctx, dev, o, dcd->mock_host.add);
-		free(o->pieces);
-		free(o);
+	changed = mock_answer_due(ctx, dev, &dcd->mock_offers, dcd->mock_host.add,
+				  mock_offer_answer);
+	if (mock_answer_due(ctx, dev, &dcd->mock_releases, dcd->mock_host.release,
+			    mock_release_answer))
 		changed = true;
-	}
-
-	/*
-	 * A release the host carries out: all of it, or "part", the first
-	 * extent of it and nothing more (a host "may call Release Dynamic
-	 * Capacity multiple times, returning different portions of the total
-	 * capacity over time", Section 9.13.3; this one stops after one).
-	 */
-	for (pp = &dcd->mock_releases; (o = *pp); ) {
-		if (dcd->mock_host.release == FMD_DC_MOCK_NEVER || o->ticks > 0) {
-			if (o->ticks > 0)
-				o->ticks--;
-			pp = &o->next;
-			continue;
-		}
-		*pp = o->next;
-		mock_release_apply(ctx, dev, o->host_id, o->pieces,
-				   dcd->mock_host.release == FMD_DC_MOCK_PART ? 1 : o->n);
-		fmd_info(ctx, "%s: mock host %d carried out a release%s", dev->id,
-			 o->host_id, dcd->mock_host.release == FMD_DC_MOCK_PART ?
-			 ", in part" : "");
-		free(o->pieces);
-		free(o);
-		changed = true;
-	}
 
 	if (changed)
 		mock_dc_changed(dev);
