@@ -406,6 +406,15 @@ enum fmd_vppb_binding_status {
 #define FMD_VPPB_NO_LD   0xFF
 
 /*
+ * Whether a vPPB of Binding Status @status has a Bound Port ID: it is
+ * "Valid only when Binding Status is 02h or 03h" (CXL r4.0 Table 7-34).
+ */
+static inline bool fmd_vppb_port_bound(enum fmd_vppb_binding_status status)
+{
+	return status == FMD_VPPB_BOUND_PHYSICAL_PORT || status == FMD_VPPB_BOUND_LD;
+}
+
+/*
  * vPPB Unbind Options (CXL r4.0 Section 7.6.7.2.3)
  */
 enum fmd_unbind_option {

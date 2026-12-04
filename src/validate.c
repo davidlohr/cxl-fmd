@@ -730,8 +730,7 @@ static void check_switch(struct validation *v, struct fmd_switch *sw)
 					sw->base.id, vppb->vppb_id, vcs->vcs_id,
 					vppb->binding_status, vppb->bound_ld_id);
 
-			if (vppb->binding_status != FMD_VPPB_BOUND_PHYSICAL_PORT &&
-			    vppb->binding_status != FMD_VPPB_BOUND_LD)
+			if (!fmd_vppb_port_bound(vppb->binding_status))
 				continue;
 
 			/*
@@ -839,8 +838,7 @@ static void check_switch(struct validation *v, struct fmd_switch *sw)
 				for (int q = (i2 == i) ? p + 1 : 0; q < vcs2->num_vppbs; q++) {
 					struct fmd_vppb *o = &vcs2->vppbs[q];
 
-					if ((o->binding_status != FMD_VPPB_BOUND_PHYSICAL_PORT &&
-					     o->binding_status != FMD_VPPB_BOUND_LD) ||
+					if (!fmd_vppb_port_bound(o->binding_status) ||
 					    o->bound_port_id != vppb->bound_port_id)
 						continue;
 					if (vppb->binding_status == FMD_VPPB_BOUND_LD &&

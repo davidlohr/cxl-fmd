@@ -1399,8 +1399,7 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 static void decode_vppb_binding(struct fmd_vppb *vppb,
 				const struct cxlmi_cmd_fmapi_vppb_info *src)
 {
-	bool port_valid = src->binding_status == FMD_VPPB_BOUND_PHYSICAL_PORT ||
-			  src->binding_status == FMD_VPPB_BOUND_LD;
+	bool port_valid = fmd_vppb_port_bound(src->binding_status);
 
 	vppb->bound_port_id = port_valid ? src->bound_port_id : 0;
 	vppb->bound_ld_id = src->binding_status == FMD_VPPB_BOUND_LD ?
@@ -3224,9 +3223,7 @@ struct fmd_vppb *fmd_switch_bind_target_user(struct fmd_switch *sw,
 		for (int i = 0; i < vcs->num_vppbs; i++) {
 			struct fmd_vppb *vppb = &vcs->vppbs[i];
 
-			/* Bound Port ID is valid only for these two */
-			if (vppb->binding_status != FMD_VPPB_BOUND_PHYSICAL_PORT &&
-			    vppb->binding_status != FMD_VPPB_BOUND_LD)
+			if (!fmd_vppb_port_bound(vppb->binding_status))
 				continue;
 			if (vppb->bound_port_id != port_id)
 				continue;

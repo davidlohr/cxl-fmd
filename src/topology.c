@@ -1053,8 +1053,7 @@ void fmd_switch_resolve_vppb_bindings(struct fmd_topology *topo, struct fmd_swit
 			vppb->ld = NULL;
 
 			/* Resolve port reference */
-			if (vppb->binding_status == FMD_VPPB_BOUND_PHYSICAL_PORT ||
-			    vppb->binding_status == FMD_VPPB_BOUND_LD) {
+			if (fmd_vppb_port_bound(vppb->binding_status)) {
 				vppb->port = fmd_topology_find_port(topo,
 								   sw->base.id,
 								   vppb->bound_port_id);
