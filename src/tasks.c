@@ -136,7 +136,7 @@ struct fmd_task *fmd_dc_task_new(struct fmd_ctx *ctx, enum fmd_task_kind kind)
 	if (!task || !task->dc) {
 		fmd_err(ctx, "no task for a Dynamic Capacity %s: nothing is sent",
 			kind == FMD_TASK_DC_ADD ? "add" : "release");
-		free(task);
+		task_free(task);
 		return NULL;
 	}
 	task->kind = kind;
@@ -202,7 +202,7 @@ struct fmd_task *fmd_task_activate(struct fmd_ctx *ctx, struct fmd_task *task,
 		fmd_err(ctx, "%s: no task for the %s of vPPB %d in VCS %d",
 			task->switch_id, fmd_task_bind_verb(task->kind),
 			task->vppb_id, task->vcs_id);
-		free(task);
+		task_free(task);
 		return NULL;
 	}
 
@@ -350,7 +350,7 @@ struct fmd_task *fmd_task_recover_vppb(struct fmd_ctx *ctx, const char *id,
 				FMD_BIND_OP_BIND : FMD_BIND_OP_UNBIND,
 				unbind_option, id, before);
 	if (!op) {
-		free(task);
+		task_free(task);
 		return NULL;
 	}
 	op->lost = true;
