@@ -1121,6 +1121,34 @@ static void parse_host_bases(const char *what, json_t *obj,
 }
 
 /*
+ * The region of the file's "regions" whose base to base + length holds
+ * @dpa, for capacity @len there; -1, with the error logged, if @len is 0
+ * or no region holds it
+ */
+static int extent_region(const char *what,
+			 const uint64_t region_base[FMD_MAX_DC_REGIONS],
+			 const uint64_t region_len[FMD_MAX_DC_REGIONS],
+			 uint64_t dpa, uint64_t len)
+{
+	int rid = -1;
+
+	for (int r = 0; r < FMD_MAX_DC_REGIONS; r++) {
+		if (region_len[r] && dpa >= region_base[r] &&
+		    dpa < region_base[r] + region_len[r]) {
+			rid = r;
+			break;
+		}
+	}
+	if (len == 0 || rid < 0) {
+		load_error("%s: %" PRIu64 " MB is empty or is outside region "
+			   "base to base + length of every region",
+			   what, (uint64_t)(dpa / FMD_MIB));
+		return -1;
+	}
+	return rid;
+}
+
+/*
  * The region of host @h a DPA of that host's is in, bounded by its Region
  * Length as the mock allocates within it; -1 for none.
  */
@@ -1622,19 +1650,10 @@ static int parse_dcd(struct fmd_ctx *ctx, json_t *jdev, struct fmd_component *de
 							jpend ? json_is_true(jpend) : pending);
 				}
 			} else {
-				for (int r = 0; r < FMD_MAX_DC_REGIONS; r++) {
-					if (region_len[r] && dpa >= region_base[r] &&
-					    dpa < region_base[r] + region_len[r]) {
-						rid = r;
-						break;
-					}
-				}
-				if (len == 0 || rid < 0) {
-					load_error("%s: %" PRIu64 " MB is empty or is outside region "
-						   "base to base + length of every region",
-						   what, (uint64_t)(dpa / FMD_MIB));
+				rid = extent_region(what, region_base, region_len,
+						    dpa, len);
+				if (rid < 0)
 					continue;
-				}
 
 				parse_host_set(what, item, dcd->num_hosts, 1, hosts);
 				for (int h = 0; h < dcd->num_hosts; h++) {
@@ -1667,17 +1686,11 @@ static int parse_dcd(struct fmd_ctx *ctx, json_t *jdev, struct fmd_component *de
 						   "fm_referenced", what);
 					continue;
 				}
-				for (int r = 0; rid < 0 && r < FMD_MAX_DC_REGIONS; r++) {
-					if (region_len[r] && dpa >= region_base[r] &&
-					    dpa < region_base[r] + region_len[r])
-						rid = r;
-				}
-				if (len == 0 || rid < 0) {
-					load_error("%s: %" PRIu64 " MB is empty or is outside region "
-						   "base to base + length of every region",
-						   what, (uint64_t)(dpa / FMD_MIB));
+				if (rid < 0)
+					rid = extent_region(what, region_base,
+							    region_len, dpa, len);
+				if (rid < 0)
 					continue;
-				}
 				hold = calloc(1, sizeof(*hold));
 				if (!hold)
 					continue;
