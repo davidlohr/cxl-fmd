@@ -3159,6 +3159,8 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 			   const uint8_t tag[FMD_DC_TAG_LEN], bool add)
 {
+	const char *what = add ? "Dynamic Capacity Add Reference" :
+			   "Dynamic Capacity Remove Reference";
 	struct cxlmi_tunnel_info tbuf, *ti;
 	struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
 	int rc;
@@ -3176,8 +3178,7 @@ static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	}
 
 	if (rc) {
-		dc_cmd_failed(ctx, dev, add ? "Dynamic Capacity Add Reference" :
-			      "Dynamic Capacity Remove Reference", rc);
+		dc_cmd_failed(ctx, dev, what, rc);
 		/* the tag list is to be read again */
 		if (rc < 0 && !fmd_memdev_dcd(dev)->tags.unsupported)
 			fmd_memdev_dcd(dev)->tags.known = false;
@@ -3188,9 +3189,7 @@ static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	rc = hw_refresh_tags(ctx, dev, ep, ti);
 	if (rc || fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
 		fmd_warn(ctx, "%s: %s was carried out, but the tag list could not "
-			 "be read after it", dev->id,
-			 add ? "Dynamic Capacity Add Reference" :
-			 "Dynamic Capacity Remove Reference");
+			 "be read after it", dev->id, what);
 		return FMD_DC_ACCEPTED_STALE;
 	}
 	return 0;
