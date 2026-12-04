@@ -154,7 +154,8 @@ static inline char *format_cxl_timestamp(uint64_t timestamp_ns)
 
 /*
  * Parse ISO 8601 DateTimeOffset to CXL timestamp (nanoseconds since Unix epoch).
- * Accepts formats: YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DDTHH:MM:SS+00:00
+ * Only the leading YYYY-MM-DDTHH:MM:SS is read, and taken as UTC: whatever
+ * follows it ("Z", "+00:00", any other offset or anything else) is ignored.
  * Returns nanoseconds since epoch, or 0 on parse error.
  */
 static inline uint64_t parse_cxl_timestamp(const char *str)
