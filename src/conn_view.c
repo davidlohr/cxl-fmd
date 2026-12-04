@@ -400,17 +400,6 @@ static const struct fmd_host *vcs_host(const struct fmd_ctx *ctx,
 	return NULL;
 }
 
-static struct fmd_port *switch_port(const struct fmd_switch *sw, uint8_t number)
-{
-	struct fmd_component *child;
-
-	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
-		if (fmd_to_port(child)->port_number == number)
-			return fmd_to_port(child);
-	}
-	return NULL;
-}
-
 /*
  * The Connection of vPPB @vppb of VCS @vcs of @sw, -ENOENT if it gives
  * none (see fmd_conn_for_each()). Which vPPBs give one, and their state,
@@ -456,7 +445,7 @@ static int build_view(const struct fmd_ctx *ctx, const struct fmd_switch *sw,
 		return -ENOENT;
 	}
 
-	port = switch_port(sw, key.port_id);
+	port = fmd_switch_find_port(sw, key.port_id);
 	if (port)
 		dev = port_device(port);
 

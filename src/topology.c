@@ -378,7 +378,7 @@ static struct fmd_component *find_of_type(struct fmd_topology *topo,
 	return comp && comp->type == type ? comp : NULL;
 }
 
-struct fmd_port *fmd_switch_find_port(struct fmd_switch *sw, int port_number)
+struct fmd_port *fmd_switch_find_port(const struct fmd_switch *sw, int port_number)
 {
 	struct fmd_component *child;
 

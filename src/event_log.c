@@ -898,7 +898,7 @@ static const char *switch_origin(struct fmd_switch *sw, const struct fmd_log_ent
 				 char *buf, size_t len)
 {
 	const struct cxlmi_event_record *rec = &e->record;
-	struct fmd_component *child;
+	struct fmd_port *p;
 	int kind = record_kind(rec->uuid);
 	int port = kind == KIND_PHYSICAL_SWITCH ? rec->data[0] :
 		   kind == KIND_MLD_PORT ? rec->data[1] : -1;
@@ -914,14 +914,12 @@ static const char *switch_origin(struct fmd_switch *sw, const struct fmd_log_ent
 	}
 	if (port < 0)
 		return NULL;
-	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
-		if (fmd_to_port(child)->port_number == port) {
-			snprintf(buf, len, "/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s",
-				 sw->base.id, child->id);
-			return buf;
-		}
-	}
-	return NULL;
+	p = fmd_switch_find_port(sw, port);
+	if (!p)
+		return NULL;
+	snprintf(buf, len, "/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s",
+		 sw->base.id, p->base.id);
+	return buf;
 }
 
 /*
