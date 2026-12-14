@@ -4882,15 +4882,16 @@ static int cover_ports(struct fmd_ctx *ctx, const struct fmd_component *dev,
 		struct fmd_switch *sw;
 		struct fmd_port *port;
 
-		if (!r->tunnel.level)
+		/* through a switch port, the first hop of its path */
+		if (r->path.hop[0].type != CXLMI_TUNNEL_HOP_PORT)
 			continue;
 		sw = switch_on_ep(ctx, r->ep);
 		port = sw ? fmd_topology_find_port(&ctx->topology,
 						   sw->base.id,
-						   r->tunnel.port) : NULL;
+						   r->path.hop[0].id) : NULL;
 		if (!port || port->head)
 			continue;
-		n = cover_add(p, n, sw, r->tunnel.port, FMD_LD_NONE, true);
+		n = cover_add(p, n, sw, r->path.hop[0].id, FMD_LD_NONE, true);
 	}
 	return n;
 }

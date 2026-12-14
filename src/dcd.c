@@ -1602,7 +1602,8 @@ static struct cxlmi_endpoint *dcd_ep(struct fmd_component *dev,
 	struct cxlmi_endpoint *ep;
 
 	if (dev->type == FMD_COMPONENT_MHD)
-		return fmd_mhd_pool_route(fmd_to_mhd(dev), &ep, ti) ? NULL : ep;
+		return fmd_mhd_pool_route(fmd_to_mhd(dev), &ep, ti, buf) ?
+		       NULL : ep;
 	*ti = dcd_tunnel(dev, buf);
 	return dev->ep;
 }

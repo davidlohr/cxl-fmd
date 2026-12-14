@@ -475,17 +475,26 @@ static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
 }
 
 /*
- * The tunnel to @mld's own CCI: none if it is attached directly, through
- * its switch port otherwise. Written to @buf, as fmd_mld_ld_tunnel() does.
+ * The path to @mld's own CCI: no hops if it is attached directly, through
+ * its switch port otherwise
+ */
+static struct fmd_path mld_path(const struct fmd_mld *mld)
+{
+	if (mld->switch_port < 0)
+		return FMD_PATH();
+	return FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, (uint16_t)mld->switch_port });
+}
+
+/*
+ * The tunnel to @mld's own CCI, along mld_path(): CXLMI_NO_TUNNEL, or
+ * @buf, as fmd_path_tunnel() writes it
  */
 static struct cxlmi_tunnel_info *mld_tunnel(const struct fmd_mld *mld,
 					    struct cxlmi_tunnel_info *buf)
 {
-	if (mld->switch_port < 0)
-		return CXLMI_NO_TUNNEL;
-	/* CXLMI_TUNNEL_SWITCH() is a compound literal of this block */
-	*buf = *CXLMI_TUNNEL_SWITCH(mld->switch_port);
-	return buf;
+	struct fmd_path path = mld_path(mld);
+
+	return fmd_path_tunnel(&path, buf);
 }
 
 /*
@@ -856,7 +865,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	struct cxlmi_cmd_fmapi_get_head_info_rsp *head_rsp = NULL;
 	struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = { 0 };
 	struct cxlmi_endpoint *ep, *pool_ep;
-	struct cxlmi_tunnel_info *ti;
+	struct cxlmi_tunnel_info *ti, pool_tbuf;
 	size_t mh_rsp_size;
 	size_t head_rsp_size;
 	uint8_t head_port[FMD_MAX_HEADS];	/* Port Number of each head */
@@ -920,7 +929,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 		return 1;
 	}
 	/* answered with no tunnel: the LD Pool CCI (enum fmd_cci_role) */
-	fmd_mhd_add_route(mhd, ep, CXLMI_NO_TUNNEL, FMD_CCI_POOL, -1,
+	fmd_mhd_add_route(mhd, ep, NULL, FMD_CCI_POOL, -1,
 			  mhd->base.msg_limit);
 
 	/*
@@ -931,7 +940,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	 * as large as the allocations of its pool LDs, which is no more than
 	 * what it has (cxl-fmd's choice).
 	 */
-	if (!fmd_mhd_pool_route(mhd, &pool_ep, &ti) &&
+	if (!fmd_mhd_pool_route(mhd, &pool_ep, &ti, &pool_tbuf) &&
 	    !cxlmi_cmd_fmapi_get_ld_info(pool_ep, ti, &ld_info) &&
 	    ld_info.memory_size) {
 		mhd->pool_capacity = ld_info.memory_size;
@@ -1178,7 +1187,7 @@ static int fmld_route_head(struct fmd_mhd *mhd)
 }
 
 /*
- * @mhd is reached on @ep, through @ti, at a CCI of @role: through switch
+ * @mhd is reached on @ep, along @path, at a CCI of @role: through switch
  * port @port (NULL: on an endpoint of its own). The route is kept (struct
  * fmd_route). The FM-owned LD of a head on a switch port places the head
  * there when fmld_route_head() can tell which it is, and the port then
@@ -1187,14 +1196,14 @@ static int fmld_route_head(struct fmd_mhd *mhd)
  */
 static void mhd_route_found(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			    struct cxlmi_endpoint *ep,
-			    const struct cxlmi_tunnel_info *ti,
+			    const struct fmd_path *path,
 			    enum fmd_cci_role role, uint16_t msg_limit,
 			    struct fmd_port *port)
 {
 	int idx = role == FMD_CCI_HEAD_FMLD ? fmld_route_head(mhd) : -1;
 	struct fmd_head *head = idx >= 0 ? fmd_mhd_find_head(mhd, idx) : NULL;
 
-	fmd_mhd_add_route(mhd, ep, ti, role, idx, msg_limit);
+	fmd_mhd_add_route(mhd, ep, path, role, idx, msg_limit);
 	if (port && head && !port->head && !port->base.first_child) {
 		head->port = port;
 		port->head = head;
@@ -1233,8 +1242,10 @@ static void head_left_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		for (int i = 0; i < mhd->nroutes; i++) {
 			const struct fmd_route *r = &mhd->routes[i];
 
-			if (r->ep == port->base.ep && r->tunnel.level == 1 &&
-			    !r->tunnel.mhd && r->tunnel.port == port->port_number)
+			if (r->ep == port->base.ep &&
+			    fmd_path_len(&r->path) == 1 &&
+			    r->path.hop[0].type == CXLMI_TUNNEL_HOP_PORT &&
+			    r->path.hop[0].id == port->port_number)
 				mhd->routes[i--] = mhd->routes[--mhd->nroutes];
 		}
 	}
@@ -1326,8 +1337,12 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 			 * is its FM-owned LD.
 			 */
 			if (known && known->type == FMD_COMPONENT_MHD) {
+				struct fmd_path path = FMD_PATH(
+					{ CXLMI_TUNNEL_HOP_PORT,
+					  (uint16_t)port->port_number });
+
 				mhd_route_found(ctx, fmd_to_mhd(known), port->base.ep,
-						CXLMI_TUNNEL_SWITCH(port->port_number),
+						&path,
 						FMD_CCI_HEAD_FMLD,
 						tunnelled_msg_limit(&port->base), port);
 				break;
@@ -1398,8 +1413,7 @@ static void decode_vppb_binding(struct fmd_vppb *vppb,
 	vppb->bound_ld_id = src->binding_status == FMD_VPPB_BOUND_LD ?
 			    src->bound_ld_id : FMD_VPPB_NO_LD;
 	vppb->bound_pbr_id = src->binding_status == FMD_VPPB_BOUND_PBR ?
-			     (uint16_t)(src->bound_port_id |
-					(src->bound_ld_id & 0x0f) << 8) : 0;
+			     CXLMI_VPPB_BOUND_PID(src) : 0;
 }
 
 /*
@@ -1426,7 +1440,6 @@ static int query_vcs(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t vcs_id,
 		free(rsp);
 		return -ENOMEM;
 	}
-	block = &rsp->vcs_info_list[0];
 
 	/*
 	 * Start vPPB and vPPB List Limit are there for "devices that have
@@ -1445,7 +1458,9 @@ static int query_vcs(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t vcs_id,
 		req->vcs_id_list[0] = vcs_id;
 
 		rc = cxlmi_cmd_fmapi_get_vcs_info(sw->base.ep, CXLMI_NO_TUNNEL, req, rsp);
-		if (rc || rsp->num_vcs == 0) {
+		/* the blocks differ in size: libcxlmi finds the first */
+		block = rc ? NULL : cxlmi_fmapi_vcs_info_block(rsp, want, 0);
+		if (rc || rsp->num_vcs == 0 || !block) {
 			fmd_dbg(ctx, "%s: VCS %d query failed", sw->base.id, vcs_id);
 			rc = -EIO;
 			break;
@@ -2217,8 +2232,7 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 			struct fmd_mld *mld = fmd_to_mld(known);
 
 			was.role = FMD_CCI_HEAD_FMLD;
-			/* left zeroed, no tunnel, for one attached directly */
-			(void)mld_tunnel(mld, &was.tunnel);
+			was.path = mld_path(mld);
 		}
 		if (known->parent && known->parent->type == FMD_COMPONENT_PORT)
 			port = fmd_to_port(known->parent);
@@ -2232,8 +2246,7 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 		/* @known is gone; the device is the MHD now */
 		comp = fmd_topology_find(&ctx->topology, dev_id);
 		if (comp && comp->type == FMD_COMPONENT_MHD && was.ep)
-			mhd_route_found(ctx, fmd_to_mhd(comp), was.ep,
-					was.tunnel.level ? &was.tunnel : CXLMI_NO_TUNNEL,
+			mhd_route_found(ctx, fmd_to_mhd(comp), was.ep, &was.path,
 					was.role, was.msg_limit, port);
 		return rc;
 	}
@@ -2249,7 +2262,7 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 		if (rc == 0)
 			role = FMD_CCI_HEAD_FMLD;
 	}
-	mhd_route_found(ctx, fmd_to_mhd(known), ep, CXLMI_NO_TUNNEL, role,
+	mhd_route_found(ctx, fmd_to_mhd(known), ep, NULL, role,
 			endpoint_msg_limit(ep, identify, from_sysfs), NULL);
 	return 1;
 }
@@ -3893,7 +3906,7 @@ static int ld_alloc_route(struct fmd_ctx *ctx, struct fmd_component *dev,
 	}
 	if (unlikely(fmd_is_mock(ctx)))
 		return -ENODEV;
-	return fmd_mhd_pool_route(fmd_to_mhd(dev), ep, ti);
+	return fmd_mhd_pool_route(fmd_to_mhd(dev), ep, ti, buf);
 }
 
 /* The Memory Granularity of @dev in bytes, as last read; 0 if not read */
@@ -4264,9 +4277,9 @@ static int read_and_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_component 
 	}
 	if (dev->type == FMD_COMPONENT_MHD && likely(!fmd_is_mock(ctx))) {
 		struct cxlmi_endpoint *ep;
-		struct cxlmi_tunnel_info *ti;
+		struct cxlmi_tunnel_info *ti, tbuf;
 
-		if (fmd_mhd_pool_route(fmd_to_mhd(dev), &ep, &ti)) {
+		if (fmd_mhd_pool_route(fmd_to_mhd(dev), &ep, &ti, &tbuf)) {
 			fmd_warn(ctx, "%s: no LD Pool CCI known: pool LD %d not changed",
 				 dev->id, ld_id);
 			return -EOPNOTSUPP;
@@ -4305,7 +4318,8 @@ int fmd_mld_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mld *mld,
  * FM-owned LD, or a CCI whose role is not known, is never taken for one.
  */
 int fmd_mhd_pool_route(struct fmd_mhd *mhd, struct cxlmi_endpoint **ep,
-		       struct cxlmi_tunnel_info **ti)
+		       struct cxlmi_tunnel_info **ti,
+		       struct cxlmi_tunnel_info *buf)
 {
 	for (int i = 0; i < mhd->nroutes; i++) {
 		struct fmd_route *r = &mhd->routes[i];
@@ -4314,7 +4328,7 @@ int fmd_mhd_pool_route(struct fmd_mhd *mhd, struct cxlmi_endpoint **ep,
 			       r->role != FMD_CCI_HEAD_MAILBOX))
 			continue;
 		*ep = r->ep;
-		*ti = r->tunnel.level ? &r->tunnel : CXLMI_NO_TUNNEL;
+		*ti = fmd_path_tunnel(&r->path, buf);
 		return 0;
 	}
 	return -EOPNOTSUPP;
@@ -4326,22 +4340,18 @@ int fmd_mhd_pool_route(struct fmd_mhd *mhd, struct cxlmi_endpoint **ep,
  * is known already is not added twice; past FMD_MAX_ROUTES, none is.
  */
 void fmd_mhd_add_route(struct fmd_mhd *mhd, struct cxlmi_endpoint *ep,
-		       const struct cxlmi_tunnel_info *ti, enum fmd_cci_role role,
+		       const struct fmd_path *path, enum fmd_cci_role role,
 		       int head, uint16_t msg_limit)
 {
 	struct fmd_route r = { .ep = ep, .role = role, .head = head,
 			       .msg_limit = msg_limit };
 
-	if (ti)
-		r.tunnel = *ti;
-	for (int i = 0; i < mhd->nroutes; i++) {
-		const struct cxlmi_tunnel_info *t = &mhd->routes[i].tunnel;
-
-		if (mhd->routes[i].ep == ep && t->level == r.tunnel.level &&
-		    (!t->level || (t->port == r.tunnel.port &&
-				   t->ld == r.tunnel.ld && t->mhd == r.tunnel.mhd)))
+	if (path)
+		r.path = *path;
+	for (int i = 0; i < mhd->nroutes; i++)
+		if (mhd->routes[i].ep == ep &&
+		    fmd_path_equal(&mhd->routes[i].path, &r.path))
 			return;
-	}
 	if (mhd->nroutes < FMD_MAX_ROUTES)
 		mhd->routes[mhd->nroutes++] = r;
 }

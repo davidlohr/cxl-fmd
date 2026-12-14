@@ -126,6 +126,22 @@ static uint16_t last_opcode(struct cxlmi_endpoint *ep)
 	return set << 8 | cmd;
 }
 
+/*
+ * Whether the last command @ep was sent went through the tunnel @want,
+ * CXLMI_NO_TUNNEL for none. A libcxlmi tunnel has no padding, so it is
+ * compared whole, with none of its fields read.
+ */
+static bool last_tunnel_is(struct cxlmi_endpoint *ep,
+			   const struct cxlmi_tunnel_info *want)
+{
+	struct cxlmi_tunnel_info ti, none;
+
+	memset(&none, 0, sizeof(none));
+	if (cxlmi_mock_get_last_tunnel(ep, &ti))
+		return false;
+	return !memcmp(&ti, want ? want : &none, sizeof(ti));
+}
+
 /* the last command sent to @ep and its payload; returns the payload size */
 static size_t last_payload(struct cxlmi_endpoint *ep, uint16_t *opcode,
 			   uint8_t *payload, size_t size)
@@ -2211,7 +2227,6 @@ static void test_o4_gate(void)
 	char id[FMD_MAX_ID_LEN], mld_id[FMD_MAX_ID_LEN], mem[FMD_MAX_ID_LEN + 8];
 	char dom_id[FMD_MAX_ID_LEN + 16], vchunk[FMD_MAX_ID_LEN + 16];
 	struct fmd_component *dom, *c;
-	struct cxlmi_tunnel_info ti;
 	unsigned int sent;
 	json_t *rsp = NULL;
 	const char *msg;
@@ -2332,10 +2347,10 @@ static void test_o4_gate(void)
 	ctx->config.allow_mctp_restricted = true;
 	answer(ep, 0x4504, NULL, 0);
 	rc = fmd_redfish_action_freeze_security_state(ctx, mld_id, mem, &msg);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(rc == 0 && last_opcode(ep) == 0x4504 && ti.level == 1 && ti.ld == 1,
-	      "allowed FreezeSecurityState of LD 1: %d, %04xh, level %d, LD %d",
-	      rc, last_opcode(ep), ti.level, ti.ld);
+	CHECK(rc == 0 && last_opcode(ep) == 0x4504 &&
+	      last_tunnel_is(ep, CXLMI_TUNNEL_MLD(1)),
+	      "allowed FreezeSecurityState of LD 1: %d, %04xh, to LD 1 %d",
+	      rc, last_opcode(ep), last_tunnel_is(ep, CXLMI_TUNNEL_MLD(1)));
 out:
 	fmd_ctx_free(ctx);
 	report("O4 commands are not sent as MCTP messages unless allowed", before);
@@ -2443,7 +2458,6 @@ static void test_ld_security(void)
 	struct fmd_sld *sld = direct_sld(ctx, &ep, 0x1106, 64, 8, 16, 4, 24);
 	char id[FMD_MAX_ID_LEN], mld_id[FMD_MAX_ID_LEN], mem[FMD_MAX_ID_LEN + 8];
 	uint8_t want[0x60];
-	struct cxlmi_tunnel_info ti;
 	struct fmd_ld *ld;
 	const char *msg;
 	unsigned int sent;
@@ -2607,15 +2621,17 @@ static void test_ld_security(void)
 	memcpy(want, "old", 3);
 	answer(ep, 0x4503, NULL, 0);
 	rc = ld_sec(ctx, mld_id, "1", "Unlock", user);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(rc == 0 && sent_payload(ep, 0x4503, want, 0x20) && ti.level == 1 && ti.ld == 1,
-	      "Unlock of LD 1: %d, level %d, LD %d", rc, ti.level, ti.ld);
+	CHECK(rc == 0 && sent_payload(ep, 0x4503, want, 0x20) &&
+	      last_tunnel_is(ep, CXLMI_TUNNEL_MLD(1)),
+	      "Unlock of LD 1: %d, to LD 1 %d", rc,
+	      last_tunnel_is(ep, CXLMI_TUNNEL_MLD(1)));
 	snprintf(mem, sizeof(mem), "%s_ld1", mld_id);
 	answer(ep, 0x4504, NULL, 0);
 	rc = fmd_redfish_action_freeze_security_state(ctx, mld_id, mem, &msg);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(rc == 0 && last_opcode(ep) == 0x4504 && ti.level == 1 && ti.ld == 1,
-	      "Memory FreezeSecurityState of LD 1: %d, level %d, LD %d", rc, ti.level, ti.ld);
+	CHECK(rc == 0 && last_opcode(ep) == 0x4504 &&
+	      last_tunnel_is(ep, CXLMI_TUNNEL_MLD(1)),
+	      "Memory FreezeSecurityState of LD 1: %d, to LD 1 %d", rc,
+	      last_tunnel_is(ep, CXLMI_TUNNEL_MLD(1)));
 	CHECK(ld_sec(ctx, mld_id, "7", "Unlock", user) == -ENOENT, "an LD that is not there");
 out:
 	fmd_ctx_free(ctx);
@@ -2927,7 +2943,6 @@ static void test_switch_sld_placeholder(void)
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *ep = new_device(ctx);
 	char sw_id[FMD_MAX_ID_LEN], id[FMD_MAX_ID_LEN + 16];
-	struct cxlmi_tunnel_info ti = { 0 };
 	struct fmd_component *sld, *mld;
 	int before = failures, rc;
 	unsigned int sent;
@@ -2971,10 +2986,10 @@ static void test_switch_sld_placeholder(void)
 	if (mld) {
 		answer(ep, 0x0300, (uint8_t[8]){ 1 }, 8);
 		CHECK(fmd_get_device_timestamp(mld) == 1, "no MLD timestamp");
-		cxlmi_mock_get_last_tunnel(ep, &ti);
-		CHECK(last_opcode(ep) == 0x0300 && ti.level == 1 &&
-		      ti.port == 5, "Get Timestamp: %04xh, level %d, port %d",
-		      last_opcode(ep), ti.level, ti.port);
+		CHECK(last_opcode(ep) == 0x0300 &&
+		      last_tunnel_is(ep, CXLMI_TUNNEL_SWITCH(5)),
+		      "Get Timestamp: %04xh, through port 5 %d", last_opcode(ep),
+		      last_tunnel_is(ep, CXLMI_TUNNEL_SWITCH(5)));
 	}
 out:
 	fmd_ctx_free(ctx);
@@ -5715,7 +5730,6 @@ static void test_health_refresh(void)
 	struct fmd_sld *sld;
 	struct fmd_mld *mld;
 	struct fmd_ld *ld0, *ld1;
-	struct cxlmi_tunnel_info ti;
 	int before = failures;
 	unsigned int sent;
 
@@ -5828,12 +5842,12 @@ static void test_health_refresh(void)
 	      last_opcode(ep2));
 	ld0 = fmd_topology_find_ld(&ctx->topology, id, 0);
 	ld1 = fmd_topology_find_ld(&ctx->topology, id, 1);
-	cxlmi_mock_get_last_tunnel(ep2, &ti);
 	CHECK(ld0 && ld1 && ld0->health_valid && ld0->health.health_status == 0x08 &&
 	      ld1->health_valid && ld1->health.health_status == 0x08,
 	      "the MLD's LDs after the re-scan");
-	CHECK(ti.level == 1 && (ti.ld == 0 || ti.ld == 1),
-	      "an LD's read through tunnel level %d, LD %d", ti.level, ti.ld);
+	CHECK(last_tunnel_is(ep2, CXLMI_TUNNEL_MLD(0)) ||
+	      last_tunnel_is(ep2, CXLMI_TUNNEL_MLD(1)),
+	      "an LD's read was not through the tunnel to LD 0 or 1");
 out:
 	fmd_ctx_free(ctx);
 	report("health is read again", before);
@@ -6331,7 +6345,6 @@ static void test_switch_mld_logs(void)
 	char sw_id[FMD_MAX_ID_LEN], id[FMD_MAX_ID_LEN + 16];
 	struct fmd_component *mld, *sw;
 	struct fmd_ld *ld0, *ld1;
-	struct cxlmi_tunnel_info ti;
 	int before = failures;
 	unsigned int sent;
 
@@ -6370,10 +6383,10 @@ static void test_switch_mld_logs(void)
 	      log_count(mld), log_count(&ld0->base), log_count(&ld1->base));
 
 	/* the last command was the MLD's: through the tunnel to port 5 */
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(last_opcode(ep) == 0x0100 && ti.level == 1 && ti.port == 5,
-	      "the MLD's log was read through tunnel level %d, port %d",
-	      ti.level, ti.port);
+	CHECK(last_opcode(ep) == 0x0100 &&
+	      last_tunnel_is(ep, CXLMI_TUNNEL_SWITCH(5)),
+	      "the MLD's log: %04xh, through port 5 %d", last_opcode(ep),
+	      last_tunnel_is(ep, CXLMI_TUNNEL_SWITCH(5)));
 
 	/*
 	 * An MLD whose LDs could not be read has nothing to keep its records
@@ -6396,9 +6409,8 @@ static void test_switch_mld_logs(void)
 	      "%u commands: the MLD's records were read", commands_sent(ep2) - sent);
 
 	/* so the last command was the switch's own: through none */
-	cxlmi_mock_get_last_tunnel(ep2, &ti);
-	CHECK(ti.level == 0, "the switch's log was read through a tunnel "
-	      "of level %d", ti.level);
+	CHECK(last_tunnel_is(ep2, CXLMI_NO_TUNNEL),
+	      "the switch's log was read through a tunnel");
 out:
 	fmd_ctx_free(ctx);
 	fmd_ctx_free(ctx2);
@@ -8118,7 +8130,13 @@ static void dc_accepted_stale_refused(const struct dc_ext *e)
 	fmd_ctx_free(ctx);
 }
 
-/* 5602h: every host is read again, on an MLD whose hosts were current */
+/*
+ * 5602h: every host is read again, on an MLD whose hosts were current. A
+ * reply shorter than the 16 bytes of Table 7-69 is read, as libcxlmi
+ * reads any of up to 16: the command was carried out, and as nothing
+ * answers the read after it, its state is stale until each host is read
+ * again.
+ */
 static void dc_accepted_stale_5602h(void)
 {
 	struct fmd_ctx *ctx = new_ctx();
@@ -8130,10 +8148,10 @@ static void dc_accepted_stale_5602h(void)
 		answer(ep, 0x5602, (uint8_t[4]){ 0 }, 4);
 		rc = fmd_dc_set_region_config(ctx, dev, fmd_dc_find_region(dev, 1, 1),
 					      1ULL << 28, false);
-		CHECK(rc == -EREMOTEIO &&
-		      fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_DIRTY &&
-		      fmd_dc_host_sync(dev, 1) == FMD_DC_SYNC_DIRTY,
-		      "5602h with a response that cannot be read: %d, hosts %d %d", rc,
+		CHECK(rc == FMD_DC_ACCEPTED_STALE &&
+		      fmd_dc_sync_behind(fmd_dc_host_sync(dev, 0)) &&
+		      fmd_dc_sync_behind(fmd_dc_host_sync(dev, 1)),
+		      "5602h with a short response: %d, hosts %d %d", rc,
 		      fmd_dc_host_sync(dev, 0), fmd_dc_host_sync(dev, 1));
 	}
 	fmd_ctx_free(ctx);
@@ -12357,7 +12375,6 @@ static void test_mhd_pool_route(void)
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *ep = new_mhd_sized(ctx, 0x14a, 18ULL << 30);
 	char id[FMD_MAX_ID_LEN], dom[FMD_MAX_ID_LEN + 16], body[512];
-	struct cxlmi_tunnel_info ti;
 	struct fmd_mem_domain *domain;
 	struct fmd_mhd *mhd;
 	struct fmd_ld *ld1;
@@ -12378,10 +12395,10 @@ static void test_mhd_pool_route(void)
 	/* Get LD Allocations, which answers for another LD: nothing more */
 	answer_get_ld(ep, 3, 4);
 	rc = fmd_mhd_set_ld_allocation(ctx, mhd, 0, 2ULL << 30);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(rc == -EIO && last_opcode(ep) == 0x5401 && ti.level == 0 && !ti.mhd,
-	      "5401h: %d, %04xh, level %d, LD Pool CCI %d", rc, last_opcode(ep),
-	      ti.level, ti.mhd);
+	CHECK(rc == -EIO && last_opcode(ep) == 0x5401 &&
+	      last_tunnel_is(ep, CXLMI_NO_TUNNEL),
+	      "5401h: %d, %04xh, with no tunnel %d", rc, last_opcode(ep),
+	      last_tunnel_is(ep, CXLMI_NO_TUNNEL));
 
 	/* a chunk of 1 GiB on pool LD 1, 8 to 12 units of 256 MB */
 	answer_get_ld(ep, 1, 8);
@@ -12390,17 +12407,18 @@ static void test_mhd_pool_route(void)
 		 "[{\"Memory\": {\"@odata.id\": \"/redfish/v1/Chassis/%s/Memory/%s_ld1\"}}]}",
 		 id, id);
 	rc = fmd_redfish_post_memory_chunk(ctx, id, dom, body, strlen(body), &resp);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(rc == 0 && last_opcode(ep) == 0x5402 && ti.level == 0 && !ti.mhd &&
+	CHECK(rc == 0 && last_opcode(ep) == 0x5402 &&
+	      last_tunnel_is(ep, CXLMI_NO_TUNNEL) &&
 	      ld1->memory_size == 3ULL << 30,
-	      "chunk POST: %d, %04xh, level %d, LD Pool CCI %d", rc,
-	      last_opcode(ep), ti.level, ti.mhd);
+	      "chunk POST: %d, %04xh, with no tunnel %d", rc,
+	      last_opcode(ep), last_tunnel_is(ep, CXLMI_NO_TUNNEL));
 	json_decref(resp);
 	resp = NULL;
 
 	/* discovery found the LD Pool CCI: one route, of that role, no tunnel */
 	CHECK(mhd->nroutes == 1 && mhd->routes[0].ep == ep &&
-	      mhd->routes[0].role == FMD_CCI_POOL && !mhd->routes[0].tunnel.level,
+	      mhd->routes[0].role == FMD_CCI_POOL &&
+	      !fmd_path_len(&mhd->routes[0].path),
 	      "%d routes, the first of role %d", mhd->nroutes,
 	      mhd->nroutes ? (int)mhd->routes[0].role : -1);
 
@@ -12437,7 +12455,6 @@ static void test_mhd_route_head_mailbox(void)
 {
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *ep = new_mhd(ctx, 0x14d);
-	struct cxlmi_tunnel_info ti;
 	char id[FMD_MAX_ID_LEN], body[256];
 	uint8_t info[0x54] = { 0 }, pl[64];
 	struct fmd_mhd *mhd;
@@ -12465,14 +12482,14 @@ static void test_mhd_route_head_mailbox(void)
 
 	/* the LD Pool CCI is reached through a head's Mailbox CCI */
 	mhd->nroutes = 0;
-	fmd_mhd_add_route(mhd, ep, CXLMI_TUNNEL_MHD, FMD_CCI_HEAD_MAILBOX, 0, 256);
+	fmd_mhd_add_route(mhd, ep, &FMD_PATH({ CXLMI_TUNNEL_HOP_LD_POOL, 0 }),
+			  FMD_CCI_HEAD_MAILBOX, 0, 256);
 
 	answer_get_ld(ep, 3, 4);
 	rc = fmd_mhd_set_ld_allocation(ctx, mhd, 0, 2ULL << 30);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
-	CHECK(last_opcode(ep) == 0x5401 && ti.level == 1 && ti.mhd,
-	      "5401h: %d, %04xh, level %d, LD Pool CCI %d", rc, last_opcode(ep),
-	      ti.level, ti.mhd);
+	CHECK(last_opcode(ep) == 0x5401 && last_tunnel_is(ep, CXLMI_TUNNEL_MHD),
+	      "5401h: %d, %04xh, to the LD Pool CCI %d", rc, last_opcode(ep),
+	      last_tunnel_is(ep, CXLMI_TUNNEL_MHD));
 
 	/* the host is read for the task's baseline, then 5604h is sent */
 	answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
@@ -12482,12 +12499,12 @@ static void test_mhd_route_head_mailbox(void)
 	snprintf(body, sizeof(body), "{\"Policy\": \"Free\", \"RegionNumber\": 0, "
 		 "\"Length\": 256, \"Tag\": \"6f1a2c3e-0000-4000-8000-0000000000aa\"}");
 	rc = fmd_redfish_action_dc_add(ctx, id, id, "2", body, strlen(body), &msg, &task);
-	cxlmi_mock_get_last_tunnel(ep, &ti);
 	last_payload(ep, &op, pl, sizeof(pl));
-	CHECK(rc == -EINVAL && op == 0x5604 && ti.level == 1 && ti.mhd &&
+	CHECK(rc == -EINVAL && op == 0x5604 && last_tunnel_is(ep, CXLMI_TUNNEL_MHD) &&
 	      (pl[0] | pl[1] << 8) == 2,
-	      "DC add on pool LD 2: %d (%s), %04xh, level %d, LD Pool CCI %d, Host ID %d",
-	      rc, msg ? msg : "", op, ti.level, ti.mhd, pl[0] | pl[1] << 8);
+	      "DC add on pool LD 2: %d (%s), %04xh, to the LD Pool CCI %d, Host ID %d",
+	      rc, msg ? msg : "", op, last_tunnel_is(ep, CXLMI_TUNNEL_MHD),
+	      pl[0] | pl[1] << 8);
 
 	/* no route to the LD Pool CCI: no DC command is sent */
 	mhd->routes[0].role = FMD_CCI_HEAD_FMLD;
@@ -12525,7 +12542,7 @@ static void test_mhd_two_routes(bool pool_first)
 {
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *pool, *head, *ep = NULL;
-	struct cxlmi_tunnel_info *ti = NULL;
+	struct cxlmi_tunnel_info *ti = NULL, tbuf;
 	struct fmd_route *rp, *rh;
 	char id[FMD_MAX_ID_LEN];
 	struct fmd_mhd *mhd;
@@ -12558,11 +12575,12 @@ static void test_mhd_two_routes(bool pool_first)
 		goto out;
 	rp = mhd_route_on(mhd, pool);
 	rh = mhd_route_on(mhd, head);
-	CHECK(mhd->nroutes == 2 && rp && rp->role == FMD_CCI_POOL && !rp->tunnel.level &&
-	      rh && rh->role == FMD_CCI_HEAD_FMLD && !rh->tunnel.level && rh->head == 0,
+	CHECK(mhd->nroutes == 2 && rp && rp->role == FMD_CCI_POOL &&
+	      !fmd_path_len(&rp->path) && rh && rh->role == FMD_CCI_HEAD_FMLD &&
+	      !fmd_path_len(&rh->path) && rh->head == 0,
 	      "%d routes: pool CCI role %d, head's role %d, its head %d", mhd->nroutes,
 	      rp ? (int)rp->role : -1, rh ? (int)rh->role : -1, rh ? rh->head : -2);
-	CHECK(!fmd_mhd_pool_route(mhd, &ep, &ti) && ep == pool && !ti,
+	CHECK(!fmd_mhd_pool_route(mhd, &ep, &ti, &tbuf) && ep == pool && !ti,
 	      "the pool's commands do not go to the LD Pool CCI");
 	CHECK(mhd->base.ep == pool && mhd->total_lds == 4 &&
 	      fmd_component_count_children(&mhd->base, FMD_COMPONENT_LD) == 4,
@@ -12722,11 +12740,15 @@ static void test_mhd_head_on_switch(int order)
 	      "head 0 is not on port 5, or the port has a device of its own");
 	rs = mhd_route_on(mhd, sw);
 	CHECK(mhd->nroutes == (order == 2 ? 3 : 2) && mhd_route_on(mhd, pool) && rs &&
-	      rs->role == FMD_CCI_HEAD_FMLD && rs->tunnel.level == 1 &&
-	      rs->tunnel.port == 5 && !rs->tunnel.mhd && rs->head == 0,
-	      "%d routes; through the switch: role %d, level %d, port %d, head %d",
-	      mhd->nroutes, rs ? (int)rs->role : -1, rs ? rs->tunnel.level : -1,
-	      rs ? rs->tunnel.port : -1, rs ? rs->head : -2);
+	      rs->role == FMD_CCI_HEAD_FMLD &&
+	      fmd_path_equal(&rs->path,
+			     &FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 5 })) &&
+	      rs->head == 0,
+	      "%d routes; through the switch: role %d, through port 5 %d, head %d",
+	      mhd->nroutes, rs ? (int)rs->role : -1,
+	      rs ? fmd_path_equal(&rs->path,
+				  &FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 5 })) : -1,
+	      rs ? rs->head : -2);
 	invalid = fmd_topology_validate(ctx);
 	CHECK(invalid == 0, "%d rule(s) broken", invalid);
 
@@ -12775,7 +12797,6 @@ static void test_mhd_chunk_delete(void)
 	struct cxlmi_endpoint *ep = new_mhd_sized(ctx, 0xf03, 11ULL << 30);
 	char id[FMD_MAX_ID_LEN], dom[FMD_MAX_ID_LEN + 16], chunk[FMD_MAX_ID_LEN + 16];
 	char body[512];
-	struct cxlmi_tunnel_info ti;
 	struct fmd_mem_domain *domain;
 	struct fmd_head *head0 = NULL;
 	struct fmd_component *c;
@@ -12820,12 +12841,12 @@ static void test_mhd_chunk_delete(void)
 	answer_set_ld(ep, 0, 0);
 	rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, chunk);
 	last_payload(ep, &op, pl, sizeof(pl));
-	cxlmi_mock_get_last_tunnel(ep, &ti);
 	CHECK(rc == 0 && op == 0x5402 && pl[1] == 0 && get64(pl + 4) == 0 &&
-	      ti.level == 0 && !fmd_topology_find_chunk(&ctx->topology, chunk) &&
+	      last_tunnel_is(ep, CXLMI_NO_TUNNEL) &&
+	      !fmd_topology_find_chunk(&ctx->topology, chunk) &&
 	      domain->remaining == rem0 + (1ULL << 30) && ld0->memory_size == 0,
-	      "DELETE: %d, %04xh LD %u Range 1 %" PRIu64 ", tunnel level %d", rc,
-	      op, pl[1], get64(pl + 4), ti.level);
+	      "DELETE: %d, %04xh LD %u Range 1 %" PRIu64 ", with no tunnel %d", rc,
+	      op, pl[1], get64(pl + 4), last_tunnel_is(ep, CXLMI_NO_TUNNEL));
 
 	/* the 1 GiB is LD 0's again: 0 to 4 units, not 4 to 8 */
 	answer_get_ld(ep, 0, 0);

@@ -1006,15 +1006,34 @@ enum fmd_cci_role {
 };
 
 /*
- * One way to reach a device: an endpoint, and the tunnel through it, if
+ * A path from an endpoint to a CCI, as cxl-fmd keeps it: up to
+ * CXLMI_TUNNEL_MAX_HOPS hops, first hop first, each a libcxlmi hop type
+ * (enum cxlmi_tunnel_hop_type) and the target it names, ended by the
+ * first hop of type 0, after which every hop is 0. A path of no hops is
+ * the endpoint's own CCI. cxl-fmd never keeps or reads a libcxlmi tunnel:
+ * fmd_path_tunnel() makes one from a path, to send a command through it.
+ */
+struct fmd_hop {
+	uint8_t type;
+	uint16_t id;
+};
+
+struct fmd_path {
+	struct fmd_hop hop[CXLMI_TUNNEL_MAX_HOPS];
+};
+
+/* A path from its hops, e.g. FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }) */
+#define FMD_PATH(...) ((struct fmd_path){ { __VA_ARGS__ } })
+
+/*
+ * One way to reach a device: an endpoint, and the path through it, if
  * any, to the CCI whose role this is. A switch-attached head is reached
  * on the switch's endpoint through its port.
  */
 struct fmd_route {
 	struct cxlmi_endpoint *ep;
 	enum fmd_cci_role role;
-	/* the tunnel from ep to the CCI: level 0 for none */
-	struct cxlmi_tunnel_info tunnel;
+	struct fmd_path path;		/* from ep to the CCI: no hops for none */
 	int head;			/* index of the head the CCI is of; -1 if not known */
 	uint16_t msg_limit;		/* as fmd_component.msg_limit */
 };
@@ -2482,7 +2501,54 @@ int fmd_ld_domain_sync(struct fmd_ctx *ctx, struct fmd_component *dev);
  *   cxlmi_cmd_identify(comp->ep, CXLMI_NO_TUNNEL, &rsp);
  *   cxlmi_cmd_fmapi_get_ld_info(mld->base.ep, CXLMI_TUNNEL_SWITCH(port), &rsp);
  *   cxlmi_cmd_memdev_identify(ld->base.ep, CXLMI_TUNNEL_SWITCH_MLD(port, ld), &rsp);
+ *
+ * A path that is kept, as a route of a Multi-Headed device is, is a
+ * struct fmd_path, made into a libcxlmi tunnel only to send.
  */
+
+/* The number of hops of @path */
+static inline int fmd_path_len(const struct fmd_path *path)
+{
+	int n = 0;
+
+	while (n < CXLMI_TUNNEL_MAX_HOPS && path->hop[n].type)
+		n++;
+	return n;
+}
+
+/* Whether @a and @b are the same path */
+static inline bool fmd_path_equal(const struct fmd_path *a,
+				  const struct fmd_path *b)
+{
+	for (int i = 0; i < CXLMI_TUNNEL_MAX_HOPS; i++)
+		if (a->hop[i].type != b->hop[i].type ||
+		    a->hop[i].id != b->hop[i].id)
+			return false;
+	return true;
+}
+
+_Static_assert(CXLMI_TUNNEL_MAX_HOPS == 8,
+	       "fmd_path_tunnel() names every hop of a path");
+
+/*
+ * The libcxlmi tunnel along @path: CXLMI_NO_TUNNEL for a path of no hops,
+ * else @buf, written with the tunnel. As with fmd_mld_ld_tunnel(), @buf
+ * must outlive the returned pointer.
+ */
+static inline struct cxlmi_tunnel_info *
+fmd_path_tunnel(const struct fmd_path *path, struct cxlmi_tunnel_info *buf)
+{
+	const struct fmd_hop *h = path->hop;
+
+	if (!h[0].type)
+		return CXLMI_NO_TUNNEL;
+	DEFINE_CXLMI_TUNNEL(ti, { h[0].type, h[0].id }, { h[1].type, h[1].id },
+			    { h[2].type, h[2].id }, { h[3].type, h[3].id },
+			    { h[4].type, h[4].id }, { h[5].type, h[5].id },
+			    { h[6].type, h[6].id }, { h[7].type, h[7].id });
+	*buf = ti;
+	return buf;
+}
 
 
 /*
@@ -2977,15 +3043,19 @@ int fmd_ld_alloc_set(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 /*
  * The route to the LD Pool CCI of @mhd, from its routes: *@ep, through *@ti
- * (which points into @mhd, or is CXLMI_NO_TUNNEL). Returns 0, or
+ * (@buf, written with the tunnel, or CXLMI_NO_TUNNEL). Returns 0, or
  * -EOPNOTSUPP if cxl-fmd knows of no route of @mhd to its LD Pool CCI.
  */
 int fmd_mhd_pool_route(struct fmd_mhd *mhd, struct cxlmi_endpoint **ep,
-		       struct cxlmi_tunnel_info **ti);
+		       struct cxlmi_tunnel_info **ti,
+		       struct cxlmi_tunnel_info *buf);
 
-/* Record a route to @mhd (struct fmd_route); one known already is not */
+/*
+ * Record a route to @mhd (struct fmd_route), along @path (NULL for none);
+ * one known already is not
+ */
 void fmd_mhd_add_route(struct fmd_mhd *mhd, struct cxlmi_endpoint *ep,
-		       const struct cxlmi_tunnel_info *ti, enum fmd_cci_role role,
+		       const struct fmd_path *path, enum fmd_cci_role role,
 		       int head, uint16_t msg_limit);
 
 /*
