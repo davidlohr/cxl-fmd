@@ -185,6 +185,371 @@ curl http://localhost:8080/redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs
 curl http://localhost:8080/redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs/0/VPPBs
 ```
 
+### More Example Requests
+
+These are multi-step workflows, each run against the mock topology it names.
+Every ID is read from the service, not typed in. Task IDs and the IDs of new
+memory chunks have a random part that changes each time cxl-fmd starts, so
+yours will differ from the ones shown. cxl-fmd sends no `ETag`, so the only
+`If-Match` that can hold is `*` ("only if it is still there"). Any entity tag
+is `412` ([Conditional Requests](docs/Redfish-API.md#conditional-requests)).
+Query options that start with `$` (`$expand`, `$select`, `$top`, `$skip`,
+`$filter`) are `501`. Collections always come back whole, so filter and page
+with jq.
+
+#### Bind an LD to a host, then unbind it
+
+Find an unbound vPPB and an LD that no Connection targets, then POST a
+Connection from the host to the LD
+([Creating Connections](docs/Redfish-API.md#creating-connections-post)).
+
+```bash
+./build/cxl-fmd --mock mock/switch-attached.json
+B=http://localhost:8080
+
+# vPPBs of VCS 0 and their binding status: 7 and 8 are Unbound
+for v in $(curl -s $B/redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs/0/VPPBs | jq -r '.Members[]."@odata.id"'); do
+  curl -s $B$v | jq -c '{VPPBId, BindingStatus}'; done
+
+# LD Endpoints that no Connection targets: cxl_switch0_mld_ld2, cxl_switch0_mld_ld3
+TARGETED=$(curl -s $B/redfish/v1/Fabrics/CXL/Connections | jq -r '.Members[]."@odata.id"' |
+  while read c; do curl -s $B$c; done | jq -s '[.[].Links.TargetEndpoints[]?."@odata.id"]')
+curl -s $B/redfish/v1/Fabrics/CXL/Endpoints | jq -r --argjson t "$TARGETED" \
+  '.Members[]."@odata.id" | select(test("_ld[0-9]+$")) | select(. as $e | $t | index($e) | not)'
+
+cat > bind.json <<'EOF'
+{"Links": {"InitiatorEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/cxl_switch_0_host0"}],
+           "TargetEndpoints":    [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/cxl_switch0_mld_ld2"}]}}
+EOF
+curl -s -i -X POST -H 'Content-Type: application/json' -d @bind.json $B/redfish/v1/Fabrics/CXL/Connections
+```
+
+```
+HTTP/1.1 201 Created
+Location: /redfish/v1/Fabrics/CXL/Connections/cxl_switch_0_vcs0_vppb7_p4_ld2
+
+{"Id": "cxl_switch_0_vcs0_vppb7_p4_ld2", "ConnectionType": "Memory",
+ "MemoryChunkInfo": [{"MemoryChunk": {"@odata.id": ".../cxl_switch0_mld_ld2_chunk"},
+                      "AccessCapabilities": ["Read", "Write"], "AccessState": "Optimized"}],
+ "Oem": {"Cxl": {..., "Origin": "Service"}},
+ "Actions": {"Oem": {"#Cxl.ForceUnbind": {"target": ".../Actions/Oem/Cxl.ForceUnbind"}}}, ...}
+```
+
+cxl-fmd took the lowest unbound vPPB (7), which now reads `BoundLD`. The host
+has a new MemoryDomain,
+`/redfish/v1/Systems/cxl_switch_0_host0/MemoryDomains/cxl_switch_0_vcs0_vppb7_p4_ld2`.
+Sending the same POST again returns `200` with the same `Location`, so a retry
+is safe.
+
+```bash
+# Managed unbind (Unbind vPPB, Simulate Managed Hot-Remove): 204, then GET is 404
+C=$(curl -s $B/redfish/v1/Fabrics/CXL/Connections | jq -r '.Members[]."@odata.id" | select(endswith("_ld2"))')
+curl -s -i -X DELETE $B$C
+
+# Forced unbind (Simulate Surprise Hot-Remove) of a binding found at start-up
+# (Oem.Cxl.Origin "Discovered"), through the action the Connection advertises: 204
+C=/redfish/v1/Fabrics/CXL/Connections/cxl_switch_0_vcs0_vppb5_p4_ld1
+A=$(curl -s $B$C | jq -r '.Actions.Oem."#Cxl.ForceUnbind".target')
+curl -s -i -X POST $B$A
+```
+
+A Connection cannot be PATCHed (`405`, `Allow: GET, DELETE`).
+
+On `mock/multi-host-vcs.json`, asking for an LD that another host holds is
+`409` `ResourceInUse` ("The device or logical device is bound, or being bound,
+to another vPPB"). The error does not say which host holds it. To move the LD:
+
+1. Find its Connection by running
+   `jq 'select(.Links.TargetEndpoints[]."@odata.id" | endswith("/mld0_ld0"))'`
+   over the Connections. It finds `cxl_switch_0_vcs0_vppb3_p5_ld0`.
+2. DELETE that Connection (`204`).
+3. POST again for the new host. This returns `201`, with
+   `Location: .../Connections/cxl_switch_0_vcs1_vppb4_p5_ld0`.
+
+#### Bind in the background: 202, a Task and its monitor
+
+A switch that binds in the background answers `202` with a Task. The
+`Location` header is the task monitor, not the Connection
+([Binds and unbinds in the background](docs/Redfish-API.md#binds-and-unbinds-in-the-background)).
+
+```bash
+./build/cxl-fmd --mock mock/background-bind.json
+B=http://localhost:8080
+
+curl -s -i -X POST -H 'Content-Type: application/json' $B/redfish/v1/Fabrics/CXL/Connections -d '
+{"Links": {"InitiatorEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/switch_0_host1"}],
+           "TargetEndpoints":    [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/mld_0_ld1"}]},
+ "MemoryChunkInfo": [{"MemoryChunk": {"@odata.id": "/redfish/v1/Chassis/mld_0/MemoryDomains/mld_0_domain0/MemoryChunks/mld_0_ld1_chunk"},
+                      "AccessCapabilities": ["Read", "Write"], "AccessState": "Optimized"}]}' > post.out; cat post.out
+M=$(grep -i '^Location:' post.out | awk '{print $2}' | tr -d '\r')
+
+# Poll the monitor until it is no longer 202
+while :; do s=$(curl -s -o mon.json -w '%{http_code}' $B$M)
+  echo "$s $(jq -c '{TaskState,PercentComplete}' mon.json)"; [ "$s" != 202 ] && break; sleep 0.4; done
+curl -s $B${M/TaskMonitors/Tasks} | jq '{TaskState, TaskStatus, Messages, Links}'
+```
+
+```
+HTTP/1.1 202 Accepted
+Location: /redfish/v1/TaskService/TaskMonitors/e7267f83-1
+
+{"@odata.id": "/redfish/v1/TaskService/Tasks/e7267f83-1", "Id": "e7267f83-1",
+ "Name": "Bind vPPB", "TaskState": "Running", "PercentComplete": 0, ...,
+ "Links": {"CreatedResources": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Connections/switch_0_vcs1_vppb1_p4_ld1"}]}}
+
+202 {"TaskState":"Running","PercentComplete":0}
+...
+202 {"TaskState":"Running","PercentComplete":50}
+201 {"TaskState":null,"PercentComplete":null}
+
+{"TaskState": "Completed", "TaskStatus": "OK",
+ "Messages": [{"MessageId": "Base.1.24.Success", "Message": "The vPPB is bound"}],
+ "Links": {"CreatedResources": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Connections/switch_0_vcs1_vppb1_p4_ld1"}]}}
+```
+
+While the bind runs:
+
+- The Connection reads `Starting`, with `AccessState` `Transitioning`.
+- The vPPB reads `Busy`.
+- The same POST returns `202` with the same Task.
+
+When the bind is done, the monitor answers as the POST would have: `201`,
+with the Connection as the body and `Location` set to the Connection. The
+`null`s in the last poll line show that this body is no longer a Task. The
+Task stays `Completed` under `/redfish/v1/TaskService/Tasks`.
+
+A DELETE works the same way: `202`, an "Unbind vPPB" Task, then `204` from
+the monitor. The switch runs one background command at a time. A second
+bind, DELETE or ForceUnbind sent in the meantime is `503`, so resubmit it
+later. For a second bind, the message is "The switch cannot bind now; try
+again".
+
+#### Reclaim and re-provision MLD capacity with memory chunks
+
+Every mock domain starts fully allocated. A domain has no free-capacity
+property: free capacity is `MemorySizeMiB` minus the sum of its chunks' sizes
+([Creating Memory Chunks](docs/Redfish-API.md#creating-memory-chunks-post)).
+
+```bash
+./build/cxl-fmd --mock mock/mld-device.json
+B=http://localhost:8080
+freecap() { size=$(curl -s $B$1 | jq .MemorySizeMiB)
+  used=$(curl -s $B$1/MemoryChunks | jq -r '.Members[]."@odata.id"' |
+         while read c; do curl -s $B$c | jq .MemoryChunkSizeMiB; done | jq -s add)
+  echo "MemorySizeMiB=$size allocated=$used free=$((size - used))"; }
+
+D=$(curl -s $B/redfish/v1/Chassis/cxl_mld_0/MemoryDomains | jq -r '.Members[0]."@odata.id"')
+LD=/redfish/v1/Chassis/cxl_mld_0/PCIeDevices/cxl_mld_0/CXLLogicalDevices/3
+freecap $D                                # MemorySizeMiB=131072 allocated=131072 free=0
+
+# Reclaim LD 3 (Set LD Allocations to 0): 204, LD 3 MemorySizeMiB 0, free=32768
+curl -s -i -X DELETE $B$(curl -s $B$LD | jq -r '.Links.MemoryChunks[0]."@odata.id"')
+
+# Give it 8 GiB back, naming the LD by its CXLLogicalDevice
+curl -s -i -X POST -H 'Content-Type: application/json' $B$D/MemoryChunks \
+  -d "$(jq -nc --arg ld $LD '{MemoryChunkSizeMiB: 8192, Links: {CXLLogicalDevices: [{"@odata.id": $ld}]}}')"
+```
+
+```
+HTTP/1.1 201 Created
+Location: /redfish/v1/Chassis/cxl_mld_0/MemoryDomains/cxl_mld_0_domain0/MemoryChunks/cxl_mld_0_domain0_chunkc1d046a2-0
+
+{"Id": "cxl_mld_0_domain0_chunkc1d046a2-0", "MemoryChunkSizeMiB": 8192, "AddressRangeType": "PMEM",
+ "InterleaveSets": [{"Memory": {"@odata.id": "/redfish/v1/Chassis/cxl_mld_0/Memory/cxl_mld_0_ld3"}, ..., "SizeMiB": 8192}],
+ "Links": {"CXLLogicalDevices": [{"@odata.id": ".../CXLLogicalDevices/3"}]}, ...}
+```
+
+You can also name the LD by its Memory:
+`{"InterleaveSets": [{"Memory": {"@odata.id": ".../Memory/cxl_mld_0_ld3"}, "SizeMiB": 4096}]}`.
+This is also `201`, and it brings LD 3 to 12288 MiB.
+
+Two sizes are refused:
+
+- A size that would make the LD's total not a multiple of the domain's
+  `MemoryChunkIncrementMiB` (1024 MiB here, so 1536 for example) is `400`
+  `PropertyValueError`.
+- A size larger than the free capacity is `409` `ResourceExhaustion`. This
+  includes a size larger than the whole domain.
+
+On a Multi-Headed device ([MHD Memory Model](docs/Redfish-API.md#mhd-memory-model)),
+a DELETE of a chunk that a Connection holds is `409` `ResourceInUse`, and
+nothing is sent. For example, `cxl_mhmld_0_ld4_chunk` on `mock/mhd-device.json`
+is refused this way.
+
+#### Reconfigure a Dynamic Capacity region, then add capacity to it
+
+Set DC Region Configuration is processed only while the region holds no
+capacity, so release its extents first
+([Set DC Region Configuration](docs/DCD-FM-API.md#set-dc-region-configuration-5602h)).
+
+```bash
+./build/cxl-fmd --mock mock/dcd-device.json
+B=http://localhost:8080
+D=/redfish/v1/Chassis/cxl_dcd0/PCIeDevices/cxl_dcd0; R=$D/CXLLogicalDevices/0/MemoryRegions/0
+curl -s $B$D | jq -c '.CXLDevice.DynamicCapacity.MemoryBlockSizesSupported'
+# [{"RegionNumber":0,"BlockSizeMiB":[256,512,1024]},{"RegionNumber":1,"BlockSizeMiB":[256]}]
+
+curl -s -i -X PATCH -H 'Content-Type: application/json' -d '{"BlockSizeMiB": 1024, "SanitizeOnRelease": false}' $B$R
+# 409 Conflict, ResourceInUse: "Region has extents allocated; release them before reconfiguring"
+
+# Release the region's extent (Initiate Dynamic Capacity Release), only if it still exists
+E=$(curl -s $B$R | jq -r '.MemoryExtents[0].ExtentLink."@odata.id"')
+M=$(curl -s -i -X DELETE -H 'If-Match: *' $B$E | grep -i '^Location:' | awk '{print $2}' | tr -d '\r')
+until c=$(curl -s -o mon.json -w '%{http_code}' $B$M); [ $c != 202 ]; do sleep 1; done; echo $c   # 204
+curl -s $B${M/TaskMonitors/Tasks} | jq -c '{Name, TaskState, TaskStatus, Messages: [.Messages[].Message]}'
+# {"Name":"Dynamic Capacity Release","TaskState":"Completed","TaskStatus":"OK",
+#  "Messages":["The host released the capacity: 4096 MiB, in 1 extent(s)"]}
+
+curl -s -i -X PATCH -H 'Content-Type: application/json' -d '{"BlockSizeMiB": 1024, "SanitizeOnRelease": false}' $B$R
+# 200 OK with the body {}: GET the region to see the change
+curl -s $B$R | jq -c '{BlockSizeMiB, SanitizeOnRelease, ExtentsCount}'
+# {"BlockSizeMiB":1024,"SanitizeOnRelease":false,"ExtentsCount":0}
+
+# Add 2 GiB (a multiple of the new block size), taking the action target from the LD
+ADD=$(curl -s $B$D/CXLLogicalDevices/0 | jq -r '.Actions."#CXLLogicalDevice.DynamicCapacityAdd".target')
+M=$(curl -s -i -X POST -H 'Content-Type: application/json' $B$ADD \
+      -d '{"Policy":"Contiguous","RegionNumber":0,"Length":2048,"Tag":"6f1a2c3e-0000-4000-8000-0000000000b1"}' |
+    grep -i '^Location:' | awk '{print $2}' | tr -d '\r')
+until c=$(curl -s -o mon.json -w '%{http_code}' $B$M); [ $c != 202 ]; do sleep 1; done; echo $c   # 200
+for e in $(curl -s $B${M/TaskMonitors/Tasks} | jq -r '.Links.CreatedResources[]."@odata.id"'); do
+  curl -s $B$e | jq -c '{Id, ExtentOffsetMiB, ExtentSizeMiB, Tag}'; done
+# {"Id":"ext_0_400000000","ExtentOffsetMiB":16384,"ExtentSizeMiB":2048,"Tag":"6f1a2c3e-0000-4000-8000-0000000000b1"}
+```
+
+A block size or sanitize setting that the region does not support is `400`.
+Examples are `BlockSizeMiB` 2048 on region 0, or `SanitizeOnRelease` `true`
+on region 1. When an add is done, the monitor answers `200`. Its body is
+`{"error": {"code": "Base.1.24.Success", "message": "The host accepted the capacity added: 2048 MiB, in 1 extent(s)", ...}}`.
+This is a success message, but it comes in the error envelope. If the host
+accepts less than was asked, the Task is still `Completed`, with `TaskStatus`
+`Warning`. Extent IDs come from the LD and the DPA, so the new extent reuses
+the ID of the released one
+([Tasks of an add or a release](docs/DCD-FM-API.md#tasks-of-an-add-or-a-release)).
+
+#### Share tagged capacity with several hosts
+
+Add the capacity once to the first host. Then give the same Tag to the other
+hosts with `EnableSharedAccess`, without a `Length`. Each host gets its own
+extent in its own DPA space. Region 2 of this mock starts at 32768 MiB on
+every host, so all three extents have the same offset.
+
+```bash
+./build/cxl-fmd --mock mock/dcd-shared-perhost.json
+B=http://localhost:8080
+D=/redfish/v1/Chassis/cxl_perhost_mld0/PCIeDevices/cxl_perhost_mld0
+TAG=6f1a2c3e-0000-4000-8000-0000000000e1
+add() { curl -s -i -X POST -H 'Content-Type: application/json' \
+          $B$D/CXLLogicalDevices/$1/Actions/CXLLogicalDevice.DynamicCapacityAdd -d "$2" | head -1; }
+add 0 "{\"Policy\":\"Free\",\"RegionNumber\":2,\"Length\":1024,\"Tag\":\"$TAG\"}"           # 202
+add 1 "{\"Policy\":\"EnableSharedAccess\",\"RegionNumber\":2,\"Tag\":\"$TAG\"}"             # 202
+add 2 "{\"Policy\":\"EnableSharedAccess\",\"RegionNumber\":2,\"Tag\":\"$TAG\"}"             # 202
+# (once each Task's monitor has stopped answering 202)
+curl -s $B$D | jq -c --arg t $TAG '.Oem.Cxl.DynamicCapacityTags.Tags[] | select(.Tag==$t) | {AcceptedLDs, PendingLDs}'
+# {"AcceptedLDs":[0,1,2],"PendingLDs":[]}
+for l in 0 1 2; do curl -s $B$D/CXLLogicalDevices/$l/MemoryRegions/2 | jq -r '.MemoryExtents[].ExtentLink."@odata.id"' |
+  while read e; do curl -s $B$e | jq -c '{Id, ExtentOffsetMiB, ExtentSizeMiB}'; done; done
+# {"Id":"ext_0_800000000","ExtentOffsetMiB":32768,"ExtentSizeMiB":1024}
+# {"Id":"ext_1_800000000","ExtentOffsetMiB":32768,"ExtentSizeMiB":1024}
+# {"Id":"ext_2_800000000","ExtentOffsetMiB":32768,"ExtentSizeMiB":1024}
+```
+
+A DELETE of one of these extents is a Tag-based release from that host only.
+For example, deleting `ext_1_800000000` starts a "Dynamic Capacity Release"
+Task with `Policy` `TagBased` and `HostId` 1, and its monitor then answers
+`204`. Hosts 0 and 2 keep their extents, and the Tag's `AcceptedLDs` becomes
+`[0,2]`.
+
+`EnableSharedAccess` is refused in three cases:
+
+- It names a region other than the one the holders have: `400`.
+- It goes to a host that already has the Tag: `400`.
+- It goes to a host whose LD is still in the Tag's `PendingLDs`: `409`
+  `ResourceInUse`, and nothing is sent. Tag `...c2` with LD 1 is an example
+  in this mock.
+
+#### Set a master passphrase and erase an LD
+
+Security commands are restricted on MCTP. Without `--allow-mctp-restricted`,
+an LD advertises no `Actions`, and every such request is `409`
+([Commands restricted on MCTP](docs/Redfish-API.md#commands-restricted-on-mctp),
+[Security actions](docs/Redfish-API.md#security-actions)).
+
+```bash
+./build/cxl-fmd --mock mock/mld-device.json --allow-mctp-restricted
+B=http://localhost:8080
+LD=$(curl -s $B/redfish/v1/Chassis/cxl_mld_0/PCIeDevices/cxl_mld_0/CXLLogicalDevices | jq -r '.Members[]."@odata.id" | select(endswith("/2"))')
+curl -s $B$LD | jq -r '.Actions | keys[]'
+# #CXLLogicalDevice.DisablePassphrase ... .FreezeSecurityState .PassphraseSecureErase .SetPassphrase .Unlock
+
+T=$(curl -s $B$LD | jq -r '.Actions."#CXLLogicalDevice.SetPassphrase".target')
+curl -s -i -X POST -H 'Content-Type: application/json' $B$T \
+  -d '{"PassphraseType":"Master","Passphrase":"","NewPassphrase":"fabric-admin-master"}'       # 200, {}
+T=$(curl -s $B$LD | jq -r '.Actions."#CXLLogicalDevice.PassphraseSecureErase".target')
+curl -s -i -X POST -H 'Content-Type: application/json' $B$T \
+  -d '{"PassphraseType":"Master","Passphrase":"fabric-admin-master"}'                          # 200, {}
+```
+
+With `--allow-mctp-restricted`, parameters are checked before anything is
+sent. These are `400`:
+
+- A `PassphraseType` other than `User` or `Master`.
+- `Master` on `Unlock`.
+- A passphrase over 32 bytes.
+
+Without the option, even these requests are `409`. An LD whose Command
+Effects Log does not list the command is `501` `ActionNotSupported`, for
+example the LD of `mock/single-sld.json`. The mock does not model security
+state, so the LD's Memory resource
+(`/redfish/v1/Chassis/cxl_mld_0/Memory/cxl_mld_0_ld2`) does not change: its
+`SecurityStates` stays `{"UserPassphraseAttemptCountReached":false,"MasterPassphraseAttemptCountReached":false}`.
+
+#### Triage: event records and health across the fabric
+
+A switch's records are in a LogService of its Chassis. A memory device's
+records are in the `Log` of each of its CXLLogicalDevices
+([Where cxl-fmd puts CXL event records](docs/Redfish-API.md#where-cxl-fmd-puts-cxl-event-records)).
+
+```bash
+./build/cxl-fmd --mock mock/event-logs.json
+B=http://localhost:8080
+LOG=$(curl -s $B/redfish/v1/Chassis/cxl_switch_0 | jq -r '.LogServices."@odata.id"' |
+      xargs -I{} curl -s $B{} | jq -r '.Members[0]."@odata.id"')
+curl -s $B$LOG/Entries | jq -r '.Members[] | select(.Severity != "OK") |
+  [.Id, .Severity, .Message, (.Links.OriginOfCondition."@odata.id" // "-")] | @tsv'
+# 2  Warning   vPPB 4 of VCS 1: binding change                    /redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs/1/VPPBs/4
+# 3  Warning   MLD port 5: correctable error message received     /redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/Ports/cxl_switch_0_dsp5
+# 4  Critical  Event record 12345678-9abc-def0-1234-56789abcdef0  -
+```
+
+A record about a whole MLD is copied to every LD's log. In this mock, each LD
+of `mld0` has a copy of a "Memory Module Event Record". A
+`LogService.ClearLog` of LD 2's `DeviceLog` (`204`) leaves the copies in the
+other LDs' logs. The action's target is in the log's `Actions`.
+
+Health comes from Get Health Info, not from event records
+([Status from Get Health Info](docs/Redfish-API.md#status-from-get-health-info)).
+For example, `dev0` has a record with `CXLEntryType` `Fatal`, and its Chassis
+still reads `Health` `OK`.
+
+To list every unhealthy device and why, stop the first daemon, because it
+holds the port. Then run:
+
+```bash
+./build/cxl-fmd --mock mock/degraded-device.json
+B=http://localhost:8080
+curl -s $B/redfish/v1/Chassis | jq -r '.Members[]."@odata.id"' | while read c; do curl -s $B$c; done |
+  jq -r 'select(.Status.Health != "OK" or .Status.State != "Enabled") |
+    [.Id, .Status.State, .Status.Health, ([.Status.Conditions[]?.MessageId | ltrimstr("CxlHealth.1.0.")] | join(","))] | @tsv'
+# cxl_media_not_ready         Starting            OK
+# cxl_write_persistency_lost  Degraded            Warning   WritePersistencyLost
+# cxl_hw_replacement_needed   Enabled             Critical  HardwareReplacementNeeded
+# cxl_performance_degraded    Enabled             Warning   PerformanceDegraded
+# cxl_maintenance_needed      Enabled             Warning   MaintenanceNeeded
+# cxl_all_data_lost           UnavailableOffline  Critical  MaintenanceNeeded,HardwareReplacementNeeded,AllDataLost
+```
+
+The MessageIds are in cxl-fmd's own registry, `/redfish/v1/Registries/CxlHealth`.
+
 ### Response Headers
 
 All JSON responses include:
