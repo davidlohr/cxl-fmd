@@ -1953,7 +1953,7 @@ json_t *fmd_redfish_zone(struct fmd_ctx *ctx, const char *fabric_id,
 		"  }"
 		"}",
 		"@odata.id", uri,
-		"@odata.type", "#Zone.v1_6_2.Zone",
+		"@odata.type", "#Zone.v1_6_3.Zone",
 		"Id", zone_id,
 		"Name", "CXL Virtual Switch Zone",
 		"ZoneType", "ZoneOfEndpoints",
@@ -1995,6 +1995,121 @@ json_t *fmd_redfish_switches_collection(struct fmd_ctx *ctx, const char *fabric_
 }
 
 /*
+ * An FM registered with a PBR component, from the PID and UUID fields of
+ * Identify PBR Component (CXL r4.0 Table 8-303): both null for a PID of
+ * FFFh, which "indicates no primary FM is registered" (and no secondary
+ * FM, of the Secondary FM PID), so that its UUID field names nobody.
+ */
+static json_t *pbr_fm(uint16_t pid, const uint8_t uuid[16])
+{
+	char str[FMD_UUID_STR_LEN];
+
+	if (pid == FMD_PID_NONE)
+		return json_pack("{s:n, s:n}", "PID", "UUID");
+	fmd_uuid_format(uuid, str, sizeof(str));
+	return json_pack("{s:i, s:s}", "PID", pid, "UUID", str);
+}
+
+/*
+ * Oem.Cxl of a PBR switch (Cxl.v1_0_0.Switch): what it last answered
+ * Identify PBR Component (0700h), and Identify PBR Switch (5700h) if its
+ * primary FM is this one, with how far cxl-fmd is with it. All from what
+ * discovery read: nothing is sent.
+ */
+static json_t *switch_pbr_oem(const struct fmd_switch *sw)
+{
+	static const struct {
+		uint8_t bit;
+		const char *name;
+	} modes[] = {
+		/* byte Bh of Table 7-114; Bits[5:3] are reserved */
+		{ 0, "Random" },
+		{ 1, "CongestionAvoidance" },
+		{ 2, "AdvancedCongestionAvoidance" },
+		{ 6, "VendorSpecific1" },
+		{ 7, "VendorSpecific2" },
+	};
+	const struct fmd_pbr_switch *pbr = &sw->pbr;
+	const char *owner = "Unowned", *state = "Identified";
+	json_t *obj, *arr;
+
+	if (pbr->owner == FMD_PBR_SELF)
+		owner = "Self";
+	else if (pbr->owner == FMD_PBR_OTHER)
+		owner = "OtherFM";
+
+	switch (pbr->state) {
+	case FMD_PBR_STATE_SEEN:
+		state = "Seen";
+		break;
+	case FMD_PBR_STATE_OWNED:
+		state = "Owned";
+		break;
+	case FMD_PBR_STATE_ROUTED:
+		state = "Routed";
+		break;
+	case FMD_PBR_STATE_READ:
+	case FMD_PBR_STATE_CONFIGURED:	/* not a State: nothing sets it yet */
+		state = "Read";
+		break;
+	default:
+		break;
+	}
+
+	obj = json_pack("{s:s, s:o, s:o, s:o, s:b, s:s, s:b}",
+			"Ownership", owner,
+			/* "FFFh if no PID has been assigned" (Table 8-303) */
+			"PID", pbr->id.pid == FMD_PID_NONE ? json_null() :
+			       json_integer(pbr->id.pid),
+			"PrimaryFM", pbr_fm(pbr->id.primary_fm_pid,
+					    pbr->id.primary_fm_uuid),
+			"SecondaryFM", pbr_fm(pbr->id.secondary_fm_pid,
+					      pbr->id.secondary_fm_uuid),
+			"FMPIDMismatch", pbr->fm_pid_mismatch,
+			"State", state,
+			"Incomplete", pbr->incomplete);
+
+	if (pbr->ident_valid) {
+		json_object_set_new(obj, "NumberOfDRTs",
+				    json_integer(pbr->ident.num_drts));
+		json_object_set_new(obj, "NumberOfRGTs",
+				    json_integer(pbr->ident.num_rgts));
+		/* "bit position corresponds to VCS ID" (Table 7-114) */
+		arr = json_array();
+		for (int v = 0; v < 64; v++) {
+			if (pbr->ident.gae_support_map & (1ULL << v))
+				json_array_append_new(arr, json_integer(v));
+		}
+		json_object_set_new(obj, "GAESupportVCSs", arr);
+		arr = json_array();
+		for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+			if (pbr->ident.routing_modes_supported &
+			    (1u << modes[i].bit))
+				json_array_append_new(arr,
+						json_string(modes[i].name));
+		}
+		json_object_set_new(obj, "DynamicRoutingModes", arr);
+	}
+
+	/*
+	 * rc is libcxlmi's: the Return Code of the response, Success (0)
+	 * included, and negative if no response was read
+	 */
+	if (pbr->last_error.opcode)
+		json_object_set_new(obj, "LastError",
+			json_pack("{s:i, s:o, s:s}",
+				  "Opcode", pbr->last_error.opcode,
+				  "ReturnCode", pbr->last_error.rc >= 0 ?
+					json_integer(pbr->last_error.rc) :
+					json_null(),
+				  "Message", pbr->last_error.msg));
+
+	return json_pack("{s:{s:s, s:o}}", "Cxl",
+			 "@odata.type", "#Cxl.v1_0_0.Switch",
+			 "PBR", obj);
+}
+
+/*
  * Switch - /redfish/v1/Fabrics/{fabric_id}/Switches/{switch_id}
  */
 json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const char *switch_id)
@@ -2014,6 +2129,26 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 		 switch_id);
 
 	/*
+	 * A PBR switch cxl-fmd does not manage, for whose it is (cxl-fmd's
+	 * mapping): with no primary FM it waits for one, StandbyOffline
+	 * ("enabled but awaits an external action to activate it",
+	 * Resource_v1), and with another FM as its primary it is not
+	 * cxl-fmd's to use, UnavailableOffline ("present but cannot be
+	 * used"). "Management of a PBR device requires that a primary FM is
+	 * registered" (CXL r4.0 Section 7.7.12.2). Its own is Enabled, with
+	 * Warning when a command it failed keeps cxl-fmd from managing it
+	 * (Oem.Cxl.PBR.LastError).
+	 */
+	const char *state = "Enabled", *health = "OK";
+
+	if (sw->pbr.owner == FMD_PBR_UNOWNED)
+		state = "StandbyOffline";
+	else if (sw->pbr.owner == FMD_PBR_OTHER)
+		state = "UnavailableOffline";
+	if (sw->pbr.last_error.opcode)
+		health = "Warning";
+
+	/*
 	 * No Manufacturer: it "shall contain the name of the organization
 	 * responsible for producing the switch" (Switch_v1), and only the PCI
 	 * Vendor ID is known.
@@ -2029,13 +2164,16 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 		"  s:o"    /* Status */
 		"}",
 		"@odata.id", uri,
-		"@odata.type", "#Switch.v1_10_0.Switch",
+		"@odata.type", "#Switch.v1_11_0.Switch",
 		"Id", switch_id,
 		"Name", "CXL Switch",
 		"SwitchType", "CXL",
 		"Ports", "@odata.id", ports_uri,
-		"Status", rf_status("Enabled", "OK")
+		"Status", rf_status(state, health)
 	);
+
+	if (sw->pbr.owner != FMD_PBR_NOT)
+		json_object_set_new(result, "Oem", switch_pbr_oem(sw));
 
 	/*
 	 * DSP0288 Table 2: Identify Switch Device mappings
@@ -2201,7 +2339,7 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 		"}",
 		"@odata.id", rf_uri(0, "/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s",
 				    switch_id, port_id),
-		"@odata.type", "#Port.v1_17_0.Port",
+		"@odata.type", "#Port.v1_20_0.Port",
 		"Id", port_id,
 		"Name", "CXL Switch Port",
 		"PortId", port_id_str,
@@ -6062,14 +6200,14 @@ char *fmd_redfish_metadata(struct fmd_ctx *ctx)
 		"  </edmx:Reference>\n"
 		"  <edmx:Reference Uri=\"http://redfish.dmtf.org/schemas/v1/Switch_v1.xml\">\n"
 		"    <edmx:Include Namespace=\"Switch\"/>\n"
-		"    <edmx:Include Namespace=\"Switch.v1_10_0\"/>\n"
+		"    <edmx:Include Namespace=\"Switch.v1_11_0\"/>\n"
 		"  </edmx:Reference>\n"
 		"  <edmx:Reference Uri=\"http://redfish.dmtf.org/schemas/v1/SwitchCollection_v1.xml\">\n"
 		"    <edmx:Include Namespace=\"SwitchCollection\"/>\n"
 		"  </edmx:Reference>\n"
 		"  <edmx:Reference Uri=\"http://redfish.dmtf.org/schemas/v1/Port_v1.xml\">\n"
 		"    <edmx:Include Namespace=\"Port\"/>\n"
-		"    <edmx:Include Namespace=\"Port.v1_11_0\"/>\n"
+		"    <edmx:Include Namespace=\"Port.v1_20_0\"/>\n"
 		"  </edmx:Reference>\n"
 		"  <edmx:Reference Uri=\"http://redfish.dmtf.org/schemas/v1/PortCollection_v1.xml\">\n"
 		"    <edmx:Include Namespace=\"PortCollection\"/>\n"

@@ -19338,6 +19338,280 @@ static void test_pbr_detect_transient(void)
 	report("PBR detection: a failure of the moment is tried again", before);
 }
 
+/* Oem.Cxl of @j, as text with its keys sorted: the caller frees it */
+static char *oem_cxl_text(json_t *j)
+{
+	json_t *cxl = json_object_get(json_object_get(j, "Oem"), "Cxl");
+
+	return cxl ? json_dumps(cxl, JSON_COMPACT | JSON_SORT_KEYS) : NULL;
+}
+
+/* One switch of test_pbr_redfish(), discovered and served */
+static void pbr_redfish_case(const char *what, int kind, const char *state,
+			     const char *health, const char *pbr)
+{
+	static const uint16_t five[] = { 0x0001, 0x0400, 0x0401, 0x0700, 0x0701 };
+	struct fmd_ctx *ctx = kind == 3 ? new_ctx() : new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	char id[FMD_MAX_ID_LEN], want[1024], *text;
+	json_t *j, *st, *coll;
+	int rc;
+
+	answer_identify(ep, 0x7600 + kind, 0x00);
+	switch (kind) {
+	case 0:		/* not a PBR switch */
+		answer_rc(ep, 0x0700, CXLMI_RET_UNSUPPORTED);
+		answer_remote_switch(ep, true);
+		answer_vcs(ep, 0, 0, unbound, unbound);
+		break;
+	case 1:		/* no primary FM, and no PID */
+		answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+		answer_rc(ep, 0x5100, CXLMI_RET_UNSUPPORTED);
+		break;
+	case 2:		/* another FM's, this FM its secondary */
+		answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid, 0x001,
+				    pbr_our_uuid);
+		break;
+	case 3:		/* another FM's, registered with a UUID of zeros */
+		answer_pbr_identify(ep, 0x020, 0x003, NULL, 0xfff, NULL);
+		break;
+	case 4:		/* its own, registered with a PID that is not --fm-pid */
+		answer_pbr_identify(ep, 0x020, 0x005, pbr_our_uuid, 0xfff, NULL);
+		answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+		answer_pbr_switch(ep, 0x8000000000000005ULL, 2, 1, 0xc3);
+		answer_remote_switch(ep, true);
+		answer_vcs(ep, 0, 0, unbound, unbound);
+		break;
+	case 5:		/* its own, and it refuses this FM */
+	case 6:		/* its own, without the PBR Switch command set */
+		answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+		answer_cel(ep, five, 5);
+		answer_rc(ep, 0x5700, CXLMI_RET_UNSUPPORTED);
+		if (kind == 5) {
+			answer_rc(ep, 0x5100, CXLMI_RET_UNSUPPORTED);
+		} else {
+			answer_remote_switch(ep, true);
+			answer_vcs(ep, 0, 0, unbound, unbound);
+		}
+		break;
+	}
+
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1, "%s: fmd_discover: %d", what, rc);
+	device_id(id, sizeof(id), 0x7600 + kind);
+	j = fmd_redfish_switch(ctx, "CXL", id);
+	CHECK(j, "%s: no Switch", what);
+	if (!j) {
+		fmd_ctx_free(ctx);
+		return;
+	}
+
+	CHECK(!strcmp(json_string_value(json_object_get(j, "@odata.type")) ?: "",
+		      "#Switch.v1_11_0.Switch"), "%s: @odata.type %s", what,
+	      json_string_value(json_object_get(j, "@odata.type")) ?: "none");
+	st = json_object_get(j, "Status");
+	CHECK(!strcmp(json_string_value(json_object_get(st, "State")) ?: "",
+		      state) &&
+	      !strcmp(json_string_value(json_object_get(st, "Health")) ?: "",
+		      health) && json_object_size(st) == 2,
+	      "%s: Status %s/%s, not %s/%s alone", what,
+	      json_string_value(json_object_get(st, "State")) ?: "none",
+	      json_string_value(json_object_get(st, "Health")) ?: "none",
+	      state, health);
+
+	text = oem_cxl_text(j);
+	if (!pbr) {
+		CHECK(!json_object_get(j, "Oem"), "%s: Oem %s on a switch that "
+		      "is not a PBR switch", what, text ?: "without Cxl");
+	} else {
+		snprintf(want, sizeof(want), "{\"@odata.type\":"
+			 "\"#Cxl.v1_0_0.Switch\",\"PBR\":%s}", pbr);
+		CHECK(text && !strcmp(text, want) &&
+		      json_object_size(json_object_get(j, "Oem")) == 1,
+		      "%s: Oem.Cxl\n  is   %s\n  want %s", what,
+		      text ?: "not there", want);
+	}
+	free(text);
+	json_decref(j);
+
+	/*
+	 * ReturnCode is the Return Code the command was answered with,
+	 * Success (0) included, and null only if no response was read
+	 * (libcxlmi's -1)
+	 */
+	if (kind == 6) {
+		struct fmd_switch *sw = fmd_topology_find_switch(&ctx->topology,
+								 id);
+		static const int rcs[] = { -1, 0, CXLMI_RET_BUSY };
+
+		for (size_t i = 0; sw && i < sizeof(rcs) / sizeof(rcs[0]); i++) {
+			json_t *code;
+
+			sw->pbr.last_error.rc = rcs[i];
+			j = fmd_redfish_switch(ctx, "CXL", id);
+			code = json_object_get(json_object_get(json_object_get(
+				json_object_get(json_object_get(j, "Oem"), "Cxl"),
+				"PBR"), "LastError"), "ReturnCode");
+			text = code ? json_dumps(code, JSON_ENCODE_ANY) : NULL;
+			if (rcs[i] < 0)
+				CHECK(json_is_null(code), "%s: ReturnCode %s "
+				      "when no response was read, not null",
+				      what, text ?: "not there");
+			else
+				CHECK(json_is_integer(code) &&
+				      json_integer_value(code) == rcs[i],
+				      "%s: ReturnCode %s of the Return Code %d",
+				      what, text ?: "not there", rcs[i]);
+			free(text);
+			json_decref(j);
+		}
+	}
+
+	/* a switch that is only observed has no ports and no VCSs */
+	if (kind == 1 || kind == 2 || kind == 3 || kind == 5) {
+		coll = fmd_redfish_ports_collection(ctx, "CXL", id);
+		CHECK(coll && json_array_size(json_object_get(coll, "Members")) == 0,
+		      "%s: %d port(s)", what, coll ?
+		      (int)json_array_size(json_object_get(coll, "Members")) : -1);
+		json_decref(coll);
+		coll = fmd_redfish_vcs_collection(ctx, "CXL", id);
+		CHECK(coll && json_array_size(json_object_get(coll, "Members")) == 0,
+		      "%s: %d VCS(s)", what, coll ?
+		      (int)json_array_size(json_object_get(coll, "Members")) : -1);
+		json_decref(coll);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * What Identify PBR Component (0700h, Table 8-303) and Identify PBR Switch
+ * (5700h, Table 7-114) say of a PBR switch is served as its Oem.Cxl.PBR,
+ * and whose the switch is as its Status: no primary FM StandbyOffline,
+ * another FM's UnavailableOffline, its own Enabled, with Health Warning
+ * when a command it failed keeps cxl-fmd from managing it. A PID of FFFh
+ * is null, as is the UUID of an FM that is not registered. A switch that
+ * is not a PBR switch has no Oem. Switch, Port and Zone are of the schema
+ * versions with the PBR properties, and $metadata includes the versions
+ * served.
+ */
+static void test_pbr_redfish(void)
+{
+#define OUR_UUID "4f1d0b52-8c1e-4a7b-9d35-6e0211c85a90"
+#define OTHER_UUID "4f1d0b52-8c1e-4a7b-9d35-6e0211c85a91"
+#define NO_FM "{\"PID\":null,\"UUID\":null}"
+	int before = failures;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *child;
+	struct fmd_switch *sw;
+	char id[FMD_MAX_ID_LEN], zone[FMD_MAX_ID_LEN + 16], incl[96], pbr[768];
+	const char *type;
+	char *meta;
+	json_t *j;
+	int rc;
+
+	pbr_redfish_case("not a PBR switch", 0, "Enabled", "OK", NULL);
+	pbr_redfish_case("no primary FM", 1, "StandbyOffline", "OK",
+		"{\"FMPIDMismatch\":false,\"Incomplete\":false,"
+		"\"Ownership\":\"Unowned\",\"PID\":null,"
+		"\"PrimaryFM\":" NO_FM ",\"SecondaryFM\":" NO_FM ","
+		"\"State\":\"Identified\"}");
+	pbr_redfish_case("another FM's", 2, "UnavailableOffline", "OK",
+		"{\"FMPIDMismatch\":false,\"Incomplete\":false,"
+		"\"Ownership\":\"OtherFM\",\"PID\":32,"
+		"\"PrimaryFM\":{\"PID\":3,\"UUID\":\"" OTHER_UUID "\"},"
+		"\"SecondaryFM\":{\"PID\":1,\"UUID\":\"" OUR_UUID "\"},"
+		"\"State\":\"Identified\"}");
+	pbr_redfish_case("an FM with a UUID of zeros", 3, "UnavailableOffline",
+		"OK",
+		"{\"FMPIDMismatch\":false,\"Incomplete\":false,"
+		"\"Ownership\":\"OtherFM\",\"PID\":32,"
+		"\"PrimaryFM\":{\"PID\":3,\"UUID\":"
+		"\"00000000-0000-0000-0000-000000000000\"},"
+		"\"SecondaryFM\":" NO_FM ",\"State\":\"Identified\"}");
+	pbr_redfish_case("its own", 4, "Enabled", "OK",
+		"{\"DynamicRoutingModes\":[\"Random\",\"CongestionAvoidance\","
+		"\"VendorSpecific1\",\"VendorSpecific2\"],"
+		"\"FMPIDMismatch\":true,\"GAESupportVCSs\":[0,2,63],"
+		"\"Incomplete\":false,\"NumberOfDRTs\":2,\"NumberOfRGTs\":1,"
+		"\"Ownership\":\"Self\",\"PID\":32,"
+		"\"PrimaryFM\":{\"PID\":5,\"UUID\":\"" OUR_UUID "\"},"
+		"\"SecondaryFM\":" NO_FM ",\"State\":\"Owned\"}");
+	snprintf(pbr, sizeof(pbr),
+		"{\"FMPIDMismatch\":false,\"Incomplete\":true,"
+		"\"LastError\":{\"Message\":\"lists this FM as primary but "
+		"refuses it\",\"Opcode\":%d,\"ReturnCode\":%d},"
+		"\"Ownership\":\"Self\",\"PID\":32,"
+		"\"PrimaryFM\":{\"PID\":1,\"UUID\":\"" OUR_UUID "\"},"
+		"\"SecondaryFM\":" NO_FM ",\"State\":\"Owned\"}",
+		0x5700, CXLMI_RET_UNSUPPORTED);
+	pbr_redfish_case("its own, refusing this FM", 5, "Enabled", "Warning",
+			 pbr);
+	snprintf(pbr, sizeof(pbr),
+		"{\"FMPIDMismatch\":false,\"Incomplete\":true,"
+		"\"LastError\":{\"Message\":\"PBR switch commands (57xxh, "
+		"MPSW) not implemented\",\"Opcode\":%d,\"ReturnCode\":%d},"
+		"\"Ownership\":\"Self\",\"PID\":32,"
+		"\"PrimaryFM\":{\"PID\":1,\"UUID\":\"" OUR_UUID "\"},"
+		"\"SecondaryFM\":" NO_FM ",\"State\":\"Owned\"}",
+		0x5700, CXLMI_RET_UNSUPPORTED);
+	pbr_redfish_case("its own, without 57xxh", 6, "Enabled", "Warning", pbr);
+#undef NO_FM
+#undef OTHER_UUID
+#undef OUR_UUID
+
+	/* the versions of Port and Zone, and what $metadata includes */
+	answer_identify(ep, 0x7610, 0x00);
+	answer_rc(ep, 0x0700, CXLMI_RET_UNSUPPORTED);
+	answer_remote_switch(ep, true);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1, "fmd_discover: %d", rc);
+	device_id(id, sizeof(id), 0x7610);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sw, "no switch");
+	meta = fmd_redfish_metadata(ctx);
+	CHECK(meta, "no $metadata");
+	if (sw && meta) {
+		child = NULL;
+		fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT)
+			break;
+		j = child ? fmd_redfish_port(ctx, "CXL", id, child->id) : NULL;
+		type = json_string_value(json_object_get(j, "@odata.type"));
+		CHECK(type && !strcmp(type, "#Port.v1_20_0.Port"),
+		      "Port @odata.type %s", type ?: "none");
+		json_decref(j);
+
+		snprintf(zone, sizeof(zone), "%s_vcs0", id);
+		j = fmd_redfish_zone(ctx, "CXL", zone);
+		type = json_string_value(json_object_get(j, "@odata.type"));
+		CHECK(type && !strcmp(type, "#Zone.v1_6_3.Zone"),
+		      "Zone @odata.type %s", type ?: "none");
+		json_decref(j);
+
+		static const char *const served[] = {
+			"Switch.v1_11_0", "Port.v1_20_0",
+		};
+		static const char *const stale[] = {
+			"Switch.v1_10_0", "Port.v1_11_0", "Port.v1_17_0",
+		};
+		for (size_t i = 0; i < sizeof(served) / sizeof(served[0]); i++) {
+			snprintf(incl, sizeof(incl),
+				 "<edmx:Include Namespace=\"%s\"/>", served[i]);
+			CHECK(strstr(meta, incl), "$metadata does not include "
+			      "%s", served[i]);
+		}
+		for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++)
+			CHECK(!strstr(meta, stale[i]), "$metadata names %s, "
+			      "which is not served", stale[i]);
+	}
+	free(meta);
+	fmd_ctx_free(ctx);
+
+	report("PBR switch in Redfish: Oem.Cxl.PBR, Status, schema versions",
+	       before);
+}
+
 int main(void)
 {
 	unsigned int hbr;
@@ -19350,6 +19624,7 @@ int main(void)
 	test_pbr_detect_self(hbr);
 	test_pbr_self_incomplete(hbr);
 	test_pbr_detect_transient();
+	test_pbr_redfish();
 	test_sld();
 	test_two_mlds();
 	test_mld_granularity();

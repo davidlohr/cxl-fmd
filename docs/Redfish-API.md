@@ -538,6 +538,8 @@ DSP0288 maps none of these commands. The mapping is cxl-fmd's own:
 | Bind vPPB (5201h) | `Connection` | `POST /redfish/v1/Fabrics/CXL/Connections` |
 | Unbind vPPB (5202h) | `Connection` | `DELETE /redfish/v1/Fabrics/CXL/Connections/{id}`, with Unbind Option 1h, Simulate Managed Hot-Remove |
 | Unbind vPPB (5202h) | `Connection` | `POST /redfish/v1/Fabrics/CXL/Connections/{id}/Actions/Oem/Cxl.ForceUnbind`, with Unbind Option 2h, Simulate Surprise Hot-Remove (cxl-fmd's Oem action) |
+| Identify PBR Component (0700h) | `Switch` | `GET`: `Oem.Cxl.PBR` (`Ownership`, `PID`, `PrimaryFM`, `SecondaryFM`) and `Status/State` (see "PBR switches") |
+| Identify PBR Switch (5700h) | `Switch` | `GET`: `Oem.Cxl.PBR` (`NumberOfDRTs`, `NumberOfRGTs`, `GAESupportVCSs`, `DynamicRoutingModes`), of a switch whose primary FM is cxl-fmd |
 
 DSP0288 1.4.0 is silent on Bind vPPB and Unbind vPPB: it names neither
 command, nor a `Connection`, and of Get Virtual CXL Switch Info it maps
@@ -555,6 +557,49 @@ Bind vPPB has no action, and Unbind vPPB only the Oem `#Cxl.ForceUnbind`:
 a `POST` to `/redfish/v1/Fabrics/CXL/Connections` for a host on a switch
 binds a vPPB of the host's VCS, and a `DELETE` of the connection unbinds it
 (see "Memory Binding (Connections)").
+
+### PBR switches
+
+DSP0288 1.4.0 maps neither Identify PBR Component (0700h) nor Identify PBR
+Switch (5700h), and DSP8010's `Switch` has no property for who manages a
+PBR switch. A switch that is a PBR switch (see item 15 of "Known Gaps" for
+how cxl-fmd tells) has `Oem.Cxl.PBR`, of cxl-fmd's Oem schema; a switch
+that is not has no `Oem`. Every property is what discovery, or the last
+re-scan, read: a `GET` sends nothing.
+
+| `Oem.Cxl.PBR` | From | Value |
+|---------------|------|-------|
+| `Ownership` | 0700h, Primary FM PID and Primary FM UUID (CXL r4.0 Table 8-303) | `Unowned`: the PID is FFFh, "no primary FM is registered". `Self`: the UUID is cxl-fmd's own, the one in `fm-uuid` of the state directory. `OtherFM`: any other, and any at all when cxl-fmd has no UUID |
+| `PID` | 0700h, PID, Bits[11:0] | The PID of the switch; `null` for FFFh, "no PID has been assigned" |
+| `PrimaryFM`, `SecondaryFM` | 0700h, the PID and UUID of each | `{"PID", "UUID"}`: the UUID as RFC 4122 writes it, bytes in the order of the field. Both `null` when the PID is FFFh, no such FM being registered: the UUID field then names nobody (cxl-fmd's reading: the table does not say what it holds) |
+| `FMPIDMismatch` | 0700h and `--fm-pid` | `true` when the primary FM has cxl-fmd's UUID and a PID that is not `--fm-pid`. Only reported: no operation of Claim Ownership changes the PID of a registered FM (Table 8-304). `false` without `--fm-pid` |
+| `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID), `Routed`, `Read`. Only `Identified` and `Owned` are served yet |
+| `Incomplete` | 5700h | `true` for a `Self` switch that answered 5700h, "MPSW = Mandatory for PBR Switches" (Table 8-397), Unsupported; `LastError` says why |
+| `NumberOfDRTs`, `NumberOfRGTs` | 5700h, Number of DRTs and Number of RGTs (Table 7-114) | Absent unless 5700h was read: it is sent only to a `Self` switch |
+| `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
+| `DynamicRoutingModes` | 5700h, byte Bh | `Random` (Bit[0]), `CongestionAvoidance` (Bit[1], "Mix with CA"), `AdvancedCongestionAvoidance` (Bit[2], "Advanced CA"), `VendorSpecific1` (Bit[6]), `VendorSpecific2` (Bit[7]), each when set. Absent as above |
+| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h), the Return Code of Table 8-208 (`null` if no response was read), and cxl-fmd's reading of it. Absent when there is none |
+
+`Status` of a PBR switch says whose it is, and the mapping is cxl-fmd's:
+
+| `Ownership` | `Status/State` | Why |
+|-------------|----------------|-----|
+| `Unowned` | `StandbyOffline` | "This function or resource is enabled but awaits an external action to activate it" (Resource_v1): a primary FM has to register, "Management of a PBR device requires that a primary FM is registered" (Section 7.7.12.2) |
+| `OtherFM` | `UnavailableOffline` | "This function or resource is present but cannot be used": it accepts from cxl-fmd only the commands that section lists |
+| `Self` | `Enabled` | |
+
+`Status/Health` is `Warning` while there is a `LastError`, and `OK`
+otherwise; `Status` has no `Conditions` for it, `LastError` being where
+the cause is. An `Unowned` or `OtherFM` switch, and a `Self` one that
+refuses cxl-fmd all the same (`LastError/Message` "lists this FM as
+primary but refuses it"), has empty `Ports` and `VCSs` collections:
+nothing that would fill them may be sent to it. The `Chassis` of a switch
+is not changed by any of this.
+
+`Switch` is served as `Switch.v1_11_0`, `Port` as `Port.v1_20_0` and
+`Zone` as `Zone.v1_6_3`: the versions of `Switch` and `Port` that add
+`CXL/PIDTargetList` and `LinkPartnerReceived`, neither of which cxl-fmd
+serves yet.
 
 ---
 
@@ -814,6 +859,7 @@ derived from `Resource.OemObject`:
 |----------|-------------------------|------------|
 | `MemoryDomain` of a host (`/redfish/v1/Systems/{id}/MemoryDomains/{dom}`) | `#Cxl.v1_0_0.MemoryDomain` | `HostState` |
 | `Connection` | `#Cxl.v1_0_0.Connection` | `Origin` |
+| `Switch` that is a PBR switch | `#Cxl.v1_0_0.Switch` | `PBR` (see "PBR switches") |
 | `PCIeDevice` of a DCD | `#Cxl.v1_0_0.PCIeDevice` | `DynamicCapacity` (sizes in bytes) and `DynamicCapacityTags` (with `LastRefreshed`; see [DCD-FM-API.md](DCD-FM-API.md)) |
 | `CXLLogicalDevice` of a DCD, once its host's regions or extents have been read | `#Cxl.v1_0_0.CXLLogicalDevice` | `DynamicCapacityRegionsLastRefreshed`, `DynamicCapacityExtentsLastRefreshed` |
 | `MemoryChunk` of an SLD staged for a reset, to be added or removed (see "Staged chunks") | `#Cxl.v1_0_0.MemoryChunk` | `PendingPartition` (`NextVolatileCapacityBytes`, `ActivationResets`, `Removal`) |
@@ -2671,7 +2717,8 @@ In summary:
     state directory. A PBR switch with no primary FM, or with another
     one, is kept as a `Switch` without ports or VCSs and is only
     observed: it is sent nothing but commands of that list, and each
-    re-scan asks it again who its primary FM is. A switch that answers
+    re-scan asks it again who its primary FM is. Its `Oem.Cxl.PBR` and
+    its `Status` say whose it is (see "PBR switches"). A switch that answers
     0700h Unsupported is not a PBR switch; neither is one that answers
     it with no PID in any field and then answers Identify Switch Device
     (5100h), which a PBR switch fails for an FM that is not its primary:

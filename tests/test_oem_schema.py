@@ -222,3 +222,53 @@ def test_schema_is_well_formed():
     for name, el in TYPES.items():
         if el.tag == EDM + "ComplexType":
             assert el.find(EDM + "Annotation[@Term='OData.Description']") is not None, name
+
+
+# Oem.Cxl of a PBR switch, as tests/discovery-tests.c (test_pbr_redfish)
+# has the handler serve it: no mock topology has a PBR switch yet
+OUR_UUID = "4f1d0b52-8c1e-4a7b-9d35-6e0211c85a90"
+NO_FM = {"PID": None, "UUID": None}
+PBR_SWITCHES = [
+    {"Ownership": "Unowned", "PID": None, "PrimaryFM": NO_FM, "SecondaryFM": NO_FM,
+     "FMPIDMismatch": False, "State": "Identified", "Incomplete": False},
+    {"Ownership": "OtherFM", "PID": 32,
+     "PrimaryFM": {"PID": 3, "UUID": "00000000-0000-0000-0000-000000000000"},
+     "SecondaryFM": {"PID": 1, "UUID": OUR_UUID},
+     "FMPIDMismatch": False, "State": "Identified", "Incomplete": False},
+    {"Ownership": "Self", "PID": 32, "PrimaryFM": {"PID": 5, "UUID": OUR_UUID},
+     "SecondaryFM": NO_FM, "FMPIDMismatch": True, "State": "Owned",
+     "Incomplete": False, "NumberOfDRTs": 2, "NumberOfRGTs": 1,
+     "GAESupportVCSs": [0, 2, 63],
+     "DynamicRoutingModes": ["Random", "CongestionAvoidance", "VendorSpecific1",
+                             "VendorSpecific2"]},
+    {"Ownership": "Self", "PID": 32, "PrimaryFM": {"PID": 1, "UUID": OUR_UUID},
+     "SecondaryFM": NO_FM, "FMPIDMismatch": False, "State": "Owned",
+     "Incomplete": True,
+     "LastError": {"Opcode": 0x5700, "ReturnCode": 3,
+                   "Message": "lists this FM as primary but refuses it"}},
+]
+
+
+def test_pbr_switch_has_its_schema():
+    """Oem.Cxl of a PBR switch is a Cxl.v1_0_0.Switch: every property the
+    handler serves is declared, of its type, and null only where a PID of
+    FFFh or an FM that is not registered makes it so."""
+    for pbr in PBR_SWITCHES:
+        found = check_oem("/redfish/v1/Fabrics/CXL/Switches/sw",
+                          {"Oem": {"Cxl": {"@odata.type": "#Cxl.v1_0_0.Switch",
+                                           "PBR": pbr}}})
+        assert found == ["Cxl.v1_0_0.Switch"]
+    # every state of a PBR switch but "Configured", which is not one
+    # of State, and the three owners
+    def members(name):
+        return [m.get("Name") for m in TYPES[name].findall(EDM + "Member")]
+    assert members("Cxl.v1_0_0.PBROwnership") == ["Self", "OtherFM", "Unowned"]
+    assert members("Cxl.v1_0_0.PBRState") == ["Seen", "Identified", "Owned", "Routed", "Read"]
+    assert members("Cxl.v1_0_0.PBRDynamicRoutingMode") == [
+        "Random", "CongestionAvoidance", "AdvancedCongestionAvoidance",
+        "VendorSpecific1", "VendorSpecific2"]
+    # and the check does refuse what is not declared
+    for bad in ({"Ownership": "Mine"}, {"PID": "020h"}, {"Ownership": None},
+                {"Reach": "Direct"}, {"PrimaryFM": {"Pid": 1}}):
+        with pytest.raises(AssertionError):
+            check_object("bad", "Cxl.v1_0_0.PBRSwitch", bad)

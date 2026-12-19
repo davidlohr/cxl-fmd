@@ -19,6 +19,7 @@
   </edmx:Reference>
   <edmx:Reference Uri="http://redfish.dmtf.org/schemas/v1/RedfishExtensions_v1.xml">
     <edmx:Include Namespace="RedfishExtensions.v1_0_0" Alias="Redfish"/>
+    <edmx:Include Namespace="Validation.v1_0_0" Alias="Validation"/>
   </edmx:Reference>
   <edmx:Reference Uri="http://redfish.dmtf.org/schemas/v1/Resource_v1.xml">
     <edmx:Include Namespace="Resource"/>
@@ -418,6 +419,165 @@
           <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
           <Annotation Term="OData.Description" String="The tag of the extent, as a UUID."/>
           <Annotation Term="OData.LongDescription" String="This property shall contain the tag of the extent the range is of, the empty string for an all-zero tag."/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="Switch" BaseType="Resource.OemObject">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="cxl-fmd's properties of a switch of a PBR fabric."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the cxl-fmd properties of a switch that is a PBR switch.  It shall be absent for a switch that is not one."/>
+        <Property Name="PBR" Type="Cxl.v1_0_0.PBRSwitch" Nullable="false">
+          <Annotation Term="OData.Description" String="What the switch is in a PBR fabric, and whose."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain what the switch reported in Identify PBR Component (0700h, CXL r4.0 Table 8-303) and Identify PBR Switch (5700h, Table 7-114) when the service last read them, and what the service is to it."/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="PBRSwitch">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="A PBR switch: its PID, the fabric managers registered with it, and how far the service is with it."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the identity of a PBR switch from Identify PBR Component (0700h, CXL r4.0 Table 8-303), its capabilities from Identify PBR Switch (5700h, Table 7-114) when its primary FM is this service, and the state of the service's management of it."/>
+        <Property Name="Ownership" Type="Cxl.v1_0_0.PBROwnership" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="Whose the switch is: which fabric manager is registered as its primary FM."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain whether the primary FM the switch reports is this service, another fabric manager, or none.  Management of a PBR device requires that a primary FM is registered (CXL r4.0 Section 7.7.12.2)."/>
+        </Property>
+        <Property Name="PID" Type="Edm.Int64">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The PID of the switch."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the PID field of Identify PBR Component, Bits[11:0].  It shall be null when the field is FFFh: no PID has been assigned."/>
+        </Property>
+        <Property Name="PrimaryFM" Type="Cxl.v1_0_0.PBRFabricManager" Nullable="false">
+          <Annotation Term="OData.Description" String="The fabric manager registered as the primary FM of the switch."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Primary FM PID and Primary FM UUID fields of Identify PBR Component."/>
+        </Property>
+        <Property Name="SecondaryFM" Type="Cxl.v1_0_0.PBRFabricManager" Nullable="false">
+          <Annotation Term="OData.Description" String="The fabric manager registered as the secondary FM of the switch."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Secondary FM PID and Secondary FM UUID fields of Identify PBR Component."/>
+        </Property>
+        <Property Name="FMPIDMismatch" Type="Edm.Boolean" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="Whether the primary FM is this service under a PID that is not the one it is configured with."/>
+          <Annotation Term="OData.LongDescription" String="This property shall be true when the primary FM of the switch has the UUID of this service and a PID other than the one the service was started with (--fm-pid), and false otherwise.  The service only reports it: no operation of Claim Ownership (0701h) changes the PID of a registered FM (CXL r4.0 Table 8-304)."/>
+        </Property>
+        <Property Name="State" Type="Cxl.v1_0_0.PBRState" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="How far the service is with the switch."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the last step of PBR fabric discovery (CXL r4.0 Section 7.7.12.2) the service completed for the switch.  The steps and their names are cxl-fmd's."/>
+        </Property>
+        <Property Name="Incomplete" Type="Edm.Boolean" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="Whether the switch, whose primary FM is this service, failed a command a PBR switch has to support."/>
+          <Annotation Term="OData.LongDescription" String="This property shall be true when the primary FM of the switch is this service and the switch answered Identify PBR Switch (5700h), which is mandatory for PBR switches (CXL r4.0 Table 8-397), Unsupported.  LastError says why.  Nothing is written to such a switch and no switch is reached through it."/>
+        </Property>
+        <Property Name="NumberOfDRTs" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The number of DRTs the switch supports."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Number of DRTs field of Identify PBR Switch.  It shall be absent when Identify PBR Switch has not been read."/>
+        </Property>
+        <Property Name="NumberOfRGTs" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The number of RGTs the switch supports."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Number of RGTs field of Identify PBR Switch.  It shall be absent when Identify PBR Switch has not been read."/>
+        </Property>
+        <Property Name="GAESupportVCSs" Type="Collection(Edm.Int64)" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The VCS IDs of the VCSs that include a GAE instance."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain, in increasing order, the position of each bit set in the GAE Support Map field of Identify PBR Switch, where bit position corresponds to VCS ID.  It shall be absent when Identify PBR Switch has not been read."/>
+        </Property>
+        <Property Name="DynamicRoutingModes" Type="Collection(Cxl.v1_0_0.PBRDynamicRoutingMode)" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The dynamic routing modes the switch supports."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain one member for each dynamic routing mode that byte Bh of the Identify PBR Switch response reports as supported.  It shall be absent when Identify PBR Switch has not been read."/>
+        </Property>
+        <Property Name="LastError" Type="Cxl.v1_0_0.PBRLastError" Nullable="false">
+          <Annotation Term="OData.Description" String="The last command the switch failed that keeps the service from managing it."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the last command the switch failed that keeps the service from managing it.  It shall be absent when there is none."/>
+        </Property>
+      </ComplexType>
+
+      <EnumType Name="PBROwnership">
+        <Member Name="Self">
+          <Annotation Term="OData.Description" String="The primary FM of the switch has the UUID of this service."/>
+        </Member>
+        <Member Name="OtherFM">
+          <Annotation Term="OData.Description" String="The primary FM of the switch is another fabric manager, or one whose UUID is not this service's.  The service only observes the switch."/>
+        </Member>
+        <Member Name="Unowned">
+          <Annotation Term="OData.Description" String="No primary FM is registered with the switch.  The service only observes the switch."/>
+        </Member>
+      </EnumType>
+
+      <EnumType Name="PBRState">
+        <Member Name="Seen">
+          <Annotation Term="OData.Description" String="The switch is known as the link partner of another switch only."/>
+        </Member>
+        <Member Name="Identified">
+          <Annotation Term="OData.Description" String="Identify (0001h) and Identify PBR Component (0700h) have been read: who the primary FM of the switch is, is known."/>
+        </Member>
+        <Member Name="Owned">
+          <Annotation Term="OData.Description" String="The primary FM of the switch is this service, and the switch has a PID."/>
+        </Member>
+        <Member Name="Routed">
+          <Annotation Term="OData.Description" String="The switch is reached by its PID."/>
+        </Member>
+        <Member Name="Read">
+          <Annotation Term="OData.Description" String="What the switch reports of itself, its ports and its bindings has been read."/>
+        </Member>
+      </EnumType>
+
+      <EnumType Name="PBRDynamicRoutingMode">
+        <Member Name="Random">
+          <Annotation Term="OData.Description" String="Random (Identify PBR Switch, byte Bh Bit[0])."/>
+        </Member>
+        <Member Name="CongestionAvoidance">
+          <Annotation Term="OData.Description" String="Mix with CA (Identify PBR Switch, byte Bh Bit[1], Congestion Avoidance Supported)."/>
+        </Member>
+        <Member Name="AdvancedCongestionAvoidance">
+          <Annotation Term="OData.Description" String="Advanced CA (Identify PBR Switch, byte Bh Bit[2], Advanced Congestion Avoidance Supported)."/>
+        </Member>
+        <Member Name="VendorSpecific1">
+          <Annotation Term="OData.Description" String="The vendor-specific routing mode of dynamic routing mode value 6 (Identify PBR Switch, byte Bh Bit[6])."/>
+        </Member>
+        <Member Name="VendorSpecific2">
+          <Annotation Term="OData.Description" String="The vendor-specific routing mode of dynamic routing mode value 7 (Identify PBR Switch, byte Bh Bit[7])."/>
+        </Member>
+      </EnumType>
+
+      <ComplexType Name="PBRFabricManager">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="A fabric manager registered with a PBR component."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the PID and the UUID of a fabric manager registered with a PBR component as its primary or its secondary FM, from Identify PBR Component (0700h, CXL r4.0 Table 8-303)."/>
+        <Property Name="PID" Type="Edm.Int64">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The PID of the fabric manager."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the PID of the registered fabric manager, Bits[11:0] of the field.  It shall be null when the field is FFFh: no such FM is registered."/>
+        </Property>
+        <Property Name="UUID" Type="Edm.String">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The UUID of the fabric manager."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the UUID of the registered fabric manager, with the bytes of the field in the order RFC 4122 writes them.  It shall be null when no such FM is registered."/>
+          <Annotation Term="Validation.Pattern" String="^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="PBRLastError">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="A command a PBR switch failed."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the last command a PBR switch failed that keeps the service from managing it."/>
+        <Property Name="Opcode" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The opcode of the command."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the opcode of the command that failed, as a number: 22272 for Identify PBR Switch (5700h)."/>
+        </Property>
+        <Property Name="ReturnCode" Type="Edm.Int64">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The return code of the command."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Return Code the switch answered the command with (CXL r4.0 Table 8-208).  It shall be null when no response was read."/>
+        </Property>
+        <Property Name="Message" Type="Edm.String" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="What the failure means for the switch."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the service's reading of the failure."/>
         </Property>
       </ComplexType>
     </Schema>
