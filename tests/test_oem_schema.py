@@ -277,3 +277,44 @@ def test_pbr_switch_has_its_schema():
                 {"Reach": "Direct"}, {"PrimaryFM": {"Pid": 1}}):
         with pytest.raises(AssertionError):
             check_object("bad", "Cxl.v1_0_0.PBRSwitch", bad)
+
+
+# Oem.Cxl of a port of a PBR switch, as tests/discovery-tests.c
+# (test_pbr_redfish_links) has the handler serve it: no mock topology
+# gives a port a link partner or a PID yet
+PBR_PORTS = [
+    {"Asymmetric": False, "PIDs": []},
+    {"Asymmetric": True, "PIDs": []},
+    {"PIDs": []},
+    {"Asymmetric": False},
+    {"Asymmetric": False,
+     "PIDs": [{"InstanceID": 0, "PID": 256, "TargetType": "FabricPort"},
+              {"InstanceID": 2, "PID": 258}]},
+    {"PIDs": [{"InstanceID": 1, "PID": 257, "TargetType": "HostEdgePort"},
+              {"InstanceID": 0, "PID": 260, "TargetType": "HostEdgePort"}]},
+    {"PIDs": [{"InstanceID": 0, "PID": 16, "TargetType": "DownstreamEdgePort"}]},
+]
+
+
+def test_pbr_port_has_its_schema():
+    """Oem.Cxl of a port of a PBR switch is a Cxl.v1_0_0.Port: its PIDs,
+    each with the Target Type of Table 7-122 unless that is reserved, and
+    whether the far end of its link agrees with it."""
+    for pbr in PBR_PORTS:
+        found = check_oem("/redfish/v1/Fabrics/CXL/Switches/sw/Ports/sw_dsp4",
+                          {"Oem": {"Cxl": {"@odata.type": "#Cxl.v1_0_0.Port",
+                                           "PBR": pbr}}})
+        assert found == ["Cxl.v1_0_0.Port"]
+    # the target types are those of Switch.v1_11_0.TargetType
+    dmtf = ET.parse(ROOT / "schema" / "dmtf" / "csdl" / "Switch_v1.xml")
+    theirs = [m.get("Name") for e in dmtf.iter(EDM + "EnumType")
+              if e.get("Name") == "TargetType" for m in e.findall(EDM + "Member")]
+    ours = [m.get("Name")
+            for m in TYPES["Cxl.v1_0_0.PBRTargetType"].findall(EDM + "Member")]
+    assert ours == theirs == ["FabricPort", "HostEdgePort", "DownstreamEdgePort"]
+    for bad in ({"Asymmetric": None}, {"PIDs": None}, {"PIDs": [{"PID": None}]},
+                {"PIDs": [{"PID": 16, "TargetType": "Fabric"}]},
+                {"PIDs": [{"PID": "010h"}]}, {"InTree": True},
+                {"Asymmetric": "no"}):
+        with pytest.raises(AssertionError):
+            check_object("bad", "Cxl.v1_0_0.PBRPort", bad)

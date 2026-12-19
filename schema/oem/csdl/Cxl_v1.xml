@@ -580,6 +580,64 @@
           <Annotation Term="OData.LongDescription" String="This property shall contain the service's reading of the failure."/>
         </Property>
       </ComplexType>
+
+      <ComplexType Name="Port" BaseType="Resource.OemObject">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="cxl-fmd's properties of a port of a PBR switch."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the cxl-fmd properties of a port of a PBR switch whose primary FM is this service.  It shall be absent for a port of which the service has read neither PID targets nor a link partner."/>
+        <Property Name="PBR" Type="Cxl.v1_0_0.PBRPort" Nullable="false">
+          <Annotation Term="OData.Description" String="What the port is in a PBR fabric."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the PIDs assigned to the port and whether the PBR link of the port is one both of its ends agree on."/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="PBRPort">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="A port of a PBR switch: its PIDs, and whether its link partner agrees with it."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the PIDs of a port of a PBR switch from Get PID Target List (5703h, CXL r4.0 Table 7-122), and what the service makes of the link partner the port reported in Get PBR Link Partner Info (5702h, Table 7-119)."/>
+        <Property Name="PIDs" Type="Collection(Cxl.v1_0_0.PBRPortPID)" Nullable="false">
+          <Annotation Term="OData.Description" String="The PIDs assigned to the port."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain an entry for each PID target of the switch whose Physical Port ID is this port and whose PID is not FFFh, unassigned, in the order of the switch's PID target list.  It shall be absent when the PID targets of the switch have not been read."/>
+        </Property>
+        <Property Name="Asymmetric" Type="Edm.Boolean" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="Whether the switch port at the far end of the link has not received this port in turn."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain true when the link of the port is up, the link partner the port received names a port of a switch the service knows, and that port has not received this switch's Link Partner ID and this port's number in turn: its switch is not one the service reads, or it reports another partner.  It shall be absent when the port has received no link partner."/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="PBRPortPID">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="A PID assigned to a port of a PBR switch."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain a PID of a port, from the entry of the PID target that has it in Get PID Target List (5703h, CXL r4.0 Table 7-122)."/>
+        <Property Name="PID" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The PID."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the current PID assignment of the target, Bits[11:0] of the field."/>
+        </Property>
+        <Property Name="InstanceID" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The index of the PID, for a target that supports several PIDs."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Instance ID of the target."/>
+        </Property>
+        <Property Name="TargetType" Type="Cxl.v1_0_0.PBRTargetType" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="What kind of PID target the port is with this PID."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Target Type of the target, with the values of TargetType of Switch.v1_11_0.  It shall be absent for an encoding that is reserved."/>
+        </Property>
+      </ComplexType>
+
+      <EnumType Name="PBRTargetType">
+        <Member Name="FabricPort">
+          <Annotation Term="OData.Description" String="A Fabric Port (Target Type 000b)."/>
+        </Member>
+        <Member Name="HostEdgePort">
+          <Annotation Term="OData.Description" String="A Host Edge Port, USP or GAE (Target Type 001b)."/>
+        </Member>
+        <Member Name="DownstreamEdgePort">
+          <Annotation Term="OData.Description" String="A Downstream Edge Port (Target Type 010b)."/>
+        </Member>
+      </EnumType>
     </Schema>
 
   </edmx:DataServices>

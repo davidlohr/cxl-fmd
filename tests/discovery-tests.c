@@ -22679,6 +22679,327 @@ out:
 	       before);
 }
 
+/* @key of @obj as compact JSON with sorted keys; NULL if it has none */
+static char *member_text(const json_t *obj, const char *key)
+{
+	json_t *v = json_object_get(obj, key);
+
+	return v ? json_dumps(v, JSON_COMPACT | JSON_SORT_KEYS | JSON_ENCODE_ANY) :
+		   NULL;
+}
+
+/* that @key of @obj is @want, or is not there if @want is NULL */
+static void check_member(const char *what, const json_t *obj, const char *key,
+			 const char *want)
+{
+	char *text = member_text(obj, key);
+
+	CHECK(want ? text && !strcmp(text, want) : !text,
+	      "%s: %s\n  is   %s\n  want %s", what, key, text ?: "not there",
+	      want ?: "not there");
+	free(text);
+}
+
+/* the Port of port @num of @sw, as it is served */
+static json_t *served_port(struct fmd_ctx *ctx, struct fmd_switch *sw, int num)
+{
+	struct fmd_port *p = fmd_switch_find_port(sw, num);
+
+	return p ? fmd_redfish_port(ctx, "CXL", sw->base.id, p->base.id) : NULL;
+}
+
+/*
+ * What a PBR switch of this FM was read is served: what a port received
+ * from the far end of its PBR link (5702h, Table 7-119) as the Port's
+ * LinkPartnerReceived, the switch and the port at the far end as its
+ * Links, what the far end received from this port as LinkPartnerTransmit
+ * when both ends agree, and the PID targets (5703h, Table 7-122) as
+ * CXL.PIDTargetList of the Switch and, those of a port that have a PID, as
+ * Oem.Cxl.PBR.PIDs of the Port. A PID of FFFh a port received is null,
+ * as is an FM UUID of zeros, "not been initialized" (Section 7.7.11.5.1);
+ * a target with no PID has 4095, PID being no nullable property.
+ *
+ *   A (7f20h, PID 020h)              B (7f21h, PID 021h)
+ *   port 4  <->  B port 6            port 6  <->  A port 4
+ *   port 5   ->  B port 7            port 7   ->  A port 9, which A has not
+ *   port 6   ->  a GFD
+ *   port 7   ->  a Device Type that is reserved
+ *   port 8       has received nothing
+ */
+static void test_pbr_redfish_links(void)
+{
+#define OUR_UUID "\"4f1d0b52-8c1e-4a7b-9d35-6e0211c85a90\""
+#define OTHER_UUID "\"4f1d0b52-8c1e-4a7b-9d35-6e0211c85a91\""
+/* Vendor ID 8086h, Device ID 0d93h, zeros, then the serial number */
+#define ID_A "\"8680930d00000000207f000000000000\""
+#define ID_B "\"8680930d00000000217f000000000000\""
+#define OEM(pbr) "{\"Cxl\":{\"@odata.type\":\"#Cxl.v1_0_0.Port\",\"PBR\":" pbr "}}"
+	static const uint8_t ports_a[][3] = {
+		{ 0, 0x04, 0x00 },
+		{ 4, 0x05, 0x06 },
+		{ 5, 0x05, 0x06 },
+		{ 6, 0x05, 0x06 },
+		{ 7, 0x05, 0x06 },
+		{ 8, 0x05, 0x06 },
+	};
+	static const uint8_t ports_b[][3] = {
+		{ 0, 0x04, 0x00 },
+		{ 6, 0x05, 0x06 },
+		{ 7, 0x05, 0x06 },
+	};
+	static const struct link_partner lp_a[] = {
+		{ 4, 6, 0x021, 0, 0x7f21, 0, 0, pbr_our_uuid, pbr_other_uuid },
+		{ 5, 7, 0xfff, 0, 0x7f21, 0, 0, NULL, NULL },
+		{ 6, 3, 0x040, 1, 0x9990, 0, 0, pbr_other_uuid, NULL },
+		{ 7, 1, 0x041, 0xf, 0x9991, 0, 0, NULL, NULL },
+	};
+	static const struct link_partner lp_b[] = {
+		{ 6, 4, 0x020, 0, 0x7f20, 0, 0, pbr_our_uuid, NULL },
+		{ 7, 9, 0x020, 0, 0x7f20, 0, 0, NULL, NULL },
+	};
+	static const char a4_rx[] = "{\"DeviceType\":\"Switch\","
+		"\"LinkPartnerId\":" ID_B ",\"PBRId\":33,\"PortId\":\"6\","
+		"\"PrimaryFMId\":" OUR_UUID ",\"SecondaryFMId\":" OTHER_UUID "}";
+	static const char b6_rx[] = "{\"DeviceType\":\"Switch\","
+		"\"LinkPartnerId\":" ID_A ",\"PBRId\":32,\"PortId\":\"4\","
+		"\"PrimaryFMId\":" OUR_UUID ",\"SecondaryFMId\":null}";
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *epa = new_pbr_self(ctx, 0x7f20, 0x020, 0, 0);
+	struct cxlmi_endpoint *epb = new_pbr_self(ctx, 0x7f21, 0x021, 0, 0);
+	char ida[FMD_MAX_ID_LEN], idb[FMD_MAX_ID_LEN], want[512];
+	struct fmd_port *a4, *b6, *b7;
+	struct fmd_switch *a, *b;
+	int before = failures, rc;
+	json_t *j;
+
+	answer_pbr_ports(epa, ports_a, 6);
+	answer_link_partners(epa, lp_a, 4);
+	/* port 8, asked for alone: it has no link partner */
+	answer_rc(epa, 0x5702, CXLMI_RET_INPUT);
+	answer_pid_targets(epa, 6, 0, 6);
+	answer_pbr_ports(epb, ports_b, 3);
+	answer_link_partners(epb, lp_b, 2);
+	answer_pid_targets(epb, 0, 0, 0);
+
+	rc = fmd_discover(ctx);
+	CHECK(rc == 2, "fmd_discover: %d", rc);
+	device_id(ida, sizeof(ida), 0x7f20);
+	device_id(idb, sizeof(idb), 0x7f21);
+	a = fmd_topology_find_switch(&ctx->topology, ida);
+	b = fmd_topology_find_switch(&ctx->topology, idb);
+	CHECK(a && b, "a switch is missing");
+	if (!a || !b)
+		goto out;
+	a4 = fmd_switch_find_port(a, 4);
+	b6 = fmd_switch_find_port(b, 6);
+	b7 = fmd_switch_find_port(b, 7);
+	CHECK(a4 && b6 && b7 && !a->pbr.incomplete && !b->pbr.incomplete &&
+	      a->pbr.ntargets == 6, "a port is missing, or a switch not read: "
+	      "incomplete %d and %d, %d target(s)", a->pbr.incomplete,
+	      b->pbr.incomplete, a->pbr.ntargets);
+	if (!a4 || !b6 || !b7 || a->pbr.ntargets != 6)
+		goto out;
+
+	/*
+	 * The targets, field for field: a VCS ID only of a Host Edge Port
+	 * ("Valid only when Target Type is 1"), and 4095 for the target
+	 * with no PID, "FFFh if unassigned"
+	 */
+	j = fmd_redfish_switch(ctx, "CXL", ida);
+	check_member("switch A", json_object_get(j, "CXL"), "PIDTargetList",
+		"[{\"InstanceID\":0,\"PID\":256,\"PortID\":128,"
+		"\"TargetID\":2560,\"TargetType\":\"FabricPort\"},"
+		"{\"InstanceID\":1,\"PID\":257,\"PortID\":129,"
+		"\"TargetID\":2561,\"TargetType\":\"HostEdgePort\",\"VcsID\":1},"
+		"{\"InstanceID\":2,\"PID\":258,\"PortID\":130,"
+		"\"TargetID\":2562,\"TargetType\":\"DownstreamEdgePort\"},"
+		"{\"InstanceID\":3,\"PID\":259,\"PortID\":131,"
+		"\"TargetID\":2563,\"TargetType\":\"FabricPort\"},"
+		"{\"InstanceID\":0,\"PID\":260,\"PortID\":132,"
+		"\"TargetID\":2564,\"TargetType\":\"HostEdgePort\",\"VcsID\":4},"
+		"{\"InstanceID\":1,\"PID\":4095,\"PortID\":133,"
+		"\"TargetID\":2565,\"TargetType\":\"DownstreamEdgePort\"}]");
+	json_decref(j);
+	/* a switch with no target has an empty list */
+	j = fmd_redfish_switch(ctx, "CXL", idb);
+	check_member("switch B", json_object_get(j, "CXL"), "PIDTargetList",
+		     "[]");
+	json_decref(j);
+
+	/* both ends agree: each has the other, and sends what it received */
+	j = served_port(ctx, a, 4);
+	check_member("A port 4", j, "LinkPartnerReceived", a4_rx);
+	check_member("A port 4", j, "LinkPartnerTransmit", b6_rx);
+	snprintf(want, sizeof(want), "{\"ConnectedSwitchPorts\":[{\"@odata.id\":"
+		 "\"/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s\"}],"
+		 "\"ConnectedSwitches\":[{\"@odata.id\":"
+		 "\"/redfish/v1/Fabrics/CXL/Switches/%s\"}]}", idb,
+		 b6->base.id, idb);
+	check_member("A port 4", j, "Links", want);
+	/* none of its targets is a target of this port yet */
+	check_member("A port 4", j, "Oem",
+		     OEM("{\"Asymmetric\":false,\"PIDs\":[]}"));
+	json_decref(j);
+	j = served_port(ctx, b, 6);
+	check_member("B port 6", j, "LinkPartnerReceived", b6_rx);
+	check_member("B port 6", j, "LinkPartnerTransmit", a4_rx);
+	snprintf(want, sizeof(want), "{\"ConnectedSwitchPorts\":[{\"@odata.id\":"
+		 "\"/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s\"}],"
+		 "\"ConnectedSwitches\":[{\"@odata.id\":"
+		 "\"/redfish/v1/Fabrics/CXL/Switches/%s\"}]}", ida,
+		 a4->base.id, ida);
+	check_member("B port 6", j, "Links", want);
+	check_member("B port 6", j, "Oem",
+		     OEM("{\"Asymmetric\":false,\"PIDs\":[]}"));
+	json_decref(j);
+
+	/*
+	 * The far end names another port: it is linked to, as what this
+	 * port received says, and nothing says what this port sends. The
+	 * PID it received is FFFh, "un-initialized", and the UUIDs zeros.
+	 */
+	j = served_port(ctx, a, 5);
+	check_member("A port 5", j, "LinkPartnerReceived",
+		"{\"DeviceType\":\"Switch\",\"LinkPartnerId\":" ID_B ","
+		"\"PBRId\":null,\"PortId\":\"7\",\"PrimaryFMId\":null,"
+		"\"SecondaryFMId\":null}");
+	check_member("A port 5", j, "LinkPartnerTransmit", NULL);
+	snprintf(want, sizeof(want), "{\"ConnectedSwitchPorts\":[{\"@odata.id\":"
+		 "\"/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s\"}],"
+		 "\"ConnectedSwitches\":[{\"@odata.id\":"
+		 "\"/redfish/v1/Fabrics/CXL/Switches/%s\"}]}", idb,
+		 b7->base.id, idb);
+	check_member("A port 5", j, "Links", want);
+	check_member("A port 5", j, "Oem",
+		     OEM("{\"Asymmetric\":true,\"PIDs\":[]}"));
+	json_decref(j);
+	/* and B port 7 names a port A has not: it is linked to nothing */
+	j = served_port(ctx, b, 7);
+	check_member("B port 7", j, "LinkPartnerReceived",
+		"{\"DeviceType\":\"Switch\",\"LinkPartnerId\":" ID_A ","
+		"\"PBRId\":32,\"PortId\":\"9\",\"PrimaryFMId\":null,"
+		"\"SecondaryFMId\":null}");
+	check_member("B port 7", j, "LinkPartnerTransmit", NULL);
+	check_member("B port 7", j, "Links", NULL);
+	check_member("B port 7", j, "Oem",
+		     OEM("{\"Asymmetric\":false,\"PIDs\":[]}"));
+	json_decref(j);
+
+	/* a GFD is an Endpoint, and no switch to link to */
+	j = served_port(ctx, a, 6);
+	check_member("A port 6", j, "LinkPartnerReceived",
+		"{\"DeviceType\":\"Endpoint\","
+		"\"LinkPartnerId\":\"8680930d000000009099000000000000\","
+		"\"PBRId\":64,\"PortId\":\"3\",\"PrimaryFMId\":" OTHER_UUID ","
+		"\"SecondaryFMId\":null}");
+	check_member("A port 6", j, "LinkPartnerTransmit", NULL);
+	check_member("A port 6", j, "Links", NULL);
+	json_decref(j);
+
+	/* a Device Type that is reserved is not one of DeviceType */
+	j = served_port(ctx, a, 7);
+	check_member("A port 7", j, "LinkPartnerReceived",
+		"{\"LinkPartnerId\":\"8680930d000000009199000000000000\","
+		"\"PBRId\":65,\"PortId\":\"1\",\"PrimaryFMId\":null,"
+		"\"SecondaryFMId\":null}");
+	json_decref(j);
+
+	/* a port that received nothing, and one that is no end of a PBR link */
+	j = served_port(ctx, a, 8);
+	check_member("A port 8", j, "LinkPartnerReceived", NULL);
+	check_member("A port 8", j, "LinkPartnerTransmit", NULL);
+	check_member("A port 8", j, "Links", NULL);
+	check_member("A port 8", j, "Oem", OEM("{\"PIDs\":[]}"));
+	json_decref(j);
+	j = served_port(ctx, a, 0);
+	check_member("A port 0", j, "LinkPartnerReceived", NULL);
+	check_member("A port 0", j, "Links", NULL);
+	check_member("A port 0", j, "Oem", OEM("{\"PIDs\":[]}"));
+	json_decref(j);
+
+	/*
+	 * The PIDs of a port are those of its targets that have one: two of
+	 * a Host Edge Port, one of a Fabric Port, and for a Target Type
+	 * that is reserved the PID without a type
+	 */
+	a->pbr.targets[0].port = 4;
+	a->pbr.targets[1].port = 0;
+	a->pbr.targets[2].port = 4;
+	a->pbr.targets[2].type = 5;
+	a->pbr.targets[4].port = 0;
+	a->pbr.targets[5].port = 4;	/* the one with no PID */
+	j = served_port(ctx, a, 4);
+	check_member("A port 4, with targets", j, "Oem",
+		OEM("{\"Asymmetric\":false,\"PIDs\":["
+		    "{\"InstanceID\":0,\"PID\":256,\"TargetType\":\"FabricPort\"},"
+		    "{\"InstanceID\":2,\"PID\":258}]}"));
+	json_decref(j);
+	j = served_port(ctx, a, 0);
+	check_member("A port 0, with targets", j, "Oem",
+		OEM("{\"PIDs\":["
+		    "{\"InstanceID\":1,\"PID\":257,\"TargetType\":\"HostEdgePort\"},"
+		    "{\"InstanceID\":0,\"PID\":260,\"TargetType\":\"HostEdgePort\"}]}"));
+	json_decref(j);
+	j = fmd_redfish_switch(ctx, "CXL", ida);
+	snprintf(want, sizeof(want), "%s",
+		 "{\"InstanceID\":2,\"PID\":258,\"PortID\":4,\"TargetID\":2562}");
+	{
+		json_t *list = json_object_get(json_object_get(j, "CXL"),
+					       "PIDTargetList");
+		char *text = json_array_get(list, 2) ?
+			json_dumps(json_array_get(list, 2),
+				   JSON_COMPACT | JSON_SORT_KEYS) : NULL;
+
+		CHECK(text && !strcmp(text, want), "a target of a reserved "
+		      "type: %s, want %s", text ?: "not there", want);
+		free(text);
+	}
+	json_decref(j);
+
+	/* targets that were not read are not an empty list */
+	b->pbr.targets_valid = false;
+	j = fmd_redfish_switch(ctx, "CXL", idb);
+	check_member("switch B, targets not read", json_object_get(j, "CXL"),
+		     "PIDTargetList", NULL);
+	json_decref(j);
+	j = served_port(ctx, b, 6);
+	check_member("B port 6, targets not read", j, "Oem",
+		     OEM("{\"Asymmetric\":false}"));
+	json_decref(j);
+	j = served_port(ctx, b, 0);
+	check_member("B port 0, targets not read", j, "Oem", NULL);
+	json_decref(j);
+
+	/*
+	 * What a port received stays what it "received from the latest"
+	 * VDM when its link is down: it is connected to nothing then
+	 */
+	a4->link_status = FMD_LINK_DOWN;
+	j = served_port(ctx, a, 4);
+	check_member("A port 4, link down", j, "LinkPartnerReceived", a4_rx);
+	check_member("A port 4, link down", j, "LinkPartnerTransmit", NULL);
+	check_member("A port 4, link down", j, "Links", NULL);
+	json_decref(j);
+	a4->link_status = FMD_LINK_UP;
+
+	/* a switch that goes leaves no link behind */
+	fmd_topology_remove(&ctx->topology, &b->base);
+	j = served_port(ctx, a, 4);
+	check_member("A port 4, B gone", j, "LinkPartnerReceived", a4_rx);
+	check_member("A port 4, B gone", j, "LinkPartnerTransmit", NULL);
+	check_member("A port 4, B gone", j, "Links", NULL);
+	json_decref(j);
+out:
+	fmd_ctx_free(ctx);
+	report("PBR Redfish: link partners, connected switch ports and PID "
+	       "targets", before);
+#undef OEM
+#undef ID_B
+#undef ID_A
+#undef OTHER_UUID
+#undef OUR_UUID
+}
+
 /*
  * The PIDs of what is read are in use: of every PID target, and what every
  * port received from its link partner. What a port received from a switch
@@ -22960,6 +23281,7 @@ int main(void)
 	test_pbr_switch_read();
 	test_pbr_switch_read_fails();
 	test_pbr_port_peer();
+	test_pbr_redfish_links();
 	test_ioctl_memdev_no_identify();
 	test_ioctl_memdev_payload_max();
 	test_ioctl_memdev_serial_zero();

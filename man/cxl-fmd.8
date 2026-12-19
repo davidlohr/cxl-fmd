@@ -612,7 +612,9 @@ A list that cannot be read for the moment is left as it was and read at the
 next re-scan.
 A switch that answers one of the three Unsupported is from then on read as a
 switch that is not a PBR switch, as one that answers 5700h so.
-None of what is read here is served yet.
+What the ports received and the targets are served, in the Port and the
+Switch of the Redfish service (LinkPartnerReceived, the switch port at the
+far end, and PIDTargetList); the routing tables are not yet.
 .PP
 A PBR switch with no primary Fabric Manager, or with another one, is kept
 and only observed: it has no ports and no VCSs, its event logs are not

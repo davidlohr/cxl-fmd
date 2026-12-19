@@ -507,10 +507,10 @@ cxl-fmd's.
 | Get QoS Allocated BW | QoS Allocation Fraction | `CXLLogicalDevice` | `QoS/AllocatedBandwidth` | | Yes |
 | Get QoS BW Limit | QoS Limit Fraction | `CXLLogicalDevice` | `QoS/LimitPercent` | | Yes |
 | Set QoS Control | QoS Telemetry Control[1]: Temporary Throughput Reduction Enable | `PCIeDevice` | `CXLDevice/TemporaryThroughputReductionEnabled` | | No |
-| Get PBR Link Partner Info | Port ID - ID of requested Port | `Port` | `LinkPartnerTransmit/PortId` | | No |
-| Get PBR Link Partner Info | Far End Port ID - Port ID of Far End Device | `Port` | `LinkPartnerReceived/PortId` | | No |
-| Get PBR Link Partner Info | Device UUID | `Port` | `LinkPartnerReceived/LinkPartnerId` | | No |
-| Get PBR Link Partner Info | Device UUID | `Port` | `LinkPartnerReceived/LinkPartnerId` | | No (DSP0288 1.4.0 lists this row twice) |
+| Get PBR Link Partner Info | Port ID - ID of requested Port | `Port` | `LinkPartnerTransmit/PortId` | | Yes, when the far end is a port cxl-fmd reads and it received this port (see "PBR links and PID targets") |
+| Get PBR Link Partner Info | Far End Port ID - Port ID of Far End Device | `Port` | `LinkPartnerReceived/PortId` | | Yes |
+| Get PBR Link Partner Info | Device UUID | `Port` | `LinkPartnerReceived/LinkPartnerId` | | Yes: the Link Partner ID (CXL r4.0 Table 7-119 has no field named Device UUID) |
+| Get PBR Link Partner Info | Device UUID | `Port` | `LinkPartnerReceived/LinkPartnerId` | | Yes (DSP0288 1.4.0 lists this row twice) |
 | MLD Port Event Record | All | `LogEntry` | | See Comment 2. | Yes |
 
 ### Comments for Table 2
@@ -540,6 +540,8 @@ DSP0288 maps none of these commands. The mapping is cxl-fmd's own:
 | Unbind vPPB (5202h) | `Connection` | `POST /redfish/v1/Fabrics/CXL/Connections/{id}/Actions/Oem/Cxl.ForceUnbind`, with Unbind Option 2h, Simulate Surprise Hot-Remove (cxl-fmd's Oem action) |
 | Identify PBR Component (0700h) | `Switch` | `GET`: `Oem.Cxl.PBR` (`Ownership`, `PID`, `PrimaryFM`, `SecondaryFM`) and `Status/State` (see "PBR switches") |
 | Identify PBR Switch (5700h) | `Switch` | `GET`: `Oem.Cxl.PBR` (`NumberOfDRTs`, `NumberOfRGTs`, `GAESupportVCSs`, `DynamicRoutingModes`), of a switch whose primary FM is cxl-fmd |
+| Get PBR Link Partner Info (5702h) | `Port` | `GET`: the rest of `LinkPartnerReceived` and `LinkPartnerTransmit` (`PBRId`, `DeviceType`, `PrimaryFMId`, `SecondaryFMId`), `Links/ConnectedSwitches`, `Links/ConnectedSwitchPorts` and `Oem.Cxl.PBR/Asymmetric` (see "PBR links and PID targets") |
+| Get PID Target List (5703h) | `Switch`, `Port` | `GET`: `CXL/PIDTargetList` of the switch and `Oem.Cxl.PBR/PIDs` of each port (see "PBR links and PID targets") |
 
 DSP0288 1.4.0 is silent on Bind vPPB and Unbind vPPB: it names neither
 command, nor a `Connection`, and of Get Virtual CXL Switch Info it maps
@@ -587,8 +589,9 @@ a DSP whose Connected Device Type is 06h, "PBR component"), the targets a
 PID can be assigned to (Get PID Target List, 5703h, Table 7-122) and its
 routing tables (Get Table Descriptors, 5707h, Table 7-130; as many
 descriptors as 5700h counts DRTs and RGTs, the response having no total).
-None of it is in `Oem.Cxl.PBR` or in a `Port` yet. The PIDs among it count
-as in use when cxl-fmd assigns one (item 15 of "Known Gaps").
+The link partners and the PID targets are served (see "PBR links and PID
+targets"); the routing tables are not yet. The PIDs among it count as in
+use when cxl-fmd assigns one (item 15 of "Known Gaps").
 
 `Status` of a PBR switch says whose it is, and the mapping is cxl-fmd's:
 
@@ -608,8 +611,76 @@ is not changed by any of this.
 
 `Switch` is served as `Switch.v1_11_0`, `Port` as `Port.v1_20_0` and
 `Zone` as `Zone.v1_6_3`: the versions of `Switch` and `Port` that add
-`CXL/PIDTargetList` and `LinkPartnerReceived`, neither of which cxl-fmd
-serves yet.
+`CXL/PIDTargetList` and `LinkPartnerReceived`.
+
+### PBR links and PID targets
+
+What cxl-fmd read of a `Self` switch with Get PBR Link Partner Info
+(5702h) and Get PID Target List (5703h) is served from what discovery and
+the last re-scan read: a `GET` sends nothing. A mock topology gives
+neither, so its ports and switches have none of these properties.
+
+A `Port` that received a Link Partner Info VDM (Section 7.7.11.5.1) has
+`LinkPartnerReceived`, from the block of Table 7-119 the switch returned
+for it:
+
+| `LinkPartnerReceived` | From | Value |
+|-----------------------|------|-------|
+| `PortId` | Far End Port ID | The number of the port that sent the VDM, as a string: the property is one in Port_v1 |
+| `PBRId` | PID, Bits[11:0] | The PID of the sending port; `null` for FFFh, "the sending port's PID is un-initialized" |
+| `DeviceType` | Device Type, Bits[15:12] | `Switch` for "0 = PBR switch", `Endpoint` for "1 = GFD"; absent for the other encodings, which are reserved |
+| `LinkPartnerId` | Link Partner ID | The 16 bytes as 32 hexadecimal digits, the byte at the lowest offset first: "the first 16 bytes of the Identify Output Payload" of the sender (Table 8-216), so the PCIe Vendor ID, Device ID, Subsystem Vendor ID and Subsystem ID, each low byte first, then the Device Serial Number. The order is cxl-fmd's choice, Port_v1 giving the property no format |
+| `PrimaryFMId`, `SecondaryFMId` | Primary FM UUID, Secondary FM UUID | As RFC 4122 writes a UUID, bytes in the order of the field; `null` when all zeros, "If this value has not been initialized, this value shall read all 0s" |
+
+It is what the switch has of "the latest" VDM (Section 7.7.13.3), served
+whatever the state of the link; the Standard FC VC List and UIO FC VC List
+of the block are not served. The far end is taken as a switch port when
+`DeviceType` is `Switch` and a switch cxl-fmd knows has that Link Partner
+ID (one whose Device Serial Number is 0 is never matched) and a port of
+that number. While the link of the port is up (`LinkStatus` `LinkUp`),
+that port is the one member of `Links/ConnectedSwitchPorts`, and its
+switch of `Links/ConnectedSwitches`; a port with the link down, or whose
+partner is a GFD, a switch cxl-fmd does not know or a port that switch
+has not, has neither.
+
+No command reads what a port sends. `LinkPartnerTransmit` is the
+`LinkPartnerReceived` of the port in `Links/ConnectedSwitchPorts`, and is
+served only when that port received this switch's Link Partner ID and this
+port's number in turn: the far end has to be a port of a `Self` switch,
+and to agree. The two ports then name each other in
+`Links/ConnectedSwitchPorts`, and each has in `LinkPartnerTransmit` what
+the other has in `LinkPartnerReceived`. When the far end has not received
+this port (its switch is not read, or it reports another partner) the
+link is asymmetric: this port has the link to it, no
+`LinkPartnerTransmit`, and `Oem.Cxl.PBR/Asymmetric` `true`.
+`LinkPartnerExpected` and `LinkPartnerValidation` are not served: nothing
+in the CXL specification corresponds.
+
+A `Switch` whose PID targets were read has `CXL/PIDTargetList`, one member
+for each entry of Table 7-122, in the order of the switch's list, and `[]`
+if it has no target; the property is absent when the list was not read (a
+switch that is not `Self`, or is `Incomplete`):
+
+| `PIDTargetList` member | From | Value |
+|------------------------|------|-------|
+| `TargetID` | Target ID | "ID of PID Target for use in Configure PID Assignment" |
+| `TargetType` | Target Type, Bits[2:0] | `FabricPort` (000b), `HostEdgePort` (001b, "Host Edge Port (USP/GAE)"), `DownstreamEdgePort` (010b); absent for the encodings that are reserved |
+| `InstanceID` | Instance ID | "Index of PID for targets that can support multiple PIDs" |
+| `VcsID` | VCS ID | Only of a `HostEdgePort`: "Valid only when Target Type is 1" |
+| `PortID` | Physical Port ID | The number of the port, which is `PortId` of the `Port` |
+| `PID` | PID, Bits[11:0] | The PID assigned; 4095 (FFFh) "if unassigned", as the property is not nullable in Switch_v1 |
+
+`PID` is read-write in Switch_v1, and cxl-fmd does not assign a PID
+through it: a `PATCH` of a `Switch` is `405`. `CXL/MaxSupportedPIDs` is not
+served, no field of the CXL specification giving it.
+
+A `Port` of a switch whose PID targets were read, or that received a link
+partner, has `Oem.Cxl.PBR` (`#Cxl.v1_0_0.Port`):
+
+| `Oem.Cxl.PBR` | Value |
+|---------------|-------|
+| `PIDs` | `{"PID", "InstanceID", "TargetType"}` of each PID target whose Physical Port ID is this port and that has a PID, in the order of `PIDTargetList`; a target with no PID is only there. One for a Fabric Port or a Downstream Edge Port, and "A Host Edge Port may be assigned more than one PID" (Section 7.7.13.4). `[]` when the port has none, absent when the targets were not read |
+| `Asymmetric` | `true` when the port has a member in `Links/ConnectedSwitchPorts` and no `LinkPartnerTransmit` (above), `false` otherwise; absent when the port received no link partner |
 
 ---
 
@@ -870,6 +941,7 @@ derived from `Resource.OemObject`:
 | `MemoryDomain` of a host (`/redfish/v1/Systems/{id}/MemoryDomains/{dom}`) | `#Cxl.v1_0_0.MemoryDomain` | `HostState` |
 | `Connection` | `#Cxl.v1_0_0.Connection` | `Origin` |
 | `Switch` that is a PBR switch | `#Cxl.v1_0_0.Switch` | `PBR` (see "PBR switches") |
+| `Port` of a PBR switch whose primary FM is cxl-fmd, once its PID targets or a link partner of the port were read | `#Cxl.v1_0_0.Port` | `PBR` (`PIDs`, `Asymmetric`; see "PBR links and PID targets") |
 | `PCIeDevice` of a DCD | `#Cxl.v1_0_0.PCIeDevice` | `DynamicCapacity` (sizes in bytes) and `DynamicCapacityTags` (with `LastRefreshed`; see [DCD-FM-API.md](DCD-FM-API.md)) |
 | `CXLLogicalDevice` of a DCD, once its host's regions or extents have been read | `#Cxl.v1_0_0.CXLLogicalDevice` | `DynamicCapacityRegionsLastRefreshed`, `DynamicCapacityExtentsLastRefreshed` |
 | `MemoryChunk` of an SLD staged for a reset, to be added or removed (see "Staged chunks") | `#Cxl.v1_0_0.MemoryChunk` | `PendingPartition` (`NextVolatileCapacityBytes`, `ActivationResets`, `Removal`) |

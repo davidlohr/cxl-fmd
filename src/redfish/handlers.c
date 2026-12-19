@@ -2110,6 +2110,47 @@ static json_t *switch_pbr_oem(const struct fmd_switch *sw)
 }
 
 /*
+ * TargetType of a PID target (Switch.v1_11_0), from Bits[2:0] of byte 2h of
+ * its entry (CXL r4.0 Table 7-122); NULL for an encoding that is reserved
+ */
+static const char *pid_target_type(uint8_t type)
+{
+	switch (type) {
+	case FMD_PID_TARGET_FABRIC:
+		return "FabricPort";
+	case FMD_PID_TARGET_HOST_EDGE:
+		return "HostEdgePort";
+	case FMD_PID_TARGET_DS_EDGE:
+		return "DownstreamEdgePort";
+	default:
+		return NULL;
+	}
+}
+
+/*
+ * A member of CXL/PIDTargetList, from an entry of Get PID Target List
+ * (5703h, CXL r4.0 Table 7-122). VcsID only of a Host Edge Port: VCS ID is
+ * "Valid only when Target Type is 1". PID is "FFFh if unassigned", and is
+ * served so, 4095: the property is not nullable (Switch.v1_11_0). A Target
+ * Type that is reserved is none of TargetType, and is left out.
+ */
+static json_t *pid_target(const struct fmd_pid_target *t)
+{
+	const char *type = pid_target_type(t->type);
+	json_t *obj = json_pack("{s:i, s:i, s:i, s:i}",
+				"TargetID", t->target_id,
+				"InstanceID", t->instance,
+				"PortID", t->port,
+				"PID", t->pid);
+
+	if (type)
+		json_object_set_new(obj, "TargetType", json_string(type));
+	if (t->type == FMD_PID_TARGET_HOST_EDGE)
+		json_object_set_new(obj, "VcsID", json_integer(t->vcs_id));
+	return obj;
+}
+
+/*
  * Switch - /redfish/v1/Fabrics/{fabric_id}/Switches/{switch_id}
  */
 json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const char *switch_id)
@@ -2230,14 +2271,31 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 	}
 
 	/* Add CXL-specific properties */
-	json_object_set_new(result, "CXL",
-		json_pack("{s:i, s:i, s:i, s:i, s:b, s:{s:s}}",
+	json_t *cxl = json_pack("{s:i, s:i, s:i, s:i, s:b, s:{s:s}}",
 			  "MaxVCSsSupported", sw->max_vcs,
 			  "TotalNumbervPPBs", total_vppbs,
 			  "NumberOfBoundvPPBs", bound_vppbs,
 			  "TotalHDMDecoders", hdm_decoders,
 			  "PBRCapable", pbr_capable,
-			  "VirtualCXLSwitches", "@odata.id", vcs_uri));
+			  "VirtualCXLSwitches", "@odata.id", vcs_uri);
+
+	/*
+	 * The targets of Get PID Target List (5703h), field for field of
+	 * CXL r4.0 Table 7-122, when they were read: of a PBR switch whose
+	 * primary FM is this one. No CXL/MaxSupportedPIDs: no field of the
+	 * CXL specification gives it.
+	 */
+	fmd_topology_rdlock(&ctx->topology);
+	if (sw->pbr.targets_valid) {
+		json_t *list = json_array();
+
+		for (int i = 0; i < sw->pbr.ntargets; i++)
+			json_array_append_new(list,
+					      pid_target(&sw->pbr.targets[i]));
+		json_object_set_new(cxl, "PIDTargetList", list);
+	}
+	fmd_topology_rdunlock(&ctx->topology);
+	json_object_set_new(result, "CXL", cxl);
 
 	return result;
 }
@@ -2285,6 +2343,143 @@ static struct fmd_port *switch_port(struct fmd_ctx *ctx, const char *switch_id,
 	    strcmp(comp->parent->id, switch_id) != 0)
 		return NULL;
 	return fmd_to_port(comp);
+}
+
+/*
+ * An FM UUID a port received in a Link Partner Info VDM: null when it is
+ * all zeros, "If this value has not been initialized, this value shall
+ * read all 0s" (CXL r4.0 Section 7.7.11.5.1)
+ */
+static json_t *link_partner_fm(const uint8_t uuid[16])
+{
+	static const uint8_t zeros[16];
+	char str[FMD_UUID_STR_LEN];
+
+	if (!memcmp(uuid, zeros, sizeof(zeros)))
+		return json_null();
+	fmd_uuid_format(uuid, str, sizeof(str));
+	return json_string(str);
+}
+
+/*
+ * LinkPartnerReceived of a port (Port.v1_20_0), from what the port
+ * received in the latest Link Partner Info VDM (Get PBR Link Partner Info,
+ * 5702h, CXL r4.0 Table 7-119; Section 7.7.11.5.1). It is what the sender
+ * said of itself, so it is also LinkPartnerTransmit of the port that sent
+ * it. PortId is a string in the schema. PBRId is null for FFFh, "the
+ * sending port's PID is un-initialized". DeviceType is Switch for "0 = PBR
+ * switch" and Endpoint for "1 = GFD", and is left out for the encodings
+ * that are reserved. LinkPartnerId is the 16 bytes of the Link Partner ID
+ * in hexadecimal, the byte at the lowest offset first.
+ */
+static json_t *link_partner(const struct fmd_link_partner *lp)
+{
+	char id[2 * sizeof(lp->id) + 1], port[8];
+	json_t *obj;
+
+	for (size_t i = 0; i < sizeof(lp->id); i++)
+		snprintf(id + 2 * i, 3, "%02x", lp->id[i]);
+	snprintf(port, sizeof(port), "%u", lp->far_port);
+
+	obj = json_pack("{s:s, s:s, s:o, s:o, s:o}",
+			"LinkPartnerId", id,
+			"PortId", port,
+			"PBRId", lp->pid == FMD_PID_NONE ? json_null() :
+				 json_integer(lp->pid),
+			"PrimaryFMId", link_partner_fm(lp->primary_fm_uuid),
+			"SecondaryFMId", link_partner_fm(lp->secondary_fm_uuid));
+	if (lp->dev_type == FMD_LINK_PARTNER_SWITCH)
+		json_object_set_new(obj, "DeviceType", json_string("Switch"));
+	else if (lp->dev_type == FMD_LINK_PARTNER_GFD)
+		json_object_set_new(obj, "DeviceType", json_string("Endpoint"));
+	return obj;
+}
+
+/*
+ * What a port of a PBR switch is in the fabric, into @result: with the
+ * topology read-locked.
+ *
+ * LinkPartnerReceived is what the port received, while the switch has it.
+ * The switch port at the far end (fmd_port_peer()) is in
+ * Links/ConnectedSwitches and Links/ConnectedSwitchPorts while the link of
+ * the port is up: what was received is of "the latest" VDM (Section
+ * 7.7.13.3), and with the link down the port is connected to nothing.
+ * LinkPartnerTransmit is what that far end received, when it received it
+ * from this port (fmd_port_isl()): no command reads what a port sends.
+ *
+ * Oem.Cxl.PBR (Cxl.v1_0_0.Port) has PIDs, the PID of each PID target of
+ * the switch that is this port and has one (Get PID Target List, 5703h,
+ * Table 7-122), when the targets were read; and Asymmetric, when the port
+ * received something: whether the far end is a switch port that has not
+ * received this port in turn.
+ */
+static void port_pbr(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+		     const struct fmd_port *port, json_t *result)
+{
+	const struct fmd_pbr_switch *pbr = &sw->pbr;
+	struct fmd_port *peer = NULL;
+	bool isl = false;
+	json_t *obj;
+
+	if (!port->lp.valid && !pbr->targets_valid)
+		return;
+
+	if (port->lp.valid) {
+		json_object_set_new(result, "LinkPartnerReceived",
+				    link_partner(&port->lp));
+		if (port->link_status == FMD_LINK_UP)
+			peer = fmd_port_peer(&ctx->topology, port);
+		isl = peer && fmd_port_isl(&ctx->topology, port);
+	}
+	if (peer) {
+		const char *peer_sw = peer->base.parent->id;
+		json_t *links = json_object_get(result, "Links");
+
+		if (!links) {
+			links = json_object();
+			json_object_set_new(result, "Links", links);
+		}
+		json_object_set_new(links, "ConnectedSwitches",
+			json_pack("[o]",
+				  rf_nav("/redfish/v1/Fabrics/CXL/Switches/%s",
+					 peer_sw)));
+		json_object_set_new(links, "ConnectedSwitchPorts",
+			json_pack("[o]",
+				  rf_nav("/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s",
+					 peer_sw, peer->base.id)));
+		if (isl)
+			json_object_set_new(result, "LinkPartnerTransmit",
+					    link_partner(&peer->lp));
+	}
+
+	obj = json_object();
+	if (pbr->targets_valid) {
+		json_t *pids = json_array();
+
+		for (int i = 0; i < pbr->ntargets; i++) {
+			const struct fmd_pid_target *t = &pbr->targets[i];
+			const char *type = pid_target_type(t->type);
+			json_t *pid;
+
+			if (t->port != port->port_number ||
+			    t->pid == FMD_PID_NONE)
+				continue;
+			pid = json_pack("{s:i, s:i}", "PID", t->pid,
+					"InstanceID", t->instance);
+			if (type)
+				json_object_set_new(pid, "TargetType",
+						    json_string(type));
+			json_array_append_new(pids, pid);
+		}
+		json_object_set_new(obj, "PIDs", pids);
+	}
+	if (port->lp.valid)
+		json_object_set_new(obj, "Asymmetric",
+				    json_boolean(peer && !isl));
+	json_object_set_new(result, "Oem",
+		json_pack("{s:{s:s, s:o}}", "Cxl",
+			  "@odata.type", "#Cxl.v1_0_0.Port",
+			  "PBR", obj));
 }
 
 /*
@@ -2469,12 +2664,13 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 
 	fmd_topology_rdlock(&ctx->topology);
 	append_port_endpoints(associated, port);
-	fmd_topology_rdunlock(&ctx->topology);
 	if (json_array_size(associated) > 0)
 		json_object_set_new(result, "Links",
 			json_pack("{s:o}", "AssociatedEndpoints", associated));
 	else
 		json_decref(associated);
+	port_pbr(ctx, fmd_to_switch(port->base.parent), port, result);
+	fmd_topology_rdunlock(&ctx->topology);
 
 	struct fmd_component *dev_child;
 	fmd_for_each_child(&port->base, dev_child) {
