@@ -256,11 +256,14 @@ did to it, and counts what does not: every request came along a path the
 simulator looks for; none was sent through a switch that is not the FM's,
 and no switch refused a command as one of an FM that is not its primary; no
 request made a hop to a PID that the DRTs did not carry there and back; the
-forwarding dependencies of the DRTs form no closed loop (Section 7.7.5.1);
+forwarding dependencies of the DRTs form no closed loop (Section 7.7.5.1),
+where a switch takes what is for its PID, and a Fabric Port what comes in by
+it for the PID of that port (Section 7.7.6.4);
 each switch of the FM that the first switch routes to routes the PID of
-the first switch, and that of the FM, back to it; and no two of the FM's,
+the first switch, and that of the FM, back to it; no two of the FM's,
 itself, its switches and their ports, have one PID, but for Fabric Ports of
-one switch.
+one switch; and the PID of a port that the first switch has an entry for is
+carried to the port, not into a switch that has none for it.
 
 Not modelled yet: RGTs, PID bindings
 (5705h, 5706h), VCSs and what is bound to them, devices, Get Response
@@ -339,7 +342,7 @@ assigned one: by a pass with nothing else to do, the lowest PIDs that
 nothing has, the Configure PID Assignment checked byte by byte against
 Tables 7-123 and 7-124 (the byte at 1h, which Table 7-123 has no field
 for, is 0), recorded in the journal before it is sent, and the list read
-again after it, with no DRT entry written for the PIDs; in as many commands
+again after it, the switch writing no DRT entry for the PIDs; in as many commands
 as the message limit asks for, and no more of them than the pass may spend;
 none without the option, without a journal, with no PID free or with a
 record that cannot be synced; a request refused for a PID that a target got
@@ -357,6 +360,39 @@ is not given to a port, and none is assigned while a table cannot be read
 found, in the passes between two tries of one that does not answer
 (`test_pids_pending`, `test_pids_pending_port`), which is not waited for
 without end.
+And the DRTs
+of every switch that is reached are brought to the routes of the whole
+fabric (`test_drt_ring`, `test_drt_idempotent`, `test_drt_sync_*`): in a
+ring of four switches every DRT ends as `fmd_route_compute()` has the 67
+routes, and the link that is not of the tree carries nothing but the PID
+of the Fabric Port at its far end, with `sim_check_invariants()` holding;
+an entry the fabric had over that link for the PID of a switch is kept, and
+one out an edge port is written over; a line of four switches brought up
+from nothing (0701h, 5704h, 5709h) is then read by three more passes that
+write nothing, counted in the simulator's log, and an entry that is lost or
+changed is written again alone, as Table 7-134 has a Set DRT, with what it
+replaced in its record; with 1 to spend a pass reads the DRTs of one
+switch, the farthest first, and the next goes on; an entry for a PID that a
+switch of another FM has too is left on both switches, which are served
+with `RouteConflict`, while their other entries are written; a Get DRT that
+gets no answer ends the pass, as a Set DRT that gets none does, and a Set
+DRT answered Busy is sent again by the next; and no entry is written for a
+PID of a switch that is not reached by its PID yet. An entry that is made
+Invalid again after each Set DRT, as on a switch that does not keep what it
+is written, is found by the next pass and written with backoff, 7 times in
+40 re-scans, with `RouteUnverified` until it holds (`test_drt_sync_unheld`);
+the entry for the PID of the FM is written again when it is lost
+(`test_drt_sync_ours`); an entry is kept only if every DRT of the switch has
+it (`test_drt_sync_adopt`); a switch is not written a route through one that
+keeps the PID coming back, which is written over first
+(`test_drt_sync_kept`); and entries for PIDs that nothing known has, the
+routes of another FM's part of the fabric, are as they were once the fabric
+is brought up, no switch or port having been given one of those PIDs
+(`test_drt_sync_foreign`). Without `--pbr-manage` or without a journal a
+port PID that is there gets no Get DRT and no Set DRT (`test_drt_off`).
+`sim_check_routed()` says what holds once a fabric is routed: each switch
+PID and each edge port PID is carried from the first switch, and each
+Fabric Port PID from the far end of its link.
 
 ## Mock Topologies
 

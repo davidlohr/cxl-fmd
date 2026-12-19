@@ -1656,7 +1656,8 @@ static bool walk_to_fm(const struct sim_fabric *sim, int from)
  * that sends; it depends on another if a switch sends a message with some
  * DPID out the first, and the switch at its far end, which does not take
  * that message, sends it on out the second, by the DRT of the port it came
- * in. The first of a loop is in @sw and @port.
+ * in. A switch takes what is for its PID, and for the PID of the Fabric
+ * Port it came in by. The first of a loop is in @sw and @port.
  */
 static bool drt_cycle(const struct sim_fabric *sim, int *sw, uint8_t *port)
 {
@@ -1683,8 +1684,13 @@ static bool drt_cycle(const struct sim_fabric *sim, int *sw, uint8_t *port)
 					continue;
 				x = &sim->sw[out->peer_sw];
 				in = find_port(x, out->peer_port);
-				/* taken there: its own PID, or the FM's */
-				if (!in || x->pid == pid ||
+				/*
+				 * taken there: its own PID, the FM's, or
+				 * that of the Fabric Port it comes in by
+				 * ("received by an FPort that is bound to"
+				 * the vUSP or vDSP it is for, Section 7.7.6.4)
+				 */
+				if (!in || x->pid == pid || in->pid == pid ||
 				    (!out->peer_sw && pid == fm_pid))
 					continue;
 				e = &x->drt[in->drt][pid];
@@ -1821,6 +1827,83 @@ static const char *pid_owner_name(const struct pid_owner *o, char *buf,
 	return buf;
 }
 
+/*
+ * Where a message from the CCI of switch @from to the PID of port @p of
+ * switch @sw ends: @sw if it gets to the port. For an edge port that is
+ * when its switch sends it out that port. For a Fabric Port it is when it
+ * comes in by a port of the switch that has the PID ("received by an FPort
+ * that is bound to" what it is for, Section 7.7.6.4). WALK_NO_ENTRY if
+ * @from has no valid entry for it; WALK_DROPPED if it is lost on the way,
+ * or the switch of an edge port sends it out another.
+ */
+static int port_walk(const struct sim_fabric *sim, int from, int sw,
+		     const struct sim_port *p)
+{
+	bool fport = p->type == SIM_PORT_FABRIC;
+	const struct sim_port *in = NULL;
+	int cur = from, drt = 0;
+
+	for (int n = 0; n <= SIM_MAX_SWITCHES * SIM_MAX_PORTS; n++) {
+		const struct sim_switch *s = &sim->sw[cur];
+		const struct sim_drt_entry *e = &s->drt[drt][p->pid];
+		const struct sim_port *out;
+
+		if (fport && cur == sw && in && in->type == SIM_PORT_FABRIC &&
+		    in->pid == p->pid)
+			return sw;
+		if (e->type != SIM_DRT_PORT)
+			return n ? WALK_DROPPED : WALK_NO_ENTRY;
+		if (!fport && cur == sw)
+			return e->target == p->num ? sw : WALK_DROPPED;
+		out = find_port(s, e->target);
+		if (!port_linked(out))
+			return WALK_DROPPED;
+		cur = out->peer_sw;
+		in = find_port(&sim->sw[cur], out->peer_port);
+		if (!in)
+			return WALK_DROPPED;
+		drt = in->drt;
+	}
+	return WALK_DROPPED;
+}
+
+int sim_check_routed(const struct sim_fabric *sim, char *why, size_t len)
+{
+	int n = 0;
+
+	if (why && len)
+		why[0] = '\0';
+	for (int i = 0; i < sim->nsw; i++) {
+		const struct sim_switch *s = &sim->sw[i];
+
+		if (!sim_is_primary(sim, s))
+			continue;
+		if (i && (s->pid == SIM_PID_NONE || sim_walk(sim, 0, s->pid) != i))
+			n = broken(n, why, len, "the PID of switch %d is not "
+				   "routed to it from the first switch", i);
+		for (int k = 0; k < s->nports; k++) {
+			const struct sim_port *p = &s->port[k];
+			int from = 0;
+
+			if (p->pid == SIM_PID_NONE)
+				continue;
+			/* a Fabric Port's: from the far end of its link */
+			if (p->type == SIM_PORT_FABRIC) {
+				if (!port_linked(p) ||
+				    !sim_is_primary(sim, &sim->sw[p->peer_sw]))
+					continue;
+				from = p->peer_sw;
+			}
+			if (port_walk(sim, from, i, p) != i)
+				n = broken(n, why, len, "the PID %03xh of port "
+					   "%u of switch %d is not routed to "
+					   "it from switch %d", p->pid, p->num,
+					   i, from);
+		}
+	}
+	return n;
+}
+
 int sim_check_invariants(const struct sim_fabric *sim, char *why, size_t len)
 {
 	struct pid_owner a = { 0 }, b = { 0 };
@@ -1877,6 +1960,30 @@ int sim_check_invariants(const struct sim_fabric *sim, char *why, size_t len)
 		if (!walk_to_fm(sim, i))
 			n = broken(n, why, len, "switch %d does not route the "
 				   "PID of the FM back to the first switch", i);
+	}
+	/* a PID of a port that is routed from the first switch gets there */
+	for (int i = 0; i < sim->nsw; i++) {
+		const struct sim_switch *s = &sim->sw[i];
+
+		if (!sim_is_primary(sim, s) ||
+		    (i && (s->pid == SIM_PID_NONE ||
+			   sim_walk(sim, 0, s->pid) != i)))
+			continue;
+		for (int k = 0; k < s->nports; k++) {
+			const struct sim_port *p = &s->port[k];
+
+			bool dup = false;
+
+			/* that of a switch too: said above, and routed there */
+			for (int x = 0; x < sim->nsw; x++)
+				dup |= sim->sw[x].pid == p->pid;
+			if (p->pid != SIM_PID_NONE && !dup &&
+			    port_walk(sim, 0, i, p) == WALK_DROPPED)
+				n = broken(n, why, len, "the PID %03xh of port "
+					   "%u of switch %d is routed from the "
+					   "first switch and does not get to "
+					   "the port", p->pid, p->num, i);
+		}
 	}
 	return n;
 }

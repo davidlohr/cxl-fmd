@@ -508,8 +508,8 @@ nothing: its switch is asked who its
 primary Fabric Manager is (Identify PBR Component), and the record ends on
 the answer.
 A claim is never sent again from its record.
-A Set DRT is recorded before it is sent as well, with the entries it writes
-and those they replace; for a record left open by a stop the entries are
+A Set DRT is recorded before it is sent as well, with the entry or entries
+it writes and those they replace; for a record left open by a stop the entries are
 read (Get DRT), and the record ends on whether they are those it was to
 write.
 A Set DRT is never sent again from its record either.
@@ -798,14 +798,41 @@ it is left with none until
 is restarted; a command that fails otherwise is sent again at later
 re-scans, less and less often, eight times in all.
 The switch does not update its routing tables for these PIDs (Section
-7.7.13.5), and
+7.7.13.5):
 .B cxl-fmd
-does not write routes for them yet.
+does.
+Such a discovery or re-scan, once the PIDs are assigned, brings the DRTs of
+each of its own switches that is read and reached, on its endpoint or by its
+PID, to the routes of the whole fabric: the PID of each such switch, of each
+of their edge ports and Fabric Ports, and the PID of
+.BR \-\-fm\-pid .
+The PID of a Fabric Port is routed to the far end of its link, which sends
+it over that link (Section 7.7.6.4): a link that is not of the tree the
+routes follow carries nothing else.
+The switches are taken far side first.
+The entries are read (Get DRT), and dealt with as those of a new switch
+are: one that is what
+.B cxl-fmd
+would write is left, so that a fabric that is as it is to be is read and not
+written; one that is not valid is written (Set DRT, recorded first); one
+that is valid and different is kept if it goes out a Fabric Port whose link
+both ends agree on and the routes of the fabric with it have no loop, and
+written over otherwise; one for a PID that another component has as well is
+never written, which the switch is served with, while its other entries are
+written.
+An entry for a PID that has no route is left alone.
+A switch whose tables cannot be read or written is tried again at later
+re-scans.
+An entry that was written and is not there when the next such re-scan reads
+it (a Set DRT answered Success that did not hold) is written again, less
+and less often, and the switch is served with it until the entry is read as
+it was written.
 No command is sent through more than two layers of tunnelling (Section
 7.7.13.2), so a switch further away than that is found only once the one
 before it is reached by its PID.
 A discovery or re-scan spends about 64 commands on finding and reading
-such switches, and the next re-scan goes on where it stopped.
+such switches, and on reading and writing routing tables, and the next
+re-scan goes on where it stopped.
 At a re-scan nothing is sent to a switch behind another unless it is still
 there: the port it was found behind must have its link up and have received
 that switch's Link Partner ID, both switches a command goes through must

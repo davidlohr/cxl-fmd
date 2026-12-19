@@ -70,7 +70,7 @@
 #define SIM_MAX_DRTS     4	/* of one switch */
 #define SIM_DRT_ENTRIES  4096	/* "A DRT has 4096 entries", Section 7.7.6.3 */
 #define SIM_MAX_FAULTS   8
-#define SIM_LOG_MAX      512
+#define SIM_LOG_MAX      4096
 #define SIM_LOG_PAYLOAD  32
 
 #define SIM_EVENT_LOGS   4	/* Informational, Warning, Failure, Fatal */
@@ -459,15 +459,35 @@ const struct sim_log_entry *sim_last(const struct sim_fabric *sim);
  *   used;
  * - the forwarding dependencies of the DRTs as they are form no closed
  *   loop (Section 7.7.5.1): from a link, in one direction, to each link the
- *   switch at its far end sends on what came in by it;
+ *   switch at its far end sends on what came in by it. It sends on nothing
+ *   that is for its own PID, nor what is for the PID of the Fabric Port it
+ *   came in by, which that port takes ("received by an FPort that is bound
+ *   to" the vUSP or vDSP it is for, Section 7.7.6.4);
  * - each switch of the FM that the DRTs lead to from the first switch, by
  *   its PID, routes the PID of the first switch and that of the FM (the
  *   primary FM PID of the first switch) back to the first switch;
  * - no two of the FM's have one PID: the FM itself (the primary FM PID of
  *   the first switch), its switches and their ports, but for Fabric Ports
  *   of one switch, which may share one (Section 7.7.13.4). This counts as
- *   one thing, however many have a PID of another.
+ *   one thing, however many have a PID of another;
+ * - the PID of a port of a switch of the FM that the first switch routes
+ *   to, if the first switch has a valid entry for it, is carried to the
+ *   port: no switch on the way has no valid entry for it or sends it out a
+ *   port that is no link, and the switch of an edge port sends it out that
+ *   port. That of a Fabric Port comes in by a port of its switch that has
+ *   the PID (Section 7.7.6.4).
  */
 int sim_check_invariants(const struct sim_fabric *sim, char *why, size_t len);
+
+/*
+ * What holds of a fabric once the FM has routed all of it, and not before:
+ * the PID of each switch of the FM but the first is routed to it from the
+ * first switch; the PID of each edge port of each switch of the FM is
+ * routed to the port from the first switch; and the PID of each Fabric
+ * Port that has a link to another switch of the FM is routed to it from
+ * that switch (as in sim_check_invariants()). Returns how many are not,
+ * with the first in @why (which may be NULL).
+ */
+int sim_check_routed(const struct sim_fabric *sim, char *why, size_t len);
 
 #endif /* FMD_TESTS_PBR_SIM_H */

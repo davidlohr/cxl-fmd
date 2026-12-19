@@ -697,6 +697,28 @@ struct fmd_pid_try {
 };
 
 /*
+ * An entry of the DPID Routing Tables of a switch that is not what cxl-fmd
+ * would write, and is kept: the PID, and the port every DRT of the switch
+ * has it out. See fmd_pbr_sync().
+ */
+struct fmd_drt_kept {
+	uint16_t pid;
+	uint8_t port;
+};
+
+/*
+ * An entry of a DPID Routing Table that the last pass to bring the tables
+ * of a switch to the routes wrote: the table, the PID and the port. The
+ * next pass reads it, and one that is not as it was written did not hold.
+ * See fmd_pbr_sync().
+ */
+struct fmd_drt_wrote {
+	uint16_t pid;
+	uint8_t drt;
+	uint8_t port;
+};
+
+/*
  * A DPID Routing Table or a Routing Group Table of a PBR switch, as Get
  * Table Descriptors (5707h) gives it: Table 7-130. active_ports is the
  * Active Port Mask, the ports that "actively use" the table: "Bit position
@@ -727,10 +749,11 @@ struct fmd_pbr_error {
 };
 
 /*
- * Why a switch behind another, which this FM is the primary FM of, is not
- * reached by its PID though cxl-fmd writes routes (--pbr-manage): what the
- * last try to route it ended on, see fmd_pbr_sync(). The names are
- * cxl-fmd's.
+ * Why a switch this FM is the primary FM of is not routed as cxl-fmd would
+ * have it, though cxl-fmd writes routes (--pbr-manage): one behind another
+ * that is not reached by its PID, by what the last try to route it ended
+ * on; one that is reached, by what the last pass that read its DRTs found
+ * of them. See fmd_pbr_sync(). The names are cxl-fmd's.
  */
 enum fmd_route_cond {
 	FMD_ROUTE_COND_NONE,
@@ -741,7 +764,8 @@ enum fmd_route_cond {
 	FMD_ROUTE_COND_CONFLICT,
 	/*
 	 * An entry could not be read or written, or the switch did not
-	 * answer by its PID once they all were: tried again later
+	 * answer by its PID once they all were: tried again later. Or the
+	 * tables it lists are not ones a Set DRT can name.
 	 */
 	FMD_ROUTE_COND_UNVERIFIED,
 	/* fmd_route_check() refuses the routes: none is written */
@@ -848,9 +872,10 @@ struct fmd_switch {
 		 */
 		struct fmd_retry reach_retry;
 		/*
-		 * What the last try to route it ended on (enum
-		 * fmd_route_cond): last_error then names the command, the
-		 * switch and the entry of its DPID Routing Table
+		 * What the last try to route it, or to bring its DRTs to
+		 * the routes of the fabric, ended on (enum fmd_route_cond):
+		 * last_error then names the command, the switch and the entry
+		 * of its DPID Routing Table
 		 */
 		uint8_t route_cond;
 		struct fmd_pbr_error last_error;
@@ -909,6 +934,20 @@ struct fmd_switch {
 		/* the targets that did not get a PID asked for: allocated */
 		struct fmd_pid_try *pid_tries;
 		int npid_tries;
+		/*
+		 * fmd_pbr_sync(), of the DRTs of a switch that is reached:
+		 * its entries could not be read or written, and when that is
+		 * tried again; and the entries it has that are kept though
+		 * cxl-fmd would write another (allocated), which are of the
+		 * routes of the fabric until its DRTs are read again; and
+		 * the entries the last such pass wrote (allocated), which the
+		 * next one is to find as they were written
+		 */
+		struct fmd_retry drt_retry;
+		struct fmd_drt_kept *drt_kept;
+		int ndrt_kept;
+		struct fmd_drt_wrote *drt_wrote;
+		int ndrt_wrote;
 		/*
 		 * What fmd_pbr_switch_read() read last, of a switch whose
 		 * primary FM is this one; none of it otherwise. (Of such a
@@ -2266,6 +2305,12 @@ struct fmd_ctx {
 			char sw[FMD_MAX_ID_LEN];
 			int port;
 		} cursor;
+		/*
+		 * The last switch whose DRTs a pass that ran out of what it
+		 * may spend brought to the routes of the fabric, "" if the
+		 * last pass got to them all: the next goes on after it
+		 */
+		char drt_cursor[FMD_MAX_ID_LEN];
 		/* said once: no route is written, and no port is assigned a
 		 * PID, without a journal */
 		bool no_journal_said;
@@ -3315,6 +3360,47 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
  * is not known to be in use. Each Configure PID Assignment, and each
  * reading of the list for it, counts 1 of what the pass may spend, and a
  * switch is begun while something of that is left.
+ *
+ * Such a pass then brings the DRTs of the switches to the routes of the
+ * whole fabric, every PID fmd_route_compute() gives a route for: those of
+ * the switches, of their edge ports and Fabric Ports, and the FM's. The
+ * switches are those that are read and reached, on an endpoint or by their
+ * PID, and the PIDs those of such switches: one that is not reached by its
+ * PID yet is routed as above first. They are taken far side first, by how
+ * far they are from the switch on the endpoint in the tree of the routes,
+ * then by Id. Of each, every DRT is read (Get DRT, 5708h: the entries of
+ * the PIDs in as few commands as the Message Payload limit allows), and:
+ *
+ *  - an entry that is what cxl-fmd would write is left: a fabric that is
+ *    as it is to be is read, and nothing is written to it;
+ *  - one that is not valid is written (Set DRT, 5709h: the entries next
+ *    to one another in one command, each command with its record);
+ *  - one that is valid and another, for a PID that is this FM's alone, is
+ *    kept if every DRT of the switch has it out the same port and that is
+ *    a link both ends agree on (pbr.drt_kept), and written over otherwise.
+ *    The routes with what is kept, here and by the other switches, have to
+ *    pass fmd_route_check(): if they do not, what this switch kept is
+ *    written over, and if they still do not nothing is written to it
+ *    (FMD_ROUTE_COND_CYCLE);
+ *  - one for a PID that is not this FM's alone (a PID of a port is its
+ *    alone when nothing else that is known has it but the ports of that
+ *    switch) is never written: the switch has FMD_ROUTE_COND_CONFLICT and
+ *    the entry in its pbr.last_error, and its other entries are written;
+ *  - an entry for a PID that has no route is not read: left alone.
+ *
+ * A switch whose entries cannot be read or written is tried again at
+ * later passes, with backoff (pbr.drt_retry, never given up); if it gave
+ * no answer at all, no other switch is asked in that pass. An entry that
+ * was written is not read back by the same pass: the next one reads it
+ * with the rest, and if it is not what the last one wrote (pbr.drt_wrote),
+ * the Set DRT was answered Success and did not hold. The entry is written
+ * again, and the switch is in the same case as one whose Set DRT failed:
+ * FMD_ROUTE_COND_UNVERIFIED, the entry in its pbr.last_error (5709h), and
+ * tried again with the same backoff, until a pass reads the entry as it
+ * was written. Each Get DRT
+ * and Set DRT counts 1 of what the pass may spend, a switch is begun while
+ * something of that is left, and the next such pass goes on with the
+ * switch after the last (pbr.drt_cursor).
  *
  * A pass spends FMD_PBR_PASS_BUDGET at the most (see there), and the next
  * one goes on with the port after the last this one looked at, around to

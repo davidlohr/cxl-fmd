@@ -486,10 +486,11 @@ static bool claim_held(const struct fmd_switch *sw)
 
 /*
  * The PIDs @sw has in use, into @map; its own, and that of a claim of it,
- * only with @own
+ * only with @own; those its vPPBs are bound to, which are PIDs of what
+ * they are bound to and not of @sw, only with @bound
  */
 static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
-			   bool own, const struct fmd_switch *but)
+			   bool own, bool bound, const struct fmd_switch *but)
 {
 	const struct fmd_component *child;
 
@@ -509,7 +510,7 @@ static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
 		if (own && claim_held(sw))
 			fmd_pid_use(map, sw->pbr.claim_pid);
 	}
-	for (int v = 0; v < sw->num_vcs; v++) {
+	for (int v = 0; bound && v < sw->num_vcs; v++) {
 		const struct fmd_vcs *vcs = &sw->vcs[v];
 
 		for (int i = 0; i < vcs->num_vppbs; i++) {
@@ -561,11 +562,11 @@ void fmd_pbr_pid_map(struct fmd_ctx *ctx, struct fmd_pid_map *map,
 
 		/* @but below, once, whether it is of the topology or not */
 		if (sw != but)
-			pid_map_switch(map, sw, true, but);
+			pid_map_switch(map, sw, true, true, but);
 	}
 	/* a switch that is being discovered is not of the topology yet */
 	if (but)
-		pid_map_switch(map, but, false, but);
+		pid_map_switch(map, but, false, true, but);
 	for (int i = 0; i < ctx->pbr.npending; i++)
 		fmd_pid_use(map, ctx->pbr.pending[i].pid);
 }
@@ -832,6 +833,12 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 		.pids_none_said = sw->pbr.pids_none_said,
 		.pid_tries = sw->pbr.pid_tries,
 		.npid_tries = sw->pbr.npid_tries,
+		/* and of its DRTs (fmd_pbr_sync()) */
+		.drt_retry = sw->pbr.drt_retry,
+		.drt_kept = sw->pbr.drt_kept,
+		.ndrt_kept = sw->pbr.ndrt_kept,
+		.drt_wrote = sw->pbr.drt_wrote,
+		.ndrt_wrote = sw->pbr.ndrt_wrote,
 	};
 	char claim[FMD_TASK_ID_LEN] = "";
 	/* found behind another switch: see fmd_pbr_sync() */
@@ -1119,6 +1126,13 @@ void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr)
 	pbr->pids_single = false;
 	pbr->pids_none_said = false;
 	fmd_retry_reset(&pbr->pids_retry);
+	free(pbr->drt_kept);
+	pbr->drt_kept = NULL;
+	pbr->ndrt_kept = 0;
+	free(pbr->drt_wrote);
+	pbr->drt_wrote = NULL;
+	pbr->ndrt_wrote = 0;
+	fmd_retry_reset(&pbr->drt_retry);
 }
 
 /* No port of @sw has a link partner that was read */
@@ -2626,6 +2640,586 @@ out:
 }
 
 /*
+ * The DRTs of a switch that is reached, brought to the routes of the whole
+ * fabric: see fmd_pbr_sync()
+ */
+
+/* What a PID that has a route is, to the pass that writes it */
+enum sync_pid {
+	SYNC_PID_UNKNOWN,
+	SYNC_PID_OURS,		/* this FM's alone */
+	SYNC_PID_SHARED,	/* something else that is known has it too */
+	SYNC_PID_LATER,		/* of a switch that is not reached yet */
+};
+
+struct sync_pass {
+	struct fmd_route_set want;	/* fmd_route_compute() */
+	struct fmd_route_set eff;	/* with what the switches keep */
+	uint8_t pid[FMD_PID_NONE + 1];	/* enum sync_pid, once asked */
+};
+
+/* What becomes of an entry */
+enum sync_state {
+	SYNC_SAME,		/* it is what cxl-fmd would write */
+	SYNC_WRITE,
+	SYNC_KEPT,		/* another, which is kept */
+	SYNC_FOREIGN,		/* not this FM's to write */
+};
+
+/* One entry a switch is to have: a route of it */
+struct sync_entry {
+	uint16_t pid;
+	uint8_t want;		/* the port fmd_route_compute() gives */
+	uint8_t port;		/* the port it has, of one that is kept */
+	uint8_t state;		/* enum sync_state */
+	bool ours;
+};
+
+/*
+ * Whether @sw is reached as a switch is once it is routed: on an endpoint
+ * of its own, or by its PID alone
+ */
+static bool sync_reached(const struct fmd_switch *sw)
+{
+	return pbr_readable(sw) &&
+	       (!fmd_path_len(&sw->path) ||
+		(fmd_path_len(&sw->path) == 1 &&
+		 sw->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
+		 sw->path.hop[0].id == sw->pbr.id.pid));
+}
+
+/*
+ * Whether @pid, of a port of @sw, is this FM's alone: nothing that is
+ * known has it but targets of @sw ("A fabric port may be assigned one PID
+ * that can be shared among multiple fabric ports", Section 7.7.13.4). What
+ * a vPPB is bound to is not another that has it: it is bound to the port.
+ */
+static bool route_port_pid_ours(struct fmd_ctx *ctx,
+				const struct fmd_switch *sw, uint16_t pid)
+{
+	const struct fmd_component *child;
+	struct fmd_component *comp;
+	struct fmd_pid_map map;
+
+	if (sw->pbr.owner != FMD_PBR_SELF)
+		return false;
+	memset(&map, 0, sizeof(map));
+	fmd_pid_use(&map, FMD_PID_NONE);
+	fmd_pid_use(&map, ctx->config.fm_pid);
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (fmd_to_switch(comp) != sw)
+			pid_map_switch(&map, fmd_to_switch(comp), true, false,
+				       sw);
+	}
+	/* what its own ports received of the far ends of their links */
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
+		const struct fmd_port *port =
+			fmd_container_of(child, const struct fmd_port, base);
+
+		if (port->lp.valid && !link_id_names(port->lp.id, sw))
+			fmd_pid_use(&map, port->lp.pid);
+	}
+	for (int i = 0; i < ctx->pbr.npending; i++)
+		fmd_pid_use(&map, ctx->pbr.pending[i].pid);
+	/* its own, and that of a claim of it: fmd_route_compute() has no
+	 * route for a PID that a switch and a port have */
+	fmd_pid_use(&map, sw->pbr.id.pid);
+	return !fmd_pid_used(&map, pid);
+}
+
+/* What @pid, which has a route, is: worked out once a pass */
+static enum sync_pid sync_pid(struct fmd_ctx *ctx, struct sync_pass *pass,
+			      uint16_t pid)
+{
+	const struct fmd_switch *of = NULL;
+	enum sync_pid is = SYNC_PID_LATER;
+	bool port = false;
+
+	if (pass->pid[pid] != SYNC_PID_UNKNOWN)
+		return pass->pid[pid];
+	/* the one switch of a tree that has it, or a target of which has */
+	for (int i = 0; !of && i < pass->want.nnodes; i++) {
+		const struct fmd_switch *sw = pass->want.tree[i].sw;
+
+		if (sw->pbr.id.pid == pid)
+			of = sw;
+		for (int k = 0; !of && sw->pbr.targets_valid &&
+		     k < sw->pbr.ntargets; k++) {
+			if (sw->pbr.targets[k].pid == pid) {
+				of = sw;
+				port = true;
+			}
+		}
+	}
+	if (pid == ctx->config.fm_pid)
+		is = SYNC_PID_OURS;
+	else if (of && sync_reached(of))
+		is = (port ? route_port_pid_ours(ctx, of, pid) :
+			     route_pid_ours(ctx, of)) ? SYNC_PID_OURS :
+							SYNC_PID_SHARED;
+	pass->pid[pid] = (uint8_t)is;
+	return is;
+}
+
+static int sync_entry_cmp(const void *a, const void *b)
+{
+	const struct sync_entry *x = a, *y = b;
+
+	return (int)x->pid - (int)y->pid;
+}
+
+/* Whether @e is the entry cxl-fmd would write for a route out @port */
+static bool sync_is(const struct cxlmi_cmd_fmapi_drt_entry *e, uint8_t port)
+{
+	/* Entry Type, Bits[1:0]: 01b, a physical port number (Table 7-133) */
+	return (e->entry_type & 0x3) == 1 && e->routing_target == port;
+}
+
+/* The entries @sw keeps are those of @ent that are kept: said of a new one */
+static void sync_keep(struct fmd_ctx *ctx, struct fmd_switch *sw,
+		      const struct sync_entry *ent, int nent)
+{
+	struct fmd_drt_kept *kept = NULL;
+	int n = 0;
+
+	for (int i = 0; i < nent; i++)
+		n += ent[i].state == SYNC_KEPT;
+	if (n)
+		kept = calloc((size_t)n, sizeof(*kept));
+	n = 0;
+	for (int i = 0; kept && i < nent; i++) {
+		bool known = false;
+
+		if (ent[i].state != SYNC_KEPT)
+			continue;
+		for (int k = 0; k < sw->pbr.ndrt_kept; k++)
+			known |= sw->pbr.drt_kept[k].pid == ent[i].pid &&
+				 sw->pbr.drt_kept[k].port == ent[i].port;
+		if (!known)
+			fmd_info(ctx, "%s: DRT entry %03xh is out port %u, "
+				 "where cxl-fmd would have it out port %u: "
+				 "kept", sw->base.id, ent[i].pid, ent[i].port,
+				 ent[i].want);
+		kept[n].pid = ent[i].pid;
+		kept[n++].port = ent[i].port;
+	}
+	/* with no memory it is as if none were: they are found again */
+	free(sw->pbr.drt_kept);
+	sw->pbr.drt_kept = kept;
+	sw->pbr.ndrt_kept = n;
+}
+
+/*
+ * Bring the DRTs of @sw to its routes of @pass: see fmd_pbr_sync().
+ * Returns 0 if they are read and what is this FM's to write is written, 1
+ * if that failed and is tried again later, and -1 if the switch gave no
+ * answer.
+ */
+/*
+ * Whether the last pass that brought the tables of @sw to the routes wrote
+ * the entry @pid of its DRT @drt out @port
+ */
+static bool sync_wrote(const struct fmd_switch *sw, uint8_t drt, uint16_t pid,
+		       uint8_t port)
+{
+	for (int i = 0; i < sw->pbr.ndrt_wrote; i++) {
+		const struct fmd_drt_wrote *w = &sw->pbr.drt_wrote[i];
+
+		if (w->drt == drt && w->pid == pid && w->port == port)
+			return true;
+	}
+	return false;
+}
+
+static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
+		    struct sync_pass *pass)
+{
+	struct cxlmi_cmd_fmapi_drt_entry *had = NULL, *buf = NULL, *now;
+	uint16_t fm_pid = ctx->config.fm_pid;
+	int cond = FMD_ROUTE_COND_UNVERIFIED, foreign = -1;
+	int unheld = -1, unheld_drt = 0, nwrote = 0;
+	struct fmd_drt_wrote *wrote = NULL;
+	struct sync_entry *ent = NULL;
+	struct fmd_route_result res;
+	int nent = 0, ndrt = 0, ret = 1, rc, cmd_rc;
+	uint8_t *drt = NULL;
+	bool kept = false;
+
+	for (int i = 0; i < pass->want.nroutes; i++)
+		nent += pass->want.routes[i].sw == sw;
+	ent = calloc((size_t)nent + 1, sizeof(*ent));
+	drt = calloc((size_t)sw->pbr.ntables + 1, sizeof(*drt));
+	/* as many as a DRT has: "A DRT has 4096 entries" (Section 7.7.6.3) */
+	buf = calloc(2 * (FMD_PID_NONE + 1), sizeof(*buf));
+	if (!ent || !drt || !buf)
+		goto failed;
+	now = buf + FMD_PID_NONE + 1;
+	nent = 0;
+	for (int i = 0; i < pass->want.nroutes; i++) {
+		const struct fmd_pid_route *r = &pass->want.routes[i];
+		enum sync_pid is;
+
+		if (r->sw != sw)
+			continue;
+		is = sync_pid(ctx, pass, r->pid);
+		/* its switch is routed first, and reached by its PID */
+		if (is == SYNC_PID_LATER)
+			continue;
+		ent[nent].pid = r->pid;
+		ent[nent].want = r->port;
+		ent[nent++].ours = is == SYNC_PID_OURS;
+	}
+	qsort(ent, (size_t)nent, sizeof(*ent), sync_entry_cmp);
+	/* none to have: its tables are not looked at */
+	if (!nent)
+		goto done;
+
+	/*
+	 * Every DRT of the switch gets every entry, and they are as many as
+	 * Identify PBR Switch counts: see plan_add()
+	 */
+	for (int i = 0; i < sw->pbr.ntables; i++) {
+		const struct fmd_table_desc *t = &sw->pbr.tables[i];
+
+		if (t->type != FMD_TABLE_DRT)
+			continue;
+		if (t->index > 0xff) {
+			route_error(ctx, sw, 0x5707, 0, "DRT %u of %s has no "
+				    "index a Set DRT can name", t->index,
+				    sw->base.id);
+			goto failed;
+		}
+		drt[ndrt++] = (uint8_t)t->index;
+	}
+	if (!ndrt || (sw->pbr.ident_valid && ndrt != sw->pbr.ident.num_drts)) {
+		route_error(ctx, sw, 0x5707, 0, "%s lists %d DRT(s), and "
+			    "counts %u", sw->base.id, ndrt,
+			    sw->pbr.ident.num_drts);
+		goto failed;
+	}
+	had = calloc((size_t)nent * (size_t)ndrt + 1, sizeof(*had));
+	wrote = calloc((size_t)nent * (size_t)ndrt + 1, sizeof(*wrote));
+	if (!had || !wrote)
+		goto failed;
+
+	/*
+	 * What each DRT has for them: from one PID, as many entries as one
+	 * Get DRT returns (the list is at 8h of the response, Table 7-132),
+	 * which takes in every PID after it that is that near
+	 */
+	for (int d = 0; d < ndrt; d++) {
+		for (int i = 0, j; i < nent; i = j) {
+			uint16_t start = ent[i].pid;
+			unsigned int n, fit = fmd_cci_list_fit(&sw->base, 8,
+						sizeof(*buf),
+						FMD_PID_NONE + 1u - start);
+
+			for (j = i + 1; j < nent && ent[j].pid < start + fit;
+			     j++)
+				;
+			n = ent[j - 1].pid - start + 1u;
+			errno = 0;
+			rc = fmd_pbr_drt_get(sw, drt[d], start, n, buf);
+			crawl_spend(ctx, 1);
+			if (rc) {
+				route_error(ctx, sw, 0x5708, rc, "DRT %u of "
+					    "%s, entries %03xh to %03xh: not "
+					    "read", drt[d], sw->base.id, start,
+					    start + n - 1);
+				ret = rc < 0 ? -1 : 1;
+				goto failed;
+			}
+			for (int k = i; k < j; k++)
+				had[k * ndrt + d] = buf[ent[k].pid - start];
+		}
+	}
+
+	/* what is to become of each: as plan_read() has it of one switch */
+	for (int i = 0; i < nent; i++) {
+		struct sync_entry *e = &ent[i];
+		bool differs = false, same = true;
+		int port = -1;
+
+		for (int d = 0; d < ndrt; d++) {
+			const struct cxlmi_cmd_fmapi_drt_entry *h =
+				&had[i * ndrt + d];
+
+			differs |= !sync_is(h, e->want);
+			if ((h->entry_type & 0x3) != 1 ||
+			    (port >= 0 && port != h->routing_target))
+				same = false;
+			else
+				port = h->routing_target;
+		}
+		if (!differs) {
+			e->state = SYNC_SAME;
+		} else if (!e->ours) {
+			e->state = SYNC_FOREIGN;
+			if (foreign < 0)
+				foreign = i;
+		} else if (same && route_port_usable(ctx, sw, (uint8_t)port)) {
+			e->state = SYNC_KEPT;
+			e->port = (uint8_t)port;
+			kept = true;
+		} else {
+			e->state = SYNC_WRITE;
+		}
+		/*
+		 * Written by the last pass, answered Success, and not what
+		 * the table has: it did not hold. Written again all the
+		 * same, and said (see "done").
+		 */
+		for (int d = 0; d < ndrt && unheld < 0 && differs && e->ours;
+		     d++) {
+			if (sync_is(&had[i * ndrt + d], e->want) ||
+			    !sync_wrote(sw, drt[d], e->pid, e->want))
+				continue;
+			unheld = i;
+			unheld_drt = d;
+		}
+		/* in the set before: no allocation */
+		fmd_route_put(&pass->eff, sw, e->pid, e->state == SYNC_KEPT ?
+			      e->port : e->want);
+	}
+
+	/* the routes as they would be, with what the fabric has and is kept */
+	rc = fmd_route_check(&ctx->topology, fm_pid, &pass->eff, &res);
+	if (rc > 0 && kept) {
+		fmd_warn(ctx, "%s: the routes with the entries it has are not "
+			 "safe (fault %d, PID %03xh at %s): they are written "
+			 "over", sw->base.id, res.fault, res.pid,
+			 res.sw ? res.sw->base.id : "?");
+		for (int i = 0; i < nent; i++) {
+			if (ent[i].state != SYNC_KEPT)
+				continue;
+			ent[i].state = SYNC_WRITE;
+			fmd_route_put(&pass->eff, sw, ent[i].pid, ent[i].want);
+		}
+		rc = fmd_route_check(&ctx->topology, fm_pid, &pass->eff, &res);
+	}
+	if (rc) {
+		if (rc > 0) {
+			cond = FMD_ROUTE_COND_CYCLE;
+			if (sw->pbr.route_cond != cond)
+				fmd_err(ctx, "%s: the routes of the fabric are "
+					"not safe (fault %d, PID %03xh at %s): "
+					"none is written to it", sw->base.id,
+					res.fault, res.pid,
+					res.sw ? res.sw->base.id : "?");
+			/*
+			 * Its tables were read, and it keeps nothing now:
+			 * what it kept before is not what the switches
+			 * after it are checked with. One of them that keeps
+			 * the entry the fault is of then writes it over,
+			 * and this switch is written by a later pass. Left
+			 * as it was, each would wait for the other.
+			 */
+			sync_keep(ctx, sw, ent, nent);
+		}
+		goto failed;
+	}
+
+	/* the entries next to one another that a DRT has not, in one command */
+	for (int d = 0; d < ndrt; d++) {
+		for (int i = 0, j; i < nent; i = j) {
+			unsigned int n = 0;
+
+			for (j = i; j < nent && ent[j].state == SYNC_WRITE &&
+			     !sync_is(&had[j * ndrt + d], ent[j].want) &&
+			     (j == i || ent[j].pid == ent[j - 1].pid + 1);
+			     j++) {
+				/* Table 7-133: 01b, the physical port number */
+				buf[n] = (struct cxlmi_cmd_fmapi_drt_entry) {
+					0x1, ent[j].want };
+				now[n++] = had[j * ndrt + d];
+			}
+			if (!n) {
+				j = i + 1;
+				continue;
+			}
+			errno = 0;
+			rc = drt_set(ctx, sw, drt[d], ent[i].pid, n, buf, now,
+				     &cmd_rc);
+			if (rc || cmd_rc) {
+				route_error(ctx, sw, 0x5709, rc ? -1 : cmd_rc,
+					    "DRT %u of %s, entries %03xh to "
+					    "%03xh: not %s", drt[d],
+					    sw->base.id, ent[i].pid,
+					    ent[j - 1].pid,
+					    rc ? "sent" : "written");
+				ret = !rc && cmd_rc < 0 ? -1 : 1;
+				goto failed;
+			}
+			fmd_info(ctx, "%s: DRT %u, %u entr%s from %03xh: the "
+				 "routes of the fabric", sw->base.id, drt[d],
+				 n, n == 1 ? "y" : "ies", ent[i].pid);
+			for (int k = i; k < j; k++)
+				wrote[nwrote++] = (struct fmd_drt_wrote) {
+					ent[k].pid, drt[d], ent[k].want };
+		}
+	}
+
+done:
+	sync_keep(ctx, sw, ent, nent);
+	/* what the next pass is to find as it was written */
+	free(sw->pbr.drt_wrote);
+	sw->pbr.drt_wrote = nwrote ? wrote : NULL;
+	sw->pbr.ndrt_wrote = nwrote;
+	if (nwrote)
+		wrote = NULL;
+	if (unheld >= 0) {
+		/*
+		 * Not a pass that brought it to the routes: nothing says
+		 * that what was written now holds. As a Set DRT that failed,
+		 * until a pass reads the entry as it was written.
+		 */
+		route_error(ctx, sw, 0x5709, 0, "DRT %u of %s, entry %03xh: "
+			    "written, and it did not hold", drt[unheld_drt],
+			    sw->base.id, ent[unheld].pid);
+		sw->pbr.route_cond = FMD_ROUTE_COND_UNVERIFIED;
+		crawl_failed(&sw->pbr.drt_retry);
+		ret = 0;
+		goto out;
+	}
+	if (foreign >= 0) {
+		int d = 0;
+
+		while (d < ndrt - 1 &&
+		       sync_is(&had[foreign * ndrt + d], ent[foreign].want))
+			d++;
+		route_error(ctx, sw, 0x5708, 0, "DRT %u of %s, entry %03xh: "
+			    "the PID is not this FM's alone, and the entry is "
+			    "not written", drt[d], sw->base.id,
+			    ent[foreign].pid);
+		sw->pbr.route_cond = FMD_ROUTE_COND_CONFLICT;
+	} else {
+		if (route_error_set(sw))
+			memset(&sw->pbr.last_error, 0,
+			       sizeof(sw->pbr.last_error));
+		sw->pbr.route_cond = FMD_ROUTE_COND_NONE;
+	}
+	fmd_retry_reset(&sw->pbr.drt_retry);
+	ret = 0;
+	goto out;
+failed:
+	/*
+	 * What it has is not known, or stays: to the switches after it, it
+	 * is as cxl-fmd would have it, but for what it kept before
+	 */
+	for (int i = 0; ent && i < nent; i++)
+		fmd_route_put(&pass->eff, sw, ent[i].pid, ent[i].want);
+	for (int k = 0; ent && k < sw->pbr.ndrt_kept; k++) {
+		if (fmd_route_find(&pass->eff, sw, sw->pbr.drt_kept[k].pid))
+			fmd_route_put(&pass->eff, sw, sw->pbr.drt_kept[k].pid,
+				      sw->pbr.drt_kept[k].port);
+	}
+	sw->pbr.route_cond = (uint8_t)cond;
+	crawl_failed(&sw->pbr.drt_retry);
+out:
+	free(ent);
+	free(drt);
+	free(buf);
+	free(had);
+	free(wrote);
+	return ret;
+}
+
+struct sync_sw {
+	struct fmd_switch *sw;
+	unsigned int depth;
+};
+
+/* far side first: the farthest from the root of its tree, then by Id */
+static int sync_sw_cmp(const void *a, const void *b)
+{
+	const struct sync_sw *x = a, *y = b;
+
+	if (x->depth != y->depth)
+		return x->depth > y->depth ? -1 : 1;
+	return strcmp(x->sw->base.id, y->sw->base.id);
+}
+
+/*
+ * The DRTs of every switch that is read and reached, brought to the routes
+ * of the fabric, as far as what is left of the pass goes: see
+ * fmd_pbr_sync()
+ */
+static void drt_sync_all(struct fmd_ctx *ctx)
+{
+	uint16_t fm_pid = ctx->config.fm_pid;
+	struct sync_pass *pass;
+	struct sync_sw *list = NULL;
+	int n = 0, first = 0, k;
+
+	if (!route_managed(ctx) || !ctx->pbr.pass_left)
+		return;
+	pass = calloc(1, sizeof(*pass));
+	if (!pass)
+		return;
+	if (fmd_route_compute(&ctx->topology, fm_pid, &pass->want) ||
+	    fmd_route_compute(&ctx->topology, fm_pid, &pass->eff) ||
+	    !pass->want.nnodes)
+		goto out;
+	list = calloc((size_t)pass->want.nnodes, sizeof(*list));
+	if (!list)
+		goto out;
+	for (int i = 0; i < pass->want.nnodes; i++) {
+		const struct fmd_route_node *node = &pass->want.tree[i];
+		struct fmd_switch *sw = fmd_topology_find_switch(&ctx->topology,
+							node->sw->base.id);
+
+		if (!sw)
+			continue;
+		/* what each keeps, of the routes it still has */
+		for (int j = 0; j < sw->pbr.ndrt_kept; j++) {
+			const struct fmd_drt_kept *kept = &sw->pbr.drt_kept[j];
+
+			if (fmd_route_find(&pass->eff, sw, kept->pid))
+				fmd_route_put(&pass->eff, sw, kept->pid,
+					      kept->port);
+		}
+		if (!sync_reached(sw) || !sw->pbr.tables_valid ||
+		    sw->pbr.state < FMD_PBR_STATE_READ)
+			continue;
+		list[n].sw = sw;
+		list[n++].depth = node->depth;
+	}
+	if (!n) {
+		ctx->pbr.drt_cursor[0] = '\0';
+		goto out;
+	}
+	qsort(list, (size_t)n, sizeof(*list), sync_sw_cmp);
+	/* after the switch the last pass stopped at, if it is still there */
+	for (int i = 0; ctx->pbr.drt_cursor[0] && i < n; i++) {
+		if (!strcmp(list[i].sw->base.id, ctx->pbr.drt_cursor))
+			first = (i + 1) % n;
+	}
+	for (k = 0; k < n && ctx->pbr.pass_left; k++) {
+		struct fmd_switch *sw = list[(first + k) % n].sw;
+
+		snprintf(ctx->pbr.drt_cursor, sizeof(ctx->pbr.drt_cursor), "%s",
+			 sw->base.id);
+		if (!fmd_retry_due(&sw->pbr.drt_retry))
+			continue;
+		/* no answer: each of the others may take as long for none */
+		if (drt_sync(ctx, sw, pass) < 0)
+			break;
+	}
+	/* all of them: the next pass begins with the farthest */
+	if (k == n)
+		ctx->pbr.drt_cursor[0] = '\0';
+	else
+		fmd_dbg(ctx, "PBR fabric: the DRTs of %d of %d switch(es) were "
+			"brought to the routes of the fabric, and the next "
+			"pass goes on after %s", k, n, ctx->pbr.drt_cursor);
+out:
+	fmd_route_set_free(&pass->want);
+	fmd_route_set_free(&pass->eff);
+	free(pass);
+	free(list);
+}
+
+/*
  * @x, behind another switch and reached out a port of it, by its PID from
  * now on if it can be: with its routes written first where cxl-fmd writes
  * routes and @x is read, and as the fabric has them otherwise
@@ -3031,10 +3625,18 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 	 * try that failed is made again some passes later, and none is
 	 * assigned while one is waited for (crawl_pending()).
 	 */
-	if (!ctx->pbr.pass_added && ctx->pbr.pass_left == budget &&
-	    !crawl_pending(ctx, list, n)) {
-		for (int i = 0; i < n && ctx->pbr.pass_left; i++)
+	if (!ctx->pbr.pass_added && ctx->pbr.pass_left == budget) {
+		bool pending = crawl_pending(ctx, list, n);
+
+		for (int i = 0; !pending && i < n && ctx->pbr.pass_left; i++)
 			fmd_pbr_assign_pids(ctx, list[i].sw);
+		/*
+		 * And then the routes of the whole fabric, in the DRTs of
+		 * each switch that is reached: the PIDs of the ports are
+		 * read back by now, and have their routes with the rest.
+		 * This takes no PID, and waits for no switch.
+		 */
+		drt_sync_all(ctx);
 	}
 out:
 	free(list);

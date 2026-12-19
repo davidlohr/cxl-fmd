@@ -1005,6 +1005,9 @@ void fmd_component_free(struct fmd_component *comp)
 		free(fmd_to_switch(comp)->pbr.tables);
 		/* and what fmd_pbr_assign_pids() kept of its targets */
 		free(fmd_to_switch(comp)->pbr.pid_tries);
+		/* and the entries of its DRTs that fmd_pbr_sync() kept */
+		free(fmd_to_switch(comp)->pbr.drt_kept);
+		free(fmd_to_switch(comp)->pbr.drt_wrote);
 		break;
 	default:
 		break;

@@ -604,8 +604,8 @@ re-scan, read: a `GET` sends nothing.
 | `NumberOfDRTs`, `NumberOfRGTs` | 5700h, Number of DRTs and Number of RGTs (Table 7-114) | Absent unless 5700h was read: it is sent only to a `Self` switch |
 | `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
 | `DynamicRoutingModes` | 5700h, byte Bh | `Random` (Bit[0]), `CongestionAvoidance` (Bit[1], "Mix with CA"), `AdvancedCongestionAvoidance` (Bit[2], "Advanced CA"), `VendorSpecific1` (Bit[6]), `VendorSpecific2` (Bit[7]), each when set. Absent as above |
-| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h, and 22274, 22275 and 22279 are 5702h, 5703h and 5707h, of an `Incomplete` switch; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. With `--pbr-manage` it is also what keeps a switch behind another from being reached by its PID (`Conditions`): 22280 or 22281 (5708h Get DRT, 5709h Set DRT) with the switch, the DRT and the entry in `Message`, or 1792 (0700h) when the switch does not answer by its PID with its entries written. Absent when there is none |
-| `Conditions` | cxl-fmd | With `--pbr-manage`, why a `Self` switch behind another is not reached by its PID, as one of: `RouteConflict` (an entry of a DPID Routing Table it needs is for a PID that another component has too, and is not what cxl-fmd would write: cxl-fmd leaves the entry, and writes no other for the switch), `RouteUnverified` (an entry could not be read or written, or the switch does not answer Identify PBR Component by its PID as itself: tried again at later re-scans), `RouteDependencyCycle` (the routes would close a loop of forwarding dependencies, Section 7.7.5.1: none is written). The switch is still read, out the port of the switch it is behind. Absent when there is nothing to report |
+| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h, and 22274, 22275 and 22279 are 5702h, 5703h and 5707h, of an `Incomplete` switch; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. With `--pbr-manage` it is also what keeps a switch behind another from being reached by its PID, or the routing tables of a switch that is reached from being brought to the routes of the fabric (`Conditions`): 22280 or 22281 (5708h Get DRT, 5709h Set DRT) with the switch, the DRT and the entry or entries in `Message`, or 1792 (0700h) when the switch does not answer by its PID with its entries written. Absent when there is none |
+| `Conditions` | cxl-fmd | With `--pbr-manage`, why a `Self` switch behind another is not reached by its PID, as one of: `RouteConflict` (an entry of a DPID Routing Table it needs is for a PID that another component has too, and is not what cxl-fmd would write: cxl-fmd leaves the entry, and writes no other for the switch), `RouteUnverified` (an entry could not be read or written, or the switch does not answer Identify PBR Component by its PID as itself: tried again at later re-scans), `RouteDependencyCycle` (the routes would close a loop of forwarding dependencies, Section 7.7.5.1: none is written). The switch is still read, out the port of the switch it is behind. Of a `Self` switch that is reached, on its endpoint or by its PID, it is what the last re-scan that read its DPID Routing Tables found: `RouteConflict` (an entry of its own tables is for such a PID and is not what cxl-fmd would write: that entry is left, and its others are written), `RouteUnverified` (its entries could not be read or written: tried again), `RouteDependencyCycle` (the routes of the fabric, with the entries its tables have, would close such a loop: none is written to it). Absent when there is nothing to report |
 
 Of a `Self` switch cxl-fmd also reads, at discovery and at each re-scan,
 what each port that is one end of a PBR link received from the far end
@@ -2482,7 +2482,8 @@ require a task to outlive a restart.
     DRT, 5708h), and the record ends `done` if they are those it was to
     write and `failed` if not. A Set DRT is never sent again from its
     record: the routes are worked out again from the fabric as it is,
-    and what is missing is written then. The record is kept for the next
+    and what is missing is written then. A Set DRT may write several
+    entries next to one another, and its record has them all. The record is kept for the next
     start if the switch is not found, is not read as a PBR switch of
     cxl-fmd's, or does not answer.
   - a Configure PID Assignment (5704h, sent only with `--pbr-manage`; a
@@ -3019,8 +3020,51 @@ In summary:
     as nothing says which was). A command that fails otherwise is sent
     again at later re-scans with the same backoff, eight times in all.
     The switch "does not update the corresponding DRT entries" for
-    these PIDs (Section 7.7.13.5), and cxl-fmd does not route them yet;
-    a route is not moved when a link goes down either. A switch assigned its PID by a discovery or re-scan
+    these PIDs (Section 7.7.13.5): cxl-fmd does. A discovery or re-scan
+    that has no switch left to find, claim or route, once it has
+    assigned those PIDs, brings the DRTs of every `Self` switch that is
+    read and reached (on its endpoint, or by its PID) to the routes of
+    the whole fabric: the PID of each such switch, of each of their
+    Host Edge and Downstream Edge Ports (toward its switch, and there
+    out the port itself), of each of their Fabric Ports, and the PID of
+    `--fm-pid`. The PID of a Fabric Port is routed to the far end of
+    its link, which sends it over that link: what is sent to it "is
+    received by an FPort" (Section 7.7.6.4), so it has to come in by
+    that port. A link that is not of the tree thus carries nothing but
+    what is for the Fabric Port at its far end, and the switches on a
+    port's own side of a link of the tree have no route to its PID. The
+    switches are taken far side first, the farthest from the switch on
+    the endpoint before the nearer ones. Of each, the entries of those
+    PIDs are read in every DRT (Get DRT, as many entries in one command
+    as its message limit has room for) and dealt with by the rules
+    above: one that is what cxl-fmd would write is left, so a re-scan
+    of a fabric that is as it is to be reads and writes nothing; one
+    that is not valid is written (entries next to one another in one
+    Set DRT, each command recorded first); one that is valid and
+    different is kept where every DRT of the switch has it out the same
+    Fabric Port, the link of that port is up and agreed on by both
+    ends, and the routes of the fabric with it are still free of loops,
+    and written over otherwise; one for a PID that another component
+    has as well is never written (`RouteConflict` on the switch whose
+    table it is, whose other entries are written). An entry for a PID
+    that has no route is not read, and left as it is. Whether a kept
+    entry carries anything is not asked here: only the way to each
+    switch from the endpoint is, when the switch is routed and at each
+    re-scan. A switch whose tables cannot be read or written is tried
+    again at later re-scans with the same backoff (`RouteUnverified`),
+    and when it gives no answer at all no other switch is asked in that
+    re-scan. An entry that was written is read by the next such
+    re-scan, not by the one that wrote it: if it is not what was
+    written then, the Set DRT was answered Success and did not hold,
+    and the switch is `RouteUnverified` with the entry in `LastError`
+    (5709h), written again with that backoff, until a re-scan reads the
+    entry as written. These re-scans do not wait for a switch that
+    does not answer, as the assignment of PIDs does. Each Get DRT and Set DRT counts toward the commands of a
+    re-scan, and the next goes on with the switch after the last. A
+    link that goes down is not acted on as such yet: the routes are
+    worked out from the links that are up at each such re-scan, and
+    nothing is done about what was bound over it. A
+    switch assigned its PID by a discovery or re-scan
     is routed by the next. A discovery or
     re-scan sends about 64 commands to find and read new switches, and
     the next re-scan goes on where it stopped. At a re-scan nothing is

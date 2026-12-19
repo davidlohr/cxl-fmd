@@ -2106,8 +2106,9 @@ static json_t *switch_pbr_oem(const struct fmd_switch *sw)
 				  "Message", pbr->last_error.msg));
 
 	/*
-	 * What keeps the switch from being reached by its PID, when
-	 * something does: LastError names the switch and the DRT entry
+	 * What keeps the switch from being reached by its PID, or its DRTs
+	 * from being brought to the routes of the fabric, when something
+	 * does: LastError names the switch and the DRT entry
 	 */
 	if (pbr->route_cond != FMD_ROUTE_COND_NONE) {
 		const char *cond =
