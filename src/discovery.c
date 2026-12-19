@@ -1640,13 +1640,13 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		rc = query_vcs(ctx, sw, id, &table[n]);
 		if (rc == -ENOENT)
 			continue;
+		old = fmd_switch_find_vcs(sw, id);
 		if (rc == -E2BIG) {
 			/* read, with only its first FMD_MAX_VPPB vPPBs */
 			incomplete = true;
 			table[n].stale = false;
 		} else if (rc) {
 			unread = true;
-			old = fmd_switch_find_vcs(sw, id);
 			if (!old)
 				continue;
 			table[n] = *old;
@@ -1654,6 +1654,15 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		} else {
 			table[n].stale = false;
 		}
+		/*
+		 * 5200h does not say what a Downstream ES VCS is bound to by
+		 * PID: what Get PID Binding gave last (fmd_pbr_switch_read())
+		 * is still of the VCS while it is in the state it was, on
+		 * the port it was
+		 */
+		if (old && old->state == table[n].state &&
+		    old->upstream_port_id == table[n].upstream_port_id)
+			table[n].pid_binding = old->pid_binding;
 		n++;
 	}
 
@@ -2094,8 +2103,9 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * 2. Get Physical Port State (5101h) - for each enabled port
  * 3. Get Virtual CXL Switch Info (5200h) - for each enabled VCS
  * 4. A host for each enabled VCS that has none yet
- * 5. Of a PBR switch whose primary FM this is: Get PID Target List (5703h)
- *    and Get Table Descriptors (5707h), fmd_pbr_switch_read()
+ * 5. Of a PBR switch whose primary FM this is: Get PID Target List (5703h),
+ *    Get Table Descriptors (5707h) and, of each Downstream ES VCS, Get PID
+ *    Binding (5705h), fmd_pbr_switch_read()
  */
 static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {

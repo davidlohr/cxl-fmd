@@ -557,6 +557,27 @@ static inline void fmd_vppb_set_unbound(struct fmd_vppb *vppb)
 }
 
 /*
+ * What a Downstream ES VCS is bound to, as Get PID Binding (5705h) gives
+ * it: CXL r4.0 Table 7-126. pid is the "PID of the remote binding target.
+ * FFFh if unbound" (FMD_PID_NONE), which for a Downstream ES VCS is "the
+ * PID of the Host edge port" a Configure PID Binding assigned to it
+ * (Section 7.7.12.3). The other four are the Latency Entry Base Unit, the
+ * Latency Entry, the BW Entry Base Unit and the BW Entry "for path between
+ * host and target device, as defined in ACPI HMAT System Locality Latency
+ * and Bandwidth Information Structure", each "Valid only when the binding
+ * target is a Downstream ES VCS". Nothing of it says anything unless read
+ * is set: see fmd_pbr_switch_read().
+ */
+struct fmd_pid_binding {
+	bool read;
+	uint16_t pid;
+	uint64_t lat_base;
+	uint16_t lat;
+	uint64_t bw_base;
+	uint16_t bw;
+};
+
+/*
  * Virtual CXL Switch (VCS) - Configuration State
  *
  * A VCS is a logical partition of the physical switch presented to
@@ -572,6 +593,8 @@ struct fmd_vcs {
 					read it: this is what was known before */
 	bool truncated;              /* it has more than FMD_MAX_VPPB vPPBs:
 					only the first FMD_MAX_VPPB were read */
+	/* of a Downstream ES VCS (fmd_vcs_ds_es()) alone */
+	struct fmd_pid_binding pid_binding;
 
 	/* vPPB bindings for this VCS */
 	uint8_t num_vppbs;
@@ -822,7 +845,7 @@ struct fmd_switch {
 		 * "MPSW = Mandatory for PBR Switches" (Table 8-397),
 		 * Unsupported: last_error says which of two causes. Or it
 		 * answered so one of the other MPSW commands it is read with
-		 * (5702h, 5703h, 5707h: fmd_pbr_switch_read()), which
+		 * (5702h, 5703h, 5705h, 5707h: fmd_pbr_switch_read()), which
 		 * last_error then names. No other
 		 * command of the PBR Switch command set (57xxh) is sent to
 		 * it, and no switch is reached through it. One that is not
@@ -2510,8 +2533,9 @@ int fmd_conn_id_parse(const char *id, struct fmd_bind_key *key);
 typedef int (*fmd_conn_cb)(const struct fmd_conn_view *v, void *arg);
 
 /*
- * Each Connection: for each enabled VCS of each switch that is no
- * Downstream ES VCS (fmd_vcs_ds_es(): its host is not known), each vPPB but
+ * Each Connection: for each enabled VCS of each switch that has a host
+ * (fmd_vcs_host(): a Downstream ES VCS has one only when the vPPB of a
+ * Host ES that is bound to it is resolved), each vPPB but
  * the USP's (vPPB 0, "the USP vPPB, then the DSP vPPBs", Section 7.1.4) that
  * is bound (02h or 03h) or that a bind under way names, to a port that is
  * a memory device's, or that has none. A vPPB bound to a PCIe device, a
@@ -3130,7 +3154,8 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
  *    since: a claim whose outcome is not known, or a switch that could
  *    not be read after it (claim_id, claim_made and claim_pid of struct
  *    fmd_pbr_switch, and ctx->pbr.pending);
- *  - the Bound PID of every vPPB that is bound to one (5201h);
+ *  - the Bound PID of every vPPB that is bound to one (5201h), and the
+ *    PID every Downstream ES VCS is bound to (5705h);
  *  - the PID of every target of Get PID Target List (5703h), and the PID
  *    every port received from its link partner (5702h).
  * With @but, a switch that need not be in the topology, the PIDs in use
@@ -3176,12 +3201,55 @@ int fmd_pbr_link_partners(struct fmd_ctx *ctx, struct fmd_switch *sw,
  *    Switch (5700h) counts DRTs and RGTs, which is cxl-fmd's reading of
  *    "descriptors of the DPID Routing Tables and Routing Group Tables in a
  *    PBR Switch", until that many are read or the switch returns none.
+ *  - Get PID Binding (5705h, Tables 7-125 and 7-126) of each Downstream ES
+ *    VCS (fmd_vcs_ds_es()) that 5200h read, into its pid_binding, with
+ *    Target vPPB 0. It is not sent for any other VCS: what a vPPB of a
+ *    Host ES VCS is bound to, 5200h has said (Bound PID, Table 7-34).
  * A list is replaced when it has been read whole, and is left as it was
  * if a command fails for the moment (-EAGAIN: read at the next re-scan).
+ * So is a PID binding, but for one the switch does not give because a
+ * background operation is in the way: Get PID Binding has the Command
+ * Effect "Background Operation", and one answered Background Command
+ * Started gave no payload, nor did one answered Busy. That binding is not
+ * read (pid_binding.read), whatever was read of it before, until a later
+ * call reads it: that the answer is not waited for is cxl-fmd's choice.
  * A command answered Unsupported makes the switch incomplete, with it as
- * the last error: both are "MPSW" (Table 8-397). Returns 0 otherwise.
+ * the last error: all three are "MPSW" (Table 8-397). The PID bindings do
+ * not hold the switch back from the state Read, and their failure for the
+ * moment is not in what is returned: 0 otherwise.
  */
 int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * The Downstream ES VCS that @vppb of @vcs of @sw leads to, with its
+ * switch in @ds_sw if that is not NULL; NULL if there is not exactly one.
+ * @vppb is one with a Bound PID (Binding Status 04h), in a VCS that is
+ * enabled and is no Downstream ES VCS itself: a vDSP of a Host ES.
+ *
+ * "First, a binding command is sent to the Downstream ES, assigning the
+ * PID of the Host edge port to a Downstream ES VCS ... A binding command
+ * is also sent to the Host ES, assigning the PID of the desired Downstream
+ * ES FPort and associating the binding with a specified vDSP" (CXL r4.0
+ * Section 7.7.12.3). So the VCS it leads to is a Downstream ES VCS
+ *  - whose USP ID is a Fabric Port that has the Bound PID of @vppb, as Get
+ *    PID Target List (5703h) of its switch has it, and
+ *  - whose PID binding was read (5705h) and is a PID of the Host Edge Port
+ *    of @vcs: a target of @sw of that type, with the VCS ID of @vcs and
+ *    its USP ID as the Physical Port ID.
+ * Fabric Ports may share a PID, and several VCSs one Fabric Port: "If
+ * multiple vDSP bindings use the same PID for the Downstream ES, different
+ * PIDs for the USP can distinguish their bindings" (Section 7.7.6.5). When
+ * they do not, two VCSs are what the vPPB may lead to, and nothing that is
+ * read says which: it is not resolved. Nor is it while a list or a
+ * binding it needs is not read, which is so of a switch that is not this
+ * FM's. The caller holds the topology lock, or is the only one using the
+ * topology.
+ */
+const struct fmd_vcs *fmd_pbr_resolve_binding(const struct fmd_ctx *ctx,
+					      const struct fmd_switch *sw,
+					      const struct fmd_vcs *vcs,
+					      const struct fmd_vppb *vppb,
+					      const struct fmd_switch **ds_sw);
 
 /*
  * Free what fmd_pbr_switch_read() read of a switch, which then has none,
@@ -3776,10 +3844,12 @@ bool fmd_vcs_ds_es(const struct fmd_switch *sw, const struct fmd_vcs *vcs);
 
 /*
  * The host of @vcs of @sw: the one that was made for that VCS of that
- * switch, NULL if it has none. A Downstream ES VCS (fmd_vcs_ds_es()) has
- * none here: the PID binding that says which Host ES VCS it is bound to
- * (Get PID Binding, 5705h) is not read yet, so its host is not known. The
- * caller holds the topology lock, or is the only one using the topology.
+ * switch, NULL if it has none. None is made for a Downstream ES VCS
+ * (fmd_vcs_ds_es()): its host is that of the Host ES VCS it is bound to,
+ * the one VCS with a vPPB that leads to it (fmd_pbr_resolve_binding()).
+ * It has none while no vPPB is resolved to it, or vPPBs of two VCSs are.
+ * The caller holds the topology lock, or is the only one using the
+ * topology.
  */
 const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
 				    const struct fmd_switch *sw,

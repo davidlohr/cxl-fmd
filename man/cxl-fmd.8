@@ -614,19 +614,25 @@ Manager.
 If it answers 5700h Unsupported, it is discovered as a switch that is not a
 PBR switch when it answers 5100h, and left alone when it refuses that too.
 .PP
-Of a PBR switch that is this Fabric Manager's, three things more are read
+Of a PBR switch that is this Fabric Manager's, four things more are read
 when it is discovered and at each re-scan: what each port that is one end
 of a PBR link (a Fabric Port, or a downstream port with a PBR component on
 it) received from the far end of the link (Get PBR Link Partner Info,
 5702h), read with the state of the port; the targets a PID can be assigned
-to, with the PID each has (Get PID Target List, 5703h); and the routing
-tables it has, with the ports that use each (Get Table Descriptors, 5707h).
+to, with the PID each has (Get PID Target List, 5703h); the routing
+tables it has, with the ports that use each (Get Table Descriptors, 5707h);
+and what each Downstream ES VCS it has is bound to by PID, with the latency
+and the bandwidth of the path (Get PID Binding, 5705h).
 The far end of a link is taken as the port of another switch when a switch
 that is known has the Link Partner ID the port received, and the link as
 one between two switches when that port received this one's in turn.
 A list that cannot be read for the moment is left as it was and read at the
 next re-scan.
-A switch that answers one of the three Unsupported is from then on read as a
+So is a PID binding, unless a background operation of the switch keeps it
+back (Get PID Binding answered Background Command Started or Busy): that
+binding is not read, whatever was read of it before, until a later re-scan
+reads it.
+A switch that answers one of the four Unsupported is from then on read as a
 switch that is not a PBR switch, as one that answers 5700h so.
 What the ports received and the targets are served, in the Port and the
 Switch of the Redfish service (LinkPartnerReceived, the switch port at the
@@ -637,8 +643,17 @@ is a Downstream ES VCS (CXL r4.0 Table 7-34): its host is not on that
 switch but on the Host ES, the switch with the VCS it is bound to (Section
 7.7.6.1).
 No host is made for it, on hardware and in a mock topology.
-Which host it is bound to is not read yet, so a vPPB bound in such a VCS is
-served as a vPPB and is not a Connection.
+Its host is that of the VCS a Configure PID Binding bound it to (Section
+7.7.12.3), which is worked out from what is read: a vPPB with a Bound PID
+(Binding Status 04h) leads to the Downstream ES VCS whose Fabric Port has
+that PID and that is itself bound to a PID of the Host Edge Port of the
+vPPB's VCS.
+A vPPB bound in the Downstream ES VCS is then a Connection of that host.
+When two VCSs are what the vPPB may lead to, when vPPBs of two VCSs lead to
+one, or while a list or a binding it takes is not read, nothing is resolved:
+the VCS has no host, and a vPPB bound in it is served as a vPPB and is not a
+Connection.
+So it is in a mock topology, which has no PID binding yet.
 .PP
 A PBR switch with no primary Fabric Manager, or with another one, is kept
 and only observed: it has no ports and no VCSs, its event logs are not
@@ -665,7 +680,8 @@ A switch that has none is assigned the lowest PID of
 that is not in use: not the PID of
 .BR \-\-fm\-pid ,
 of a switch or of the primary or secondary Fabric Manager a switch names,
-one a vPPB is bound to, one a PID target of a switch has or a port received
+one a vPPB or a Downstream ES VCS is bound to, one a PID target of a switch
+has or a port received
 from the far end of its link, or one a claim assigned to a switch that has
 not been read since.
 Nor a PID that a DPID Routing Table of a switch

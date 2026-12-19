@@ -8,7 +8,8 @@
  * fabric (fmd_pbr_pid_map()) and one that is not, for a switch that has
  * none (fmd_pid_alloc()); and what is read of a switch whose primary FM it
  * is (fmd_pbr_link_partners(), fmd_pbr_switch_read()), with the far end of
- * each of its PBR links (fmd_port_peer()).
+ * each of its PBR links (fmd_port_peer()) and the Downstream ES VCS that a
+ * vPPB bound to a PID leads to (fmd_pbr_resolve_binding()).
  *
  * A PBR component names the FM registered as its primary by a PID and a
  * UUID (CXL r4.0 Table 8-303, Identify PBR Component), which the FM gives
@@ -517,6 +518,12 @@ static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
 			if (vcs->vppbs[i].binding_status == FMD_VPPB_BOUND_PBR)
 				fmd_pid_use(map, vcs->vppbs[i].bound_pbr_id);
 		}
+		/*
+		 * And what a Downstream ES VCS is bound to, "the PID of the
+		 * Host edge port" (Section 7.7.12.3): FFFh if to none
+		 */
+		if (vcs->pid_binding.read)
+			fmd_pid_use(map, vcs->pid_binding.pid);
 	}
 	/* "FFFh if unassigned" (Table 7-122) */
 	for (int i = 0; sw->pbr.targets_valid && i < sw->pbr.ntargets; i++)
@@ -802,6 +809,7 @@ static void claim_end(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 }
 
 static void ports_unread(struct fmd_switch *sw);
+static void bindings_unread(struct fmd_switch *sw);
 
 /*
  * fmd_pbr_probe(), or with @assign fmd_pbr_assign(): no Identify PBR
@@ -1028,6 +1036,7 @@ claim:
 	if (pbr.owner != FMD_PBR_SELF || pbr.incomplete) {
 		fmd_pbr_switch_unread(&pbr);
 		ports_unread(sw);
+		bindings_unread(sw);
 	}
 	sw->sw_identify = swid;
 	sw->pbr = pbr;
@@ -1144,6 +1153,13 @@ static void ports_unread(struct fmd_switch *sw)
 		memset(&fmd_to_port(child)->lp, 0, sizeof(struct fmd_link_partner));
 }
 
+/* No VCS of @sw has a PID binding that was read */
+static void bindings_unread(struct fmd_switch *sw)
+{
+	for (int i = 0; i < sw->num_vcs; i++)
+		memset(&sw->vcs[i].pid_binding, 0, sizeof(sw->vcs[i].pid_binding));
+}
+
 /* A switch the commands of the PBR Switch command set are sent to */
 static bool pbr_readable(const struct fmd_switch *sw)
 {
@@ -1185,6 +1201,7 @@ static int read_result(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		 sw->base.id, sw->pbr.last_error.msg);
 	fmd_pbr_switch_unread(&sw->pbr);
 	ports_unread(sw);
+	bindings_unread(sw);
 	return -ENOTSUP;
 }
 
@@ -1456,6 +1473,85 @@ out:
 	return ret;
 }
 
+/*
+ * Get PID Binding of each Downstream ES VCS: see fmd_pbr_switch_read().
+ *
+ * The request names a VCS and a vPPB (Table 7-125). A Downstream ES VCS
+ * is bound whole, "assigning the PID of the Host edge port to a Downstream
+ * ES VCS" (Section 7.7.12.3): Configure PID Binding has its Target vPPB
+ * "Reserved when the binding target is a Downstream ES VCS" (Table 7-127).
+ * Table 7-125 has it "Reserved when the binding target is a Host ES VCS",
+ * the other way about; 0 is sent, which is the reserved value by the one
+ * reading and the vUSP by the other ("the USP vPPB, then the DSP vPPBs",
+ * Section 7.1.4).
+ */
+static int read_bindings(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	static const char name[] = "Get PID Binding";
+	int ret = 0;
+
+	for (int i = 0; i < sw->num_vcs; i++) {
+		struct cxlmi_cmd_fmapi_get_pid_binding_req req = { 0 };
+		struct cxlmi_cmd_fmapi_get_pid_binding_rsp rsp;
+		struct fmd_vcs *vcs = &sw->vcs[i];
+		struct cxlmi_tunnel_info tbuf;
+		int rc, r;
+
+		if (!fmd_vcs_ds_es(sw, vcs)) {
+			memset(&vcs->pid_binding, 0, sizeof(vcs->pid_binding));
+			continue;
+		}
+		/* 5200h did not read it: what is known of it stands */
+		if (vcs->stale)
+			continue;
+
+		req.target_vcs = vcs->vcs_id;
+		memset(&rsp, 0, sizeof(rsp));
+		errno = 0;	/* see fmd_probe_result() */
+		rc = cxlmi_cmd_fmapi_get_pid_binding(sw->base.ep,
+						fmd_switch_tunnel(sw, &tbuf),
+						&req, &rsp);
+		if (rc == CXLMI_RET_BACKGROUND || rc == CXLMI_RET_BUSY) {
+			/*
+			 * Not given: run in the background, with no payload,
+			 * or not run for an operation that is ("Busy: The
+			 * device is currently busy processing a background
+			 * operation", Table 8-208). What it is bound to is
+			 * not known until it is read.
+			 */
+			fmd_info(ctx, "%s: %s (5705h) of VCS %d is kept back by "
+				 "a background operation (%d): not read, and "
+				 "read again later", sw->base.id, name,
+				 vcs->vcs_id, rc);
+			memset(&vcs->pid_binding, 0, sizeof(vcs->pid_binding));
+			ret = -EAGAIN;
+			continue;
+		}
+		r = read_result(ctx, sw, 0x5705, name, rc);
+		if (r == -ENOTSUP)
+			return r;
+		if (r) {
+			ret = r;
+			/* no answer at all: the other VCSs are not asked */
+			if (rc < 0)
+				break;
+			continue;
+		}
+		vcs->pid_binding = (struct fmd_pid_binding) {
+			.read = true,
+			.pid = rsp.pid & FMD_PID_MASK,
+			.lat_base = rsp.latency_entry_base_unit,
+			.lat = rsp.latency_entry,
+			.bw_base = rsp.bw_entry_base_unit,
+			.bw = rsp.bw_entry,
+		};
+		fmd_dbg(ctx, "%s: VCS %d, a Downstream ES VCS, is bound to the "
+			"PID %03xh", sw->base.id, vcs->vcs_id,
+			vcs->pid_binding.pid);
+	}
+	return ret;
+}
+
 int fmd_pbr_targets_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	if (!pbr_readable(sw))
@@ -1476,6 +1572,9 @@ int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	tables = read_tables(ctx, sw);
 	if (tables == -ENOTSUP)
 		return 0;
+	/* one that is kept back is read by a later call: see the header */
+	if (read_bindings(ctx, sw) == -ENOTSUP)
+		return 0;
 	if (targets || tables)
 		return -EAGAIN;
 	/*
@@ -1485,6 +1584,71 @@ int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (sw->pbr.state < FMD_PBR_STATE_READ)
 		sw->pbr.state = FMD_PBR_STATE_READ;
 	return 0;
+}
+
+/* whether @sw has a target of @type on port @port with the PID @pid */
+static bool target_has_pid(const struct fmd_switch *sw,
+			   enum fmd_pid_target_type type, uint8_t port,
+			   int vcs_id, uint16_t pid)
+{
+	if (!sw->pbr.targets_valid || pid == FMD_PID_NONE)
+		return false;
+	for (int i = 0; i < sw->pbr.ntargets; i++) {
+		const struct fmd_pid_target *t = &sw->pbr.targets[i];
+
+		/* VCS ID: "Valid only when Target Type is 1" (Table 7-122) */
+		if (t->type == type && t->port == port && t->pid == pid &&
+		    (vcs_id < 0 || t->vcs_id == vcs_id))
+			return true;
+	}
+	return false;
+}
+
+const struct fmd_vcs *fmd_pbr_resolve_binding(const struct fmd_ctx *ctx,
+					      const struct fmd_switch *sw,
+					      const struct fmd_vcs *vcs,
+					      const struct fmd_vppb *vppb,
+					      const struct fmd_switch **ds_sw)
+{
+	const struct fmd_switch *found_sw = NULL;
+	const struct fmd_vcs *found = NULL;
+	struct fmd_component *comp;
+
+	if (ds_sw)
+		*ds_sw = NULL;
+	/* a vDSP: USP ID is "Valid only when the VCS is enabled" (Table 7-34) */
+	if (vppb->binding_status != FMD_VPPB_BOUND_PBR || vcs->state != 0x01 ||
+	    fmd_vcs_ds_es(sw, vcs))
+		return NULL;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *d = fmd_to_switch(comp);
+
+		for (int i = 0; i < d->num_vcs; i++) {
+			const struct fmd_vcs *w = &d->vcs[i];
+
+			if (!fmd_vcs_ds_es(d, w) || !w->pid_binding.read)
+				continue;
+			/* the Fabric Port it is on has the Bound PID */
+			if (!target_has_pid(d, FMD_PID_TARGET_FABRIC,
+					    w->upstream_port_id, -1,
+					    vppb->bound_pbr_id))
+				continue;
+			/* and it is bound to a PID of the vPPB's USP */
+			if (!target_has_pid(sw, FMD_PID_TARGET_HOST_EDGE,
+					    vcs->upstream_port_id, vcs->vcs_id,
+					    w->pid_binding.pid))
+				continue;
+			/* two it may lead to: nothing says which */
+			if (found)
+				return NULL;
+			found = w;
+			found_sw = d;
+		}
+	}
+	if (ds_sw)
+		*ds_sw = found_sw;
+	return found;
 }
 
 
@@ -3642,3 +3806,4 @@ out:
 	free(list);
 	return ctx->pbr.pass_added;
 }
+

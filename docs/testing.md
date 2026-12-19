@@ -218,7 +218,14 @@ What the simulator models, each from the CXL r4.0 text it names:
 - **The ports of a switch**, as its primary FM reads them: Identify Switch
   Device (5100h), Get Physical Port State (5101h), where a Fabric Port
   whose link is up has a PBR component on it, and Get Virtual CXL Switch
-  Info (5200h) of a switch that has no VCS.
+  Info (5200h) of the VCSs a test gives it (`sim_add_vcs()`), with their
+  vPPBs and what each is bound to; a switch has no VCS unless it is given
+  one.
+- **PID bindings**, read only: Get PID Binding (5705h, Tables 7-125 and
+  7-126) gives what a test has a Downstream ES VCS, one whose USP ID is a
+  Fabric Port, bound to, with the latency and the bandwidth of the path,
+  and the Bound PID of a vPPB of any other VCS. It is answered at once: a
+  test has it answered Background Command Started with a fault.
 - **The event logs of a switch**: Get Event Records (0100h, Table 8-232)
   and Clear Event Records (0101h, Table 8-233) of its four logs. A test puts
   a record in one with `sim_event()`; the handles of each log of each switch
@@ -250,6 +257,10 @@ A Configure PID Assignment is carried out whole or not at all, a port is
 one target with the Instance ID 0, and two Fabric Ports are not let share a
 PID. A test can give a switch targets that are not ports, a second PID of a
 port or one of a reserved type (`sim_add_target()`).
+The vUSP of a Downstream ES VCS, its vPPB 0, reads Bound PID with the PID
+the VCS is bound to, and Get PID Binding of such a VCS does not look at
+Target vPPB: Table 7-125 has that field reserved for a Host ES VCS, and
+Table 7-127 of Configure PID Binding for a Downstream ES VCS.
 
 `sim_check_invariants()` says what has to hold of a fabric whatever its FM
 did to it, and counts what does not: every request came along a path the
@@ -265,8 +276,8 @@ itself, its switches and their ports, have one PID, but for Fabric Ports of
 one switch; and the PID of a port that the first switch has an entry for is
 carried to the port, not into a switch that has none for it.
 
-Not modelled yet: RGTs, PID bindings
-(5705h, 5706h), VCSs and what is bound to them, devices, Get Response
+Not modelled yet: RGTs, Configure PID Binding (5706h), Bind vPPB and
+Unbind vPPB (5201h, 5202h), devices, Get Response
 Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h),
 background operations (0002h), GFDs, and hops made with the Tunnel
 Management Command (5300h).
@@ -393,6 +404,24 @@ port PID that is there gets no Get DRT and no Set DRT (`test_drt_off`).
 `sim_check_routed()` says what holds once a fabric is routed: each switch
 PID and each edge port PID is carried from the first switch, and each
 Fabric Port PID from the far end of its link.
+
+PID bindings are read and resolved, and never made. The simulator's own
+test is `test_sim_bindings`: the VCSs in Identify Switch Device and Get
+Virtual CXL Switch Info, and Get PID Binding byte by byte against Table
+7-126. On a fabric of a Host ES and a Downstream ES behind it
+(`test_binding_fabric`), Get PID Binding is sent once, to the Downstream ES
+along its path, out the port or by its PID, and never to the Host ES; the
+vPPB with the Bound PID is resolved to the Downstream ES VCS, which then
+has the host of the Host ES VCS, and its bound vPPB is a Connection of that
+host; a Get PID Binding answered Background Command Started leaves the
+binding unread and the VCS with no host until the next re-scan reads it;
+and nothing of a Downstream ES that is another FM's is read or resolved.
+The decoding against Table 7-126 with the reserved bits set, the request
+(Target VCS, Target vPPB 0), Busy, Retry Required and Unsupported, and
+no Get PID Binding for a VCS whose 5200h failed
+(`test_pbr_pid_binding`, `test_pbr_pid_binding_unread`), and what is and is
+not resolved on fabrics built by hand, with two candidates among them
+(`test_pbr_resolve_binding`), are tests of the queue harness.
 
 ## Mock Topologies
 

@@ -78,6 +78,28 @@
  *   give a switch targets that are not ports (sim_add_target()): a second
  *   PID of a port, or one of a reserved type. They are listed after the
  *   ports and take any PID but FFFh, with no check of who else has it.
+ * - A switch has the VCSs a test gives it. Identify Switch Device counts
+ *   them as its Number of VCSs, and a vPPB as bound when its Binding
+ *   Status is 02h, 03h or 04h. Get Virtual CXL Switch Info gives a VCS
+ *   "min(vPPB List Limit, Number of vPPBs)" entries (Table 7-34) whatever
+ *   Start vPPB is, those past the last vPPB as zeros. vPPB 0 of a
+ *   Downstream ES VCS, its vUSP, reads Bound PID (04h) with the PID the VCS
+ *   is bound to, and Unbound while it is bound to none: Table 7-34 has
+ *   the Bound PID as the "PID of the bound vPPB, as defined in Section
+ *   7.7.12.3", and nothing says what the vUSP reads.
+ * - Get PID Binding (5705h) of a VCS the switch has not, or that is not
+ *   enabled, fails with Invalid Input. Of a Downstream ES VCS, one whose
+ *   USP ID is a Fabric Port, it gives what the VCS is bound to whatever
+ *   Target vPPB is. Table 7-125 has that field "Reserved when the binding
+ *   target is a Host ES VCS", where Table 7-127 of Configure PID Binding
+ *   has it "Reserved when the binding target is a Downstream ES VCS": a
+ *   Downstream ES VCS is bound whole, by its vUSP, so the latter is how it
+ *   is read here. Of any other VCS it gives the Bound PID of the vPPB that
+ *   Target vPPB names, FFFh if that is bound to no PID, with no latency or
+ *   bandwidth ("Valid only when the binding target is a Downstream ES
+ *   VCS"), and Invalid Input for a vPPB the VCS has not. It is answered at
+ *   once: its Command Effect, Background Operation, is not modelled, and a
+ *   test has it answered otherwise with a fault.
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -120,6 +142,7 @@ static const uint16_t sim_opcodes[] = {
 	0x5702,		/* Get PBR Link Partner Info */
 	0x5703,		/* Get PID Target List */
 	0x5704,		/* Configure PID Assignment */
+	0x5705,		/* Get PID Binding */
 	0x5707,		/* Get Table Descriptors */
 	0x5100,		/* Identify Switch Device */
 	0x5101,		/* Get Physical Port State */
@@ -820,22 +843,70 @@ static uint16_t cmd_table_descs(const struct sim_switch *s, const uint8_t *in,
 	return RC_SUCCESS;
 }
 
+/* VCS @id of @s, NULL if it has none */
+static const struct sim_vcs *find_vcs(const struct sim_switch *s, uint8_t id)
+{
+	for (int i = 0; i < s->nvcs; i++) {
+		if (s->vcs[i].id == id)
+			return &s->vcs[i];
+	}
+	return NULL;
+}
+
+/* its USP ID is a Fabric Port: "fabric physical Port ID of a Downstream ES
+ * VCS" (Table 7-34) */
+static bool vcs_ds_es(const struct sim_switch *s, const struct sim_vcs *v)
+{
+	const struct sim_port *p = find_port(s, v->usp);
+
+	return p && p->type == SIM_PORT_FABRIC;
+}
+
+/* vPPB @i of @v as it reads: see the top of this file for the vUSP */
+static struct sim_vppb vcs_vppb(const struct sim_switch *s,
+				const struct sim_vcs *v, int i)
+{
+	struct sim_vppb b = v->vppb[i];
+
+	if (!i && vcs_ds_es(s, v)) {
+		memset(&b, 0, sizeof(b));
+		if (v->bound_pid != SIM_PID_NONE) {
+			b.status = 0x04;
+			b.pid = v->bound_pid;
+		}
+	}
+	return b;
+}
+
 /*
  * Identify Switch Device (5100h): Table 7-18. A switch has the ports it
- * was given, all of them enabled, and no VCS.
+ * was given, all of them enabled, and the VCSs it was given.
  */
 static uint16_t cmd_identify_sw(const struct sim_switch *s, uint8_t *out,
 				size_t *out_size)
 {
+	unsigned int vppbs = 0, bound = 0;
+
 	out[0x00] = 0;			/* Ingress Port ID */
 	out[0x02] = s->nports;		/* Number of Physical Ports */
-	out[0x03] = 0;			/* Number of VCSs */
+	out[0x03] = s->nvcs;		/* Number of VCSs */
 	/* Active Port Bitmask: "the least significant bit corresponding to
 	 * Port 0" */
 	for (int i = 0; i < s->nports; i++)
 		out[0x04 + s->port[i].num / 8] |= 1 << (s->port[i].num % 8);
-	/* Active VCS Bitmask at 24h, Total Number of vPPBs at 44h, Number of
-	 * Bound vPPBs at 46h and Number of HDM Decoders at 48h: none */
+	/* Active VCS Bitmask: "whether a VCS is enabled (1) or disabled (0)" */
+	for (int i = 0; i < s->nvcs; i++) {
+		const struct sim_vcs *v = &s->vcs[i];
+
+		if (v->enabled)
+			out[0x24 + v->id / 8] |= 1 << (v->id % 8);
+		vppbs += (unsigned int)v->nvppbs;
+		for (int k = 0; k < v->nvppbs; k++)
+			bound += vcs_vppb(s, v, k).status >= 0x02;
+	}
+	put16(out + 0x44, vppbs);	/* Total Number of vPPBs */
+	put16(out + 0x46, bound);	/* Number of Bound vPPBs */
+	/* Number of HDM Decoders at 48h: none */
 	*out_size = 0x49;
 	return RC_SUCCESS;
 }
@@ -891,15 +962,17 @@ static uint16_t cmd_port_state(const struct sim_switch *s, const uint8_t *in,
 }
 
 /*
- * Get Virtual CXL Switch Info (5200h): Tables 7-32, 7-33 and 7-34. A
- * switch has no VCS, so each one asked about is "FFh = Invalid VCS ID; all
- * subsequent field values are invalid": a block of the four bytes before
- * the vPPB list, with no vPPB.
+ * Get Virtual CXL Switch Info (5200h): Tables 7-32, 7-33 and 7-34. A VCS
+ * the switch has not is "FFh = Invalid VCS ID; all subsequent field values
+ * are invalid": a block of the four bytes before the vPPB list, with no
+ * vPPB. One it has is followed by "min(vPPB List Limit, Number of vPPBs)"
+ * entries of 4 bytes, from vPPB[Start vPPB] on.
  */
-static uint16_t cmd_vcs_info(const uint8_t *in, size_t in_size, uint8_t *out,
-			     size_t *out_size)
+static uint16_t cmd_vcs_info(const struct sim_switch *s, const uint8_t *in,
+			     size_t in_size, uint8_t *out, size_t *out_size)
 {
-	unsigned int n;
+	unsigned int n, start, limit;
+	uint8_t *b = out + 0x4;
 
 	if (in_size < 3 || in_size != 3 + (size_t)in[0x2])
 		return RC_INVALID_PAYLOAD_LEN;
@@ -907,17 +980,88 @@ static uint16_t cmd_vcs_info(const uint8_t *in, size_t in_size, uint8_t *out,
 	 * 1" */
 	if (!in[0x1] || !in[0x2])
 		return RC_INVALID_INPUT;
+	start = in[0x0];			/* Start vPPB */
+	limit = in[0x1];			/* vPPB List Limit */
 	n = in[0x2];				/* Number of VCSs */
 	for (unsigned int i = 0; i < n; i++) {
-		uint8_t *b = out + 0x4 + i * 0x4;
+		const struct sim_vcs *v = find_vcs(s, in[0x3 + i]);
+		unsigned int count;
 
 		b[0x0] = in[0x3 + i];		/* Virtual CXL Switch ID */
-		b[0x1] = 0xff;			/* VCS State */
-		b[0x2] = 0;			/* USP ID */
-		b[0x3] = 0;			/* Number of vPPBs */
+		if (!v) {
+			b[0x1] = 0xff;		/* VCS State */
+			b[0x2] = 0;		/* USP ID */
+			b[0x3] = 0;		/* Number of vPPBs */
+			b += 0x4;
+			continue;
+		}
+		b[0x1] = v->enabled ? 0x01 : 0x00;
+		b[0x2] = v->usp;
+		b[0x3] = v->nvppbs;
+		b += 0x4;
+		count = limit < (unsigned int)v->nvppbs ?
+			limit : (unsigned int)v->nvppbs;
+		for (unsigned int k = 0; k < count; k++, b += 0x4) {
+			struct sim_vppb x;
+
+			memset(b, 0, 0x4);
+			if (start + k >= (unsigned int)v->nvppbs)
+				continue;
+			x = vcs_vppb(s, v, (int)(start + k));
+			b[0x0] = x.status;	/* Binding Status */
+			if (x.status == 0x04) {
+				/* Bits[11:0]: Bound PID */
+				put16(b + 0x1, x.pid & 0x0fff);
+			} else {
+				/* Bound Port ID, "Valid only when Binding
+				 * Status is 02h or 03h"; Bound LD ID, valid
+				 * for 03h, "otherwise, the value is FFh" */
+				b[0x1] = x.status >= 0x02 ? x.port : 0;
+				b[0x2] = x.status == 0x03 ? x.ld : 0xff;
+			}
+		}
 	}
 	out[0x0] = n;				/* Number of VCSs */
-	*out_size = 0x4 + n * 0x4;
+	*out_size = (size_t)(b - out);
+	return RC_SUCCESS;
+}
+
+/*
+ * Get PID Binding (5705h): Tables 7-125 and 7-126. What a Downstream ES
+ * VCS is bound to, or a vPPB of another VCS: see the top of this file.
+ */
+static uint16_t cmd_pid_binding(struct sim_switch *s, const uint8_t *in,
+				size_t in_size, uint8_t *out, size_t *out_size)
+{
+	const struct sim_vcs *v;
+
+	if (in_size != 0x2)
+		return RC_INVALID_PAYLOAD_LEN;
+	v = find_vcs(s, in[0x0]);		/* Target VCS */
+	if (!v || !v->enabled)
+		return RC_INVALID_INPUT;
+	if (vcs_ds_es(s, v)) {
+		/* PID of the remote binding target, "FFFh if unbound" */
+		put16(out + 0x00, v->bound_pid & 0x0fff);
+		if (v->bound_pid != SIM_PID_NONE) {
+			/* Latency Entry Base Unit, Latency Entry */
+			put64(out + 0x04, v->lat_base);
+			put16(out + 0x0c, v->lat);
+			/* BW Entry Base Unit, BW Entry */
+			put64(out + 0x0e, v->bw_base);
+			put16(out + 0x16, v->bw);
+		}
+	} else {
+		struct sim_vppb x;
+
+		if (in[0x1] >= v->nvppbs)	/* Target vPPB */
+			return RC_INVALID_INPUT;
+		x = v->vppb[in[0x1]];
+		put16(out + 0x00, x.status == 0x04 ? x.pid & 0x0fff :
+						     SIM_PID_NONE);
+	}
+	s->binding_reads++;
+	*out_size = 0x18;
 	return RC_SUCCESS;
 }
 
@@ -1102,7 +1246,9 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 	case 0x5101:
 		return cmd_port_state(s, in, in_size, out, out_size);
 	case 0x5200:
-		return cmd_vcs_info(in, in_size, out, out_size);
+		return cmd_vcs_info(s, in, in_size, out, out_size);
+	case 0x5705:
+		return cmd_pid_binding(s, in, in_size, out, out_size);
 	case 0x5708:
 		return cmd_get_drt(s, in, in_size, out, out_size);
 	case 0x5709:
@@ -1500,6 +1646,33 @@ struct sim_target *sim_add_target(struct sim_fabric *sim, int sw, uint16_t id,
 		.pid = SIM_PID_NONE,
 	};
 	return x;
+}
+
+struct sim_vcs *sim_add_vcs(struct sim_fabric *sim, int sw, uint8_t id,
+			    uint8_t usp, int nvppbs)
+{
+	struct sim_switch *s = sim_sw(sim, sw);
+	struct sim_port *p = sim_port(sim, sw, usp);
+	struct sim_vcs *v;
+
+	if (!s || !p || s->nvcs == SIM_MAX_VCS || find_vcs(s, id) ||
+	    nvppbs < 1 || nvppbs > SIM_MAX_VPPBS)
+		return NULL;
+	v = &s->vcs[s->nvcs++];
+	memset(v, 0, sizeof(*v));
+	v->id = id;
+	v->enabled = true;
+	v->usp = usp;
+	v->nvppbs = nvppbs;
+	v->bound_pid = SIM_PID_NONE;
+	if (p->type != SIM_PORT_FABRIC) {
+		/* "the USP vPPB, then the DSP vPPBs" (Section 7.1.4) */
+		v->vppb[0].status = 0x02;
+		v->vppb[0].port = usp;
+	}
+	if (p->type == SIM_PORT_HOST_EDGE)
+		p->vcs = id;
+	return v;
 }
 
 void sim_port_pid(struct sim_fabric *sim, int sw, uint8_t num, uint16_t pid)

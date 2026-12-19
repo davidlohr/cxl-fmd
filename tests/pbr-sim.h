@@ -30,7 +30,14 @@
  * - The limit of two layers of tunnelling (Section 7.7.13.2).
  * - What a fabric manager reads of any switch, as far as discovery needs
  *   it to read a PBR switch: its ports (5100h, 5101h), a Fabric Port with a
- *   PBR component on it while its link is up, and no VCS (5200h).
+ *   PBR component on it while its link is up, and the VCSs a test gives it
+ *   with their vPPBs and what each is bound to (5200h): none unless it is
+ *   given one (sim_add_vcs()).
+ * - What a VCS is bound to by PID (Get PID Binding, 5705h): a Downstream
+ *   ES VCS, whose USP ID is a Fabric Port, to the PID of a Host Edge Port
+ *   with the latency and bandwidth of the path, and a vPPB of any other
+ *   VCS to the PID 5200h gives as its Bound PID. A test sets them: nothing
+ *   binds (5706h).
  * - Faults: the Nth request of an opcode to a switch is dropped, or its
  *   reply is, or it is answered a return code, or by another switch.
  * - The Message Payload a switch takes and gives: a request over its
@@ -40,8 +47,8 @@
  * - The four event logs of a switch (Get Event Records, 0100h, and Clear
  *   Event Records, 0101h): a test puts a record in one with sim_event().
  *
- * What it does not: RGTs (a switch has none), PID bindings (the commit
- * that sends those commands adds them), VCSs and what is bound in them,
+ * What it does not: RGTs (a switch has none), Configure PID Binding
+ * (5706h), Bind vPPB and Unbind vPPB (5201h, 5202h),
  * several PIDs for one target, devices on Edge Ports, the other
  * commands of a switch (Get Response Message Limit, the MCTP
  * notifications of its event logs, background operations), GFDs, and hops made
@@ -76,6 +83,9 @@
 #define SIM_EVENT_LOGS   4	/* Informational, Warning, Failure, Fatal */
 #define SIM_MAX_EVENTS   8	/* records one log holds */
 #define SIM_EVENTS_PAGE  3	/* records one Get Event Records returns */
+
+#define SIM_MAX_VCS      4	/* of one switch */
+#define SIM_MAX_VPPBS    4	/* of one VCS */
 
 #define SIM_PID_NONE     0x0FFF
 #define SIM_ANY          (-1)
@@ -159,6 +169,35 @@ struct sim_target {
 	uint16_t pid;		/* SIM_PID_NONE if unassigned */
 };
 
+/* A vPPB, as Get Virtual CXL Switch Info gives it (Table 7-34) */
+struct sim_vppb {
+	uint8_t status;		/* Binding Status: 00h unbound, 02h a
+				 * physical port, 03h an LD, 04h a PID */
+	uint8_t port;		/* Bound Port ID, for 02h and 03h */
+	uint8_t ld;		/* Bound LD ID, for 03h */
+	uint16_t pid;		/* Bound PID, for 04h */
+};
+
+/*
+ * A VCS. It is a Downstream ES VCS when its USP ID is a Fabric Port, and
+ * what the last five say is of such a one alone: the PID it is bound to
+ * (SIM_PID_NONE: unbound) and the latency and bandwidth of the path, which
+ * Get PID Binding gives (Table 7-126). A test sets them, and the vPPBs
+ * after vPPB 0, as it needs them.
+ */
+struct sim_vcs {
+	uint8_t id;
+	bool enabled;		/* VCS State 01h; 00h if not */
+	uint8_t usp;		/* USP ID */
+	int nvppbs;
+	struct sim_vppb vppb[SIM_MAX_VPPBS];
+	uint16_t bound_pid;
+	uint64_t lat_base;
+	uint16_t lat;
+	uint64_t bw_base;
+	uint16_t bw;
+};
+
 struct sim_switch {
 	/* Identify (0001h) */
 	uint16_t vendor, device, subsys_vendor, subsys;
@@ -193,6 +232,8 @@ struct sim_switch {
 	struct sim_port port[SIM_MAX_PORTS];
 	int ntargets;		/* targets that are not ports */
 	struct sim_target target[SIM_MAX_TARGETS];
+	int nvcs;
+	struct sim_vcs vcs[SIM_MAX_VCS];
 	struct sim_drt_entry drt[SIM_MAX_DRTS][SIM_DRT_ENTRIES];
 
 	unsigned int requests;	/* commands that reached it and passed the gate
@@ -201,6 +242,7 @@ struct sim_switch {
 				 * the sender's */
 	unsigned int drt_writes; /* Set DRT commands it carried out */
 	unsigned int pid_assigns; /* Configure PID Assignments it carried out */
+	unsigned int binding_reads; /* Get PID Bindings it answered Success */
 
 	struct sim_event_log elog[SIM_EVENT_LOGS];
 	unsigned int event_reads;  /* Get Event Records it answered Success */
@@ -384,6 +426,17 @@ void sim_port_pid(struct sim_fabric *sim, int sw, uint8_t num, uint16_t pid);
  */
 struct sim_target *sim_add_target(struct sim_fabric *sim, int sw, uint16_t id,
 				  uint8_t type, uint8_t instance, uint8_t port);
+
+/*
+ * Give switch @sw the VCS @id, enabled, with the USP ID @usp and @nvppbs
+ * vPPBs (1 to SIM_MAX_VPPBS), all unbound but vPPB 0 of a VCS whose USP ID
+ * is no Fabric Port, which is bound to that port; and bound to no PID.
+ * A Host Edge Port @usp is the port of that VCS from then on (the VCS ID
+ * of its PID target). Returns the VCS, NULL if there is no room, no such
+ * switch or port, or the switch has the VCS.
+ */
+struct sim_vcs *sim_add_vcs(struct sim_fabric *sim, int sw, uint8_t id,
+			    uint8_t usp, int nvppbs);
 
 /*
  * Give switch @sw @ndrts DRTs (1 to SIM_MAX_DRTS). Returns 0, -1 if it

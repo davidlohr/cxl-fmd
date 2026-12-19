@@ -367,19 +367,12 @@ void fmd_binding_state_free(struct fmd_ctx *ctx)
 	}
 }
 
-/*
- * The host of VCS @vcs of @sw: the one fmd_discover() made for it. None
- * is made for a Downstream ES VCS, and one a mock topology lists on it is
- * not its host either (see the header).
- */
-const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
-				    const struct fmd_switch *sw,
-				    const struct fmd_vcs *vcs)
+/* The host that fmd_discover() made for VCS @vcs of @sw */
+static const struct fmd_host *vcs_own_host(const struct fmd_ctx *ctx,
+					   const struct fmd_switch *sw,
+					   const struct fmd_vcs *vcs)
 {
 	struct fmd_component *comp;
-
-	if (fmd_vcs_ds_es(sw, vcs))
-		return NULL;
 
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_HOST) {
 		const struct fmd_host *host = fmd_to_host(comp);
@@ -389,6 +382,52 @@ const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
 			return host;
 	}
 	return NULL;
+}
+
+/*
+ * The host of VCS @vcs of @sw: the one fmd_discover() made for it. None
+ * is made for a Downstream ES VCS, and one a mock topology lists on it is
+ * not its host either (see the header): it has the host of the Host ES
+ * VCS that is bound to it, the one VCS with a vPPB that is resolved to it
+ * (fmd_pbr_resolve_binding()).
+ */
+const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
+				    const struct fmd_switch *sw,
+				    const struct fmd_vcs *vcs)
+{
+	const struct fmd_switch *host_sw = NULL;
+	const struct fmd_vcs *host_vcs = NULL;
+	struct fmd_component *comp;
+
+	if (!fmd_vcs_ds_es(sw, vcs))
+		return vcs_own_host(ctx, sw, vcs);
+	/* bound to no PID that was read: nothing is resolved to it */
+	if (!vcs->pid_binding.read || vcs->pid_binding.pid == FMD_PID_NONE)
+		return NULL;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *h = fmd_to_switch(comp);
+
+		for (int i = 0; i < h->num_vcs; i++) {
+			const struct fmd_vcs *v = &h->vcs[i];
+
+			for (int k = 0; k < v->num_vppbs; k++) {
+				const struct fmd_switch *d;
+				const struct fmd_vcs *to;
+
+				to = fmd_pbr_resolve_binding(ctx, h, v,
+							     &v->vppbs[k], &d);
+				if (!to || d != sw || to->vcs_id != vcs->vcs_id)
+					continue;
+				/* vPPBs of two VCSs: it is of neither */
+				if (host_vcs && (host_sw != h || host_vcs != v))
+					return NULL;
+				host_sw = h;
+				host_vcs = v;
+			}
+		}
+	}
+	return host_vcs ? vcs_own_host(ctx, host_sw, host_vcs) : NULL;
 }
 
 /*

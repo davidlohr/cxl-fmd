@@ -19445,6 +19445,29 @@ static void answer_table_desc(struct cxlmi_endpoint *ep, int drts, int first,
 }
 
 /*
+ * Get PID Binding (5705h): the response of Table 7-126, 18h bytes. The
+ * PID of the remote binding target is Bits[11:0] of the first two, "FFFh
+ * if unbound", and @pid is sent as it is given, the reserved Bits[15:12]
+ * with it; the two bytes after it are reserved, and sent as FFh. Then the
+ * Latency Entry Base Unit (8 bytes at 04h), the Latency Entry (2 at 0Ch),
+ * the BW Entry Base Unit (8 at 0Eh) and the BW Entry (2 at 16h).
+ */
+static void answer_pid_binding(struct cxlmi_endpoint *ep, uint16_t pid,
+			       uint64_t lat_base, uint16_t lat,
+			       uint64_t bw_base, uint16_t bw)
+{
+	uint8_t pl[0x18] = { 0 };
+
+	put16(pl + 0x00, pid);			/* PID, Bits[11:0] */
+	pl[0x02] = pl[0x03] = 0xff;		/* Reserved */
+	put64(pl + 0x04, lat_base);		/* Latency Entry Base Unit */
+	put16(pl + 0x0c, lat);			/* Latency Entry */
+	put64(pl + 0x0e, bw_base);		/* BW Entry Base Unit */
+	put16(pl + 0x16, bw);			/* BW Entry */
+	answer(ep, 0x5705, pl, sizeof(pl));
+}
+
+/*
  * What a PBR switch with @tables tables, @drts of them DRTs, answers when
  * its primary FM reads its lists: no PID target, and a descriptor of each
  * table, which fit one response
@@ -23688,6 +23711,8 @@ static void test_pbr_ds_es_host(void)
 	answer_vcs(ep, 0, 0, port1, unbound);
 	answer_vcs(ep, 1, 4, port2, unbound);
 	answer_vcs_state(ep, 2, 0x00, 4, unbound, unbound);
+	/* Get PID Binding of VCS 1, which its primary FM reads: unbound */
+	answer_pid_binding(ep, 0x0fff, 0, 0, 0, 0);
 
 	rc = fmd_discover(ctx);
 	CHECK(rc == 1, "fmd_discover: %d", rc);
@@ -32704,6 +32729,462 @@ out:
 	       "never written", before);
 }
 
+/*
+ * Two switches of the test FM, S1 behind port 5 of S0, with what a binding
+ * of a Host ES vDSP to a Downstream ES vUSP is made of (Section 7.7.12.3):
+ *
+ *   S0  port 0  Host Edge Port, PID 100h, the USP of VCS 0
+ *       VCS 0   three vPPBs: vPPB 1 bound to the PID 141h, vPPB 2 unbound
+ *   S1  port 4  Fabric Port, PID 141h, the USP ID of VCS 0
+ *       VCS 0   two vPPBs: vPPB 1 bound to port 8; bound to the PID 100h,
+ *               with a latency and a bandwidth
+ */
+#define SIM_BIND_HOST_PID  0x100
+#define SIM_BIND_FPORT_PID 0x141
+#define SIM_BIND_LAT_BASE  0x0000001122334455ULL
+#define SIM_BIND_LAT       0x0607
+#define SIM_BIND_BW_BASE   0x00000099aabbccddULL
+#define SIM_BIND_BW        0x0e0f
+
+static struct sim_fabric *sim_bound(struct cxlmi_endpoint *ep,
+				    struct sim_vcs **hv, struct sim_vcs **dv)
+{
+	struct sim_fabric *sim = sim_line(ep, 2);
+
+	sim_own_all(sim);
+	sim_port_pid(sim, 0, 0, SIM_BIND_HOST_PID);
+	sim_port_pid(sim, 1, 4, SIM_BIND_FPORT_PID);
+	*hv = sim_add_vcs(sim, 0, 0, 0, 3);
+	*dv = sim_add_vcs(sim, 1, 0, 4, 2);
+	if (!*hv || !*dv) {
+		printf("FAIL  cannot make a simulated VCS\n");
+		exit(1);
+	}
+	(*hv)->vppb[1].status = 0x04;
+	(*hv)->vppb[1].pid = SIM_BIND_FPORT_PID;
+	(*dv)->vppb[1].status = 0x02;
+	(*dv)->vppb[1].port = 8;
+	(*dv)->bound_pid = SIM_BIND_HOST_PID;
+	(*dv)->lat_base = SIM_BIND_LAT_BASE;
+	(*dv)->lat = SIM_BIND_LAT;
+	(*dv)->bw_base = SIM_BIND_BW_BASE;
+	(*dv)->bw = SIM_BIND_BW;
+	return sim;
+}
+
+/*
+ * The simulator's VCSs: Identify Switch Device (Table 7-18) counts them,
+ * Get Virtual CXL Switch Info (Table 7-34) gives their vPPBs, and Get PID
+ * Binding (Tables 7-125 and 7-126) what a Downstream ES VCS, or a vPPB of
+ * another VCS, is bound to. The payloads are looked at byte by byte where
+ * libcxlmi would hide what the simulator sent.
+ */
+static void test_sim_bindings(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	uint8_t vreq[3 + 1] = { 0, 4, 1, 0 }, vbuf[4 + 4 + 4 * 4];
+	struct cxlmi_cmd_fmapi_get_vcs_info_rsp *vi = (void *)vbuf;
+	struct cxlmi_cmd_fmapi_identify_sw_device_rsp id;
+	struct cxlmi_cmd_fmapi_get_pid_binding_req breq;
+	struct cxlmi_cmd_fmapi_get_pid_binding_rsp b;
+	struct cxlmi_cmd_fmapi_vcs_info_block *vb;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_vcs *hv, *dv;
+	struct sim_fabric *sim = sim_bound(ep, &hv, &dv);
+	int before = failures, n;
+	uint8_t raw[2];
+	uint16_t cel[64];
+	size_t size;
+
+	/* what a test may not give a switch */
+	CHECK(!sim_add_vcs(sim, 0, 0, 0, 3) && !sim_add_vcs(sim, 0, 1, 9, 3) &&
+	      !sim_add_vcs(sim, 0, 1, 0, 0) &&
+	      !sim_add_vcs(sim, 0, 1, 0, SIM_MAX_VPPBS + 1) &&
+	      !sim_add_vcs(sim, 9, 0, 0, 1) && sim->sw[0].nvcs == 1,
+	      "a VCS the switch has, or on no port, or with no vPPB, is added");
+
+	/* Identify Switch Device: the VCS, its vPPBs, and those bound */
+	memset(&id, 0xa5, sizeof(id));
+	n = cxlmi_cmd_fmapi_identify_sw_device(ep, CXLMI_NO_TUNNEL, &id);
+	CHECK(!n && id.num_vcs == 1 && id.active_vcs_bitmask[0] == 0x01 &&
+	      id.num_total_vppb == 3 && id.num_active_vppb == 2,
+	      "5100h %d: %u VCS(s), bitmask %02xh, %u vPPB(s), %u bound", n,
+	      id.num_vcs, id.active_vcs_bitmask[0], id.num_total_vppb,
+	      id.num_active_vppb);
+	/* the vUSP of the Downstream ES VCS counts as bound, to a PID */
+	n = cxlmi_cmd_fmapi_identify_sw_device(ep, &to1, &id);
+	CHECK(!n && id.num_vcs == 1 && id.num_total_vppb == 2 &&
+	      id.num_active_vppb == 2,
+	      "5100h of the second %d: %u VCS(s), %u vPPB(s), %u bound", n,
+	      id.num_vcs, id.num_total_vppb, id.num_active_vppb);
+
+	/* Get Virtual CXL Switch Info of the Host ES VCS */
+	memset(vbuf, 0xa5, sizeof(vbuf));
+	n = cxlmi_cmd_fmapi_get_vcs_info(ep, CXLMI_NO_TUNNEL, (void *)vreq, vi);
+	vb = n ? NULL : cxlmi_fmapi_vcs_info_block(vi, 4, 0);
+	CHECK(!n && vi->num_vcs == 1 && vb && vb->vcs_id == 0 &&
+	      vb->vcs_state == 0x01 && vb->usp_id == 0 && vb->num_vppbs == 3,
+	      "5200h %d: VCS %d in state %02xh, USP ID %d, %d vPPB(s)", n,
+	      vb ? vb->vcs_id : -1, vb ? vb->vcs_state : 0,
+	      vb ? vb->usp_id : -1, vb ? vb->num_vppbs : -1);
+	if (vb && vb->num_vppbs == 3) {
+		CHECK(vb->vppbs[0].binding_status == 0x02 &&
+		      vb->vppbs[0].bound_port_id == 0 &&
+		      vb->vppbs[0].bound_ld_id == 0xff,
+		      "5200h: vPPB 0: status %02xh, port %u, LD %02xh",
+		      vb->vppbs[0].binding_status, vb->vppbs[0].bound_port_id,
+		      vb->vppbs[0].bound_ld_id);
+		CHECK(vb->vppbs[1].binding_status == 0x04 &&
+		      CXLMI_VPPB_BOUND_PID(&vb->vppbs[1]) == SIM_BIND_FPORT_PID,
+		      "5200h: vPPB 1: status %02xh, Bound PID %03xh",
+		      vb->vppbs[1].binding_status,
+		      CXLMI_VPPB_BOUND_PID(&vb->vppbs[1]));
+		CHECK(vb->vppbs[2].binding_status == 0x00 &&
+		      vb->vppbs[2].bound_ld_id == 0xff,
+		      "5200h: vPPB 2: status %02xh, LD %02xh",
+		      vb->vppbs[2].binding_status, vb->vppbs[2].bound_ld_id);
+	}
+	/* of the Downstream ES VCS: its USP ID is the Fabric Port */
+	memset(vbuf, 0xa5, sizeof(vbuf));
+	n = cxlmi_cmd_fmapi_get_vcs_info(ep, &to1, (void *)vreq, vi);
+	vb = n ? NULL : cxlmi_fmapi_vcs_info_block(vi, 4, 0);
+	CHECK(!n && vb && vb->vcs_state == 0x01 && vb->usp_id == 4 &&
+	      vb->num_vppbs == 2 && vb->vppbs[0].binding_status == 0x04 &&
+	      CXLMI_VPPB_BOUND_PID(&vb->vppbs[0]) == SIM_BIND_HOST_PID &&
+	      vb->vppbs[1].binding_status == 0x02 &&
+	      vb->vppbs[1].bound_port_id == 8,
+	      "5200h of the second %d: USP ID %d, %d vPPB(s)", n,
+	      vb ? vb->usp_id : -1, vb ? vb->num_vppbs : -1);
+	/* two entries of a limit of two, whatever Start vPPB is */
+	vreq[0] = 2;
+	vreq[1] = 2;
+	memset(vbuf, 0xa5, sizeof(vbuf));
+	n = cxlmi_cmd_fmapi_get_vcs_info(ep, CXLMI_NO_TUNNEL, (void *)vreq, vi);
+	vb = n ? NULL : cxlmi_fmapi_vcs_info_block(vi, 2, 0);
+	CHECK(!n && vb && vb->num_vppbs == 3 &&
+	      vb->vppbs[0].binding_status == 0x00 &&
+	      vb->vppbs[0].bound_ld_id == 0xff &&
+	      vb->vppbs[1].binding_status == 0x00,
+	      "5200h %d from vPPB 2 with a limit of 2", n);
+
+	/* Get PID Binding of the Downstream ES VCS: Table 7-126, as bytes */
+	raw[0] = 0;
+	raw[1] = 0;
+	size = 0;
+	n = sim_raw(sim, 1, 0x5705, raw, 2, &size);
+	CHECK(n == 0 && size == 0x18 && sim->rsp[0x00] == 0x00 &&
+	      sim->rsp[0x01] == 0x01 && !sim->rsp[0x02] && !sim->rsp[0x03] &&
+	      get64(sim->rsp + 0x04) == SIM_BIND_LAT_BASE &&
+	      sim->rsp[0x0c] == 0x07 && sim->rsp[0x0d] == 0x06 &&
+	      get64(sim->rsp + 0x0e) == SIM_BIND_BW_BASE &&
+	      sim->rsp[0x16] == 0x0f && sim->rsp[0x17] == 0x0e,
+	      "5705h of a Downstream ES VCS %d: %zu bytes, PID %02x%02xh", n,
+	      size, sim->rsp[0x01], sim->rsp[0x00]);
+	/* and through libcxlmi, along the path, whatever Target vPPB is */
+	breq.target_vcs = 0;
+	breq.target_vppb = 1;
+	memset(&b, 0xa5, sizeof(b));
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, &to1, &breq, &b);
+	CHECK(!n && b.pid == SIM_BIND_HOST_PID &&
+	      b.latency_entry_base_unit == SIM_BIND_LAT_BASE &&
+	      b.latency_entry == SIM_BIND_LAT &&
+	      b.bw_entry_base_unit == SIM_BIND_BW_BASE &&
+	      b.bw_entry == SIM_BIND_BW && sim->sw[1].binding_reads == 2,
+	      "5705h %d: PID %03xh, %u read", n, b.pid,
+	      sim->sw[1].binding_reads);
+	/* unbound: "FFFh if unbound", and no latency or bandwidth */
+	dv->bound_pid = SIM_PID_NONE;
+	memset(&b, 0xa5, sizeof(b));
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, &to1, &breq, &b);
+	CHECK(!n && b.pid == 0xfff && !b.latency_entry_base_unit &&
+	      !b.latency_entry && !b.bw_entry_base_unit && !b.bw_entry,
+	      "5705h %d of an unbound VCS: PID %03xh", n, b.pid);
+	/* whose vUSP then reads unbound */
+	vreq[0] = 0;
+	vreq[1] = 4;
+	n = cxlmi_cmd_fmapi_get_vcs_info(ep, &to1, (void *)vreq, vi);
+	vb = n ? NULL : cxlmi_fmapi_vcs_info_block(vi, 4, 0);
+	CHECK(!n && vb && vb->vppbs[0].binding_status == 0x00,
+	      "5200h %d: the vUSP of an unbound VCS", n);
+	dv->bound_pid = SIM_BIND_HOST_PID;
+
+	/* of a vPPB of the Host ES VCS: its Bound PID, and no more */
+	breq.target_vppb = 1;
+	memset(&b, 0xa5, sizeof(b));
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, CXLMI_NO_TUNNEL, &breq, &b);
+	CHECK(!n && b.pid == SIM_BIND_FPORT_PID && !b.latency_entry_base_unit &&
+	      !b.latency_entry && !b.bw_entry_base_unit && !b.bw_entry,
+	      "5705h %d of a vDSP: PID %03xh", n, b.pid);
+	breq.target_vppb = 2;
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, CXLMI_NO_TUNNEL, &breq, &b);
+	CHECK(!n && b.pid == 0xfff, "5705h %d of an unbound vPPB: PID %03xh",
+	      n, b.pid);
+
+	/* Invalid Input: a vPPB or a VCS it has not, one that is not enabled */
+	breq.target_vppb = 3;
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, CXLMI_NO_TUNNEL, &breq, &b);
+	CHECK(n == CXLMI_RET_INPUT, "5705h of a vPPB it has not: %d", n);
+	breq.target_vcs = 1;
+	breq.target_vppb = 0;
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, CXLMI_NO_TUNNEL, &breq, &b);
+	CHECK(n == CXLMI_RET_INPUT, "5705h of a VCS it has not: %d", n);
+	breq.target_vcs = 0;
+	dv->enabled = false;
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, &to1, &breq, &b);
+	CHECK(n == CXLMI_RET_INPUT && sim->sw[1].binding_reads == 3,
+	      "5705h of a VCS that is not enabled: %d", n);
+	dv->enabled = true;
+	/* a payload that is not the two bytes of Table 7-125 */
+	CHECK(sim_raw(sim, 1, 0x5705, raw, 1, NULL) == 0x0016 &&
+	      sim_raw(sim, 1, 0x5705, vbuf, 3, NULL) == 0x0016,
+	      "5705h with a payload of 1 or 3 bytes is not refused for its "
+	      "length");
+
+	/* it is of the commands its primary FM is told it has, alone */
+	n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(sim_cel_has(cel, n, 0x5705), "the CEL of %d commands lacks 5705h",
+	      n);
+	sim_set_fm(sim, pbr_other_uuid);
+	n = cxlmi_cmd_fmapi_get_pid_binding(ep, CXLMI_NO_TUNNEL, &breq, &b);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[0].refused == 1,
+	      "5705h from an FM that is not its primary: %d", n);
+	n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(n == 5 && !sim_cel_has(cel, n, 0x5705),
+	      "the CEL another FM is given has %d commands", n);
+	CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+	      "%u unmatched, %u unmodelled, %u lost", sim->unmatched,
+	      sim->unmodelled, sim->lost);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: the VCSs of a switch, and what they are bound "
+	       "to by PID", before);
+}
+
+struct bind_conns {
+	const struct fmd_switch *sw;
+	int n;
+	const struct fmd_host *host;
+};
+
+static int bind_count(const struct fmd_conn_view *v, void *arg)
+{
+	struct bind_conns *c = arg;
+
+	if (v->sw == c->sw) {
+		c->n++;
+		c->host = v->host;
+	}
+	return 0;
+}
+
+/*
+ * cxl-fmd on the fabric of sim_bound(): Get PID Binding is read of the
+ * Downstream ES VCS of S1, along the path of S1, and of no VCS of S0; the
+ * vPPB of S0 that is bound to a PID is resolved to that VCS, which has the
+ * host of S0's VCS; and its bound vPPB is a Connection of that host. With
+ * no route to S1 by its PID (mode 0) and with one (1). In mode 2 S1 is
+ * another FM's: nothing of it is read, and nothing is resolved.
+ *
+ * Then a Get PID Binding that is answered Background Command Started: the
+ * binding is not read, the VCS has no host, and the next re-scan reads it.
+ */
+static void test_binding_fabric(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path pid1 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						SIM_PID + 1 });
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		const struct fmd_path *want = mode == 1 ? &pid1 : &out5;
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sim_vcs *hv, *dv;
+		struct sim_fabric *sim = sim_bound(ep, &hv, &dv);
+		char host_id[FMD_MAX_ID_LEN + 16];
+		const struct fmd_vcs *to, *vcs1;
+		const struct fmd_switch *d = NULL;
+		const struct fmd_host *host;
+		struct bind_conns conns;
+		struct fmd_switch *s0, *s1;
+		unsigned int n0, base;
+		int rc;
+
+		if (mode == 1) {
+			sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+			sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+		}
+		if (mode == 2)
+			sim_own(sim, 1, SIM_PID + 1, 0x003, pbr_other_uuid);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc > 0 && s0 && s1 && s0->num_vcs == 1,
+		      "mode %d: fmd_discover %d: %d switch(es), %d VCS(s) of "
+		      "the first", mode, rc, ctx->topology.root->switch_count,
+		      s0 ? s0->num_vcs : -1);
+		if (!s0 || !s1 || s0->num_vcs != 1)
+			goto next;
+		snprintf(host_id, sizeof(host_id), "%s_host0", s0->base.id);
+		host = fmd_topology_find_host(&ctx->topology, host_id);
+		CHECK(host && fmd_vcs_host(ctx, s0, &s0->vcs[0]) == host &&
+		      s0->vcs[0].num_vppbs == 3 &&
+		      s0->vcs[0].vppbs[1].binding_status == FMD_VPPB_BOUND_PBR &&
+		      s0->vcs[0].vppbs[1].bound_pbr_id == SIM_BIND_FPORT_PID &&
+		      !s0->vcs[0].pid_binding.read,
+		      "mode %d: the VCS of the first: %d vPPB(s), vPPB 1 in "
+		      "state %d, binding read %d", mode, s0->vcs[0].num_vppbs,
+		      s0->vcs[0].vppbs[1].binding_status,
+		      s0->vcs[0].pid_binding.read);
+		/* no Get PID Binding to the Host ES */
+		CHECK(!crawl_count(sim, 0, 0, 0x5705, NULL),
+		      "mode %d: %u 5705h to the first switch", mode,
+		      crawl_count(sim, 0, 0, 0x5705, NULL));
+
+		if (mode == 2) {
+			/* another's: not read, so nothing to resolve to */
+			to = fmd_pbr_resolve_binding(ctx, s0, &s0->vcs[0],
+						     &s0->vcs[0].vppbs[1], &d);
+			CHECK(s1->pbr.owner == FMD_PBR_OTHER && !s1->num_vcs &&
+			      !to && !crawl_count(sim, 0, SIM_ANY, 0x5705, NULL) &&
+			      !sim->gated && !sim->sw[1].refused,
+			      "mode 2: owner %d, %d VCS(s), %u 5705h, %u "
+			      "refused", s1->pbr.owner, s1->num_vcs,
+			      crawl_count(sim, 0, SIM_ANY, 0x5705, NULL),
+			      sim->sw[1].refused);
+			goto next;
+		}
+
+		CHECK(crawl_behind(s1, s0, 5, want) && s1->num_vcs == 1 &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      !s1->pbr.incomplete,
+		      "mode %d: the second: %d hop(s), %d VCS(s), state %d",
+		      mode, fmd_path_len(&s1->path), s1->num_vcs,
+		      s1->pbr.state);
+		if (s1->num_vcs != 1)
+			goto next;
+		vcs1 = &s1->vcs[0];
+		/* one, along its path, for VCS 0 with Target vPPB 0 */
+		CHECK(crawl_count(sim, 0, 1, 0x5705, want) == 1 &&
+		      crawl_count(sim, 0, SIM_ANY, 0x5705, NULL) == 1 &&
+		      sim->sw[1].binding_reads == 1,
+		      "mode %d: %u 5705h to the second along its path, %u in "
+		      "all", mode, crawl_count(sim, 0, 1, 0x5705, want),
+		      crawl_count(sim, 0, SIM_ANY, 0x5705, NULL));
+		CHECK(fmd_vcs_ds_es(s1, vcs1) && vcs1->pid_binding.read &&
+		      vcs1->pid_binding.pid == SIM_BIND_HOST_PID &&
+		      vcs1->pid_binding.lat_base == SIM_BIND_LAT_BASE &&
+		      vcs1->pid_binding.lat == SIM_BIND_LAT &&
+		      vcs1->pid_binding.bw_base == SIM_BIND_BW_BASE &&
+		      vcs1->pid_binding.bw == SIM_BIND_BW,
+		      "mode %d: the binding: read %d, PID %03xh, latency "
+		      "%" PRIx64 " and %04xh, bandwidth %" PRIx64 " and %04xh",
+		      mode, vcs1->pid_binding.read, vcs1->pid_binding.pid,
+		      vcs1->pid_binding.lat_base, vcs1->pid_binding.lat,
+		      vcs1->pid_binding.bw_base, vcs1->pid_binding.bw);
+
+		/* resolved, and the host of the Downstream ES VCS */
+		to = fmd_pbr_resolve_binding(ctx, s0, &s0->vcs[0],
+					     &s0->vcs[0].vppbs[1], &d);
+		CHECK(to == vcs1 && d == s1,
+		      "mode %d: the vPPB is not resolved to the VCS of the "
+		      "second", mode);
+		CHECK(host && fmd_vcs_host(ctx, s1, vcs1) == host,
+		      "mode %d: the Downstream ES VCS has not the host %s",
+		      mode, host_id);
+		conns = (struct bind_conns) { .sw = s1 };
+		fmd_conn_for_each(ctx, bind_count, &conns);
+		CHECK(conns.n == 1 && conns.host == host,
+		      "mode %d: %d Connection(s) on the Downstream ES", mode,
+		      conns.n);
+		snprintf(host_id, sizeof(host_id), "%s_host0", s1->base.id);
+		CHECK(!fmd_topology_find_host(&ctx->topology, host_id),
+		      "mode %d: a host was made for the Downstream ES VCS",
+		      mode);
+		base = sim->unmodelled;
+
+		/* in the background at a re-scan: not read, and no host */
+		sim_fault(sim, 1, 0x5705, 1, SIM_FAULT_RC, CXLMI_RET_BACKGROUND);
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (!s1 || s1->num_vcs != 1)
+			goto next;
+		vcs1 = &s1->vcs[0];
+		conns = (struct bind_conns) { .sw = s1 };
+		fmd_conn_for_each(ctx, bind_count, &conns);
+		CHECK(crawl_count(sim, n0, 1, 0x5705, NULL) == 1 &&
+		      !vcs1->pid_binding.read && !vcs1->pid_binding.pid &&
+		      !fmd_pbr_resolve_binding(ctx, s0, &s0->vcs[0],
+					       &s0->vcs[0].vppbs[1], NULL) &&
+		      !fmd_vcs_host(ctx, s1, vcs1) && !conns.n &&
+		      !s1->pbr.incomplete &&
+		      s1->pbr.state == FMD_PBR_STATE_READ,
+		      "mode %d: in the background: %u 5705h, read %d, %d "
+		      "Connection(s), incomplete %d", mode,
+		      crawl_count(sim, n0, 1, 0x5705, NULL),
+		      vcs1->pid_binding.read, conns.n, s1->pbr.incomplete);
+
+		/* read by the next, and resolved again */
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (!s1 || s1->num_vcs != 1)
+			goto next;
+		vcs1 = &s1->vcs[0];
+		conns = (struct bind_conns) { .sw = s1 };
+		fmd_conn_for_each(ctx, bind_count, &conns);
+		CHECK(crawl_count(sim, n0, 1, 0x5705, NULL) == 1 &&
+		      vcs1->pid_binding.read &&
+		      vcs1->pid_binding.pid == SIM_BIND_HOST_PID &&
+		      fmd_pbr_resolve_binding(ctx, s0, &s0->vcs[0],
+					      &s0->vcs[0].vppbs[1],
+					      NULL) == vcs1 &&
+		      conns.n == 1 && conns.host &&
+		      conns.host == fmd_vcs_host(ctx, s0, &s0->vcs[0]),
+		      "mode %d: the next re-scan: %u 5705h, read %d, %d "
+		      "Connection(s)", mode,
+		      crawl_count(sim, n0, 1, 0x5705, NULL),
+		      vcs1->pid_binding.read, conns.n);
+
+		/* unbound at the Downstream ES: the half that is left leads
+		 * nowhere */
+		dv->bound_pid = SIM_PID_NONE;
+		fmd_rescan(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (!s1 || s1->num_vcs != 1)
+			goto next;
+		vcs1 = &s1->vcs[0];
+		CHECK(vcs1->pid_binding.read &&
+		      vcs1->pid_binding.pid == FMD_PID_NONE &&
+		      !fmd_pbr_resolve_binding(ctx, s0, &s0->vcs[0],
+					       &s0->vcs[0].vppbs[1], NULL) &&
+		      !fmd_vcs_host(ctx, s1, vcs1),
+		      "mode %d: unbound at the Downstream ES: read %d, PID "
+		      "%03xh", mode, vcs1->pid_binding.read,
+		      vcs1->pid_binding.pid);
+
+		/* nothing is written, and nothing the simulator has not */
+		CHECK(!crawl_count(sim, 0, SIM_ANY, 0x5706, NULL) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x5201, NULL) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) &&
+		      sim->unmodelled == base && !sim->unmatched &&
+		      !sim->gated && !sim->sw[0].refused && !sim->sw[1].refused,
+		      "mode %d: %u command(s) the simulator has not since, %u "
+		      "unmatched, %u gated, %u and %u refused", mode,
+		      sim->unmodelled - base, sim->unmatched, sim->gated,
+		      sim->sw[0].refused, sim->sw[1].refused);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+	}
+	report("PBR bindings: the PID binding of a Downstream ES VCS is read "
+	       "along its path, and the vPPB bound to it resolved", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -32773,6 +33254,8 @@ static void test_pbr_sim(void)
 	test_drt_sync_adopt();
 	test_drt_sync_kept();
 	test_drt_sync_foreign();
+	test_sim_bindings();
+	test_binding_fabric();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 
@@ -33653,6 +34136,737 @@ static void test_route_check(void)
 	report("routes: what the checker refuses", before);
 }
 
+/*
+ * What the switch of the PID binding tests answers when it is read, but
+ * for Get PID Binding: 5100h, 5101h, 5702h, 5200h and an empty 5703h.
+ *
+ *   port 0  USP of VCS 0             port 4  Fabric Port, the USP ID of
+ *   port 1  DSP, bound to VCS 0              VCS 1 and VCS 2, and of VCS
+ *   port 2  DSP, bound to VCS 1              3, which is not enabled
+ *
+ * VCS 1 and VCS 2 are Downstream ES VCSs; with @usp1 another port than 4,
+ * VCS 1 is not.
+ */
+static void answer_binding_switch(struct cxlmi_endpoint *ep, uint8_t usp1)
+{
+	static const uint8_t ports[][3] = {
+		{ 0, 0x04, 0x00 },	/* USP */
+		{ 1, 0x03, 0x00 },	/* DSPs, nothing attached */
+		{ 2, 0x03, 0x00 },
+		{ 4, 0x05, 0x06 },	/* Fabric Port */
+	};
+	static const struct link_partner lp[] = {
+		{ 4, 6, 0x031, 0, 0x9002, 0x01, 0x00, pbr_our_uuid, NULL },
+	};
+	static const uint8_t port1[3] = { 0x02, 1, 0xff };
+	uint8_t id[0x49] = { 0 }, pl[4 + 4 * 16] = { 0 };
+
+	/* Identify Switch Device (5100h), Table 7-18 */
+	id[0x02] = 4;				/* Number of Physical Ports */
+	id[0x03] = 4;				/* Number of VCSs */
+	id[0x04] = 0x17;			/* Active Port Bitmask */
+	id[0x24] = 0x0f;			/* Active VCS Bitmask */
+	put16(id + 0x44, 12);			/* Total Number of vPPBs */
+	put16(id + 0x46, 6);			/* Number of Bound vPPBs */
+	answer(ep, 0x5100, id, sizeof(id));
+	/* Get Physical Port State (5101h), Table 7-20 */
+	pl[0] = 4;				/* Number of Ports */
+	for (int i = 0; i < 4; i++)
+		port_block(pl + 4 + i * 16, ports[i][0], ports[i][1], 0,
+			   ports[i][2], 0x04, 0x0004);
+	answer(ep, 0x5101, pl, sizeof(pl));
+	answer_link_partners(ep, lp, 1);
+	answer_pid_targets(ep, 0, 0, 0);
+	answer_vcs(ep, 0, 0, port1, unbound);
+	answer_vcs(ep, 1, usp1, port2, unbound);
+	answer_vcs(ep, 2, 4, unbound, unbound);
+	answer_vcs_state(ep, 3, 0x00, 4, unbound, unbound);
+}
+
+/* what struct fmd_pid_binding holds of a binding that was read */
+static bool binding_is(const struct fmd_vcs *vcs, uint16_t pid,
+		       uint64_t lat_base, uint16_t lat, uint64_t bw_base,
+		       uint16_t bw)
+{
+	const struct fmd_pid_binding *b = &vcs->pid_binding;
+
+	return b->read && b->pid == pid && b->lat_base == lat_base &&
+	       b->lat == lat && b->bw_base == bw_base && b->bw == bw;
+}
+
+/* nothing is held of a binding that is not read */
+static bool binding_unread(const struct fmd_vcs *vcs)
+{
+	return !vcs->pid_binding.read && !vcs->pid_binding.pid &&
+	       !vcs->pid_binding.lat_base && !vcs->pid_binding.lat &&
+	       !vcs->pid_binding.bw_base && !vcs->pid_binding.bw;
+}
+
+/*
+ * Get PID Binding (5705h) is read of each Downstream ES VCS of a switch
+ * whose primary FM this is, with the switch's lists, and decoded as Table
+ * 7-126 has it. The request is Table 7-125: the Target VCS, and the Target
+ * vPPB, which is sent as 0. No other VCS is asked: not one whose USP ID is
+ * a USP, nor one that is not enabled.
+ */
+static void test_pbr_pid_binding(void)
+{
+	DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_pbr_self(ctx, 0x7f70, 0x020, 0, 0);
+	char sw_id[FMD_MAX_ID_LEN];
+	int before = failures, rc;
+	struct fmd_pid_map map;
+	struct fmd_switch *sw;
+	uint16_t opcode = 0;
+	unsigned int sent;
+	uint8_t pl[16];
+	size_t len;
+
+	answer_binding_switch(ep, 4);
+	/* of VCS 1, every field its own, and the reserved bits set */
+	answer_pid_binding(ep, 0xf123, 0x1122334455667788ULL, 0xabcd,
+			   0x8877665544332211ULL, 0x1234);
+	/* of VCS 2: unbound */
+	answer_pid_binding(ep, 0x0fff, 0, 0, 0, 0);
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1, "fmd_discover: %d", rc);
+	device_id(sw_id, sizeof(sw_id), 0x7f70);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	CHECK(sw && sw->pbr.owner == FMD_PBR_SELF && !sw->pbr.incomplete &&
+	      sw->pbr.state == FMD_PBR_STATE_READ && sw->num_vcs == 4 &&
+	      !sw->pbr.last_error.opcode,
+	      "no switch, or not read: %d VCS(s), incomplete %d, state %d",
+	      sw ? sw->num_vcs : -1, sw ? sw->pbr.incomplete : -1,
+	      sw ? (int)sw->pbr.state : -1);
+	if (!sw || sw->num_vcs != 4)
+		goto out;
+	CHECK(!fmd_vcs_ds_es(sw, &sw->vcs[0]) && fmd_vcs_ds_es(sw, &sw->vcs[1]) &&
+	      fmd_vcs_ds_es(sw, &sw->vcs[2]) && !fmd_vcs_ds_es(sw, &sw->vcs[3]),
+	      "the Downstream ES VCSs are not VCS 1 and VCS 2");
+
+	/* Table 7-126, field by field */
+	CHECK(sw->vcs[1].pid_binding.read, "the binding of VCS 1 is not read");
+	CHECK(sw->vcs[1].pid_binding.pid == 0x123,
+	      "PID %03xh, not Bits[11:0] of F123h", sw->vcs[1].pid_binding.pid);
+	CHECK(sw->vcs[1].pid_binding.lat_base == 0x1122334455667788ULL,
+	      "Latency Entry Base Unit %016" PRIx64,
+	      sw->vcs[1].pid_binding.lat_base);
+	CHECK(sw->vcs[1].pid_binding.lat == 0xabcd, "Latency Entry %04xh",
+	      sw->vcs[1].pid_binding.lat);
+	CHECK(sw->vcs[1].pid_binding.bw_base == 0x8877665544332211ULL,
+	      "BW Entry Base Unit %016" PRIx64, sw->vcs[1].pid_binding.bw_base);
+	CHECK(sw->vcs[1].pid_binding.bw == 0x1234, "BW Entry %04xh",
+	      sw->vcs[1].pid_binding.bw);
+	/* "FFFh if unbound": read, and bound to nothing */
+	CHECK(binding_is(&sw->vcs[2], FMD_PID_NONE, 0, 0, 0, 0),
+	      "VCS 2, unbound: read %d, PID %03xh", sw->vcs[2].pid_binding.read,
+	      sw->vcs[2].pid_binding.pid);
+	/* the other two were not asked: each answer went to the VCS it is of */
+	CHECK(binding_unread(&sw->vcs[0]) && binding_unread(&sw->vcs[3]),
+	      "a binding of a VCS that is no Downstream ES VCS: read %d and %d",
+	      sw->vcs[0].pid_binding.read, sw->vcs[3].pid_binding.read);
+
+	/* the PID a Downstream ES VCS is bound to is in use */
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(fmd_pid_used(&map, 0x123), "the PID 123h a VCS is bound to is free");
+
+	/*
+	 * Read again: 5100h, 5101h, 5702h, four 5200h, 5703h and two 5705h,
+	 * the last of them for VCS 2: Target VCS 2, Target vPPB 0 (Table
+	 * 7-125). Looked at here and not after fmd_discover(), which goes on
+	 * to look for the switch behind the Fabric Port.
+	 */
+	answer_binding_switch(ep, 4);
+	answer_pid_binding(ep, 0x0124, 1, 2, 3, 4);
+	answer_pid_binding(ep, 0x0125, 5, 6, 7, 8);
+	sent = commands_sent(ep);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0 && commands_sent(ep) - sent == 10,
+	      "read again: %d, %u command(s), not 10", rc,
+	      commands_sent(ep) - sent);
+	memset(pl, 0xa5, sizeof(pl));
+	len = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(opcode == 0x5705 && len == 2 && pl[0] == 2 && pl[1] == 0,
+	      "the last command %04xh, %zu bytes: %02x %02x", opcode, len,
+	      pl[0], pl[1]);
+	CHECK(last_tunnel_is(ep, CXLMI_NO_TUNNEL),
+	      "5705h sent through a tunnel to a switch on its own endpoint");
+	CHECK(binding_is(&sw->vcs[1], 0x124, 1, 2, 3, 4) &&
+	      binding_is(&sw->vcs[2], 0x125, 5, 6, 7, 8),
+	      "read again: VCS 1 bound to %03xh, VCS 2 to %03xh",
+	      sw->vcs[1].pid_binding.pid, sw->vcs[2].pid_binding.pid);
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(!fmd_pid_used(&map, 0x123) && fmd_pid_used(&map, 0x124) &&
+	      fmd_pid_used(&map, 0x125),
+	      "the PIDs in use are not those the VCSs are bound to now");
+
+	/*
+	 * The VCSs read again on their own (5200h), as after a bind: no
+	 * 5705h, and each keeps the binding that was read of it
+	 */
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_vcs(ep, 1, 4, unbound, unbound);
+	answer_vcs(ep, 2, 4, unbound, unbound);
+	answer_vcs_state(ep, 3, 0x00, 4, unbound, unbound);
+	sent = commands_sent(ep);
+	rc = fmd_vcs_refresh(ctx, sw);
+	CHECK(rc == 0 && commands_sent(ep) - sent == 4 &&
+	      last_opcode(ep) == 0x5200,
+	      "the VCSs read again: %d, %u command(s), the last %04xh", rc,
+	      commands_sent(ep) - sent, last_opcode(ep));
+	CHECK(binding_is(&sw->vcs[1], 0x124, 1, 2, 3, 4) &&
+	      binding_is(&sw->vcs[2], 0x125, 5, 6, 7, 8) &&
+	      binding_unread(&sw->vcs[0]) && binding_unread(&sw->vcs[3]),
+	      "the VCSs read again: the bindings are not as they were read");
+
+	/*
+	 * Along the switch's path, when it has one. And VCS 1 with a USP
+	 * as its USP ID is no Downstream ES VCS any longer: it is not asked,
+	 * and what was read of it when it was one is not of it.
+	 */
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	answer_binding_switch(ep, 0);
+	answer_pid_binding(ep, 0x0126, 0, 0, 0, 0);
+	sent = commands_sent(ep);
+	rc = fmd_switch_rediscover(ctx, sw);
+	len = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(rc == 0 && commands_sent(ep) - sent == 9 && opcode == 0x5705 &&
+	      len == 2 && pl[0] == 2 && pl[1] == 0,
+	      "one Downstream ES VCS: %d, %u command(s), the last %04xh: "
+	      "%02x %02x", rc, commands_sent(ep) - sent, opcode, pl[0], pl[1]);
+	CHECK(last_tunnel_is(ep, &want), "5705h not sent along the path");
+	CHECK(!fmd_vcs_ds_es(sw, &sw->vcs[1]) && binding_unread(&sw->vcs[1]) &&
+	      binding_is(&sw->vcs[2], 0x126, 0, 0, 0, 0),
+	      "one Downstream ES VCS: VCS 1 read %d, VCS 2 bound to %03xh",
+	      sw->vcs[1].pid_binding.read, sw->vcs[2].pid_binding.pid);
+	sw->path = FMD_PATH({ 0 });
+
+	/* what was read is of a switch whose primary FM this is, alone */
+	answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid, 0xfff, NULL);
+	rc = fmd_pbr_probe(ctx, sw);
+	CHECK(rc == 1 && sw->pbr.owner == FMD_PBR_OTHER &&
+	      binding_unread(&sw->vcs[1]) && binding_unread(&sw->vcs[2]),
+	      "another FM's now: %d, owner %d, bindings read %d and %d", rc,
+	      sw->pbr.owner, sw->vcs[1].pid_binding.read,
+	      sw->vcs[2].pid_binding.read);
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(!fmd_pid_used(&map, 0x126),
+	      "the PID of a binding that is not read is in use");
+out:
+	fmd_ctx_free(ctx);
+	report("PBR switch read: the PID binding of each Downstream ES VCS, "
+	       "decoded", before);
+}
+
+/*
+ * A binding the switch does not give is not read. Get PID Binding has the
+ * Command Effect "Background Operation" (Section 7.7.13.6): one answered
+ * Background Command Started (0001h) returned no payload, and one answered
+ * Busy (0006h) was not carried out: "The device is currently busy
+ * processing a background operation" (Table 8-208). Either way the VCS has no binding that is read,
+ * whatever was read of it before, the switch is none the worse, and the
+ * next reading asks again. Another failure for the moment leaves what was
+ * read, as it does a list; and Unsupported for a command that is "MPSW"
+ * makes the switch incomplete.
+ */
+static void test_pbr_pid_binding_unread(void)
+{
+	static const uint16_t later[] = { CXLMI_RET_BACKGROUND, CXLMI_RET_BUSY };
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_pbr_self(ctx, 0x7f71, 0x020, 0, 0);
+	char sw_id[FMD_MAX_ID_LEN];
+	int before = failures, rc;
+	struct fmd_pid_map map;
+	struct fmd_switch *sw;
+	unsigned int sent;
+
+	/* in the background from the first: VCS 1 is not read, VCS 2 is */
+	answer_binding_switch(ep, 4);
+	answer_rc(ep, 0x5705, CXLMI_RET_BACKGROUND);
+	answer_pid_binding(ep, 0x0125, 5, 6, 7, 8);
+	rc = fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x7f71);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	CHECK(rc == 1 && sw && sw->num_vcs == 4, "fmd_discover: %d", rc);
+	if (!sw || sw->num_vcs != 4)
+		goto out;
+	CHECK(binding_unread(&sw->vcs[1]) &&
+	      binding_is(&sw->vcs[2], 0x125, 5, 6, 7, 8),
+	      "in the background: VCS 1 read %d, PID %03xh; VCS 2 read %d",
+	      sw->vcs[1].pid_binding.read, sw->vcs[1].pid_binding.pid,
+	      sw->vcs[2].pid_binding.read);
+	CHECK(sw->pbr.owner == FMD_PBR_SELF && !sw->pbr.incomplete &&
+	      sw->pbr.state == FMD_PBR_STATE_READ &&
+	      !sw->pbr.last_error.opcode && sw->pbr.targets_valid,
+	      "in the background: incomplete %d, state %d, last error of "
+	      "%04xh", sw->pbr.incomplete, sw->pbr.state,
+	      sw->pbr.last_error.opcode);
+
+	for (size_t i = 0; i < sizeof(later) / sizeof(later[0]); i++) {
+		/* read at the next reading */
+		answer_binding_switch(ep, 4);
+		answer_pid_binding(ep, 0x0124, 1, 2, 3, 4);
+		answer_pid_binding(ep, 0x0125, 5, 6, 7, 8);
+		sent = commands_sent(ep);
+		rc = fmd_switch_rediscover(ctx, sw);
+		CHECK(rc == 0 && commands_sent(ep) - sent == 10 &&
+		      binding_is(&sw->vcs[1], 0x124, 1, 2, 3, 4) &&
+		      binding_is(&sw->vcs[2], 0x125, 5, 6, 7, 8),
+		      "%zu: read at the next reading: %d, %u command(s), VCS 1 "
+		      "read %d", i, rc, commands_sent(ep) - sent,
+		      sw->vcs[1].pid_binding.read);
+
+		/* and what was read is not kept of one that is not given */
+		answer_binding_switch(ep, 4);
+		answer_rc(ep, 0x5705, later[i]);
+		answer_pid_binding(ep, 0x0125, 5, 6, 7, 8);
+		sent = commands_sent(ep);
+		rc = fmd_switch_rediscover(ctx, sw);
+		CHECK(rc == 0 && commands_sent(ep) - sent == 10 &&
+		      binding_unread(&sw->vcs[1]) &&
+		      binding_is(&sw->vcs[2], 0x125, 5, 6, 7, 8),
+		      "answered %04xh: %d, %u command(s), VCS 1 read %d, PID "
+		      "%03xh; VCS 2 read %d", later[i], rc,
+		      commands_sent(ep) - sent, sw->vcs[1].pid_binding.read,
+		      sw->vcs[1].pid_binding.pid, sw->vcs[2].pid_binding.read);
+		CHECK(!sw->pbr.incomplete &&
+		      sw->pbr.state == FMD_PBR_STATE_READ &&
+		      !sw->pbr.last_error.opcode,
+		      "answered %04xh: incomplete %d, state %d, last error of "
+		      "%04xh", later[i], sw->pbr.incomplete, sw->pbr.state,
+		      sw->pbr.last_error.opcode);
+		fmd_pbr_pid_map(ctx, &map, NULL);
+		CHECK(!fmd_pid_used(&map, 0x124) && fmd_pid_used(&map, 0x125),
+		      "answered %04xh: the PID of a binding that is not read "
+		      "is in use, or that of one that is read is free",
+		      later[i]);
+	}
+
+	/* Retry Required: "a temporary error". What was read stands. */
+	answer_binding_switch(ep, 4);
+	answer_pid_binding(ep, 0x0124, 1, 2, 3, 4);
+	answer_pid_binding(ep, 0x0125, 5, 6, 7, 8);
+	fmd_switch_rediscover(ctx, sw);
+	answer_binding_switch(ep, 4);
+	answer_rc(ep, 0x5705, CXLMI_RET_RETRY);
+	answer_pid_binding(ep, 0x0127, 5, 6, 7, 8);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0 && binding_is(&sw->vcs[1], 0x124, 1, 2, 3, 4) &&
+	      binding_is(&sw->vcs[2], 0x127, 5, 6, 7, 8) &&
+	      !sw->pbr.incomplete && sw->pbr.state == FMD_PBR_STATE_READ,
+	      "Retry Required: %d, VCS 1 read %d, PID %03xh; VCS 2 PID %03xh; "
+	      "incomplete %d", rc, sw->vcs[1].pid_binding.read,
+	      sw->vcs[1].pid_binding.pid, sw->vcs[2].pid_binding.pid,
+	      sw->pbr.incomplete);
+
+	/*
+	 * A stale VCS is not asked: the 5200h of VCS 1 fails, so it is kept
+	 * as it was read, and so is its binding; one 5705h, for VCS 2
+	 */
+	{
+		static const uint8_t port1[3] = { 0x02, 1, 0xff };
+		static const struct link_partner lp[] = {
+			{ 4, 6, 0x031, 0, 0x9002, 0x01, 0x00, pbr_our_uuid,
+			  NULL },
+		};
+		uint8_t id[0x49] = { 0 }, pl[4 + 4 * 16] = { 0 };
+		static const uint8_t ports[][3] = {
+			{ 0, 0x04, 0x00 }, { 1, 0x03, 0x00 },
+			{ 2, 0x03, 0x00 }, { 4, 0x05, 0x06 },
+		};
+
+		id[0x02] = 4;
+		id[0x03] = 4;
+		id[0x04] = 0x17;
+		id[0x24] = 0x0f;
+		put16(id + 0x44, 12);
+		put16(id + 0x46, 6);
+		answer(ep, 0x5100, id, sizeof(id));
+		pl[0] = 4;
+		for (int i = 0; i < 4; i++)
+			port_block(pl + 4 + i * 16, ports[i][0], ports[i][1],
+				   0, ports[i][2], 0x04, 0x0004);
+		answer(ep, 0x5101, pl, sizeof(pl));
+		answer_link_partners(ep, lp, 1);
+		answer_pid_targets(ep, 0, 0, 0);
+		answer_vcs(ep, 0, 0, port1, unbound);
+		answer_rc(ep, 0x5200, CXLMI_RET_INTERNAL);
+		answer_vcs(ep, 2, 4, unbound, unbound);
+		answer_vcs_state(ep, 3, 0x00, 4, unbound, unbound);
+		answer_pid_binding(ep, 0x0128, 5, 6, 7, 8);
+		sent = commands_sent(ep);
+		fmd_switch_rediscover(ctx, sw);
+		CHECK(sw->vcs[1].stale && commands_sent(ep) - sent == 9 &&
+		      last_opcode(ep) == 0x5705 &&
+		      binding_is(&sw->vcs[1], 0x124, 1, 2, 3, 4) &&
+		      binding_is(&sw->vcs[2], 0x128, 5, 6, 7, 8),
+		      "a stale VCS: stale %d, %u command(s), the last %04xh, "
+		      "VCS 1 read %d, PID %03xh; VCS 2 PID %03xh",
+		      sw->vcs[1].stale, commands_sent(ep) - sent,
+		      last_opcode(ep), sw->vcs[1].pid_binding.read,
+		      sw->vcs[1].pid_binding.pid, sw->vcs[2].pid_binding.pid);
+	}
+
+	/* Unsupported: the switch has not what a PBR switch must have */
+	answer_binding_switch(ep, 4);
+	answer_rc(ep, 0x5705, CXLMI_RET_UNSUPPORTED);
+	sent = commands_sent(ep);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0 && sw->pbr.incomplete &&
+	      sw->pbr.last_error.opcode == 0x5705 &&
+	      sw->pbr.last_error.rc == CXLMI_RET_UNSUPPORTED &&
+	      strstr(sw->pbr.last_error.msg, "Get PID Binding (5705h, MPSW)") &&
+	      sw->pbr.state == FMD_PBR_STATE_OWNED && !sw->pbr.targets_valid,
+	      "Unsupported: %d, incomplete %d, last error of %04xh: %s; "
+	      "state %d", rc, sw->pbr.incomplete, sw->pbr.last_error.opcode,
+	      sw->pbr.last_error.msg, sw->pbr.state);
+	/* one 5705h, and none for VCS 2 after it */
+	CHECK(commands_sent(ep) - sent == 9 && last_opcode(ep) == 0x5705 &&
+	      binding_unread(&sw->vcs[1]) && binding_unread(&sw->vcs[2]),
+	      "Unsupported: %u command(s), the last %04xh, bindings read %d "
+	      "and %d", commands_sent(ep) - sent, last_opcode(ep),
+	      sw->vcs[1].pid_binding.read, sw->vcs[2].pid_binding.read);
+	/* and it is sent no command of the PBR Switch command set again */
+	cxlmi_mock_clear_responses(ep);
+	answer_binding_switch(ep, 4);
+	answer_pid_binding(ep, 0x0124, 1, 2, 3, 4);
+	sent = commands_sent(ep);
+	fmd_switch_rediscover(ctx, sw);
+	CHECK(last_opcode(ep) == 0x5200 && binding_unread(&sw->vcs[1]),
+	      "incomplete: the last command %04xh of %u, VCS 1 read %d",
+	      last_opcode(ep), commands_sent(ep) - sent,
+	      sw->vcs[1].pid_binding.read);
+out:
+	fmd_ctx_free(ctx);
+	report("PBR switch read: a PID binding that a background operation "
+	       "keeps back is not read", before);
+}
+
+/* the fabric of test_pbr_resolve_binding(): see there */
+struct rb {
+	struct rt rt;
+	struct fmd_switch *h, *d;
+	struct fmd_vcs *hv, *dv;
+	struct fmd_vppb *vdsp;
+	const struct fmd_host *host;
+	uint16_t fport_pid;
+};
+
+static struct fmd_vcs *rb_vcs(struct fmd_switch *sw, uint8_t id, uint8_t usp,
+			      int nvppbs)
+{
+	struct fmd_vcs *vcs = &sw->vcs[sw->num_vcs++];
+
+	memset(vcs, 0, sizeof(*vcs));
+	vcs->vcs_id = id;
+	vcs->state = 0x01;
+	vcs->upstream_port_id = usp;
+	vcs->num_vppbs = (uint8_t)nvppbs;
+	for (int i = 0; i < nvppbs; i++) {
+		vcs->vppbs[i].vppb_id = (uint8_t)i;
+		fmd_vppb_set_unbound(&vcs->vppbs[i]);
+	}
+	return vcs;
+}
+
+static void rb_bound(struct fmd_vcs *vcs, uint16_t pid)
+{
+	vcs->pid_binding = (struct fmd_pid_binding) {
+		.read = true, .pid = pid, .lat_base = 1000, .lat = 5,
+		.bw_base = 1000, .bw = 16,
+	};
+}
+
+static void rb_vdsp(struct fmd_vppb *vppb, uint16_t pid)
+{
+	vppb->binding_status = FMD_VPPB_BOUND_PBR;
+	vppb->bound_pbr_id = pid;
+}
+
+struct rb_conns {
+	const struct fmd_switch *sw;
+	int n;
+	const struct fmd_host *host;
+};
+
+static int rb_count(const struct fmd_conn_view *v, void *arg)
+{
+	struct rb_conns *c = arg;
+
+	if (v->sw == c->sw) {
+		c->n++;
+		c->host = v->host;
+	}
+	return 0;
+}
+
+/* the Connections on @sw: how many, and the host of the last */
+static int rb_conns(const struct rb *rb, const struct fmd_switch *sw,
+		    const struct fmd_host **host)
+{
+	struct rb_conns c = { .sw = sw };
+
+	fmd_conn_for_each(rb->rt.ctx, rb_count, &c);
+	if (host)
+		*host = c.host;
+	return c.n;
+}
+
+/* the VCS the vDSP leads to, with its switch */
+static const struct fmd_vcs *rb_resolve(const struct rb *rb,
+					const struct fmd_switch **d)
+{
+	*d = NULL;
+	return fmd_pbr_resolve_binding(rb->rt.ctx, rb->h, rb->hv, rb->vdsp, d);
+}
+
+/* resolved: to VCS 0 of the Downstream ES, which has the host, and the
+ * Connection of its vPPB 1 */
+static bool rb_resolved(const struct rb *rb)
+{
+	const struct fmd_host *host = NULL;
+	const struct fmd_switch *d;
+
+	return rb_resolve(rb, &d) == rb->dv && d == rb->d &&
+	       fmd_vcs_host(rb->rt.ctx, rb->d, rb->dv) == rb->host &&
+	       rb_conns(rb, rb->d, &host) == 1 && host == rb->host;
+}
+
+/* not resolved: no VCS, no host for the Downstream ES VCS, no Connection */
+static bool rb_unresolved(const struct rb *rb)
+{
+	const struct fmd_switch *d;
+
+	return !rb_resolve(rb, &d) &&
+	       !fmd_vcs_host(rb->rt.ctx, rb->d, rb->dv) &&
+	       !rb_conns(rb, rb->d, NULL);
+}
+
+/*
+ * A vPPB with a Bound PID is resolved to the Downstream ES VCS it leads
+ * to, which then has the host of the vPPB's VCS, and its bound vPPBs are
+ * Connections of that host again. "First, a binding command is sent to the
+ * Downstream ES, assigning the PID of the Host edge port to a Downstream
+ * ES VCS ... A binding command is also sent to the Host ES, assigning the
+ * PID of the desired Downstream ES FPort and associating the binding with
+ * a specified vDSP" (Section 7.7.12.3).
+ *
+ *   rs0, the Host ES                  rs1, the Downstream ES
+ *     port 0  USP of VCS 0, a Host      port 1  Fabric Port, PID 111h,
+ *             Edge Port, PID 300h               the USP ID of VCS 0, which
+ *     VCS 0   vPPB 1 bound to the               is bound to the PID 300h
+ *             PID 111h (04h)            port 2  Fabric Port, PID 112h
+ *     port 2  Fabric Port ------------- port 1
+ *                                       VCS 0   vPPB 1 bound to port 8
+ *
+ * It is not resolved unless both halves are there and name each other.
+ * And not when two Downstream ES VCSs are what it may lead to: "If
+ * multiple vDSP bindings use the same PID for the Downstream ES, different
+ * PIDs for the USP can distinguish their bindings" (Section 7.7.6.5), and
+ * nothing that is read says which vPPB has which.
+ */
+static void test_pbr_resolve_binding(void)
+{
+	int before = failures;
+	const struct fmd_switch *d;
+	struct fmd_pid_target *t;
+	struct fmd_pid_map map;
+	struct fmd_vcs *v2, *hv2;
+	struct fmd_host *host;
+	struct rb rb;
+
+	rt_line(&rb.rt, 3);
+	rb.h = rb.rt.sw[0];
+	rb.d = rb.rt.sw[1];
+	rb.fport_pid = RT_FPORT_PID(1, 1);
+	rb.hv = rb_vcs(rb.h, 0, 0, 3);
+	rb.hv->vppbs[0].binding_status = FMD_VPPB_BOUND_PHYSICAL_PORT;
+	rb.vdsp = &rb.hv->vppbs[1];
+	rb_vdsp(rb.vdsp, rb.fport_pid);
+	rb.dv = rb_vcs(rb.d, 0, 1, 2);
+	rb.dv->vppbs[1].binding_status = FMD_VPPB_BOUND_PHYSICAL_PORT;
+	rb.dv->vppbs[1].bound_port_id = 8;
+	rb_bound(rb.dv, RT_HOST_PID);
+	host = fmd_host_create("rs0_host0");
+	if (!host) {
+		printf("FAIL  cannot create a host\n");
+		exit(1);
+	}
+	snprintf(host->switch_id, sizeof(host->switch_id), "rs0");
+	host->vcs_id = 0;
+	host->direct_attached = false;
+	fmd_topology_add(&rb.rt.ctx->topology, &host->base, NULL);
+	rb.host = host;
+
+	CHECK(fmd_vcs_ds_es(rb.d, rb.dv) && !fmd_vcs_ds_es(rb.h, rb.hv) &&
+	      fmd_vcs_host(rb.rt.ctx, rb.h, rb.hv) == rb.host,
+	      "the fabric is not as the test has it");
+
+	/* both halves: resolved */
+	CHECK(rb_resolve(&rb, &d) == rb.dv && d == rb.d,
+	      "the vPPB is not resolved to VCS 0 of the Downstream ES");
+	CHECK(fmd_vcs_host(rb.rt.ctx, rb.d, rb.dv) == rb.host,
+	      "the Downstream ES VCS has not the host of the Host ES VCS");
+	CHECK(rb_resolved(&rb), "%d Connection(s) on the Downstream ES",
+	      rb_conns(&rb, rb.d, NULL));
+	CHECK(fmd_pbr_resolve_binding(rb.rt.ctx, rb.h, rb.hv, rb.vdsp, NULL) ==
+	      rb.dv, "not resolved for a caller that does not want the switch");
+	/* the vPPB itself is no Connection: 04h is no Bind vPPB */
+	CHECK(!rb_conns(&rb, rb.h, NULL), "%d Connection(s) on the Host ES",
+	      rb_conns(&rb, rb.h, NULL));
+
+	/* a vPPB that is not bound to a PID leads nowhere */
+	CHECK(!fmd_pbr_resolve_binding(rb.rt.ctx, rb.h, rb.hv,
+				       &rb.hv->vppbs[0], NULL) &&
+	      !fmd_pbr_resolve_binding(rb.rt.ctx, rb.h, rb.hv,
+				       &rb.hv->vppbs[2], NULL),
+	      "a vPPB with no Bound PID is resolved");
+	rb.vdsp->binding_status = FMD_VPPB_BUSY;
+	CHECK(rb_unresolved(&rb), "a vPPB whose binding is under way is resolved");
+	rb_vdsp(rb.vdsp, rb.fport_pid);
+
+	/* the binding of the Downstream ES VCS: not read; unbound; another's */
+	rb.dv->pid_binding.read = false;
+	CHECK(rb_unresolved(&rb), "resolved with a binding that is not read");
+	rb_bound(rb.dv, FMD_PID_NONE);
+	CHECK(rb_unresolved(&rb), "resolved to a VCS that is bound to nothing");
+	rb_bound(rb.dv, RT_EDGE_PID(0));
+	CHECK(rb_unresolved(&rb),
+	      "resolved to a VCS bound to a PID that is no Host Edge Port's");
+	rb_bound(rb.dv, RT_HOST_PID);
+	CHECK(rb_resolved(&rb), "not resolved once the binding is read again");
+
+	/* the Host Edge Port that has the PID is of another VCS, or port */
+	t = NULL;
+	for (int i = 0; i < rb.h->pbr.ntargets; i++) {
+		if (rb.h->pbr.targets[i].type == FMD_PID_TARGET_HOST_EDGE)
+			t = &rb.h->pbr.targets[i];
+	}
+	CHECK(t && t->pid == RT_HOST_PID, "no Host Edge Port target");
+	if (!t)
+		goto out;
+	t->vcs_id = 1;
+	CHECK(rb_unresolved(&rb),
+	      "resolved by the PID of the Host Edge Port of another VCS");
+	t->vcs_id = 0;
+	t->port = 3;
+	CHECK(rb_unresolved(&rb),
+	      "resolved by the PID of a Host Edge Port that is not the USP");
+	t->port = 0;
+	t->type = FMD_PID_TARGET_DS_EDGE;
+	CHECK(rb_unresolved(&rb),
+	      "resolved by the PID of a port that is no Host Edge Port");
+	t->type = FMD_PID_TARGET_HOST_EDGE;
+	rb.h->pbr.targets_valid = false;
+	CHECK(rb_unresolved(&rb),
+	      "resolved with the targets of the Host ES not read");
+	rb.h->pbr.targets_valid = true;
+	CHECK(rb_resolved(&rb), "not resolved with the target as it was");
+
+	/* the Bound PID is of another Fabric Port than the VCS is on, or none */
+	rb_vdsp(rb.vdsp, RT_FPORT_PID(1, 2));
+	CHECK(rb_unresolved(&rb),
+	      "resolved by the PID of a Fabric Port the VCS is not on");
+	rb_vdsp(rb.vdsp, RT_EDGE_PID(1));
+	CHECK(rb_unresolved(&rb), "resolved by the PID of an edge port");
+	rb_vdsp(rb.vdsp, 0x555);
+	CHECK(rb_unresolved(&rb), "resolved by a PID that nothing has");
+	rb_vdsp(rb.vdsp, rb.fport_pid);
+	rb.d->pbr.targets_valid = false;
+	CHECK(rb_unresolved(&rb),
+	      "resolved with the targets of the Downstream ES not read");
+	rb.d->pbr.targets_valid = true;
+
+	/* the VCS of the vPPB is not enabled; the far one is not */
+	rb.hv->state = 0x00;
+	CHECK(rb_unresolved(&rb), "resolved from a VCS that is not enabled");
+	rb.hv->state = 0x01;
+	rb.dv->state = 0x00;
+	CHECK(!rb_resolve(&rb, &d), "resolved to a VCS that is not enabled");
+	rb.dv->state = 0x01;
+	CHECK(rb_resolved(&rb), "not resolved with the VCSs as they were");
+
+	/*
+	 * Two candidates: a second Downstream ES VCS on the same Fabric
+	 * Port, bound to the same PID of the USP. Not resolved, and neither
+	 * has a host.
+	 */
+	v2 = rb_vcs(rb.d, 1, 1, 2);
+	rb_bound(v2, RT_HOST_PID);
+	CHECK(rb_unresolved(&rb) && !fmd_vcs_host(rb.rt.ctx, rb.d, v2),
+	      "two VCSs on one Fabric Port bound to one PID: resolved");
+	/* nor when each is bound to a PID of the USP of its own */
+	rt_target(rb.h, FMD_PID_TARGET_HOST_EDGE, 0, 0x301);
+	rb.h->pbr.targets[rb.h->pbr.ntargets - 1].instance = 1;
+	rb_bound(v2, 0x301);
+	CHECK(rb_unresolved(&rb) && !fmd_vcs_host(rb.rt.ctx, rb.d, v2),
+	      "two VCSs bound to two PIDs of the USP: resolved");
+	/* the second on another Fabric Port, which shares the PID */
+	v2->upstream_port_id = 2;
+	CHECK(rb_resolved(&rb) && !fmd_vcs_host(rb.rt.ctx, rb.d, v2),
+	      "a VCS on a Fabric Port with another PID is a candidate");
+	for (int i = 0; i < rb.d->pbr.ntargets; i++) {
+		if (rb.d->pbr.targets[i].type == FMD_PID_TARGET_FABRIC &&
+		    rb.d->pbr.targets[i].port == 2)
+			rb.d->pbr.targets[i].pid = rb.fport_pid;
+	}
+	CHECK(rb_unresolved(&rb) && !fmd_vcs_host(rb.rt.ctx, rb.d, v2),
+	      "two VCSs on two Fabric Ports that share the PID: resolved");
+	/* one that is not bound to a PID of the USP is no candidate */
+	rb_bound(v2, 0x555);
+	CHECK(rb_resolved(&rb) && !fmd_vcs_host(rb.rt.ctx, rb.d, v2),
+	      "a VCS bound to another PID is a candidate");
+	/* nor one whose binding is not read */
+	rb_bound(v2, RT_HOST_PID);
+	v2->pid_binding.read = false;
+	CHECK(rb_resolved(&rb), "a VCS whose binding is not read is a candidate");
+	/* the PID a VCS is bound to is in use, while it is read */
+	rb_bound(v2, 0x556);
+	fmd_pbr_pid_map(rb.rt.ctx, &map, NULL);
+	CHECK(fmd_pid_used(&map, 0x556), "the PID a VCS is bound to is free");
+	v2->pid_binding.read = false;
+	fmd_pbr_pid_map(rb.rt.ctx, &map, NULL);
+	CHECK(!fmd_pid_used(&map, 0x556),
+	      "the PID of a binding that is not read is in use");
+
+	/* two vPPBs of the one VCS that lead to it: the host is that VCS's */
+	rb_vdsp(&rb.hv->vppbs[2], rb.fport_pid);
+	CHECK(rb_resolved(&rb) &&
+	      fmd_pbr_resolve_binding(rb.rt.ctx, rb.h, rb.hv, &rb.hv->vppbs[2],
+				      NULL) == rb.dv,
+	      "two vPPBs of one VCS bound to the PID: not resolved");
+	fmd_vppb_set_unbound(&rb.hv->vppbs[2]);
+
+	/*
+	 * vPPBs of two VCSs lead to it, which a fabric with one PID for two
+	 * Host Edge Ports would have: it has no host
+	 */
+	add_port(rb.rt.ctx, rb.h, 3, FMD_PORT_USP);
+	rt_target(rb.h, FMD_PID_TARGET_HOST_EDGE, 3, RT_HOST_PID);
+	rb.h->pbr.targets[rb.h->pbr.ntargets - 1].vcs_id = 1;
+	hv2 = rb_vcs(rb.h, 1, 3, 2);
+	rb_vdsp(&hv2->vppbs[1], rb.fport_pid);
+	CHECK(rb_resolve(&rb, &d) == rb.dv &&
+	      fmd_pbr_resolve_binding(rb.rt.ctx, rb.h, hv2, &hv2->vppbs[1],
+				      NULL) == rb.dv &&
+	      !fmd_vcs_host(rb.rt.ctx, rb.d, rb.dv) && !rb_conns(&rb, rb.d, NULL),
+	      "vPPBs of two VCSs lead to one Downstream ES VCS, which has a "
+	      "host");
+	fmd_vppb_set_unbound(&hv2->vppbs[1]);
+	CHECK(rb_resolved(&rb), "not resolved with one VCS bound to it again");
+
+	/* a vPPB of a Downstream ES VCS is no vDSP of a Host ES */
+	rb_vdsp(&rb.dv->vppbs[0], rb.fport_pid);
+	CHECK(!fmd_pbr_resolve_binding(rb.rt.ctx, rb.d, rb.dv, &rb.dv->vppbs[0],
+				       NULL),
+	      "a vPPB of a Downstream ES VCS is resolved");
+out:
+	rt_done(&rb.rt);
+	report("PBR bindings: a vPPB with a Bound PID is resolved to its "
+	       "Downstream ES VCS, and not when two are what it may be", before);
+}
+
 int main(int argc, char **argv)
 {
 	unsigned int hbr;
@@ -33872,6 +35086,9 @@ int main(int argc, char **argv)
 	test_pbr_pid_map_read();
 	test_pbr_switch_read();
 	test_pbr_switch_read_fails();
+	test_pbr_pid_binding();
+	test_pbr_pid_binding_unread();
+	test_pbr_resolve_binding();
 	test_pbr_port_peer();
 	test_pbr_redfish_links();
 	test_ioctl_memdev_no_identify();

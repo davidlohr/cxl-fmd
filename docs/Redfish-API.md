@@ -600,11 +600,11 @@ re-scan, read: a `GET` sends nothing.
 | `PrimaryFM`, `SecondaryFM` | 0700h, the PID and UUID of each | `{"PID", "UUID"}`: the UUID as RFC 4122 writes it, bytes in the order of the field. Both `null` when the PID is FFFh, no such FM being registered: the UUID field then names nobody (cxl-fmd's reading: the table does not say what it holds) |
 | `FMPIDMismatch` | 0700h and `--fm-pid` | `true` when the primary FM has cxl-fmd's UUID and a PID that is not `--fm-pid`. Only reported: no operation of Claim Ownership changes the PID of a registered FM (Table 8-304). `false` without `--fm-pid` |
 | `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID: found so, or claimed with `--pbr-manage`), `Routed` (it answers along the path of its PID alone: where the routing tables carried it already or, with `--pbr-manage`, once cxl-fmd has written them), `Read` (its ports, link partners, PID targets and table descriptors were read). `Seen` is not served yet |
-| `Incomplete` | 5700h, 5702h, 5703h, 5707h | `true` for a `Self` switch that answered 5700h, or one of the three commands it is then read with, Unsupported: each is "MPSW = Mandatory for PBR Switches" (Table 8-397). `LastError` says which, and for 5700h why. No command of the PBR Switch command set is sent to it again |
+| `Incomplete` | 5700h, 5702h, 5703h, 5705h, 5707h | `true` for a `Self` switch that answered 5700h, or one of the four commands it is then read with, Unsupported: each is "MPSW = Mandatory for PBR Switches" (Table 8-397). `LastError` says which, and for 5700h why. No command of the PBR Switch command set is sent to it again |
 | `NumberOfDRTs`, `NumberOfRGTs` | 5700h, Number of DRTs and Number of RGTs (Table 7-114) | Absent unless 5700h was read: it is sent only to a `Self` switch |
 | `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
 | `DynamicRoutingModes` | 5700h, byte Bh | `Random` (Bit[0]), `CongestionAvoidance` (Bit[1], "Mix with CA"), `AdvancedCongestionAvoidance` (Bit[2], "Advanced CA"), `VendorSpecific1` (Bit[6]), `VendorSpecific2` (Bit[7]), each when set. Absent as above |
-| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h, and 22274, 22275 and 22279 are 5702h, 5703h and 5707h, of an `Incomplete` switch; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. With `--pbr-manage` it is also what keeps a switch behind another from being reached by its PID, or the routing tables of a switch that is reached from being brought to the routes of the fabric (`Conditions`): 22280 or 22281 (5708h Get DRT, 5709h Set DRT) with the switch, the DRT and the entry or entries in `Message`, or 1792 (0700h) when the switch does not answer by its PID with its entries written. Absent when there is none |
+| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h, and 22274, 22275, 22277 and 22279 are 5702h, 5703h, 5705h and 5707h, of an `Incomplete` switch; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. With `--pbr-manage` it is also what keeps a switch behind another from being reached by its PID, or the routing tables of a switch that is reached from being brought to the routes of the fabric (`Conditions`): 22280 or 22281 (5708h Get DRT, 5709h Set DRT) with the switch, the DRT and the entry or entries in `Message`, or 1792 (0700h) when the switch does not answer by its PID with its entries written. Absent when there is none |
 | `Conditions` | cxl-fmd | With `--pbr-manage`, why a `Self` switch behind another is not reached by its PID, as one of: `RouteConflict` (an entry of a DPID Routing Table it needs is for a PID that another component has too, and is not what cxl-fmd would write: cxl-fmd leaves the entry, and writes no other for the switch), `RouteUnverified` (an entry could not be read or written, or the switch does not answer Identify PBR Component by its PID as itself: tried again at later re-scans), `RouteDependencyCycle` (the routes would close a loop of forwarding dependencies, Section 7.7.5.1: none is written). The switch is still read, out the port of the switch it is behind. Of a `Self` switch that is reached, on its endpoint or by its PID, it is what the last re-scan that read its DPID Routing Tables found: `RouteConflict` (an entry of its own tables is for such a PID and is not what cxl-fmd would write: that entry is left, and its others are written), `RouteUnverified` (its entries could not be read or written: tried again), `RouteDependencyCycle` (the routes of the fabric, with the entries its tables have, would close such a loop: none is written to it). Absent when there is nothing to report |
 
 Of a `Self` switch cxl-fmd also reads, at discovery and at each re-scan,
@@ -614,9 +614,17 @@ a DSP whose Connected Device Type is 06h, "PBR component"), the targets a
 PID can be assigned to (Get PID Target List, 5703h, Table 7-122) and its
 routing tables (Get Table Descriptors, 5707h, Table 7-130; as many
 descriptors as 5700h counts DRTs and RGTs, the response having no total).
+And, of each Downstream ES VCS it has, the PID that VCS is bound to with
+the latency and the bandwidth of the path (Get PID Binding, 5705h, Table
+7-126, sent with Target vPPB 0). A binding that a background operation
+keeps back, the command being answered Background Command Started or Busy,
+is not read, whatever was read of it before, and is asked for again at the
+next re-scan: cxl-fmd does not wait for it.
 The link partners and the PID targets are served (see "PBR links and PID
-targets"); the routing tables are not yet. The PIDs among it count as in
-use when cxl-fmd assigns one (item 15 of "Known Gaps").
+targets"); the routing tables and the PID bindings are not yet, but for
+what the bindings give the Connections (see "Systems Model"). The PIDs
+among it count as in use when cxl-fmd assigns one (item 15 of "Known
+Gaps").
 
 `Status` of a PBR switch says whose it is, and the mapping is cxl-fmd's:
 
@@ -1259,13 +1267,39 @@ is the "Physical Port ID of the current VCS's Upstream Port, or the
 current VCS's fabric physical Port ID of a Downstream ES VCS" (Table
 7-34). No root port is above it on its switch: "the remote switch presents
 a VCS that is connected to one of the Host ES vPPBs" (Section 7.7.6.1), so
-its host is the host of the Host ES VCS it is bound to. Which one that is,
-Get PID Binding (5705h) says, and cxl-fmd does not read it yet: until it
-does, such a VCS has no initiator. Its `Zone` and its `Links.Endpoints`
-have the targets bound in it and no host, and a vPPB bound in it is served
-as a vPPB and is no Connection. A host made for a VCS before its USP ID
-was read as a Fabric Port is not removed, and is no longer the host of
-that VCS.
+its host is the host of the Host ES VCS it is bound to.
+
+Which one that is, cxl-fmd works out on hardware from the two halves of
+the binding (Section 7.7.12.3): "a binding command is sent to the
+Downstream ES, assigning the PID of the Host edge port to a Downstream ES
+VCS", which Get PID Binding (5705h) of that VCS gives, and one "to the Host
+ES, assigning the PID of the desired Downstream ES FPort and associating
+the binding with a specified vDSP", which is the Bound PID of a vPPB whose
+Binding Status is 04h (5200h). A vPPB with a Bound PID leads to the
+Downstream ES VCS whose USP ID is a Fabric Port that has that PID (5703h of
+its switch), and that is bound to a PID of the Host Edge Port of the
+vPPB's VCS (5703h of the Host ES: the target with that VCS ID, on its USP).
+The Downstream ES VCS then has the host of that VCS, and a vPPB bound in
+it (02h or 03h) is a Connection of that host. It is not resolved, and the
+VCS has no initiator, when:
+
+- either list or the binding is not read: a switch that is not cxl-fmd's
+  own, or a binding kept back by a background operation;
+- two Downstream ES VCSs are what the vPPB may lead to. Fabric Ports may
+  share a PID and VCSs a Fabric Port, and "If multiple vDSP bindings use
+  the same PID for the Downstream ES, different PIDs for the USP can
+  distinguish their bindings" (Section 7.7.6.5): they tell the VCSs apart
+  for the switch, and nothing cxl-fmd reads says which vPPB has which. The
+  vPPB of the 04h binding is not asked with 5705h, whose answer would be
+  that same Bound PID;
+- vPPBs of two VCSs lead to the one Downstream ES VCS.
+
+In a mock topology there is no PID binding yet, so there none is resolved.
+The `Zone` and the `Links.Endpoints` of a Downstream ES VCS have the
+targets bound in it and no host, resolved or not, and the vPPB that leads
+to it does not name it yet. A host made for a VCS before its USP ID was
+read as a Fabric Port is not removed, and is no longer the host of that
+VCS.
 
 **MemoryDomains from Connections:** A host's MemoryDomains are computed,
 when served, from its Connections (see "Memory Binding (Connections)"),
@@ -1943,9 +1977,10 @@ A vPPB gives a Connection when all of these hold (cxl-fmd's choice):
 
 - its VCS's VCS State is Enabled: the host is known only by the USP ID,
   "Valid only when the VCS is enabled" (Table 7-34);
-- its VCS is not a Downstream ES VCS, one whose USP ID names a Fabric
-  Port: the host of that VCS is on another switch, and is not known yet
-  (see "Systems Model");
+- its VCS has a host: a Downstream ES VCS, one whose USP ID names a
+  Fabric Port, has the host of the Host ES VCS that is bound to it, once
+  the vPPB with that binding is resolved to it, and none before (see
+  "Systems Model");
 - it is not vPPB 0: "vPPBs within a VCS are ordered in the following
   sequence: the USP vPPB, then the DSP vPPBs" (Section 7.1.4);
 - its Binding Status is 02h (Bound Physical Port) or 03h (Bound LD), or a
