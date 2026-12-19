@@ -54,6 +54,14 @@ EDM_CHECK = {
 }
 
 
+# The entity types of DMTF schemas a navigation property of Cxl_v1.xml
+# links to, and the @odata.id of such a resource
+LINKS_TO = {
+    "VirtualCXLSwitch.VirtualCXLSwitch":
+        r"/redfish/v1/Fabrics/CXL/Switches/[^/]+/VCSs/[^/]+",
+}
+
+
 def check_value(where, typename, value):
     if typename.startswith("Collection("):
         assert isinstance(value, list), where
@@ -67,6 +75,11 @@ def check_value(where, typename, value):
         # a link to a MemoryExtent resource
         assert set(value) == {"@odata.id"}, where
         assert "/MemoryExtents/" in value["@odata.id"], where
+        return
+    if typename in LINKS_TO:
+        # a link to a resource of a DMTF schema it references
+        assert isinstance(value, dict) and set(value) == {"@odata.id"}, where
+        assert re.fullmatch(LINKS_TO[typename], value["@odata.id"]), where
         return
     el = TYPES.get(typename)
     assert el is not None, f"{where}: type {typename} is not in Cxl_v1.xml"
@@ -94,18 +107,9 @@ def check_object(where, typename, obj):
 
 
 def check_oem(uri, resource):
-    oem = resource.get("Oem")
-    found = []
-    if oem is not None:
-        assert set(oem) == {"Cxl"}, uri
-        cxl = oem["Cxl"]
-        odata_type = cxl.get("@odata.type", "")
-        assert odata_type.startswith("#Cxl.v1_0_0."), f"{uri}: Oem.Cxl @odata.type {odata_type!r}"
-        typename = odata_type[1:]
-        assert typename in TYPES, f"{uri}: {typename} is not in Cxl_v1.xml"
-        assert TYPES[typename].get("BaseType") == "Resource.OemObject", typename
-        check_object(f"{uri}/Oem/Cxl", typename, cxl)
-        found.append(typename)
+    found = check_oem_object(uri, resource.get("Oem"))
+    # and the Oem of its Links (Resource.Links), "#Cxl.v1_0_0.<Type>Links"
+    found += check_oem_object(f"{uri}/Links", resource.get("Links", {}).get("Oem"))
     actions = resource.get("Actions", {}).get("Oem", {})
     for name, action in actions.items():
         assert name.startswith("#Cxl."), f"{uri}: {name}"
@@ -118,6 +122,21 @@ def check_oem(uri, resource):
         # "<ResourceUri>/Actions/Oem/<OEMSchemaName>.<Action>" (Section 9.8.8)
         assert action["target"] == f"{resource['@odata.id']}/Actions/Oem/{name[1:]}"
         found.append(name)
+    return found
+
+
+def check_oem_object(uri, oem):
+    found = []
+    if oem is not None:
+        assert set(oem) == {"Cxl"}, uri
+        cxl = oem["Cxl"]
+        odata_type = cxl.get("@odata.type", "")
+        assert odata_type.startswith("#Cxl.v1_0_0."), f"{uri}: Oem.Cxl @odata.type {odata_type!r}"
+        typename = odata_type[1:]
+        assert typename in TYPES, f"{uri}: {typename} is not in Cxl_v1.xml"
+        assert TYPES[typename].get("BaseType") == "Resource.OemObject", typename
+        check_object(f"{uri}/Oem/Cxl", typename, cxl)
+        found.append(typename)
     return found
 
 
@@ -166,7 +185,11 @@ def crawl(base):
     ("mock/pbr-foreign.json", {"Cxl.v1_0_0.Switch", "Cxl.v1_0_0.Connection"}),
     # and Oem.Cxl.PBR of the ports of one: their PIDs
     ("mock/pbr-fabric.json", {"Cxl.v1_0_0.Switch", "Cxl.v1_0_0.Port",
-                              "Cxl.v1_0_0.Connection"}),
+                              "Cxl.v1_0_0.Connection",
+                              # the role and PID binding of a VCS, and the
+                              # VCS a vPPB bound to a PID leads to
+                              "Cxl.v1_0_0.VirtualCXLSwitch",
+                              "Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks"}),
 ])
 def test_every_oem_object_has_its_schema(cxl_fmd_executable, topology, expected):
     from conftest import _find_free_port, _wait_for_service
@@ -330,3 +353,49 @@ def test_pbr_port_has_its_schema():
                 {"Asymmetric": "no"}):
         with pytest.raises(AssertionError):
             check_object("bad", "Cxl.v1_0_0.PBRPort", bad)
+
+
+# Oem.Cxl of a VCS of a PBR switch, and Links.Oem.Cxl of a vPPB: what
+# mock/pbr-fabric.json has (above), and what it has not
+PBR_VCSS = [
+    {"Role": "HostES"},
+    {"Role": "None"},
+    {"Role": "DownstreamES"},
+    {"Role": "DownstreamES",
+     "PIDBinding": {"PID": 256, "LatencyEntryBaseUnit": 1000, "LatencyEntry": 5,
+                    "BWEntryBaseUnit": 1000, "BWEntry": 16}},
+    # unbound; a base unit past what an Edm.Int64 holds
+    {"Role": "DownstreamES",
+     "PIDBinding": {"PID": None, "LatencyEntryBaseUnit": None, "LatencyEntry": 0,
+                    "BWEntryBaseUnit": 0, "BWEntry": 65535}},
+]
+
+
+def test_pbr_vcs_and_vppb_have_their_schema():
+    """Oem.Cxl of a VCS of a PBR switch is a Cxl.v1_0_0.VirtualCXLSwitch,
+    its role and the PID binding Get PID Binding (5705h, Table 7-126)
+    gave; Links.Oem.Cxl of a vPPB is a Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks,
+    with a link to the VCS it is bound to."""
+    vcs = "/redfish/v1/Fabrics/CXL/Switches/sw/VCSs/0"
+    for pbr in PBR_VCSS:
+        found = check_oem(vcs, {"Oem": {"Cxl": {
+            "@odata.type": "#Cxl.v1_0_0.VirtualCXLSwitch", "PBR": pbr}}})
+        assert found == ["Cxl.v1_0_0.VirtualCXLSwitch"]
+    assert [m.get("Name") for m in
+            TYPES["Cxl.v1_0_0.PBRVCSRole"].findall(EDM + "Member")] == \
+        ["HostES", "DownstreamES", "None"]
+    found = check_oem(f"{vcs}/VPPBs/2", {"Links": {"Oem": {"Cxl": {
+        "@odata.type": "#Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks",
+        "BoundVCS": {"@odata.id": "/redfish/v1/Fabrics/CXL/Switches/sw2/VCSs/0"}}}}})
+    assert found == ["Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks"]
+    for bad in ({"Role": "Host"}, {"Role": None}, {"PIDBinding": None},
+                {"PIDBinding": {"PID": "100h"}}, {"PIDBinding": {"LatencyEntry": None}},
+                {"PIDBinding": {"Pid": 256}}, {"Binding": {}}):
+        with pytest.raises(AssertionError):
+            check_object("bad", "Cxl.v1_0_0.PBRVirtualCXLSwitch", bad)
+    for bad in ({"BoundVCS": None},
+                {"BoundVCS": {"@odata.id": "/redfish/v1/Fabrics/CXL/Zones/sw2_vcs0"}},
+                {"BoundVCS": "/redfish/v1/Fabrics/CXL/Switches/sw2/VCSs/0"},
+                {"BoundPort": {"@odata.id": "/redfish/v1/Fabrics/CXL/Switches/sw2/Ports/p"}}):
+        with pytest.raises(AssertionError):
+            check_object("bad", "Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks", bad)

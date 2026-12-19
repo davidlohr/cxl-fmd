@@ -847,6 +847,34 @@ def host_on_a_downstream_es_vcs(t):
                                       "vcs_id": 0, "usp_port_id": 4})
 
 
+def ds_es_vcs(t):
+    return t["switches"][2]["vcs"][0]
+
+
+def pid_binding_of_a_host_es_vcs(t):
+    t["switches"][0]["vcs"][0]["pid_binding"] = {"pid": "0x060"}
+
+
+def pid_binding_to_a_downstream_edge_pid(t):
+    ds_es_vcs(t)["pid_binding"]["pid"] = "0x030"
+
+
+def pid_binding_to_a_pid_nothing_has(t):
+    ds_es_vcs(t)["pid_binding"]["pid"] = "0x101"
+
+
+def pid_binding_to_pid_fffh(t):
+    ds_es_vcs(t)["pid_binding"]["pid"] = "0xfff"
+
+
+def pid_binding_latency_entry_of_17_bits(t):
+    ds_es_vcs(t)["pid_binding"]["latency"]["entry"] = 0x10000
+
+
+def pid_binding_is_not_an_object(t):
+    ds_es_vcs(t)["pid_binding"] = "0x100"
+
+
 BROKEN = [
     # (base topology, what to break, part of the message that names the rule)
     ("multi-host-vcs.json", port_bound_twice, "is bound to vPPB"),
@@ -1098,6 +1126,20 @@ BROKEN = [
     ("pbr-fabric.json", usp_vppb_of_a_disabled_vcs_bound_to_a_fabric_pid,
      "pbr_sw2: vPPB 0 of VCS 0, a USP vPPB, is bound to the PID 020h, which "
      "is not the PID of a Host Edge Port of another switch"),
+    ("pbr-fabric.json", pid_binding_of_a_host_es_vcs,
+     "pbr_sw0 VCS 0: pid_binding of a VCS that is not a Downstream ES VCS"),
+    ("pbr-fabric.json", pid_binding_to_a_downstream_edge_pid,
+     "pbr_sw2: VCS 0 is bound to the PID 030h, which is not the PID of a Host "
+     "Edge Port of another switch"),
+    ("pbr-fabric.json", pid_binding_to_a_pid_nothing_has,
+     "pbr_sw2: VCS 0 is bound to the PID 101h, which is not the PID of a Host "
+     "Edge Port of another switch"),
+    ("pbr-fabric.json", pid_binding_to_pid_fffh,
+     "pbr_sw2 VCS 0: pid_binding: pid 0xfff is not a PID, 000h to FFEh"),
+    ("pbr-fabric.json", pid_binding_latency_entry_of_17_bits,
+     "pbr_sw2 VCS 0: pid_binding: latency: entry: 0x10000 is more than 0xffff"),
+    ("pbr-fabric.json", pid_binding_is_not_an_object,
+     "pbr_sw2 VCS 0: pid_binding is not an object"),
 ]
 
 
@@ -1115,6 +1157,25 @@ def test_broken_topology_is_refused(cxl_fmd_executable, tmp_path, base, breakage
     rc, output = check(cxl_fmd_executable, path)
     assert rc != 0, f"accepted a topology with {breakage.__name__}\n{output}"
     assert message in output, output
+
+
+def test_a_downstream_es_vcs_bound_to_a_wrong_pid_is_said_once(
+        cxl_fmd_executable, tmp_path):
+    """Get PID Binding (5705h) and the Bound PID of the vUSP (5200h) are one
+    binding, read twice: when both have the same PID that is not a Host Edge
+    PID, that is one error, said of the VCS."""
+    broken = json.loads((ROOT / "mock" / "pbr-fabric.json").read_text())
+    ds_es_vcs(broken)["pid_binding"]["pid"] = "0x030"
+    vusp_bound_to_a_downstream_edge_pid(broken)
+    path = tmp_path / "broken.json"
+    path.write_text(json.dumps(broken))
+
+    rc, output = check(cxl_fmd_executable, path)
+    assert rc != 0, output
+    assert ("pbr_sw2: VCS 0 is bound to the PID 030h, which is not the PID "
+            "of a Host Edge Port of another switch") in output, output
+    assert "the vUSP of a Downstream ES VCS" not in output, output
+    assert "1 error(s)" in output, output
 
 
 # ---------------------------------------------------------------------------
@@ -1390,6 +1451,25 @@ def mld_on_a_pbr_switch(t):
     fab_port(t, 2, 3)["conn_dev_type"] = "mld"
 
 
+# pbr-fabric.json: the Downstream ES VCS of pbr_sw2 bound to the PID 100h
+# of the Host Edge Port of pbr_sw0 (Get PID Binding, 5705h), and its vUSP to
+# the other PID 101h of that port (the Bound PID of Get VCS Info, 5200h):
+# each a Host Edge PID, and one binding read twice ("PID of the bound vPPB,
+# as defined in Section 7.7.12.3", Table 7-34) that does not agree
+def vusp_and_pid_binding_disagree(t):
+    fab_port(t, 0, 0)["pids"] = ["0x100", "0x101"]
+    vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x101")
+
+
+# the Downstream ES VCS of pbr_sw2 unbound (Get PID Binding: "FFFh if
+# unbound", Table 7-126), and its vUSP bound to the PID 100h of the Host Edge
+# Port of pbr_sw0 (Get VCS Info): the same binding, read twice, that does not
+# agree
+def vusp_bound_and_pid_binding_unbound(t):
+    del ds_es_vcs(t)["pid_binding"]["pid"]
+    vusp_bound_to_a_host_edge_pid(t)
+
+
 DOUBTFUL = [
     ("multi-host-vcs.json", bound_vppb_of_a_disabled_vcs,
      "vPPB 1 of VCS 1 is bound, and the VCS is not enabled: it gives no Connection"),
@@ -1403,6 +1483,12 @@ DOUBTFUL = [
      "Downstream Edge Port 8 of pbr_sw0 has 2 PIDs"),
     ("pbr-fabric.json", mld_on_a_pbr_switch,
      "pbr_sw2: port 3 has an MLD, and it is a PBR switch"),
+    ("pbr-fabric.json", vusp_and_pid_binding_disagree,
+     "pbr_sw2: VCS 0 is bound to the PID 100h (Get PID Binding), and its "
+     "vUSP, vPPB 0, to the PID 101h (Get VCS Info)"),
+    ("pbr-fabric.json", vusp_bound_and_pid_binding_unbound,
+     "pbr_sw2: VCS 0 is unbound (Get PID Binding), and its vUSP, vPPB 0, is "
+     "bound to the PID 100h (Get VCS Info)"),
 ]
 
 

@@ -30,6 +30,9 @@
   <edmx:Reference Uri="http://redfish.dmtf.org/schemas/v1/MemoryExtent_v1.xml">
     <edmx:Include Namespace="MemoryExtent"/>
   </edmx:Reference>
+  <edmx:Reference Uri="http://redfish.dmtf.org/schemas/v1/VirtualCXLSwitch_v1.xml">
+    <edmx:Include Namespace="VirtualCXLSwitch"/>
+  </edmx:Reference>
 
   <edmx:DataServices>
 
@@ -655,6 +658,86 @@
           <Annotation Term="OData.Description" String="A Downstream Edge Port (Target Type 010b)."/>
         </Member>
       </EnumType>
+
+      <ComplexType Name="VirtualCXLSwitch" BaseType="Resource.OemObject">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="cxl-fmd's properties of a VCS of a PBR switch."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the cxl-fmd properties of a VCS of a PBR switch.  It shall be absent for a VCS of a switch that is not one."/>
+        <Property Name="PBR" Type="Cxl.v1_0_0.PBRVirtualCXLSwitch" Nullable="false">
+          <Annotation Term="OData.Description" String="What the VCS is in a PBR fabric."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the role of the VCS in its virtual hierarchy and, for a Downstream ES VCS, its PID binding."/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="PBRVirtualCXLSwitch">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="A VCS of a PBR switch: its role, and what it is bound to."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the role of a VCS of a PBR switch within its virtual hierarchy (CXL r4.0 Table 1-1), and the PID binding Get PID Binding (5705h, Table 7-126) reported for it."/>
+        <Property Name="Role" Type="Cxl.v1_0_0.PBRVCSRole" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="Whether the VCS is of the Host ES or of a Downstream ES."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain HostES for an enabled VCS whose USP ID names an Upstream Port, DownstreamES for an enabled VCS whose USP ID names a Fabric Port (Table 7-34), and None for any other VCS."/>
+        </Property>
+        <Property Name="PIDBinding" Type="Cxl.v1_0_0.PBRPIDBinding" Nullable="false">
+          <Annotation Term="OData.Description" String="The PID binding of a Downstream ES VCS."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain what Get PID Binding (5705h, CXL r4.0 Table 7-126) reported for the VCS when the service last read it.  It shall be absent for a VCS that is not a Downstream ES VCS, and while the service has not read it."/>
+        </Property>
+      </ComplexType>
+
+      <EnumType Name="PBRVCSRole">
+        <Member Name="HostES">
+          <Annotation Term="OData.Description" String="A VCS of the Host ES, the single Edge Switch connected to the RP within the virtual hierarchy."/>
+        </Member>
+        <Member Name="DownstreamES">
+          <Annotation Term="OData.Description" String="A VCS of a Downstream ES, an Edge Switch other than the Host ES within the virtual hierarchy."/>
+        </Member>
+        <Member Name="None">
+          <Annotation Term="OData.Description" String="Neither: a VCS that is not enabled, or whose USP ID names no Upstream Port and no Fabric Port."/>
+        </Member>
+      </EnumType>
+
+      <ComplexType Name="PBRPIDBinding">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="The PID binding of a Downstream ES VCS."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the response of Get PID Binding (5705h, CXL r4.0 Table 7-126) for a Downstream ES VCS."/>
+        <Property Name="PID" Type="Edm.Int64">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The PID of the Host Edge Port the VCS is bound to."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the PID of the remote binding target, Bits[11:0] of the field, null for FFFh, unbound."/>
+        </Property>
+        <Property Name="LatencyEntryBaseUnit" Type="Edm.Int64">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The Latency Entry Base Unit for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Latency Entry Base Unit, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure.  It shall be null for a value larger than an Edm.Int64 holds."/>
+        </Property>
+        <Property Name="LatencyEntry" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The Latency Entry for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Latency Entry, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure."/>
+        </Property>
+        <Property Name="BWEntryBaseUnit" Type="Edm.Int64">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The Bandwidth Entry Base Unit for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the BW Entry Base Unit, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure.  It shall be null for a value larger than an Edm.Int64 holds."/>
+        </Property>
+        <Property Name="BWEntry" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The Bandwidth Entry for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the BW Entry, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure."/>
+        </Property>
+      </ComplexType>
+
+      <ComplexType Name="VirtualPCI2PCIBridgeLinks" BaseType="Resource.OemObject">
+        <Annotation Term="OData.AdditionalProperties" Bool="false"/>
+        <Annotation Term="OData.Description" String="cxl-fmd's links of a vPPB of a PBR switch."/>
+        <Annotation Term="OData.LongDescription" String="This type shall contain the cxl-fmd links of a vPPB whose Binding Status is 04h, bound to a PID (CXL r4.0 Table 7-34).  It shall be absent when the service does not know what the vPPB leads to."/>
+        <NavigationProperty Name="BoundVCS" Type="VirtualCXLSwitch.VirtualCXLSwitch" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="The link to the Downstream ES VCS the vPPB is bound to."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain a link to a resource of type `VirtualCXLSwitch` that represents the Downstream ES VCS whose Fabric Port has the Bound PID of the vPPB and whose PID binding is a PID of the Host Edge Port of the vPPB's VCS, when that VCS is the only one with a vPPB that leads to it."/>
+          <Annotation Term="OData.AutoExpandReferences"/>
+        </NavigationProperty>
+      </ComplexType>
     </Schema>
 
   </edmx:DataServices>

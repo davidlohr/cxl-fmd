@@ -37,7 +37,7 @@ The project includes pre-built mock topologies for testing:
 | `dcd-device.json` | Dynamic Capacity Devices (SLD DCD and two-host MLD DCD with a shared region) |
 | `pbr-unmanaged.json` | A PBR switch with no primary Fabric Manager |
 | `pbr-foreign.json` | A PBR switch of this Fabric Manager's, and behind it one of another's |
-| `pbr-fabric.json` | Three PBR switches of this Fabric Manager's in a line, with the PIDs of their ports and the links between them |
+| `pbr-fabric.json` | Three PBR switches of this Fabric Manager's in a line, with the PIDs of their ports, the links between them and a Downstream ES VCS bound to the host |
 
 ### Unit Test Topologies (`mock/unit/`)
 
@@ -843,6 +843,7 @@ Virtual CXL Switches partition switch resources for multi-host configurations.
 | `state` | integer | 1 | VCS State (0=disabled, 1=enabled). The USP ID of a VCS is "Valid only when the VCS is enabled" (Table 7-34): a VCS that is not enabled gets no host, and its `upstream_port_id` is not checked |
 | `upstream_port_id` | integer | 0 | Upstream port for this VCS |
 | `hdm_decoders` | integer | 8 | Number of HDM decoders |
+| `pid_binding` | object | - | Of a Downstream ES VCS of a PBR switch only: its PID binding (see *PID Binding of a Downstream ES VCS*) |
 | `vppbs` | array | [] | Virtual PPB bindings |
 
 ### vPPB Configuration
@@ -1111,9 +1112,18 @@ ports is. `reached_through` and `links` are not checked against each other.
 - A host of `hosts` on a Downstream ES VCS, an enabled VCS whose
   `upstream_port_id` is a Fabric Port: "the remote switch presents a VCS
   that is connected to one of the Host ES vPPBs" (Section 7.7.6.1), and the
-  host is on the Host ES. No host is created for such a VCS, and a vPPB
-  bound in it is no Connection, there being no PID binding in the language
-  yet to say which host's it is.
+  host is on the Host ES. No host is created for such a VCS: a vPPB bound
+  in it is a Connection of the host of the Host ES VCS it is bound to (its
+  `pid_binding`), and no Connection while there is none.
+- A `pid_binding` that is not an object, or on a VCS that is not a
+  Downstream ES VCS (Get PID Binding is sent for no other, Table 7-125); a
+  `pid` in it that is not 0x000 to 0xFFE, an `entry` past 16 bits; and a
+  `pid` that is the PID of something else than a Host Edge Port of another
+  switch ("assigning the PID of the Host edge port to a Downstream ES
+  VCS", Section 7.7.12.3), or that nothing in the file has, unless the
+  file has a PBR switch that is not this FM's. A vUSP bound to the same
+  PID is that binding too, and not refused a second time; one bound to
+  another PID is warned of (below).
 
 Accepted with a warning:
 
@@ -1123,9 +1133,50 @@ Accepted with a warning:
   CacheID or BI-ID translation" (Section 7.7.6.5).
 - An MLD on a port of a PBR switch: "MLDs are not supported by PBR switches"
   (Section 14.7.4.1).
+- The vUSP of a Downstream ES VCS `bound_pbr` to another PID than the
+  `pid` of the VCS's `pid_binding`. The Bound PID of the vUSP is "PID of
+  the bound vPPB, as defined in Section 7.7.12.3" (Table 7-34), the binding
+  Get PID Binding reads: one binding, read twice, that does not agree, as
+  a switch may report when a binding is made between the two reads. So is
+  a vUSP `bound_pbr` while the `pid_binding` has no `pid` ("FFFh if
+  unbound", Table 7-126). Each PID is still checked as above.
 
-Not in the language yet: routing tables, and the PID binding of a Downstream
-ES VCS.
+Not in the language yet: routing tables.
+
+### PID Binding of a Downstream ES VCS
+
+A Downstream ES VCS, an enabled VCS whose `upstream_port_id` is a Fabric
+Port, is bound to a host with two commands (Section 7.7.12.3): "a binding
+command is sent to the Downstream ES, assigning the PID of the Host edge
+port to a Downstream ES VCS", and one to the Host ES "assigning the PID of
+the desired Downstream ES FPort and associating the binding with a
+specified vDSP". The second is a vPPB of the Host ES whose
+`binding_status` is `"bound_pbr"`, with that PID as its `bound_pbr_id`. The
+first is the `pid_binding` of the VCS, what Get PID Binding (5705h, Table
+7-126) would have answered for it:
+
+```json
+"vcs": [
+    {"vcs_id": 0, "state": 1, "upstream_port_id": 4,
+     "pid_binding": {"pid": "0x100",
+                     "latency": {"base": "0x3e8", "entry": 5},
+                     "bandwidth": {"base": "0x3e8", "entry": 16}},
+     "vppbs": [ ... ]}
+]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `pid` | string/int | - | The PID of the Host Edge Port the VCS is bound to, 0x000 to 0xFFE. Not given: unbound, "FFFh if unbound" |
+| `latency` | object | - | `base`, the Latency Entry Base Unit (64 bits), and `entry`, the Latency Entry (16 bits), "as defined in ACPI HMAT System Locality Latency and Bandwidth Information Structure". Each 0 if not given |
+| `bandwidth` | object | - | `base`, the BW Entry Base Unit (64 bits), and `entry`, the BW Entry (16 bits), as `latency` |
+
+A VCS with no `pid_binding` is one whose binding was not read. With both
+halves, the vPPB leads to the VCS as on hardware (see "Systems Model"
+in [Redfish-API.md](Redfish-API.md)): its Fabric Port has the
+`bound_pbr_id` and its `pid` is a PID of the USP of the vPPB's VCS. The
+VCS then has the host of that VCS, and a vPPB bound in it is a Connection
+of that host.
 
 ## Multi-Headed Devices and Switches
 
@@ -1804,7 +1855,7 @@ The following features are planned for future releases:
 
 - **Dynamic Capacity events**: Simulated host acceptance of pending extents
 - **Event Injection**: Simulate device events and errors
-- **Port-Based Routing (PBR)**: Full PBR fabric topologies. Whose each PBR switch is can be described (*PBR Switches*); port PIDs, links between Fabric Ports, routing tables and PID bindings cannot yet
+- **Port-Based Routing (PBR)**: Full PBR fabric topologies. Whose each PBR switch is can be described (*PBR Switches*); so can port PIDs, links between Fabric Ports and the PID binding of a Downstream ES VCS; routing tables cannot yet
 
 ## References
 

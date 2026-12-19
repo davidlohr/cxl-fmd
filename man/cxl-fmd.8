@@ -653,7 +653,12 @@ When two VCSs are what the vPPB may lead to, when vPPBs of two VCSs lead to
 one, or while a list or a binding it takes is not read, nothing is resolved:
 the VCS has no host, and a vPPB bound in it is served as a vPPB and is not a
 Connection.
-So it is in a mock topology, which has no PID binding yet.
+So it is in a mock topology, which gives the binding of a Downstream ES VCS
+in its pid_binding.
+The Redfish service gives each VCS of a PBR switch its role (Host ES,
+Downstream ES or neither) and the PID binding read of a Downstream ES VCS,
+names on a vPPB with a Bound PID the Downstream ES VCS it leads to, and
+puts the switch and the targets of that VCS in the Zone of the Host ES VCS.
 .PP
 A PBR switch with no primary Fabric Manager, or with another one, is kept
 and only observed: it has no ports and no VCSs, its event logs are not

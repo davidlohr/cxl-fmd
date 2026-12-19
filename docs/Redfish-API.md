@@ -566,6 +566,7 @@ DSP0288 maps none of these commands. The mapping is cxl-fmd's own:
 | Identify PBR Switch (5700h) | `Switch` | `GET`: `Oem.Cxl.PBR` (`NumberOfDRTs`, `NumberOfRGTs`, `GAESupportVCSs`, `DynamicRoutingModes`), of a switch whose primary FM is cxl-fmd |
 | Get PBR Link Partner Info (5702h) | `Port` | `GET`: the rest of `LinkPartnerReceived` and `LinkPartnerTransmit` (`PBRId`, `DeviceType`, `PrimaryFMId`, `SecondaryFMId`), `Links/ConnectedSwitches`, `Links/ConnectedSwitchPorts` and `Oem.Cxl.PBR/Asymmetric` (see "PBR links and PID targets") |
 | Get PID Target List (5703h) | `Switch`, `Port` | `GET`: `CXL/PIDTargetList` of the switch and `Oem.Cxl.PBR/PIDs` of each port (see "PBR links and PID targets") |
+| Get PID Binding (5705h) | `VirtualCXLSwitch`, `VirtualPCI2PCIBridge`, `Zone` | `GET`: `Oem.Cxl.PBR/PIDBinding` of a Downstream ES VCS; with the Bound PID of a vPPB (5200h), its `Links/Oem/Cxl/BoundVCS`, and `Links/InvolvedSwitches` and `Links/Endpoints` of the Zone of the Host ES VCS (see "Systems Model") |
 
 DSP0288 1.4.0 is silent on Bind vPPB and Unbind vPPB: it names neither
 command, nor a `Connection`, and of Get Virtual CXL Switch Info it maps
@@ -621,8 +622,8 @@ keeps back, the command being answered Background Command Started or Busy,
 is not read, whatever was read of it before, and is asked for again at the
 next re-scan: cxl-fmd does not wait for it.
 The link partners and the PID targets are served (see "PBR links and PID
-targets"); the routing tables and the PID bindings are not yet, but for
-what the bindings give the Connections (see "Systems Model"). The PIDs
+targets"), and so are the PID bindings and what they resolve to (see
+"Systems Model"); the routing tables are not yet. The PIDs
 among it count as in use when cxl-fmd assigns one (item 15 of "Known
 Gaps").
 
@@ -972,7 +973,9 @@ reference additional schema documents that describe OEM-specific
 extensions that the service uses", Section 8.4.2.2; a reference may be
 "A relative URI to a local copy of the Redfish schema", Section
 8.4.2.1). Every `Oem.Cxl` object has `@odata.type` naming its type, each
-derived from `Resource.OemObject`:
+derived from `Resource.OemObject`, and so has the one `Links.Oem.Cxl`,
+`#Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks` of a vPPB bound to a PID, whose
+`BoundVCS` links the `VirtualCXLSwitch` it leads to:
 
 | Resource | `Oem.Cxl` `@odata.type` | Properties |
 |----------|-------------------------|------------|
@@ -980,6 +983,7 @@ derived from `Resource.OemObject`:
 | `Connection` | `#Cxl.v1_0_0.Connection` | `Origin` |
 | `Switch` that is a PBR switch | `#Cxl.v1_0_0.Switch` | `PBR` (see "PBR switches") |
 | `Port` of a PBR switch whose primary FM is cxl-fmd, once its PID targets or a link partner of the port were read | `#Cxl.v1_0_0.Port` | `PBR` (`PIDs`, `Asymmetric`; see "PBR links and PID targets") |
+| `VirtualCXLSwitch` of a PBR switch | `#Cxl.v1_0_0.VirtualCXLSwitch` | `PBR` (`Role`, `PIDBinding`; see "Systems Model") |
 | `PCIeDevice` of a DCD | `#Cxl.v1_0_0.PCIeDevice` | `DynamicCapacity` (sizes in bytes) and `DynamicCapacityTags` (with `LastRefreshed`; see [DCD-FM-API.md](DCD-FM-API.md)) |
 | `CXLLogicalDevice` of a DCD, once its host's regions or extents have been read | `#Cxl.v1_0_0.CXLLogicalDevice` | `DynamicCapacityRegionsLastRefreshed`, `DynamicCapacityExtentsLastRefreshed` |
 | `MemoryChunk` of an SLD staged for a reset, to be added or removed (see "Staged chunks") | `#Cxl.v1_0_0.MemoryChunk` | `PendingPartition` (`NextVolatileCapacityBytes`, `ActivationResets`, `Removal`) |
@@ -1294,12 +1298,34 @@ VCS has no initiator, when:
   that same Bound PID;
 - vPPBs of two VCSs lead to the one Downstream ES VCS.
 
-In a mock topology there is no PID binding yet, so there none is resolved.
-The `Zone` and the `Links.Endpoints` of a Downstream ES VCS have the
-targets bound in it and no host, resolved or not, and the vPPB that leads
-to it does not name it yet. A host made for a VCS before its USP ID was
+A mock topology gives the PID binding of a Downstream ES VCS in its
+`pid_binding` (see [mock-topology.md](mock-topology.md)), and it is
+resolved there as on hardware. A host made for a VCS before its USP ID was
 read as a Fabric Port is not removed, and is no longer the host of that
 VCS.
+
+What is served of a VCS of a PBR switch, and of what it is bound to:
+
+- `VirtualCXLSwitch` `Oem.Cxl.PBR.Role`: `HostES` for an enabled VCS whose
+  USP ID names an Upstream Port, of "the single Edge Switch connected to
+  the RP"; `DownstreamES` for a Downstream ES VCS, of "an Edge Switch other
+  than the Host ES" (Table 1-1); `None` for any other, one that is not
+  enabled included. That reading of the two terms for a VCS is cxl-fmd's.
+- `Oem.Cxl.PBR.PIDBinding` of a Downstream ES VCS whose binding was read:
+  `PID` (null for FFFh, "FFFh if unbound"), `LatencyEntryBaseUnit`,
+  `LatencyEntry`, `BWEntryBaseUnit` and `BWEntry`, the fields of Table
+  7-126 as read. A base unit is 8 bytes and an `Edm.Int64` is signed: one
+  larger than that holds is null.
+- A vPPB bound to a PID has `Links.Oem.Cxl.BoundVCS`, the Downstream ES
+  VCS it leads to, when that VCS is bound to the vPPB's VCS alone (that
+  is, it has the host of that VCS); otherwise it names none.
+- The `Zone` of a Host ES VCS, and the `Links.Endpoints` of that VCS, have
+  the targets bound in each Downstream ES VCS bound to it, after its own;
+  the `Zone`'s `Links.InvolvedSwitches` is its switch, then the switch of
+  each such VCS. The `Zone` of a Downstream ES VCS involves its own switch
+  and has its own targets, and no host. A target Endpoint's `Links.Zones`
+  has both Zones. `InvolvedSwitches` is served for a VCS of a PBR switch
+  only.
 
 **MemoryDomains from Connections:** A host's MemoryDomains are computed,
 when served, from its Connections (see "Memory Binding (Connections)"),
@@ -1418,7 +1444,7 @@ require it.
 - `EntityPciId`: Contains VendorId/DeviceId from device
 - `Links.ConnectedPorts`: Switch port the device connects to (if
   switch-attached); for a pool LD, the port of the head it is mapped to
-- `Links.Zones`: each VCS a vPPB of which is bound to this Endpoint
+- `Links.Zones`: each VCS a vPPB of which is bound to this Endpoint, and the Host ES VCS each such Downstream ES VCS is bound to
 - `Links.Connections`: each Connection whose `TargetEndpoints` has this
   Endpoint
 
@@ -1429,7 +1455,8 @@ head for 02h on the port of a head that presents an SLD, and the head for
 `Links.Endpoints` is that Endpoint; a Port's `Links.AssociatedEndpoints`
 is each target Endpoint at the other end of its link; a
 `CXLLogicalDevice`'s `Links.Endpoints` is its own Endpoint; a
-`VirtualCXLSwitch`'s `Links.Endpoints` is its Zone's.
+`VirtualCXLSwitch`'s `Links.Endpoints` is its Zone's, with the targets of
+each Downstream ES VCS bound to it (see "Systems Model").
 
 A `VirtualCXLSwitch`'s `Links.Port` is the `Port` its USP ID names, found by
 its Physical Port ID: "Physical Port ID of the current VCS's Upstream Port,
@@ -1484,6 +1511,10 @@ Zones represent Virtual CXL Switches (VCS) as access domains. Each Zone contains
   - Target endpoints (EntityRole=Target) bound to the VCS via vPPBs, each
     once: an MLD whose LD 0 is bound to VCS 0 and LD 1 to VCS 1 is its
     `{mld}_ld0` Endpoint in the one Zone and `{mld}_ld1` in the other
+  - For a Host ES VCS of a PBR switch, then the targets bound in each
+    Downstream ES VCS bound to it (see "Systems Model")
+- `Links.InvolvedSwitches`, of a VCS of a PBR switch only: its switch,
+  then the switch of each Downstream ES VCS bound to it
 - Bidirectional links: Both hosts and devices include `Links.Zones` back-references
 
 ### Actions

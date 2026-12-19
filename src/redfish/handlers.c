@@ -1137,14 +1137,12 @@ static const char *link_odata_id(const json_t *v)
 	       json_string_value(json_object_get(v, "@odata.id")) : NULL;
 }
 
-/* Append to @arr the link to Endpoint @id unless @arr has it */
-static void append_endpoint_once(json_t *arr, const char *id)
+/* Append to @arr the link to @uri unless @arr has it */
+static void append_link_once(json_t *arr, const char *uri)
 {
-	char uri[256];
 	size_t i;
 	json_t *v;
 
-	snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Endpoints/%s", id);
 	json_array_foreach(arr, i, v) {
 		if (!strcmp(link_odata_id(v), uri))
 			return;
@@ -1152,18 +1150,47 @@ static void append_endpoint_once(json_t *arr, const char *id)
 	json_array_append_new(arr, rf_link("%s", uri));
 }
 
+/* Append to @arr the link to Endpoint @id unless @arr has it */
+static void append_endpoint_once(json_t *arr, const char *id)
+{
+	char uri[256];
+
+	snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Endpoints/%s", id);
+	append_link_once(arr, uri);
+}
+
+/* Append to @arr each target Endpoint a vPPB of @vcs is bound to */
+static void append_vcs_targets(json_t *arr, const struct fmd_vcs *vcs)
+{
+	for (int i = 0; i < vcs->num_vppbs; i++) {
+		struct fmd_component *target = vppb_target(&vcs->vppbs[i]);
+
+		if (target)
+			append_endpoint_once(arr, target->id);
+	}
+}
+
 /*
  * The Endpoints of VCS @vcs of switch @sw: its host, the one on this VCS
  * of this switch, then each target Endpoint a vPPB of it is bound to,
- * each once. A Downstream ES VCS has no host on its switch
- * (fmd_vcs_ds_es()), so only the targets. Takes the topology read lock.
+ * then those bound in each Downstream ES VCS that is bound to it
+ * (fmd_vcs_host_es()), each once. A Downstream ES VCS has no host on its
+ * switch (fmd_vcs_ds_es()), so only its own targets. Into @switches, if
+ * not NULL, the switches of the VCS: @sw, then the switch of each such
+ * Downstream ES VCS, each once. Takes the topology read lock.
  */
 static json_t *vcs_endpoints(struct fmd_ctx *ctx, const struct fmd_switch *sw,
-			     const struct fmd_vcs *vcs)
+			     const struct fmd_vcs *vcs, json_t *switches)
 {
 	json_t *endpoints = json_array();
 	struct fmd_component *child;
+	char uri[256];
 
+	if (switches) {
+		snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Switches/%s",
+			 sw->base.id);
+		append_link_once(switches, uri);
+	}
 	fmd_topology_rdlock(&ctx->topology);
 	if (ctx->topology.root && !fmd_vcs_ds_es(sw, vcs)) {
 		fmd_for_each_child_type(&ctx->topology.root->base, child,
@@ -1175,11 +1202,24 @@ static json_t *vcs_endpoints(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 				append_endpoint_once(endpoints, child->id);
 		}
 	}
-	for (int i = 0; i < vcs->num_vppbs; i++) {
-		struct fmd_component *target = vppb_target(&vcs->vppbs[i]);
+	append_vcs_targets(endpoints, vcs);
+	fmd_for_each_type(&ctx->topology, child, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *d = fmd_to_switch(child);
 
-		if (target)
-			append_endpoint_once(endpoints, target->id);
+		for (int i = 0; i < d->num_vcs; i++) {
+			const struct fmd_switch *host_sw;
+
+			if (fmd_vcs_host_es(ctx, d, &d->vcs[i], &host_sw) != vcs ||
+			    host_sw != sw)
+				continue;
+			append_vcs_targets(endpoints, &d->vcs[i]);
+			if (switches) {
+				snprintf(uri, sizeof(uri),
+					 "/redfish/v1/Fabrics/CXL/Switches/%s",
+					 d->base.id);
+				append_link_once(switches, uri);
+			}
+		}
 	}
 	fmd_topology_rdunlock(&ctx->topology);
 	return endpoints;
@@ -1772,9 +1812,23 @@ host_done:
 				for (int p = 0; p < vcs->num_vppbs; p++) {
 					if (vppb_target(&vcs->vppbs[p]) != comp)
 						continue;
-					json_array_append_new(zones,
-						rf_link("/redfish/v1/Fabrics/CXL/Zones/%s_vcs%d",
-							s->base.id, vcs->vcs_id));
+					const struct fmd_switch *hs;
+					const struct fmd_vcs *hv;
+					char zone[256];
+
+					snprintf(zone, sizeof(zone),
+						 "/redfish/v1/Fabrics/CXL/Zones/%s_vcs%d",
+						 s->base.id, vcs->vcs_id);
+					append_link_once(zones, zone);
+					/* and the Zone of the Host ES VCS
+					 * it is bound to, which has it */
+					hv = fmd_vcs_host_es(ctx, s, vcs, &hs);
+					if (hv) {
+						snprintf(zone, sizeof(zone),
+							 "/redfish/v1/Fabrics/CXL/Zones/%s_vcs%d",
+							 hs->base.id, hv->vcs_id);
+						append_link_once(zones, zone);
+					}
 					break; /* each VCS once */
 				}
 			}
@@ -1938,7 +1992,13 @@ json_t *fmd_redfish_zone(struct fmd_ctx *ctx, const char *fabric_id,
 	char uri[256];
 	snprintf(uri, sizeof(uri), "/redfish/v1/Fabrics/CXL/Zones/%s", zone_id);
 
-	json_t *endpoints = vcs_endpoints(ctx, sw, vcs);
+	/*
+	 * InvolvedSwitches, "the switches in this zone" (Zone_v1), of a VCS
+	 * of a PBR switch: its own, and the switch of each Downstream ES VCS
+	 * bound to it, whose targets are in Endpoints too
+	 */
+	json_t *switches = sw->pbr.owner != FMD_PBR_NOT ? json_array() : NULL;
+	json_t *endpoints = vcs_endpoints(ctx, sw, vcs, switches);
 
 	/* Build Zone resource */
 	json_t *result = json_pack(
@@ -1962,6 +2022,11 @@ json_t *fmd_redfish_zone(struct fmd_ctx *ctx, const char *fabric_id,
 		"Links",
 			"Endpoints", endpoints
 	);
+	if (result && switches)
+		json_object_set_new(json_object_get(result, "Links"),
+				    "InvolvedSwitches", switches);
+	else
+		json_decref(switches);
 
 	return result;
 }
@@ -2848,6 +2913,54 @@ json_t *fmd_redfish_vcs_collection(struct fmd_ctx *ctx, const char *fabric_id,
 }
 
 /*
+ * A Base Unit of a PID binding (Table 7-126), 8 bytes: an Edm.Int64, null
+ * for one past what that holds
+ */
+static json_t *hmat_base(uint64_t base)
+{
+	return base <= INT64_MAX ? json_integer((json_int_t)base) : json_null();
+}
+
+/*
+ * Oem.Cxl of VCS @vcs of PBR switch @sw (Cxl.v1_0_0.VirtualCXLSwitch).
+ * Role is cxl-fmd's reading of a VCS within a single VH (Table 1-1): a
+ * Host ES VCS is one on "the single Edge Switch connected to the RP", an
+ * enabled VCS whose USP ID names an Upstream Port; a Downstream ES VCS
+ * (fmd_vcs_ds_es()) is one on "an Edge Switch other than the Host ES",
+ * whose USP ID names a Fabric Port; any other VCS, one not enabled
+ * included, is of neither. PIDBinding is what Get PID Binding (5705h,
+ * Table 7-126) gave for a Downstream ES VCS, when it was read. The caller
+ * holds the topology read lock.
+ */
+static json_t *vcs_pbr_oem(const struct fmd_switch *sw,
+			   const struct fmd_vcs *vcs)
+{
+	const struct fmd_port *usp = fmd_switch_find_port(sw, vcs->upstream_port_id);
+	const struct fmd_pid_binding *b = &vcs->pid_binding;
+	const char *role = "None";
+	json_t *pbr;
+
+	if (fmd_vcs_ds_es(sw, vcs))
+		role = "DownstreamES";
+	else if (vcs->state == 0x01 && usp && usp->state == FMD_PORT_USP)
+		role = "HostES";
+	pbr = json_pack("{s:s}", "Role", role);
+	if (fmd_vcs_ds_es(sw, vcs) && b->read)
+		json_object_set_new(pbr, "PIDBinding", json_pack(
+			"{s:o, s:o, s:i, s:o, s:i}",
+			/* "FFFh if unbound" */
+			"PID", b->pid == FMD_PID_NONE ? json_null() :
+							json_integer(b->pid),
+			"LatencyEntryBaseUnit", hmat_base(b->lat_base),
+			"LatencyEntry", b->lat,
+			"BWEntryBaseUnit", hmat_base(b->bw_base),
+			"BWEntry", b->bw));
+	return json_pack("{s:{s:s, s:o}}", "Cxl",
+			 "@odata.type", "#Cxl.v1_0_0.VirtualCXLSwitch",
+			 "PBR", pbr);
+}
+
+/*
  * VCS - /redfish/v1/Fabrics/{fabric_id}/Switches/{switch_id}/VCSs/{vcs_id}
  */
 json_t *fmd_redfish_vcs(struct fmd_ctx *ctx, const char *fabric_id,
@@ -2927,13 +3040,19 @@ json_t *fmd_redfish_vcs(struct fmd_ctx *ctx, const char *fabric_id,
 	 * Endpoints, "the endpoints for this Virtual CXL Switch"
 	 * (VirtualCXLSwitch_v1), as in its Zone
 	 */
-	json_t *endpoints = vcs_endpoints(ctx, sw, vcs);
+	json_t *endpoints = vcs_endpoints(ctx, sw, vcs, NULL);
 
 	if (json_array_size(endpoints) > 0)
 		json_object_set_new(links, "Endpoints", endpoints);
 	else
 		json_decref(endpoints);
 	json_object_set_new(result, "Links", links);
+
+	if (sw->pbr.owner != FMD_PBR_NOT) {
+		fmd_topology_rdlock(&ctx->topology);
+		json_object_set_new(result, "Oem", vcs_pbr_oem(sw, vcs));
+		fmd_topology_rdunlock(&ctx->topology);
+	}
 
 	return result;
 }
@@ -3113,8 +3232,29 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 
 	/* Add bound PBR ID if applicable */
 	if (vppb->binding_status == FMD_VPPB_BOUND_PBR) {
+		const struct fmd_switch *ds_sw, *host_sw;
+		const struct fmd_vcs *to;
+
 		json_object_set_new(result, "BoundPBRId",
 				    json_integer(vppb->bound_pbr_id));
+
+		/*
+		 * Links.Oem.Cxl.BoundVCS: the Downstream ES VCS the vDSP
+		 * leads to (fmd_pbr_resolve_binding()), when that VCS is
+		 * bound to this one alone (fmd_vcs_host_es())
+		 */
+		fmd_topology_rdlock(&ctx->topology);
+		to = fmd_pbr_resolve_binding(ctx, sw, vcs, vppb, &ds_sw);
+		if (to && fmd_vcs_host_es(ctx, ds_sw, to, &host_sw) == vcs &&
+		    host_sw == sw)
+			json_object_set_new(result, "Links", json_pack(
+				"{s:{s:{s:s, s:o}}}", "Oem", "Cxl",
+				"@odata.type",
+				"#Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks",
+				"BoundVCS", rf_link(
+					"/redfish/v1/Fabrics/CXL/Switches/%s/VCSs/%d",
+					ds_sw->base.id, to->vcs_id)));
+		fmd_topology_rdunlock(&ctx->topology);
 	}
 
 	/* Add Links to bound port */

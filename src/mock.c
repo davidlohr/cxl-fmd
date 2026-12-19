@@ -2025,6 +2025,85 @@ static uint16_t pid_value(json_t *val, const char *what)
 }
 
 /*
+ * "base" and "entry" of @obj, @key of a PID binding, into @base and @entry:
+ * a Latency or BW Entry Base Unit (8 bytes) and Entry (2 bytes) of Get PID
+ * Binding (Table 7-126). Both 0 if @obj is not given.
+ */
+static void parse_hmat_entry(json_t *obj, const char *what, const char *key,
+			     uint64_t *base, uint16_t *entry)
+{
+	char name[FMD_MAX_ID_LEN + 128];
+	json_t *val;
+	uint64_t n;
+
+	if (!obj)
+		return;
+	if (!json_is_object(obj)) {
+		load_error("%s: %s is not an object", what, key);
+		return;
+	}
+	val = json_object_get(obj, "base");
+	snprintf(name, sizeof(name), "%s: %s: base", what, key);
+	if (val && json_number(val, name, false, UINT64_MAX, &n))
+		*base = n;
+	val = json_object_get(obj, "entry");
+	snprintf(name, sizeof(name), "%s: %s: entry", what, key);
+	if (val && json_number(val, name, false, UINT16_MAX, &n))
+		*entry = (uint16_t)n;
+}
+
+/*
+ * The PID binding of a Downstream ES VCS, as Get PID Binding (5705h, CXL
+ * r4.0 Table 7-126) would have answered for it:
+ *
+ *   "pid_binding": { "pid": "0x100",
+ *                    "latency": { "base": "0x3e8", "entry": 5 },
+ *                    "bandwidth": { "base": "0x3e8", "entry": 16 } }
+ *
+ * "pid" is "the PID of the Host edge port" the VCS is bound to (Section
+ * 7.7.12.3); not given, it is unbound, "FFFh if unbound". cxl-fmd sends
+ * 5705h only for a Downstream ES VCS (fmd_pbr_switch_read()), so it is
+ * refused on any other VCS. Whether the PID is a Host Edge Port's is the
+ * checker's.
+ */
+static void parse_pid_binding(struct fmd_switch *sw, struct fmd_vcs *vcs,
+			      json_t *jb)
+{
+	struct fmd_pid_binding *b = &vcs->pid_binding;
+	char what[FMD_MAX_ID_LEN + 32];
+	char name[FMD_MAX_ID_LEN + 64];
+	json_t *jpid;
+
+	if (!jb)
+		return;
+	snprintf(what, sizeof(what), "%s VCS %d", sw->base.id, vcs->vcs_id);
+	if (!json_is_object(jb)) {
+		load_error("%s: pid_binding is not an object", what);
+		return;
+	}
+	if (!fmd_vcs_ds_es(sw, vcs)) {
+		load_error("%s: pid_binding of a VCS that is not a Downstream ES "
+			   "VCS: an enabled VCS whose upstream_port_id is a Fabric "
+			   "Port (Get PID Binding is sent for no other, CXL r4.0 "
+			   "Table 7-125)", what);
+		return;
+	}
+	memset(b, 0, sizeof(*b));
+	b->pid = FMD_PID_NONE;
+	jpid = json_object_get(jb, "pid");
+	if (jpid) {
+		snprintf(name, sizeof(name), "%s: pid_binding: pid", what);
+		b->pid = pid_value(jpid, name);
+	}
+	snprintf(name, sizeof(name), "%s: pid_binding", what);
+	parse_hmat_entry(json_object_get(jb, "latency"), name, "latency",
+			 &b->lat_base, &b->lat);
+	parse_hmat_entry(json_object_get(jb, "bandwidth"), name, "bandwidth",
+			 &b->bw_base, &b->bw);
+	b->read = true;
+}
+
+/*
  * Parse VCS configuration for a switch.
  * Resolves vPPB bindings to physical port and LD pointers.
  */
@@ -2049,6 +2128,7 @@ static void parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		vcs->state = (uint8_t)json_int_or(jvcs, "state", 1); /* 1 = enabled */
 		vcs->hdm_decoders = (uint8_t)json_int_or(jvcs, "hdm_decoders", 8);
 		vcs->upstream_port_id = (uint8_t)json_int_or(jvcs, "upstream_port_id", 0);
+		parse_pid_binding(sw, vcs, json_object_get(jvcs, "pid_binding"));
 
 		/* Parse vPPB bindings */
 		json_t *jvppbs = json_object_get(jvcs, "vppbs");

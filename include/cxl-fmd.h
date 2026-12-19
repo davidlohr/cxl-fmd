@@ -3843,6 +3843,19 @@ struct fmd_vppb *fmd_vcs_find_vppb(struct fmd_vcs *vcs, uint8_t vppb_id);
 bool fmd_vcs_ds_es(const struct fmd_switch *sw, const struct fmd_vcs *vcs);
 
 /*
+ * The Host ES VCS Downstream ES VCS @vcs of @sw is bound to, with its
+ * switch in @host_sw if that is not NULL: the one VCS with a vPPB that
+ * leads to @vcs (fmd_pbr_resolve_binding()). NULL if @vcs is no
+ * Downstream ES VCS (fmd_vcs_ds_es()), if no vPPB is resolved to it, or if
+ * vPPBs of two VCSs are: nothing read says which one it is bound to. The
+ * caller holds the topology lock, or is the only one using the topology.
+ */
+const struct fmd_vcs *fmd_vcs_host_es(const struct fmd_ctx *ctx,
+				      const struct fmd_switch *sw,
+				      const struct fmd_vcs *vcs,
+				      const struct fmd_switch **host_sw);
+
+/*
  * The host of @vcs of @sw: the one that was made for that VCS of that
  * switch, NULL if it has none. None is made for a Downstream ES VCS
  * (fmd_vcs_ds_es()): its host is that of the Host ES VCS it is bound to,

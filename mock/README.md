@@ -30,7 +30,7 @@ From the simplest to the largest. "Bound" is what the hosts already have;
 | `switch-dcd.json` | One switch, two hosts: an MLD and an SLD with dynamic capacity | Dynamic capacity through a switch, an extent shared by two hosts |
 | `pbr-unmanaged.json` | One PBR switch with no primary Fabric Manager: no ports, no VCSs | A PBR switch that is only observed (`Unowned`) |
 | `pbr-foreign.json` | Two PBR switches: one of this Fabric Manager's with a host, an SLD and a Fabric Port, and behind that port one of another Fabric Manager's | Whose a PBR switch is (`Self`, `OtherFM`), and what is served of each |
-| `pbr-fabric.json` | Three PBR switches of this Fabric Manager's in a line, the first two on two parallel links: a host and an SLD on the first, an SLD and a Downstream ES VCS on the last, every port with its PID | The PID targets of a switch, the link partner of each end of an Inter-Switch Link, a vPPB bound to a PID |
+| `pbr-fabric.json` | Three PBR switches of this Fabric Manager's in a line, the first two on two parallel links: a host and an SLD on the first, an SLD and a Downstream ES VCS on the last, bound to the host, every port with its PID | The PID targets of a switch, the link partner of each end of an Inter-Switch Link, a vPPB bound to a PID and the Downstream ES VCS it leads to |
 | `large-fabric.json` | Two switches, six hosts: six SLDs, MLDs of 4, 8 and 16 LDs; bound and unbound capacity; links down and training | Scale, more than one switch, partly provisioned pools |
 | `unit/unit-direct-*.json`, `unit/unit-switch-{sld,mld}.json` | One device each | One device type at a time |
 | `unit/unit-switch-mhsld.json` | One switch, two hosts: an MH-SLD with each head on a port of its own | A Multi-Headed device through a switch |
@@ -122,8 +122,8 @@ or reading, not the specification's, says so.
 - **A PBR fabric as cxl-fmd would bring it up.** A topology says whose each
   PBR switch is (`fm`, and `pbr` of a switch), through which switch it is
   reached, the PIDs of its ports (`pids`) and the links between Fabric Ports
-  (`links`), and that is all: no routing tables, no PID bindings of a
-  Downstream ES VCS. Nothing is claimed, assigned or routed in a mock, with
+  (`links`) and the PID binding of a Downstream ES VCS (`pid_binding`), and
+  that is all: no routing tables. Nothing is claimed, assigned or routed in a mock, with
   `--pbr-manage` or without.
 - **G-FAM devices.**
 - **Cascaded switches.**

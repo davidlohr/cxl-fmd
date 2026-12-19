@@ -384,23 +384,20 @@ static const struct fmd_host *vcs_own_host(const struct fmd_ctx *ctx,
 	return NULL;
 }
 
-/*
- * The host of VCS @vcs of @sw: the one fmd_discover() made for it. None
- * is made for a Downstream ES VCS, and one a mock topology lists on it is
- * not its host either (see the header): it has the host of the Host ES
- * VCS that is bound to it, the one VCS with a vPPB that is resolved to it
- * (fmd_pbr_resolve_binding()).
- */
-const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
-				    const struct fmd_switch *sw,
-				    const struct fmd_vcs *vcs)
+/* see the header */
+const struct fmd_vcs *fmd_vcs_host_es(const struct fmd_ctx *ctx,
+				      const struct fmd_switch *sw,
+				      const struct fmd_vcs *vcs,
+				      const struct fmd_switch **host_sw)
 {
-	const struct fmd_switch *host_sw = NULL;
-	const struct fmd_vcs *host_vcs = NULL;
+	const struct fmd_switch *found_sw = NULL;
+	const struct fmd_vcs *found = NULL;
 	struct fmd_component *comp;
 
+	if (host_sw)
+		*host_sw = NULL;
 	if (!fmd_vcs_ds_es(sw, vcs))
-		return vcs_own_host(ctx, sw, vcs);
+		return NULL;
 	/* bound to no PID that was read: nothing is resolved to it */
 	if (!vcs->pid_binding.read || vcs->pid_binding.pid == FMD_PID_NONE)
 		return NULL;
@@ -420,13 +417,34 @@ const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
 				if (!to || d != sw || to->vcs_id != vcs->vcs_id)
 					continue;
 				/* vPPBs of two VCSs: it is of neither */
-				if (host_vcs && (host_sw != h || host_vcs != v))
+				if (found && (found_sw != h || found != v))
 					return NULL;
-				host_sw = h;
-				host_vcs = v;
+				found_sw = h;
+				found = v;
 			}
 		}
 	}
+	if (host_sw)
+		*host_sw = found_sw;
+	return found;
+}
+
+/*
+ * The host of VCS @vcs of @sw: the one fmd_discover() made for it. None
+ * is made for a Downstream ES VCS, and one a mock topology lists on it is
+ * not its host either (see the header): it has the host of the Host ES
+ * VCS that is bound to it (fmd_vcs_host_es()).
+ */
+const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
+				    const struct fmd_switch *sw,
+				    const struct fmd_vcs *vcs)
+{
+	const struct fmd_switch *host_sw;
+	const struct fmd_vcs *host_vcs;
+
+	if (!fmd_vcs_ds_es(sw, vcs))
+		return vcs_own_host(ctx, sw, vcs);
+	host_vcs = fmd_vcs_host_es(ctx, sw, vcs, &host_sw);
 	return host_vcs ? vcs_own_host(ctx, host_sw, host_vcs) : NULL;
 }
 

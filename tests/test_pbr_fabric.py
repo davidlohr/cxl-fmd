@@ -426,6 +426,10 @@ class TestForeign:
         assert switch(api_client, "pbr_sw0")["Oem"]["Cxl"]["PBR"] == SELF
 
 
+HOST_ES_VCS = f"{SWITCHES}/pbr_sw0/VCSs/0"
+DS_ES_VCS = f"{SWITCHES}/pbr_sw2/VCSs/0"
+
+
 def fabric_target(port, pid):
     return {"TargetID": port, "TargetType": "FabricPort", "InstanceID": 0,
             "PortID": port, "PID": pid}
@@ -585,19 +589,73 @@ class TestFabric:
         assert {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"} in \
             zone["Links"]["Endpoints"]
 
-    def test_binding_in_a_downstream_es_vcs_has_no_initiator(self, api_client):
+    def test_binding_in_a_downstream_es_vcs_is_a_connection_of_its_host(
+            self, api_client):
         """vPPB 1 of the Downstream ES VCS is bound to port 2. A Connection
-        has an initiator, and nothing read so far says which host that VCS
-        is bound to: the binding is served on the vPPB and is no
-        Connection."""
+        has an initiator, and the PID binding of that VCS (5705h) and the
+        Bound PID of vPPB 2 of the Host ES VCS say which host that VCS is
+        bound to: the binding is a Connection of pbr_sw0_host0."""
         vppb = get(api_client, f"{SWITCHES}/pbr_sw2/VCSs/0/VPPBs/1")
         assert vppb["BindingStatus"] == "BoundPhysicalPort"
         assert members(api_client, f"{FABRIC}/Connections") == \
-            [f"{FABRIC}/Connections/pbr_sw0_vcs0_vppb1_p8"]
+            [f"{FABRIC}/Connections/pbr_sw0_vcs0_vppb1_p8",
+             f"{FABRIC}/Connections/pbr_sw2_vcs0_vppb1_p2"]
         for uri in members(api_client, f"{FABRIC}/Connections"):
             conn = get(api_client, uri)
             assert conn["Links"]["InitiatorEndpoints"] == \
                 [{"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"}]
+
+    def test_vcs_role_and_pid_binding(self, api_client):
+        """VCS 0 of pbr_sw0 is a Host ES VCS, "the single Edge Switch
+        connected to the RP", and VCS 0 of pbr_sw2 a Downstream ES VCS
+        with the PID binding Get PID Binding (5705h, Table 7-126) gave."""
+        assert get(api_client, HOST_ES_VCS)["Oem"]["Cxl"] == {
+            "@odata.type": "#Cxl.v1_0_0.VirtualCXLSwitch",
+            "PBR": {"Role": "HostES"}}
+        assert get(api_client, DS_ES_VCS)["Oem"]["Cxl"] == {
+            "@odata.type": "#Cxl.v1_0_0.VirtualCXLSwitch",
+            "PBR": {"Role": "DownstreamES", "PIDBinding": {
+                "PID": 0x100, "LatencyEntryBaseUnit": 1000,
+                "LatencyEntry": 5, "BWEntryBaseUnit": 1000,
+                "BWEntry": 16}}}
+
+    def test_vdsp_links_the_downstream_es_vcs(self, api_client):
+        """vPPB 2 of the Host ES VCS, bound to the PID 060h, leads to the
+        Downstream ES VCS: its Links.Oem.Cxl.BoundVCS. The others of that
+        VCS are bound to no PID and name no VCS."""
+        vppbs = f"{HOST_ES_VCS}/VPPBs"
+        assert get(api_client, f"{vppbs}/2")["Links"] == {"Oem": {"Cxl": {
+            "@odata.type": "#Cxl.v1_0_0.VirtualPCI2PCIBridgeLinks",
+            "BoundVCS": {"@odata.id": DS_ES_VCS}}}}
+        get(api_client, DS_ES_VCS)
+        for n in (0, 1, 3):
+            vppb = get(api_client, f"{vppbs}/{n}")
+            assert "Oem" not in vppb.get("Links", {}), n
+
+    def test_zone_of_the_host_es_vcs_has_the_downstream_es(self, api_client):
+        """The Zone of the Host ES VCS involves its switch and pbr_sw2, the
+        switch of the Downstream ES VCS bound to it, and has the targets
+        bound in that VCS: so has the VCS. The Zone of the Downstream ES
+        VCS has its switch and its targets, and the target is in both."""
+        host = {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"}
+        dev0 = {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_dev0"}
+        dev2 = {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw2_dev0"}
+        zone = get(api_client, f"{FABRIC}/Zones/pbr_sw0_vcs0")
+        assert zone["Links"]["InvolvedSwitches"] == [
+            {"@odata.id": f"{SWITCHES}/pbr_sw0"},
+            {"@odata.id": f"{SWITCHES}/pbr_sw2"}]
+        assert zone["Links"]["Endpoints"] == [host, dev0, dev2]
+        assert get(api_client, HOST_ES_VCS)["Links"]["Endpoints"] == \
+            [host, dev0, dev2]
+        zone = get(api_client, f"{FABRIC}/Zones/pbr_sw2_vcs0")
+        assert zone["Links"]["InvolvedSwitches"] == [
+            {"@odata.id": f"{SWITCHES}/pbr_sw2"}]
+        assert zone["Links"]["Endpoints"] == [dev2]
+        zones = get(api_client, dev2["@odata.id"])["Links"]["Zones"]
+        assert sorted(z["@odata.id"] for z in zones) == [
+            f"{FABRIC}/Zones/pbr_sw0_vcs0", f"{FABRIC}/Zones/pbr_sw2_vcs0"]
+        for uri in (f"{SWITCHES}/pbr_sw0", f"{SWITCHES}/pbr_sw2"):
+            get(api_client, uri)
 
 
 def test_state_directory_uuid_is_not_the_mock_fm(cxl_fmd_executable, tmp_path):
@@ -630,3 +688,74 @@ def test_state_directory_uuid_is_not_the_mock_fm(cxl_fmd_executable, tmp_path):
     assert (f"the FM UUID {kept} of the state directory is not used: the "
             f"topology gives {FM_UUID}") in text, text
     assert (tmp_path / "fm-uuid").read_text() == kept + "\n"
+
+
+def no_pid_binding(vcs):
+    del vcs["pid_binding"]
+
+
+def unbound_pid_binding(vcs):
+    del vcs["pid_binding"]["pid"]
+
+
+@pytest.mark.parametrize("change, binding", [
+    (no_pid_binding, None),
+    (unbound_pid_binding, {"PID": None, "LatencyEntryBaseUnit": 1000,
+                           "LatencyEntry": 5, "BWEntryBaseUnit": 1000,
+                           "BWEntry": 16}),
+])
+def test_downstream_es_vcs_that_is_not_bound(cxl_fmd_executable, tmp_path,
+                                             change, binding):
+    """mock/pbr-fabric.json with no PID binding of the Downstream ES VCS,
+    or one that is "FFFh if unbound" (Table 7-126), and a disabled VCS 1 on
+    pbr_sw0: nothing leads to the Downstream ES VCS, which has no host. Its
+    binding is no Connection, vPPB 2 names no VCS, and the Zone of the
+    Host ES VCS has its own switch and targets only. A VCS that is not
+    enabled is of neither role."""
+    import subprocess
+    import requests
+    from conftest import PROJECT_ROOT, _find_free_port, _wait_for_service
+
+    topology = json.loads((PROJECT_ROOT / "mock" / "pbr-fabric.json").read_text())
+    change(topology["switches"][2]["vcs"][0])
+    topology["switches"][0]["vcs"].append(
+        {"vcs_id": 1, "state": 0, "upstream_port_id": 0, "vppbs": []})
+    path = tmp_path / "topology.json"
+    path.write_text(json.dumps(topology))
+    port = _find_free_port()
+    log = (tmp_path / "log").open("w+")
+    proc = subprocess.Popen([str(cxl_fmd_executable), "--mock", str(path),
+                             "--port", str(port)],
+                            stdout=log, stderr=subprocess.STDOUT)
+    base = f"http://localhost:{port}"
+
+    def get(uri):
+        response = requests.get(base + uri, timeout=30)
+        assert response.status_code == 200, (uri, response.status_code)
+        return response.json()
+
+    try:
+        assert _wait_for_service(base + "/redfish/v1"), log.read()
+        ds_es = {"Role": "DownstreamES"}
+        if binding:
+            ds_es["PIDBinding"] = binding
+        assert get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"] == ds_es
+        assert get(HOST_ES_VCS)["Oem"]["Cxl"]["PBR"] == {"Role": "HostES"}
+        assert get(f"{SWITCHES}/pbr_sw0/VCSs/1")["Oem"]["Cxl"]["PBR"] == \
+            {"Role": "None"}
+        assert "Oem" not in get(f"{HOST_ES_VCS}/VPPBs/2").get("Links", {})
+        assert [m["@odata.id"] for m in
+                get(f"{FABRIC}/Connections")["Members"]] == \
+            [f"{FABRIC}/Connections/pbr_sw0_vcs0_vppb1_p8"]
+        zone = get(f"{FABRIC}/Zones/pbr_sw0_vcs0")
+        assert zone["Links"]["InvolvedSwitches"] == [
+            {"@odata.id": f"{SWITCHES}/pbr_sw0"}]
+        assert zone["Links"]["Endpoints"] == [
+            {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"},
+            {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_dev0"}]
+        zones = get(f"{FABRIC}/Endpoints/pbr_sw2_dev0")["Links"]["Zones"]
+        assert zones == [{"@odata.id": f"{FABRIC}/Zones/pbr_sw2_vcs0"}]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        log.close()

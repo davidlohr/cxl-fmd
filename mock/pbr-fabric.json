@@ -28,8 +28,11 @@
         "",
         "VCS 0 of pbr_sw2 is a Downstream ES VCS: its USP ID is its Fabric",
         "Port (Table 7-34). vPPB 2 of VCS 0 of pbr_sw0 is a vDSP bound to the",
-        "PID of that Fabric Port, 060h (Binding Status 04h, Bound PID).",
-        "A Downstream ES VCS makes no host: the only one is pbr_sw0_host0."
+        "PID of that Fabric Port, 060h (Binding Status 04h, Bound PID), and",
+        "VCS 0 of pbr_sw2 is bound to the Host Edge PID of the USP of VCS 0 of",
+        "pbr_sw0, 100h (Get PID Binding, 5705h): the two halves of one binding",
+        "(Section 7.7.12.3). A Downstream ES VCS makes no host: the only one is",
+        "pbr_sw0_host0, which is the host of both VCSs."
     ],
     "version": 1,
     "id": "pbr_fabric",
@@ -177,6 +180,11 @@
                     "vcs_id": 0,
                     "state": 1,
                     "upstream_port_id": 4,
+                    "pid_binding": {
+                        "pid": "0x100",
+                        "latency": {"base": "0x3e8", "entry": 5},
+                        "bandwidth": {"base": "0x3e8", "entry": 16}
+                    },
                     "vppbs": [
                         {"vppb_id": 0, "binding_status": "unbound"},
                         {"vppb_id": 1, "binding_status": "bound_physical_port", "bound_port_id": 2},

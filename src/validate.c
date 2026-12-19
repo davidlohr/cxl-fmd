@@ -1329,8 +1329,7 @@ static void check_pids(struct validation *v)
 	 * may report it as the Bound PID, "PID of the bound vPPB, as defined
 	 * in Section 7.7.12.3" (Table 7-34), of the vUSP, vPPB 0 ("the USP
 	 * vPPB, then the DSP vPPBs", Section 7.1.4), and that is a Host Edge
-	 * Port's PID. A Downstream ES VCS is an enabled one whose USP ID is
-	 * "the current VCS's fabric physical Port ID" (Table 7-34). A PID
+	 * Port's PID (fmd_vcs_ds_es() says which VCS is one). A PID
 	 * that nothing read has may be that of a switch that was not read; in
 	 * a mock topology, which is all of a fabric, only while a PBR switch
 	 * of it is not this FM's to read.
@@ -1351,9 +1350,7 @@ static void check_pids(struct validation *v)
 			const struct fmd_vcs *vcs = &sw->vcs[c];
 			const struct fmd_port *usp =
 				fmd_switch_find_port(sw, vcs->upstream_port_id);
-			bool enabled = vcs->state == VCS_ENABLED;
-			bool ds_es = enabled && usp &&
-				     usp->state == FMD_PORT_FABRIC;
+			bool ds_es = fmd_vcs_ds_es(sw, vcs);
 			/*
 			 * Known not to be one: enabled, as its USP ID is "Valid
 			 * only when the VCS is enabled" (Table 7-34), and on a
@@ -1361,7 +1358,7 @@ static void check_pids(struct validation *v)
 			 * port Disabled, in a bind or an unbind, or reserved,
 			 * says nothing of what the VCS is.
 			 */
-			bool not_ds_es = enabled && usp &&
+			bool not_ds_es = vcs->state == VCS_ENABLED && usp &&
 					 (usp->state == FMD_PORT_USP ||
 					  usp->state == FMD_PORT_DSP);
 
@@ -1400,6 +1397,39 @@ static void check_pids(struct validation *v)
 						vppb->bound_pbr_id);
 					continue;
 				}
+				/* one binding, read twice: said of the VCS below */
+				if (vusp && vcs->pid_binding.read &&
+				    vcs->pid_binding.pid == vppb->bound_pbr_id)
+					continue;
+				/*
+				 * The Bound PID of the vUSP is "PID of the bound
+				 * vPPB, as defined in Section 7.7.12.3" (Table
+				 * 7-34): the binding Get PID Binding reads. The
+				 * two are separate commands, and a binding made
+				 * between them reads as two: warned of, and each
+				 * PID still checked for itself. So is one that
+				 * Get PID Binding read unbound ("FFFh if
+				 * unbound", Table 7-126).
+				 */
+				if (vusp && vcs->pid_binding.read &&
+				    vcs->pid_binding.pid == FMD_PID_NONE)
+					doubtful(v, "Get VCS Info, Table 7-34, and "
+						 "Assigning and Binding PIDs, Section "
+						 "7.7.12.3", "%s: VCS %d is unbound (Get "
+						 "PID Binding), and its vUSP, vPPB 0, is "
+						 "bound to the PID %03xh (Get VCS Info): "
+						 "one binding, read twice, that does not "
+						 "agree", sw->base.id, vcs->vcs_id,
+						 vppb->bound_pbr_id);
+				else if (vusp && vcs->pid_binding.read)
+					doubtful(v, "Get VCS Info, Table 7-34, and "
+						 "Assigning and Binding PIDs, Section "
+						 "7.7.12.3", "%s: VCS %d is bound to the "
+						 "PID %03xh (Get PID Binding), and its vUSP, "
+						 "vPPB 0, to the PID %03xh (Get VCS Info): "
+						 "one binding, read twice, that does not "
+						 "agree", sw->base.id, vcs->vcs_id,
+						 vcs->pid_binding.pid, vppb->bound_pbr_id);
 				for (int i = 0; i < n; i++) {
 					if (use[i].pid != vppb->bound_pbr_id)
 						continue;
@@ -1437,6 +1467,32 @@ static void check_pids(struct validation *v)
 						"switch", sw->base.id, vppb->vppb_id,
 						vcs->vcs_id, vppb->bound_pbr_id);
 			}
+
+			/*
+			 * The other half: "a binding command is sent to the
+			 * Downstream ES, assigning the PID of the Host edge
+			 * port to a Downstream ES VCS" (Section 7.7.12.3), of
+			 * a Host ES, "an Edge Switch other than the Host ES"
+			 * being a Downstream ES (Table 1-1)
+			 */
+			const struct fmd_pid_binding *b = &vcs->pid_binding;
+			bool known = false, host_edge = false;
+
+			if (!b->read || b->pid == FMD_PID_NONE)
+				continue;
+			for (int i = 0; i < n; i++) {
+				if (use[i].pid != b->pid)
+					continue;
+				known = true;
+				if (use[i].kind == PID_OF_HOST_EDGE && use[i].sw != sw)
+					host_edge = true;
+			}
+			if (host_edge || (!known && !all_read))
+				continue;
+			invalid(v, "Assigning and Binding PIDs, Section 7.7.12.3",
+				"%s: VCS %d is bound to the PID %03xh, which is not "
+				"the PID of a Host Edge Port of another switch",
+				sw->base.id, vcs->vcs_id, b->pid);
 		}
 	}
 	free(use);
