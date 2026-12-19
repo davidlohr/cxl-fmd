@@ -867,6 +867,44 @@ int fmd_journal_pbr_drt(struct fmd_ctx *ctx, const char *id,
 			 "replaced", drt_json(replaced, n)));
 }
 
+/* A PID Assignment List: [PID, Target ID, Instance ID] each (Table 7-124) */
+static json_t *pids_json(const struct cxlmi_cmd_fmapi_pid_assignment *list,
+			 unsigned int n)
+{
+	json_t *a = json_array();
+
+	for (unsigned int i = 0; a && i < n; i++)
+		json_array_append_new(a, json_pack("[i, i, i]",
+						   list[i].pid & FMD_PID_MASK,
+						   list[i].target_id,
+						   list[i].instance_id));
+	return a;
+}
+
+/*
+ * What is asked is the request of Table 7-123: the Operation, which is 0,
+ * Assign PID, and the PID Assignment List. There is no baseline: a PID is
+ * assigned to a target that has none. The path is how the switch was
+ * reached then, as text for the operator.
+ */
+int fmd_journal_pbr_pids(struct fmd_ctx *ctx, const char *id,
+			 const struct fmd_switch *sw,
+			 const struct cxlmi_cmd_fmapi_pid_assignment *list,
+			 unsigned int n)
+{
+	char path[128];
+
+	if (!ctx->journal)
+		return 0;
+	fmd_path_format(&sw->path, path, sizeof(path));
+	return journal_intent(ctx, id, json_pack(
+		"{s:s, s:o, s:{s:s, s:i, s:o}}",
+		"kind", "pbr_pids",
+		"dev", dev_json(&sw->base),
+		"scope", "path", path, "operation", 0,
+			 "assignments", pids_json(list, n)));
+}
+
 /* ---- start-up ---- */
 
 static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
@@ -1183,6 +1221,80 @@ static void recover_pbr_drt(struct fmd_ctx *ctx, const char *id,
 	fmd_journal_end(ctx, id, FMD_DRT_FAILED);
 }
 
+/*
+ * A Configure PID Assignment whose record has no end: sent or not, carried
+ * out or not. The switch says which: its targets are read once (Get PID
+ * Target List, 5703h), along its path as discovery found it, and the record
+ * ends on whether each target of the record has the PID it was to be
+ * assigned. A switch that is not this FM's, or that cannot be asked, keeps
+ * its record. Nothing is assigned from the record: a target that has no
+ * PID is assigned one as any is (fmd_pbr_assign_pids()), with a record of
+ * its own.
+ */
+static void recover_pbr_pids(struct fmd_ctx *ctx, const char *id,
+			     const json_t *rec)
+{
+	const json_t *scope = json_object_get(rec, "scope");
+	const json_t *want = json_object_get(scope, "assignments"), *e;
+	struct fmd_component *c = find_dev(ctx, rec);
+	size_t n = json_array_size(want), i;
+	struct fmd_switch *sw;
+	bool same = true;
+	int rc;
+
+	if (!c || c->type != FMD_COMPONENT_SWITCH) {
+		fmd_warn(ctx, "journal: %s: Configure PID Assignment of a "
+			 "switch not found: kept for the next start", id);
+		return;
+	}
+	sw = fmd_to_switch(c);
+	if (!c->ep || sw->pbr.owner != FMD_PBR_SELF || sw->pbr.incomplete ||
+	    sw->pbr.unreachable) {
+		fmd_warn(ctx, "journal: %s: Configure PID Assignment of %s: it "
+			 "is not read as a PBR switch of this FM, and its "
+			 "targets are not: kept for the next start", id, c->id);
+		return;
+	}
+	if (!n) {
+		fmd_err(ctx, "journal: %s: Configure PID Assignment of %s: the "
+			"record names no target: " FMD_PIDS_FAILED, id, c->id);
+		fmd_journal_end(ctx, id, FMD_PIDS_FAILED);
+		return;
+	}
+	rc = fmd_pbr_targets_read(ctx, sw);
+	if (rc) {
+		fmd_warn(ctx, "journal: %s: Configure PID Assignment of %s: Get "
+			 "PID Target List failed (%d): kept for the next start",
+			 id, c->id, rc);
+		return;
+	}
+	json_array_foreach(want, i, e) {
+		json_int_t pid = json_integer_value(json_array_get(e, 0));
+		json_int_t target = json_integer_value(json_array_get(e, 1));
+		json_int_t instance = json_integer_value(json_array_get(e, 2));
+		bool has = false;
+
+		for (int k = 0; k < sw->pbr.ntargets && !has; k++) {
+			const struct fmd_pid_target *t = &sw->pbr.targets[k];
+
+			has = t->target_id == target &&
+			      t->instance == instance && t->pid == pid;
+		}
+		same &= has;
+	}
+	if (same) {
+		fmd_info(ctx, "journal: %s: Configure PID Assignment of %s: its "
+			 "%zu target(s) have the PIDs they were to be "
+			 "assigned: " FMD_PIDS_DONE, id, c->id, n);
+		fmd_journal_end(ctx, id, FMD_PIDS_DONE);
+		return;
+	}
+	fmd_warn(ctx, "journal: %s: Configure PID Assignment of %s: not each "
+		 "of its %zu target(s) has the PID it was to be assigned: "
+		 FMD_PIDS_FAILED, id, c->id, n);
+	fmd_journal_end(ctx, id, FMD_PIDS_FAILED);
+}
+
 void fmd_journal_recover(struct fmd_ctx *ctx)
 {
 	struct fmd_journal *j = ctx->journal;
@@ -1210,6 +1322,8 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 			recover_pbr_claim(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_drt"))
 			recover_pbr_drt(ctx, id, rec);
+		else if (!strcmp(kind, "pbr_pids"))
+			recover_pbr_pids(ctx, id, rec);
 		else
 			fmd_err(ctx, "journal: %s: an operation of kind \"%s\" "
 				"is not known: kept", id, kind);

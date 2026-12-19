@@ -699,7 +699,9 @@ switch that is not `Self`, or is `Incomplete`):
 | `PID` | PID, Bits[11:0] | The PID assigned; 4095 (FFFh) "if unassigned", as the property is not nullable in Switch_v1 |
 
 `PID` is read-write in Switch_v1, and cxl-fmd does not assign a PID
-through it: a `PATCH` of a `Switch` is `405`. `CXL/MaxSupportedPIDs` is not
+through it: a `PATCH` of a `Switch` is `405`. With `--pbr-manage` cxl-fmd
+assigns one itself to each target that has none (see item 15 of "Known
+Gaps"), and the list is served as read after that. `CXL/MaxSupportedPIDs` is not
 served, no field of the CXL specification giving it.
 
 A `Port` of a switch whose PID targets were read, or that received a link
@@ -2483,6 +2485,20 @@ require a task to outlive a restart.
     and what is missing is written then. The record is kept for the next
     start if the switch is not found, is not read as a PBR switch of
     cxl-fmd's, or does not answer.
+  - a Configure PID Assignment (5704h, sent only with `--pbr-manage`; a
+    record of kind `pbr_pids`, with the switch, its path, the Operation,
+    which is 0, Assign PID, and the assignments, each as `[PID, Target
+    ID, Instance ID]` of Table 7-124) holds nothing either. Its record is
+    on the disk before it is sent, and ends in the same run on what Get
+    PID Target List (5703h) shows after it: `done` if each target has
+    the PID asked for, `failed` if one has not. If the list cannot be
+    read then, it ends `done` if the switch returned Success and
+    `unknown` otherwise. For a record left open the list is read, and
+    the record ends `done` or `failed` the same way. No PID is assigned
+    from a record: a target with no PID is assigned one as any is, with
+    a record of its own. The record is kept for the next start if the
+    switch is not found, is not read as a PBR switch of cxl-fmd's, or
+    does not answer.
 - A `DELETE` of the monitor of a task taken up again ends it while no read
   has (`204`; its monitor `GET` has `Allow: GET, DELETE`), and frees what
   it held: nothing is sent. A task whose switch or device is not found at
@@ -2977,9 +2993,34 @@ In summary:
     DRT and the entry, and the routing is tried again at later re-scans
     (the next, then with 1, 3, 7 and 15 let pass), when only what is
     missing is written. Each Set DRT is recorded in the operation
-    journal before it is sent. The PIDs of Edge Ports and Fabric Ports
-    are not assigned or routed yet, and a route is not moved when a
-    link goes down. A switch assigned its PID by a discovery or re-scan
+    journal before it is sent. With `--pbr-manage` and a journal the
+    ports of the `Self` switches are assigned PIDs too (Configure PID
+    Assignment, 5704h, Tables 7-123 and 7-124, Operation Assign PID):
+    each target of `CXL/PIDTargetList` that is a Fabric Port, a Host
+    Edge Port or a Downstream Edge Port, has the Instance ID 0 and has
+    no PID gets the lowest PID of `--pbr-pids` that cxl-fmd has not
+    seen in use, which is never the FM's, and that no DPID Routing
+    Table of a `Self` switch has a valid entry for (Get DRT; none is
+    assigned while a table cannot be read). Each gets a PID of its own,
+    Fabric Ports too: they may share one (Section 7.7.13.4), but "PID
+    has already been assigned to another target within the switch" is
+    an Invalid Input of the command. The further PIDs of a Host Edge
+    Port are not assigned. It is done by a discovery or re-scan that
+    has no switch left to find, claim or route (and none that did not
+    answer and is tried again later, until it has failed seven times
+    and is asked every sixteenth re-scan only: the PID of a switch that
+    is not found yet is not known to be in use), as many targets in one
+    command as the switch's message limit has room for, each command
+    recorded in the journal first, and the list is read again after it.
+    A PID the switch refuses is not asked for again; the target is
+    tried with another at the next re-scan, three times in all, and is
+    then left with 4095 until cxl-fmd is restarted (when a command for
+    several targets is refused, each is asked for alone from then on,
+    as nothing says which was). A command that fails otherwise is sent
+    again at later re-scans with the same backoff, eight times in all.
+    The switch "does not update the corresponding DRT entries" for
+    these PIDs (Section 7.7.13.5), and cxl-fmd does not route them yet;
+    a route is not moved when a link goes down either. A switch assigned its PID by a discovery or re-scan
     is routed by the next. A discovery or
     re-scan sends about 64 commands to find and read new switches, and
     the next re-scan goes on where it stopped. At a re-scan nothing is

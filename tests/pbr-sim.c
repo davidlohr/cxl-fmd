@@ -62,6 +62,22 @@
  *   switches give the same handles. A Clear Event Records with no handle
  *   and without Clear All Events, or with a reserved flag, fails with
  *   Invalid Input. A record has no timestamp (0).
+ * - Configure PID Assignment is carried out whole or not at all: if one
+ *   entry of its PID Assignment List is refused, none is assigned or
+ *   cleared. Besides the two conditions the specification gives for
+ *   Invalid Input (a target that is invalid, which here is a Target ID the
+ *   switch has not or another Instance ID than 0, and a PID that another
+ *   target of the switch has), a reserved Operation, the PID FFFh in an
+ *   Assign PID, and one PID for two targets of the same list are refused
+ *   with it. Two Fabric Ports are not let share a PID either, though "a
+ *   fabric port may be assigned one PID that can be shared among multiple
+ *   fabric ports" (Section 7.7.13.4): the text of the command has no such
+ *   exception. A PID is not compared with the PID of the switch itself.
+ *   Assigning a target the PID it has succeeds. A Clear PID does not look
+ *   at the PID of an entry. Reserved bits are not looked at. A test can
+ *   give a switch targets that are not ports (sim_add_target()): a second
+ *   PID of a port, or one of a reserved type. They are listed after the
+ *   ports and take any PID but FFFh, with no check of who else has it.
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -103,6 +119,7 @@ static const uint16_t sim_opcodes[] = {
 	0x5701,		/* Fabric Crawl Out: as the hops of a tunnel */
 	0x5702,		/* Get PBR Link Partner Info */
 	0x5703,		/* Get PID Target List */
+	0x5704,		/* Configure PID Assignment */
 	0x5707,		/* Get Table Descriptors */
 	0x5100,		/* Identify Switch Device */
 	0x5101,		/* Get Physical Port State */
@@ -676,9 +693,102 @@ static uint16_t cmd_pid_targets(const struct sim_switch *s, const uint8_t *in,
 		t[0x5] = p->num;		/* Physical Port ID */
 		put16(t + 0x6, p->pid);		/* PID, "FFFh if unassigned" */
 	}
-	put16(out + 0x0, s->nports);		/* Total Number of Targets */
+	/* the targets that are not ports, after them */
+	for (unsigned int i = start > (unsigned int)s->nports ?
+			      start - (unsigned int)s->nports : 0;
+	     start + n >= (unsigned int)s->nports &&
+	     i < (unsigned int)s->ntargets && n < max; i++, n++) {
+		const struct sim_target *x = &s->target[i];
+		uint8_t *t = out + 0x4 + n * 0x8;
+
+		put16(t + 0x0, x->id);
+		t[0x2] = x->type & 0x7;
+		t[0x3] = x->instance;
+		t[0x4] = 0;
+		t[0x5] = x->port;
+		put16(t + 0x6, x->pid);
+	}
+	/* Total Number of Targets */
+	put16(out + 0x0, (unsigned int)(s->nports + s->ntargets));
 	put16(out + 0x2, n);			/* Number of Targets */
 	*out_size = 0x4 + n * 0x8;
+	return RC_SUCCESS;
+}
+
+/*
+ * Configure PID Assignment (5704h): Tables 7-123 and 7-124. It has no
+ * output payload. "This command does not update the corresponding DRT
+ * entries for assigned or cleared PIDs": no table is touched. It "shall
+ * return Invalid Input" if a "specified target is invalid" or a "PID has
+ * already been assigned to another target within the switch".
+ */
+/* The target that is not a port with the Target ID @id and @instance */
+static struct sim_target *sim_target_find(struct sim_switch *s, unsigned int id,
+					  unsigned int instance)
+{
+	for (int i = 0; i < s->ntargets; i++)
+		if (s->target[i].id == id && s->target[i].instance == instance)
+			return &s->target[i];
+	return NULL;
+}
+
+static uint16_t cmd_pid_assign(struct sim_fabric *sim, struct sim_switch *s,
+			       const uint8_t *in, size_t in_size)
+{
+	unsigned int op, n;
+
+	if (in_size < 0x4)
+		return RC_INVALID_PAYLOAD_LEN;
+	op = in[0x0] & 0x7;			/* Operation, Bits[2:0] */
+	n = get16(in + 0x2);			/* Number of Targets */
+	if (in_size != 0x4 + 5 * (size_t)n)
+		return RC_INVALID_PAYLOAD_LEN;
+	if (op > 1)				/* "reserved" */
+		return RC_INVALID_INPUT;
+	for (unsigned int i = 0; i < n; i++) {
+		const uint8_t *e = in + 0x4 + 5 * i;
+		unsigned int pid = get16(e + 0x0) & 0x0fff;	/* PID */
+		unsigned int target = get16(e + 0x2);		/* Target ID */
+
+		/*
+		 * Instance ID: a port is one target, with one PID. A
+		 * target that is not a port is named by both (sim_add_target()).
+		 */
+		if (sim_target_find(s, target, e[0x4])) {
+			if (!op && pid == SIM_PID_NONE)
+				return RC_INVALID_INPUT;
+			continue;
+		}
+		if (target >= (unsigned int)s->nports || e[0x4])
+			return RC_INVALID_INPUT;
+		if (op)
+			continue;
+		if (pid == SIM_PID_NONE)
+			return RC_INVALID_INPUT;
+		for (unsigned int j = 0; j < (unsigned int)s->nports; j++)
+			if (j != target && s->port[j].pid == pid)
+				return RC_INVALID_INPUT;
+		for (unsigned int k = 0; k < i; k++) {
+			const uint8_t *o = in + 0x4 + 5 * k;
+
+			if (get16(o + 0x2) != target &&
+			    (get16(o + 0x0) & 0x0fff) == pid)
+				return RC_INVALID_INPUT;
+		}
+	}
+	for (unsigned int i = 0; i < n; i++) {
+		const uint8_t *e = in + 0x4 + 5 * i;
+		struct sim_target *x = sim_target_find(s, get16(e + 0x2), e[0x4]);
+		uint16_t pid = op ? SIM_PID_NONE : get16(e + 0x0) & 0x0fff;
+
+		if (x)
+			x->pid = pid;
+		else
+			s->port[get16(e + 0x2)].pid = pid;
+	}
+	s->pid_assigns++;
+	/* the far end of a link is sent the PID its port has now */
+	sim_vdms(sim);
 	return RC_SUCCESS;
 }
 
@@ -983,6 +1093,8 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_link_partners(s, in, in_size, out, out_size);
 	case 0x5703:
 		return cmd_pid_targets(s, in, in_size, out, out_size);
+	case 0x5704:
+		return cmd_pid_assign(sim, s, in, in_size);
 	case 0x5707:
 		return cmd_table_descs(s, in, in_size, out, out_size);
 	case 0x5100:
@@ -1369,6 +1481,25 @@ void sim_own(struct sim_fabric *sim, int sw, uint16_t pid, uint16_t fm_pid,
 	if (s->primary_pid != SIM_PID_NONE && fm_uuid)
 		memcpy(s->primary_uuid, fm_uuid, sizeof(s->primary_uuid));
 	sim_vdms(sim);
+}
+
+struct sim_target *sim_add_target(struct sim_fabric *sim, int sw, uint16_t id,
+				  uint8_t type, uint8_t instance, uint8_t port)
+{
+	struct sim_switch *s;
+	struct sim_target *x;
+
+	if (sw < 0 || sw >= sim->nsw)
+		return NULL;
+	s = &sim->sw[sw];
+	if (s->ntargets >= SIM_MAX_TARGETS)
+		return NULL;
+	x = &s->target[s->ntargets++];
+	*x = (struct sim_target) {
+		.id = id, .type = type, .instance = instance, .port = port,
+		.pid = SIM_PID_NONE,
+	};
+	return x;
 }
 
 void sim_port_pid(struct sim_fabric *sim, int sw, uint8_t num, uint16_t pid)

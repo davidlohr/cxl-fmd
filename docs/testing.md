@@ -188,6 +188,11 @@ What the simulator models, each from the CXL r4.0 text it names:
   each Invalid Input condition.
 - **PIDs**, of a switch (0700h) and of its ports (5703h), and the DRT
   descriptors (5707h) with the ports that use each DRT.
+- **Configure PID Assignment** (5704h, Tables 7-123 and 7-124): Assign PID
+  and Clear PID of the ports, with its two Invalid Input conditions (a
+  target that is invalid, a PID that another target of the switch has). No
+  DRT entry changes with it, and the far end of a link is sent the PID its
+  port has now.
 - **DRT entries**: Get DRT (5708h) and Set DRT (5709h), with the entry of
   Table 7-133. A test can set one with `sim_drt_set()` as well, as a fabric
   that was routed before its FM started has them.
@@ -241,6 +246,10 @@ switch too, so that the entries cxl-fmd writes for its own PID are needed
 for an answer.
 A switch has no Dynamic Capacity Event Log, holds 8 records in a log and
 returns 3 of them at a time.
+A Configure PID Assignment is carried out whole or not at all, a port is
+one target with the Instance ID 0, and two Fabric Ports are not let share a
+PID. A test can give a switch targets that are not ports, a second PID of a
+port or one of a reserved type (`sim_add_target()`).
 
 `sim_check_invariants()` says what has to hold of a fabric whatever its FM
 did to it, and counts what does not: every request came along a path the
@@ -253,7 +262,7 @@ the first switch, and that of the FM, back to it; and no two of the FM's,
 itself, its switches and their ports, have one PID, but for Fabric Ports of
 one switch.
 
-Not modelled yet: RGTs, Configure PID Assignment (5704h), PID bindings
+Not modelled yet: RGTs, PID bindings
 (5705h, 5706h), VCSs and what is bound to them, devices, Get Response
 Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h),
 background operations (0002h), GFDs, and hops made with the Tunnel
@@ -324,6 +333,30 @@ links of two switches swapped and no re-scan since, no record of the one is
 cleared or kept as the other's. And only no answer along a path keeps the
 other logs of a switch from being asked for (`test_events_other_logs`): not
 Busy, and not a switch on its own endpoint.
+With `--pbr-manage`
+again (`test_pids_*`), the targets of its switches that have no PID are
+assigned one: by a pass with nothing else to do, the lowest PIDs that
+nothing has, the Configure PID Assignment checked byte by byte against
+Tables 7-123 and 7-124 (the byte at 1h, which Table 7-123 has no field
+for, is 0), recorded in the journal before it is sent, and the list read
+again after it, with no DRT entry written for the PIDs; in as many commands
+as the message limit asks for, and no more of them than the pass may spend;
+none without the option, without a journal, with no PID free or with a
+record that cannot be synced; a request refused for a PID that a target got
+unseen is followed by one request for each target, with PIDs that are free
+then; a target whose PID is refused three times is left with none, and the
+PIDs refused are not asked for again; Retry Required is followed by the
+same request, with backoff; a reply that is lost is made up for by the list
+read after it; and a Configure PID Assignment under way when cxl-fmd stops
+ends, at the next start, on what Get PID Target List shows. Only a port
+with the Instance ID 0 is assigned one, a command refused does not keep the
+next one of the same pass from being sent, and a switch without the command
+is asked once (`test_pids_policy`); a PID that a DRT has a valid entry for
+is not given to a port, and none is assigned while a table cannot be read
+(`test_pids_routed`); and none is assigned while a switch may still be
+found, in the passes between two tries of one that does not answer
+(`test_pids_pending`, `test_pids_pending_port`), which is not waited for
+without end.
 
 ## Mock Topologies
 

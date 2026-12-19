@@ -673,6 +673,30 @@ struct fmd_pid_target {
 };
 
 /*
+ * How many PIDs cxl-fmd asks a switch to assign to one target, each of
+ * which the switch refused (fmd_pbr_assign_pids()), before the target is
+ * left with none. The number is cxl-fmd's.
+ */
+#define FMD_PBR_PID_TRIES 3
+
+/*
+ * What cxl-fmd keeps of a target it asked a PID for and that did not get
+ * it, by the Target ID and the Instance ID: see fmd_pbr_assign_pids(). A
+ * Configure PID Assignment asked for pid_asked, and the list has not been
+ * read since (asked): the target may have it. And the PIDs the switch
+ * refused to assign to it, tries of them. All are in use, to
+ * fmd_pbr_pid_map().
+ */
+struct fmd_pid_try {
+	uint16_t target_id;
+	uint8_t instance;
+	bool asked;
+	uint16_t pid_asked;
+	uint8_t tries;
+	uint16_t refused[FMD_PBR_PID_TRIES];
+};
+
+/*
  * A DPID Routing Table or a Routing Group Table of a PBR switch, as Get
  * Table Descriptors (5707h) gives it: Table 7-130. active_ports is the
  * Active Port Mask, the ports that "actively use" the table: "Bit position
@@ -873,6 +897,18 @@ struct fmd_switch {
 		 * fmd_pbr_pid_conflicts()
 		 */
 		bool pid_conflict;
+		/*
+		 * fmd_pbr_assign_pids(): a Configure PID Assignment failed
+		 * for the moment, and when the next is sent; one of several
+		 * targets was refused, and each is asked for on its own until
+		 * all have a PID; and it was said that no PID is free.
+		 */
+		struct fmd_retry pids_retry;
+		bool pids_single;
+		bool pids_none_said;
+		/* the targets that did not get a PID asked for: allocated */
+		struct fmd_pid_try *pid_tries;
+		int npid_tries;
 		/*
 		 * What fmd_pbr_switch_read() read last, of a switch whose
 		 * primary FM is this one; none of it otherwise. (Of such a
@@ -2230,7 +2266,8 @@ struct fmd_ctx {
 			char sw[FMD_MAX_ID_LEN];
 			int port;
 		} cursor;
-		/* said once: no route is written without a journal */
+		/* said once: no route is written, and no port is assigned a
+		 * PID, without a journal */
 		bool no_journal_said;
 	} pbr;
 };
@@ -2861,6 +2898,23 @@ int fmd_journal_pbr_drt(struct fmd_ctx *ctx, const char *id,
 			const struct cxlmi_cmd_fmapi_drt_entry *entries,
 			const struct cxlmi_cmd_fmapi_drt_entry *replaced);
 /*
+ * Configure PID Assignment (5704h) of @sw, about to be sent along the
+ * switch's path: an Assign PID of the @n entries of @list, each to a target
+ * that has no PID. It ends on what Get PID Target List (5703h), read after
+ * the command, shows: FMD_PIDS_DONE if every target has the PID it was to
+ * have, FMD_PIDS_FAILED if one has not. If the list could not be read it
+ * ends on what the command returned: FMD_PIDS_DONE for Success, and
+ * FMD_PIDS_UNKNOWN for anything else, as nothing says how much of a list
+ * a switch that refuses it has carried out.
+ */
+#define FMD_PIDS_DONE    "done"
+#define FMD_PIDS_FAILED  "failed"
+#define FMD_PIDS_UNKNOWN "unknown"
+int fmd_journal_pbr_pids(struct fmd_ctx *ctx, const char *id,
+			 const struct fmd_switch *sw,
+			 const struct cxlmi_cmd_fmapi_pid_assignment *list,
+			 unsigned int n);
+/*
  * The operation of record @id is over, @result saying how: written, not
  * synced (a record lost only has a restart look again). Nothing for an @id
  * with no record.
@@ -3084,8 +3138,78 @@ int fmd_pbr_link_partners(struct fmd_ctx *ctx, struct fmd_switch *sw,
  */
 int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
-/* Free what fmd_pbr_switch_read() read of a switch, which then has none */
+/*
+ * Free what fmd_pbr_switch_read() read of a switch, which then has none,
+ * and what fmd_pbr_assign_pids() kept of its targets
+ */
 void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr);
+
+/* What is kept of target @target_id, @instance of @sw; NULL if nothing */
+static inline const struct fmd_pid_try *
+fmd_pbr_pid_try(const struct fmd_switch *sw, uint16_t target_id,
+		uint8_t instance)
+{
+	for (int i = 0; i < sw->pbr.npid_tries; i++) {
+		if (sw->pbr.pid_tries[i].target_id == target_id &&
+		    sw->pbr.pid_tries[i].instance == instance)
+			return &sw->pbr.pid_tries[i];
+	}
+	return NULL;
+}
+
+/*
+ * Get PID Target List (5703h) of @sw alone, as fmd_pbr_switch_read() reads
+ * it: 0, -EAGAIN if it failed for the moment, and -ENOTSUP if the switch
+ * has the command not, and is incomplete from here on. Nothing is sent,
+ * and -ENOTSUP returned, if @sw is not read as a PBR switch of this FM.
+ */
+int fmd_pbr_targets_read(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * Assign a PID to each target of @sw that has none (Configure PID
+ * Assignment, 5704h, CXL r4.0 Tables 7-123 and 7-124, Operation Assign
+ * PID), under --pbr-manage and with a journal only; of a switch that is
+ * read as a PBR switch of this FM, along its path. Called by
+ * fmd_pbr_sync(), which says when.
+ *
+ * Which targets: each of Get PID Target List (5703h) that is a Fabric
+ * Port, a Host Edge Port or a Downstream Edge Port, has the Instance ID 0
+ * and the PID FFFh, "FFFh if unassigned" (Table 7-122). The further PIDs
+ * of a Host Edge Port ("may be assigned more than one PID") are for what
+ * is bound to it, and are not assigned here. Each gets a PID of its own,
+ * a Fabric Port too, though those of a switch may share one: "PID has
+ * already been assigned to another target within the switch" is an
+ * Invalid Input of the command.
+ *
+ * Which PIDs: the lowest of --pbr-pids that nothing known has
+ * (fmd_pbr_pid_map(), fmd_pid_alloc()), so never the PID of the FM. With
+ * none free the targets that are left keep FFFh, which is said once.
+ *
+ * As many targets go in one command as the switch's Message Payload limit
+ * has room for, each command with its record (fmd_journal_pbr_pids()),
+ * synced before it is sent. Then the list is read again, whatever the
+ * commands returned, and that says which targets have their PID. The
+ * switch "does not update the corresponding DRT entries": no route is
+ * written here.
+ *
+ * A target that has not the PID asked for:
+ *  - after Invalid Input, or Success, of a command for it alone: the PID
+ *    is not asked for again, of any switch, and the target is tried with
+ *    another at the next pass, FMD_PBR_PID_TRIES times in all; then it is
+ *    left with none, until cxl-fmd is restarted;
+ *  - after Invalid Input, or Success, of a command for several: nothing
+ *    says which entry was refused, so each target of the switch is asked
+ *    for alone from then on, until all have a PID;
+ *  - after anything else (Retry Required, Busy, Internal Error, no
+ *    response): tried again, with backoff (pbr.pids_retry), and after
+ *    FMD_RETRY_MAX of those in a row not before cxl-fmd is restarted.
+ *    Unsupported is the last try at once.
+ * If the list cannot be read after a command, the PIDs asked for are in
+ * use until it is, and nothing is assigned to the switch before.
+ *
+ * Returns how many commands it sent, the readings of the list included.
+ */
+int fmd_pbr_assign_pids(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
 /*
  * The Link Partner ID @sw sends: the first 16 bytes of its Identify Output
@@ -3182,6 +3306,15 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
  * of the port, reach_retry of the switch), and never given up, but for a
  * switch that was sent a claim that could not be kept for it, and for one
  * that cannot be added as a component has its name.
+ *
+ * Under --pbr-manage, and with a journal, a pass that looked at every port
+ * and had nothing to send for it, with no switch to find, claim, read or
+ * route, assigns a PID to each target of the switches it reads that has
+ * none: fmd_pbr_assign_pids(), the switches in the order above. The
+ * switches come first: a PID of --pbr-pids that a switch not found yet has
+ * is not known to be in use. Each Configure PID Assignment, and each
+ * reading of the list for it, counts 1 of what the pass may spend, and a
+ * switch is begun while something of that is left.
  *
  * A pass spends FMD_PBR_PASS_BUDGET at the most (see there), and the next
  * one goes on with the port after the last this one looked at, around to

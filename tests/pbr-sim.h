@@ -20,7 +20,8 @@
  *   (sim_set_fm()): there is one FM under test.
  * - Claim Ownership (0701h) and its Invalid Input rules (Section
  *   8.2.10.8.2).
- * - PIDs: of a switch (0700h) and of its ports (5703h).
+ * - PIDs: of a switch (0700h) and of its ports (5703h), which Configure
+ *   PID Assignment (5704h) assigns and clears.
  * - Fabric Ports and the links between them, and what each end received
  *   from the other in its latest Link Partner Info VDM (5702h).
  * - DRTs (5707h for their descriptors, 5708h and 5709h for their entries).
@@ -39,9 +40,9 @@
  * - The four event logs of a switch (Get Event Records, 0100h, and Clear
  *   Event Records, 0101h): a test puts a record in one with sim_event().
  *
- * What it does not: RGTs (a switch has none), Configure PID Assignment
- * and PID bindings (the commits that send those commands add them), VCSs
- * and what is bound in them, devices on Edge Ports, the other
+ * What it does not: RGTs (a switch has none), PID bindings (the commit
+ * that sends those commands adds them), VCSs and what is bound in them,
+ * several PIDs for one target, devices on Edge Ports, the other
  * commands of a switch (Get Response Message Limit, the MCTP
  * notifications of its event logs, background operations), GFDs, and hops made
  * with the Tunnel Management Command (5300h). A Fabric Crawl Out (5701h)
@@ -143,6 +144,21 @@ struct sim_event_log {
 	uint16_t lost;		/* how many: Overflow Error Count */
 };
 
+/*
+ * A PID target that is not a port: listed by Get PID Target List after the
+ * ports. A second PID of a port (the Target ID of the port, an Instance ID
+ * above 0: "Index of PID for targets that can support multiple PIDs",
+ * Table 7-122), or a target of a type Table 7-122 reserves.
+ */
+#define SIM_MAX_TARGETS  4
+struct sim_target {
+	uint16_t id;		/* Target ID */
+	uint8_t type;		/* Target Type, Bits[2:0] */
+	uint8_t instance;	/* Instance ID */
+	uint8_t port;		/* Physical Port ID */
+	uint16_t pid;		/* SIM_PID_NONE if unassigned */
+};
+
 struct sim_switch {
 	/* Identify (0001h) */
 	uint16_t vendor, device, subsys_vendor, subsys;
@@ -175,6 +191,8 @@ struct sim_switch {
 
 	int nports;
 	struct sim_port port[SIM_MAX_PORTS];
+	int ntargets;		/* targets that are not ports */
+	struct sim_target target[SIM_MAX_TARGETS];
 	struct sim_drt_entry drt[SIM_MAX_DRTS][SIM_DRT_ENTRIES];
 
 	unsigned int requests;	/* commands that reached it and passed the gate
@@ -182,6 +200,7 @@ struct sim_switch {
 	unsigned int refused;	/* commands it answered Unsupported as it is not
 				 * the sender's */
 	unsigned int drt_writes; /* Set DRT commands it carried out */
+	unsigned int pid_assigns; /* Configure PID Assignments it carried out */
 
 	struct sim_event_log elog[SIM_EVENT_LOGS];
 	unsigned int event_reads;  /* Get Event Records it answered Success */
@@ -355,6 +374,16 @@ void sim_own(struct sim_fabric *sim, int sw, uint16_t pid, uint16_t fm_pid,
 
 /* The PID of port @num of switch @sw becomes @pid */
 void sim_port_pid(struct sim_fabric *sim, int sw, uint8_t num, uint16_t pid);
+
+/*
+ * Give switch @sw one more PID target, with no PID: listed after its ports
+ * by Get PID Target List, with the Target ID @id, the Target Type @type,
+ * the Instance ID @instance and the Physical Port ID @port, and assigned a
+ * PID by a Configure PID Assignment that names @id and @instance. Returns
+ * the target, NULL if the switch can hold no more.
+ */
+struct sim_target *sim_add_target(struct sim_fabric *sim, int sw, uint16_t id,
+				  uint8_t type, uint8_t instance, uint8_t port);
 
 /*
  * Give switch @sw @ndrts DRTs (1 to SIM_MAX_DRTS). Returns 0, -1 if it

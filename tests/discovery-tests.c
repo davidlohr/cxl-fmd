@@ -26734,9 +26734,15 @@ static void test_crawl_claim_through(void)
 				      s[2]->pbr.state == FMD_PBR_STATE_READ &&
 				      crawl_behind(s[2], s[1], 5, &by2) &&
 				      crawl_ports(s[2]) == 4 &&
-				      /* 2 claims, and 3 + 4 Set DRTs */
+				      /*
+				       * 2 claims, and 3 + 4 Set DRTs; then,
+				       * by the re-scan, which has nothing
+				       * else to do, one Configure PID
+				       * Assignment for each switch
+				       */
 				      journal_count(dir, "\"result\":\"done\"")
-				      == 9 && !fmd_journal_open_ops(ctx),
+				      == 9 + (pass ? 3 : 0) &&
+				      !fmd_journal_open_ops(ctx),
 				      "mode 1: pass %d: %d, %u claim(s), the "
 				      "third %s, %d done", pass, rc,
 				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
@@ -29761,6 +29767,1487 @@ out:
 	       "a switch from being asked for", before);
 }
 
+/*
+ * Configure PID Assignment (5704h) of a simulated switch, sent with
+ * libcxlmi: Tables 7-123 and 7-124. A PID is assigned to a target or
+ * cleared, the far end of a link is sent the PID its port has now, and no
+ * DRT entry changes: "This command does not update the corresponding DRT
+ * entries for assigned or cleared PIDs." It "shall return Invalid Input"
+ * if a "specified target is invalid" or a "PID has already been assigned
+ * to another target within the switch", and then nothing of the list is
+ * carried out here.
+ */
+static void test_sim_pids(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	uint8_t rbuf[4 + 2 * 5] = { 0 }, lbuf[4 + 0x36];
+	struct cxlmi_cmd_fmapi_configure_pid_assignment_req *req = (void *)rbuf;
+	struct cxlmi_cmd_fmapi_get_pbr_link_partner_info_rsp *lp = (void *)lbuf;
+	const struct sim_log_entry *e;
+	uint8_t lreq[2] = { 1, 4 };
+	int before = failures, n;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct sim_switch *s0;
+	struct fmd_ctx *ctx;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own_all(sim);
+	s0 = &sim->sw[0];
+	sim_drt_set(sim, 0, 0, 0x022, SIM_DRT_PORT, 4);
+
+	/* two targets: Fabric Ports 4 and 5, the second and the third */
+	req->operation = 0;
+	req->num_targets = 2;
+	req->pid_assignment_list[0] = (struct cxlmi_cmd_fmapi_pid_assignment) {
+		.pid = 0x021, .target_id = 1 };
+	req->pid_assignment_list[1] = (struct cxlmi_cmd_fmapi_pid_assignment) {
+		.pid = 0x022, .target_id = 2 };
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	e = sim_last(sim);
+	CHECK(!n && s0->port[0].pid == SIM_PID_NONE && s0->port[1].pid == 0x021 &&
+	      s0->port[2].pid == 0x022 && s0->port[3].pid == SIM_PID_NONE &&
+	      s0->pid_assigns == 1,
+	      "5704h %d: the PIDs %03xh, %03xh, %03xh and %03xh, %u carried "
+	      "out", n, s0->port[0].pid, s0->port[1].pid, s0->port[2].pid,
+	      s0->port[3].pid, s0->pid_assigns);
+	CHECK(e && e->opcode == 0x5704 && e->sw == 0 && e->payload_size == 14,
+	      "5704h: the request has %zu byte(s)", e ? e->payload_size : 0);
+	/* no entry of a DRT was touched: the one there was is as it was */
+	CHECK(route_entries(sim, 0, 0) == 1 &&
+	      route_entry(sim, 0, 0, 0x022, 4) && !s0->drt_writes,
+	      "5704h: the DRT has %d entries", route_entries(sim, 0, 0));
+	/* the far end of the link of port 5 has received its PID */
+	memset(lbuf, 0xa5, sizeof(lbuf));
+	n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, &to1, (void *)lreq,
+						      lp);
+	CHECK(!n && lp->num_ports == 1 &&
+	      lp->link_partner_info_list[0].pid_device_type == 0x022,
+	      "5702h of the far switch %d: PID and type %04xh", n,
+	      lp->link_partner_info_list[0].pid_device_type);
+
+	/* a PID that another target of the switch has */
+	req->num_targets = 1;
+	req->pid_assignment_list[0].pid = 0x021;
+	req->pid_assignment_list[0].target_id = 0;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(n == CXLMI_RET_INPUT && s0->port[0].pid == SIM_PID_NONE &&
+	      s0->pid_assigns == 1,
+	      "5704h of a PID another target has: %d, PID %03xh", n,
+	      s0->port[0].pid);
+	/* the second entry is refused: the first is not carried out either */
+	req->num_targets = 2;
+	req->pid_assignment_list[0].pid = 0x030;
+	req->pid_assignment_list[1].pid = 0x021;
+	req->pid_assignment_list[1].target_id = 3;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(n == CXLMI_RET_INPUT && s0->port[0].pid == SIM_PID_NONE &&
+	      s0->port[3].pid == SIM_PID_NONE,
+	      "5704h with a second entry that is refused: %d, PIDs %03xh and "
+	      "%03xh", n, s0->port[0].pid, s0->port[3].pid);
+	/* one PID for two targets of the list */
+	req->pid_assignment_list[1].pid = 0x030;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(n == CXLMI_RET_INPUT && s0->port[0].pid == SIM_PID_NONE,
+	      "5704h of one PID for two targets: %d", n);
+	/* a target the switch has not: by its ID, and by its Instance ID */
+	req->num_targets = 1;
+	req->pid_assignment_list[0].target_id = 4;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(n == CXLMI_RET_INPUT, "5704h of the Target ID 4: %d", n);
+	req->pid_assignment_list[0].target_id = 0;
+	req->pid_assignment_list[0].instance_id = 1;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(n == CXLMI_RET_INPUT && s0->port[0].pid == SIM_PID_NONE &&
+	      s0->pid_assigns == 1,
+	      "5704h of the Instance ID 1: %d, %u carried out", n,
+	      s0->pid_assigns);
+	/* the PID a target has, to that target */
+	req->pid_assignment_list[0].instance_id = 0;
+	req->pid_assignment_list[0].target_id = 1;
+	req->pid_assignment_list[0].pid = 0x021;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(!n && s0->port[1].pid == 0x021,
+	      "5704h of the PID the target has: %d", n);
+	/* Clear PID: the target has none, and another can have the PID */
+	req->operation = 1;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	e = sim_last(sim);
+	CHECK(!n && s0->port[1].pid == SIM_PID_NONE && e &&
+	      e->payload[0] == 0x01,
+	      "5704h Clear PID %d: PID %03xh", n, s0->port[1].pid);
+	req->operation = 0;
+	req->pid_assignment_list[0].target_id = 0;
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, CXLMI_NO_TUNNEL, req);
+	CHECK(!n && s0->port[0].pid == 0x021,
+	      "5704h of a PID that was cleared: %d, PID %03xh", n,
+	      s0->port[0].pid);
+
+	/* only the primary FM may: Section 7.7.12.2 step 1 */
+	sim_own(sim, 1, SIM_PID + 1, 0x003, pbr_other_uuid);
+	n = cxlmi_cmd_fmapi_configure_pid_assignment(ep, &to1, req);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[1].refused == 1 &&
+	      sim->sw[1].port[0].pid == SIM_PID_NONE && !sim->sw[1].pid_assigns,
+	      "5704h of a switch of another FM: %d, %u refused", n,
+	      sim->sw[1].refused);
+	CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+	      "%u unmatched, %u unmodelled, %u lost", sim->unmatched,
+	      sim->unmodelled, sim->lost);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: Configure PID Assignment", before);
+}
+
+/*
+ * cxl-fmd on a simulated fabric, under --pbr-manage: the targets of its
+ * switches that have no PID are assigned one (Configure PID Assignment,
+ * 5704h), once a pass finds nothing else to do.
+ */
+
+/*
+ * Whether @e is a Configure PID Assignment along @path that assigns the
+ * @n targets from Target ID @target on the PIDs from @pid on, byte by byte
+ * as Table 7-123 has it: the Operation 000b (Assign PID) at 0h with its
+ * reserved bits 0, a byte at 1h that the table has no field for and is 0,
+ * the Number of Targets at 2h, and at 4h the PID Assignment List, of
+ * entries of 5 bytes (Table 7-124): the PID at 0h, with its reserved
+ * Bits[15:12] 0, the Target ID at 2h and the Instance ID, 0, at 4h
+ */
+static bool pids_assign_is(const struct sim_log_entry *e,
+			   const struct fmd_path *path, unsigned int n,
+			   uint16_t target, uint16_t pid)
+{
+	if (!e || e->opcode != 0x5704 || !fmd_path_equal(&e->path, path) ||
+	    e->payload_size != 4 + 5 * (size_t)n ||
+	    e->payload_size > SIM_LOG_PAYLOAD || e->payload[0] != 0x00 ||
+	    e->payload[1] != 0x00 || e->payload[2] != n || e->payload[3] != 0)
+		return false;
+	for (unsigned int i = 0; i < n; i++) {
+		const uint8_t *a = e->payload + 4 + 5 * i;
+
+		if (a[0] != ((pid + i) & 0xff) || a[1] != (pid + i) >> 8 ||
+		    a[2] != ((target + i) & 0xff) || a[3] != (target + i) >> 8 ||
+		    a[4] != 0)
+			return false;
+	}
+	return true;
+}
+
+/* whether the four ports of switch @sw of @sim have the PIDs from @pid on */
+static bool pids_sim_are(const struct sim_fabric *sim, int sw, uint16_t pid)
+{
+	bool ok = sim->sw[sw].nports == 4;
+
+	for (int i = 0; ok && i < 4; i++)
+		ok = sim->sw[sw].port[i].pid == (pid == SIM_PID_NONE ? pid :
+						 pid + i);
+	return ok;
+}
+
+/* whether cxl-fmd has read the four targets of @sw with the PIDs from @pid on */
+static bool pids_read_are(const struct fmd_switch *sw, uint16_t pid)
+{
+	bool ok = sw->pbr.targets_valid && sw->pbr.ntargets == 4;
+
+	for (int i = 0; ok && i < 4; i++)
+		ok = sw->pbr.targets[i].target_id == i &&
+		     sw->pbr.targets[i].pid == (pid == FMD_PID_NONE ? pid :
+						pid + i);
+	return ok;
+}
+
+/* how many PIDs target @target of @sw was refused, as cxl-fmd counts them */
+static unsigned int pids_tries(const struct fmd_switch *sw, uint16_t target)
+{
+	const struct fmd_pid_try *t = fmd_pbr_pid_try(sw, target, 0);
+
+	return t ? t->tries : 0;
+}
+
+/* the PID asked for target @target of @sw and not read since, FFFh if none */
+static uint16_t pids_asked(const struct fmd_switch *sw, uint16_t target)
+{
+	const struct fmd_pid_try *t = fmd_pbr_pid_try(sw, target, 0);
+
+	return t && t->asked ? t->pid_asked : FMD_PID_NONE;
+}
+
+/* whether @pid is in use, as fmd_pbr_pid_map() has it */
+static bool pids_used(struct fmd_ctx *ctx, uint16_t pid)
+{
+	struct fmd_pid_map map;
+
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	return fmd_pid_used(&map, pid);
+}
+
+/*
+ * Two switches of this FM with the PIDs 010h and 011h, the second behind
+ * port 5 of the first, and the FM with 001h: each has four targets with no
+ * PID, a Host Edge Port, two Fabric Ports and a Downstream Edge Port. The
+ * pass that finds and routes the second assigns none. The next, which has
+ * nothing else to do, gives each target the lowest PID that nothing has:
+ * 002h to 005h in the first switch, with no tunnel, and 006h to 009h in
+ * the second, along its PID, each switch in one command (mode 0) or, with
+ * a Message Payload limit that has room for two entries, in two (1). The
+ * list is read again after it. No DRT entry is written for the PIDs, by
+ * the switch or by cxl-fmd. A pass after that sends none.
+ */
+static void test_pids_assign(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		const struct fmd_path none = FMD_PATH({ 0 });
+		const struct fmd_path pid1 = FMD_PATH(
+			{ CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 });
+		const struct fmd_path pid2 = FMD_PATH(
+			{ CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
+		const struct sim_log_entry *e, *e1;
+		static char text[65536];
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s0, *s1, *s2;
+		struct sim_fabric *sim;
+		struct fmd_port *port;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128];
+		unsigned int n0, n1;
+		int rc, n, drt[2];
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s0 && s1 && route_by_pid(s1, SIM_PID + 1) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x5704, NULL) &&
+		      pids_sim_are(sim, 0, SIM_PID_NONE) &&
+		      pids_sim_are(sim, 1, SIM_PID_NONE),
+		      "mode %d: fmd_discover %d: %u Configure PID Assignment "
+		      "in the pass that found the second switch", mode, rc,
+		      crawl_count(sim, 0, SIM_ANY, 0x5704, NULL));
+		if (!s0 || !s1)
+			goto next;
+		drt[0] = route_entries(sim, 0, 0);
+		drt[1] = route_entries(sim, 1, 0);
+		/* 4 bytes and two entries of 5 */
+		if (mode)
+			s0->base.msg_limit = 14;
+
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		e = claim_entry(sim, n0, 0, 0x5704, 1);
+		e1 = claim_entry(sim, n0, 1, 0x5704, 1);
+		CHECK(rc == 0 && pids_sim_are(sim, 0, 0x002) &&
+		      pids_sim_are(sim, 1, 0x006) &&
+		      sim->sw[0].pid_assigns == (mode ? 2 : 1) &&
+		      sim->sw[1].pid_assigns == 1,
+		      "mode %d: a re-scan %d: the PIDs of the first switch "
+		      "%03xh to %03xh, of the second %03xh to %03xh, in %u and "
+		      "%u command(s)", mode, rc, sim->sw[0].port[0].pid,
+		      sim->sw[0].port[3].pid, sim->sw[1].port[0].pid,
+		      sim->sw[1].port[3].pid, sim->sw[0].pid_assigns,
+		      sim->sw[1].pid_assigns);
+		if (!e || !e1) {
+			CHECK(0, "mode %d: no Configure PID Assignment", mode);
+			goto next;
+		}
+		/* the request, as Tables 7-123 and 7-124 have it */
+		if (mode)
+			CHECK(pids_assign_is(e, &none, 2, 0, 0x002) &&
+			      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 2),
+					     &none, 2, 2, 0x004),
+			      "mode %d: the requests to the first switch: the "
+			      "first of %zu byte(s)", mode, e->payload_size);
+		else
+			CHECK(pids_assign_is(e, &none, 4, 0, 0x002) &&
+			      e->payload_size == 24,
+			      "mode %d: the request to the first switch: %zu "
+			      "byte(s), Operation %02xh, byte 1h %02xh, %u "
+			      "target(s), the first %02x%02xh to the PID "
+			      "%02x%02xh", mode, e->payload_size, e->payload[0],
+			      e->payload[1], e->payload[2], e->payload[7],
+			      e->payload[6], e->payload[5], e->payload[4]);
+		CHECK(pids_assign_is(e1, &pid1, 4, 0, 0x006),
+		      "mode %d: the request to the second switch: %zu byte(s), "
+		      "along %d hop(s)", mode, e1->payload_size,
+		      fmd_path_len(&e1->path));
+		/* the list is read again, right after: that is what cxl-fmd has */
+		n1 = (unsigned int)(claim_entry(sim, n0, 0, 0x5704, mode ? 2 : 1) -
+				    sim->log) + 1;
+		CHECK(n1 < sim->nlog && sim->log[n1].opcode == 0x5703 &&
+		      sim->log[n1].sw == 0 &&
+		      sim->log[e1 - sim->log + 1].opcode == 0x5703 &&
+		      sim->log[e1 - sim->log + 1].sw == 1 &&
+		      fmd_path_equal(&sim->log[e1 - sim->log + 1].path, &pid1) &&
+		      pids_read_are(s0, 0x002) && pids_read_are(s1, 0x006),
+		      "mode %d: after the request to the first switch %04xh, "
+		      "and its PIDs as read: %03xh to %03xh", mode,
+		      n1 < sim->nlog ? sim->log[n1].opcode : 0,
+		      s0->pbr.targets_valid ? s0->pbr.targets[0].pid : 0,
+		      s0->pbr.targets_valid ? s0->pbr.targets[3].pid : 0);
+		/* "does not update the corresponding DRT entries": nor is one
+		 * written here */
+		CHECK(route_entries(sim, 0, 0) == drt[0] &&
+		      route_entries(sim, 1, 0) == drt[1] &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x5709, NULL) &&
+		      route_entry(sim, 0, 0, 0x002, -1) &&
+		      route_entry(sim, 1, 0, 0x006, -1),
+		      "mode %d: the DRTs: %d and %d entries, were %d and %d; "
+		      "%u Set DRT", mode, route_entries(sim, 0, 0),
+		      route_entries(sim, 1, 0), drt[0], drt[1],
+		      crawl_count(sim, n0, SIM_ANY, 0x5709, NULL));
+		/* each on the disk before it is sent, and ended */
+		journal_size(dir, text, sizeof(text));
+		CHECK(journal_count(dir, "\"kind\":\"pbr_pids\"") ==
+		      (mode ? 3 : 2) && !fmd_journal_open_ops(ctx) &&
+		      strstr(text, mode ?
+			     "\"scope\":{\"path\":\"\",\"operation\":0,"
+			     "\"assignments\":[[4,2,0],[5,3,0]]}" :
+			     "\"scope\":{\"path\":\"\",\"operation\":0,"
+			     "\"assignments\":[[2,0,0],[3,1,0],[4,2,0],"
+			     "[5,3,0]]}") &&
+		      strstr(text, "\"scope\":{\"path\":\"PBR_PID 011h\","
+			     "\"operation\":0,\"assignments\":[[6,0,0],[7,1,0],"
+			     "[8,2,0],[9,3,0]]}"),
+		      "mode %d: the journal: %d record(s), %d open", mode,
+		      journal_count(dir, "\"kind\":\"pbr_pids\""),
+		      fmd_journal_open_ops(ctx));
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !sim->invalid && !sim->lost && !sim->unmatched &&
+		      !fmd_pbr_pid_conflicts(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s; %u invalid, "
+		      "%u lost", mode, n, why, sim->invalid, sim->lost);
+
+		/* the next pass: nothing to assign, and each end of the link
+		 * has read the PID of the other */
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		port = fmd_switch_find_port(s1, 4);
+		CHECK(rc == 0 && !crawl_count(sim, n0, SIM_ANY, 0x5704, NULL) &&
+		      sim->sw[0].pid_assigns == (mode ? 2 : 1) &&
+		      sim->sw[1].pid_assigns == 1 &&
+		      journal_count(dir, "\"kind\":\"pbr_pids\"") ==
+		      (mode ? 3 : 2) && port && port->lp.valid &&
+		      port->lp.pid == 0x004 && route_by_pid(s1, SIM_PID + 1) &&
+		      !fmd_pbr_pid_conflicts(ctx) &&
+		      !sim_check_invariants(sim, NULL, 0),
+		      "mode %d: the pass after: %d, %u Configure PID "
+		      "Assignment, the PID port 4 of the second received "
+		      "%03xh", mode, rc,
+		      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL),
+		      port ? port->lp.pid : 0);
+		if (mode)
+			goto next;
+
+		/*
+		 * A third switch, with a PID and no primary FM, comes up
+		 * behind the second: it is claimed and routed as any, with
+		 * the PIDs of the ports there, and none is assigned in that
+		 * pass. Its targets get theirs in the pass after.
+		 */
+		if (sim_add_switch(sim, SIM_SERIAL + 2) != 2 ||
+		    !sim_add_port(sim, 2, 0, SIM_PORT_HOST_EDGE) ||
+		    !sim_add_port(sim, 2, 4, SIM_PORT_FABRIC) ||
+		    !sim_add_port(sim, 2, 5, SIM_PORT_FABRIC) ||
+		    !sim_add_port(sim, 2, 8, SIM_PORT_DS_EDGE) ||
+		    sim_link(sim, 1, 5, 2, 4)) {
+			CHECK(0, "mode %d: no third switch", mode);
+			goto next;
+		}
+		sim_own(sim, 2, SIM_PID + 2, SIM_PID_NONE, NULL);
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		s2 = crawl_switch(ctx, 2);
+		CHECK(rc > 0 && s2 && route_by_pid(s2, SIM_PID + 2) &&
+		      s2->pbr.owner == FMD_PBR_SELF &&
+		      s2->pbr.state == FMD_PBR_STATE_READ &&
+		      s2->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x5704, NULL) &&
+		      pids_sim_are(sim, 2, SIM_PID_NONE),
+		      "mode %d: a third switch: %d, %s, condition %u, %u "
+		      "Configure PID Assignment", mode, rc,
+		      s2 ? "found" : "not found", s2 ? s2->pbr.route_cond : 0,
+		      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL));
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(rc == 0 && s2 && pids_sim_are(sim, 2, 0x00a) &&
+		      pids_assign_is(claim_entry(sim, n0, 2, 0x5704, 1), &pid2,
+				     4, 0, 0x00a) &&
+		      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL) == 1 &&
+		      pids_sim_are(sim, 0, 0x002) && pids_sim_are(sim, 1, 0x006) &&
+		      !n && !fmd_pbr_pid_conflicts(ctx) && !sim->invalid &&
+		      !sim->lost,
+		      "mode %d: the pass after: %d, the PIDs of the third "
+		      "%03xh to %03xh; %d thing(s) that do not hold: %s", mode,
+		      rc, sim->sw[2].port[0].pid, sim->sw[2].port[3].pid, n,
+		      why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: each target with none is assigned one, as "
+	       "Tables 7-123 and 7-124 have it", before);
+}
+
+/*
+ * What a pass may spend holds for the PIDs of the targets too: with 2
+ * left, the first switch is sent its Configure PID Assignment and is read
+ * again, and the second waits for the next pass.
+ */
+static void test_pids_budget(void)
+{
+	struct cxlmi_endpoint *ep;
+	int before = failures, rc;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	unsigned int n0;
+	char dir[64];
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ctx->pbr.budget = 1000;
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own_all(sim);
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1 && crawl_switch(ctx, 1) &&
+	      !crawl_count(sim, 0, SIM_ANY, 0x5704, NULL),
+	      "fmd_discover %d", rc);
+
+	ctx->pbr.budget = 2;
+	n0 = sim->nlog;
+	fmd_rescan(ctx);
+	CHECK(pids_sim_are(sim, 0, 0x002) &&
+	      pids_sim_are(sim, 1, SIM_PID_NONE) &&
+	      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL) == 1,
+	      "a pass that may spend 2: %u Configure PID Assignment, the "
+	      "first PID of the second switch %03xh",
+	      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL),
+	      sim->sw[1].port[0].pid);
+	n0 = sim->nlog;
+	fmd_rescan(ctx);
+	CHECK(pids_sim_are(sim, 0, 0x002) && pids_sim_are(sim, 1, 0x006) &&
+	      crawl_count(sim, n0, 1, 0x5704, NULL) == 1 &&
+	      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL) == 1 &&
+	      !sim_check_invariants(sim, NULL, 0),
+	      "the pass after: %u Configure PID Assignment, the first PID of "
+	      "the second switch %03xh",
+	      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL),
+	      sim->sw[1].port[0].pid);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR port PIDs: no more in a pass than it may spend", before);
+}
+
+/*
+ * Without --pbr-manage (mode 0) no PID is assigned, and the targets keep
+ * FFFh: nor is one without a journal to record it in (1), nor from a range
+ * of --pbr-pids with nothing free in it (2: the range is the PID of the
+ * first switch alone), nor if the record cannot be synced (3).
+ */
+static void test_pids_off(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 4; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s0, *s1;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64] = "";
+		int rc;
+
+		if (mode == 1) {
+			ctx = new_pbr_ctx();
+		} else {
+			journal_tmpdir(dir, sizeof(dir));
+			ctx = pbr_journal_ctx(dir);
+		}
+		ctx->config.pbr_manage = mode != 0;
+		if (mode == 2)
+			ctx->config.pid_first = ctx->config.pid_last = SIM_PID;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		if (mode == 3) {
+			/* the second switch is routed as the fabric has it:
+			 * nothing else is recorded */
+			sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+			sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+			sim_drt_set(sim, 1, 0, SIM_FM_PID, SIM_DRT_PORT, 4);
+			fmd_journal_sync = j_sync_fails;
+		}
+
+		rc = fmd_discover(ctx);
+		fmd_rescan(ctx);
+		fmd_rescan(ctx);
+		fmd_journal_sync = fdatasync;
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s0 && s1 &&
+		      s1->pbr.state == FMD_PBR_STATE_READ,
+		      "mode %d: fmd_discover %d: the second %s", mode, rc,
+		      s1 ? "found" : "not found");
+		if (!s0 || !s1)
+			goto next;
+		CHECK(!crawl_count(sim, 0, SIM_ANY, 0x5704, NULL) &&
+		      pids_sim_are(sim, 0, SIM_PID_NONE) &&
+		      pids_sim_are(sim, 1, SIM_PID_NONE) &&
+		      pids_read_are(s0, FMD_PID_NONE) &&
+		      pids_read_are(s1, FMD_PID_NONE) &&
+		      !sim->sw[0].pid_assigns && !sim->sw[1].pid_assigns,
+		      "mode %d: %u Configure PID Assignment, and the first "
+		      "target of the first switch has the PID %03xh", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x5704, NULL),
+		      sim->sw[0].port[0].pid);
+		if (mode != 1)
+			CHECK(journal_count(dir, "\"result\"") ==
+			      journal_count(dir, "\"kind\":\"pbr_drt\"") &&
+			      (mode == 3 || !journal_count(dir, "pbr_pids")),
+			      "mode %d: a record of a Configure PID Assignment "
+			      "that was not sent, or one that is ended", mode);
+		/*
+		 * Without the option or a journal no route is written, and
+		 * the second switch is asked by a PID that is not routed:
+		 * that is all that does not hold
+		 */
+		rc = sim_check_invariants(sim, NULL, 0);
+		CHECK(rc == (int)sim->invalid && !sim->invalid == (mode >= 2) &&
+		      !sim->lost && !sim->unmatched,
+		      "mode %d: %d thing(s) that do not hold, %u invalid", mode,
+		      rc, sim->invalid);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		if (mode != 1)
+			journal_rmdir(dir);
+	}
+	report("PBR port PIDs: none is assigned without --pbr-manage, without "
+	       "a journal, or with no PID free", before);
+}
+
+/*
+ * A PID the switch refuses, as one that "has already been assigned to
+ * another target within the switch" (Invalid Input).
+ *
+ * Mode 0: one switch whose fourth target is given the PID 002h by another
+ * after cxl-fmd read the list, which it then cannot read again for the
+ * moment. Its request for all four, with 002h for the first, is refused.
+ * Nothing says which entry was: the list is read, and at the next pass
+ * each target with no PID is asked for alone, with PIDs that are free as
+ * the list is now.
+ *
+ * Mode 1: one target with no PID, and every request for it refused. Each
+ * pass asks for another PID, as the one refused is not asked for again;
+ * after FMD_PBR_PID_TRIES the target is left with none.
+ */
+static void test_pids_collision(void)
+{
+	const struct fmd_path none = FMD_PATH({ 0 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		const struct sim_log_entry *e;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_switch *s0;
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_line(ep, 1);
+		sim_own_all(sim);
+		if (!mode) {
+			sim_fault(sim, 0, 0x5704, 1, SIM_FAULT_RC,
+				  CXLMI_RET_BUSY);
+		} else {
+			sim_port_pid(sim, 0, 0, 0x100);
+			sim_port_pid(sim, 0, 4, 0x101);
+			sim_port_pid(sim, 0, 5, 0x102);
+			for (unsigned int i = 1; i <= FMD_PBR_PID_TRIES; i++)
+				sim_fault(sim, 0, 0x5704, i, SIM_FAULT_RC,
+					  CXLMI_RET_INPUT);
+		}
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		CHECK(rc == 1 && s0 &&
+		      crawl_count(sim, 0, 0, 0x5704, NULL) == 1 &&
+		      !sim->sw[0].pid_assigns,
+		      "mode %d: fmd_discover %d: %u Configure PID Assignment",
+		      mode, rc, crawl_count(sim, 0, 0, 0x5704, NULL));
+		if (!s0)
+			goto next;
+
+		if (mode) {
+			/* 002h, then 003h, then 004h: and then no more */
+			for (int i = 0; i < 3; i++)
+				fmd_rescan(ctx);
+			CHECK(crawl_count(sim, 0, 0, 0x5704, NULL) == 3 &&
+			      pids_assign_is(claim_entry(sim, 0, 0, 0x5704, 1),
+					     &none, 1, 3, 0x002) &&
+			      pids_assign_is(claim_entry(sim, 0, 0, 0x5704, 2),
+					     &none, 1, 3, 0x003) &&
+			      pids_assign_is(claim_entry(sim, 0, 0, 0x5704, 3),
+					     &none, 1, 3, 0x004) &&
+			      sim->faults == 3 && !sim->sw[0].pid_assigns,
+			      "mode %d: %u Configure PID Assignment in four "
+			      "passes, %u refused", mode,
+			      crawl_count(sim, 0, 0, 0x5704, NULL), sim->faults);
+			CHECK(sim->sw[0].port[3].pid == SIM_PID_NONE &&
+			      s0->pbr.targets_valid && s0->pbr.ntargets == 4 &&
+			      s0->pbr.targets[3].pid == FMD_PID_NONE &&
+			      pids_tries(s0, 3) == FMD_PBR_PID_TRIES &&
+			      !pids_tries(s0, 0) &&
+			      pids_used(ctx, 0x002) && pids_used(ctx, 0x003) &&
+			      pids_used(ctx, 0x004) && !pids_used(ctx, 0x005),
+			      "mode %d: the target has the PID %03xh after %u "
+			      "tries, and 002h is %s", mode,
+			      sim->sw[0].port[3].pid,
+			      pids_tries(s0, 3),
+			      pids_used(ctx, 0x002) ? "in use" : "free");
+			CHECK(journal_count(dir, "\"kind\":\"pbr_pids\"") == 3 &&
+			      journal_count(dir, "\"result\":\"failed\"") == 3 &&
+			      !fmd_journal_open_ops(ctx),
+			      "mode %d: the journal: %d record(s), %d failed",
+			      mode, journal_count(dir, "\"kind\":\"pbr_pids\""),
+			      journal_count(dir, "\"result\":\"failed\""));
+			goto next;
+		}
+
+		/* another gives the fourth target 002h, unseen */
+		CHECK(pids_assign_is(claim_entry(sim, 0, 0, 0x5704, 1), &none,
+				     4, 0, 0x002) &&
+		      pids_read_are(s0, FMD_PID_NONE),
+		      "mode %d: the first request", mode);
+		sim_port_pid(sim, 0, 8, 0x002);
+		sim_fault(sim, 0, 0x5703, 1, SIM_FAULT_RC, CXLMI_RET_BUSY);
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		e = claim_entry(sim, n0, 0, 0x5704, 1);
+		CHECK(crawl_count(sim, n0, 0, 0x5704, NULL) == 1 &&
+		      pids_assign_is(e, &none, 4, 0, 0x002) && e->replied &&
+		      e->rc == CXLMI_RET_INPUT && !sim->sw[0].pid_assigns &&
+		      sim->faults == 2,
+		      "mode %d: the request with a PID a target has: %u sent, "
+		      "answered %04xh", mode,
+		      crawl_count(sim, n0, 0, 0x5704, NULL), e ? e->rc : 0);
+		/* read again: the fourth has 002h, and nothing was refused a
+		 * target of its own */
+		CHECK(s0->pbr.targets_valid && s0->pbr.ntargets == 4 &&
+		      s0->pbr.targets[3].pid == 0x002 &&
+		      s0->pbr.targets[0].pid == FMD_PID_NONE &&
+		      !pids_tries(s0, 0) && !pids_tries(s0, 3) &&
+		      s0->pbr.pids_single,
+		      "mode %d: after it the fourth target has the PID %03xh "
+		      "as read, the first %u tries", mode,
+		      s0->pbr.targets_valid && s0->pbr.ntargets == 4 ?
+		      s0->pbr.targets[3].pid : 0, pids_tries(s0, 0));
+
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		CHECK(crawl_count(sim, n0, 0, 0x5704, NULL) == 3 &&
+		      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 1), &none,
+				     1, 0, 0x003) &&
+		      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 2), &none,
+				     1, 1, 0x004) &&
+		      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 3), &none,
+				     1, 2, 0x005) &&
+		      sim->sw[0].pid_assigns == 3 &&
+		      sim->sw[0].port[0].pid == 0x003 &&
+		      sim->sw[0].port[1].pid == 0x004 &&
+		      sim->sw[0].port[2].pid == 0x005 &&
+		      sim->sw[0].port[3].pid == 0x002 && !s0->pbr.pids_single,
+		      "mode %d: the pass after: %u Configure PID Assignment, "
+		      "the PIDs %03xh, %03xh, %03xh and %03xh", mode,
+		      crawl_count(sim, n0, 0, 0x5704, NULL),
+		      sim->sw[0].port[0].pid, sim->sw[0].port[1].pid,
+		      sim->sw[0].port[2].pid, sim->sw[0].port[3].pid);
+		CHECK(journal_count(dir, "\"kind\":\"pbr_pids\"") == 5 &&
+		      journal_count(dir, "\"result\":\"failed\"") == 2 &&
+		      journal_count(dir, "\"result\":\"done\"") == 3 &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: the journal: %d record(s), %d failed, %d done",
+		      mode, journal_count(dir, "\"kind\":\"pbr_pids\""),
+		      journal_count(dir, "\"result\":\"failed\""),
+		      journal_count(dir, "\"result\":\"done\""));
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		CHECK(!crawl_count(sim, n0, 0, 0x5704, NULL) &&
+		      !sim_check_invariants(sim, NULL, 0),
+		      "mode %d: one pass more: %u Configure PID Assignment",
+		      mode, crawl_count(sim, n0, 0, 0x5704, NULL));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: a PID the switch refuses is not asked for "
+	       "again, and a target is given up after three", before);
+}
+
+/*
+ * A Configure PID Assignment that fails for the moment. Retry Required,
+ * twice (mode 0): sent again with backoff, the pass after the first and
+ * not the pass after the second, with the same PIDs, as none was refused.
+ * A reply that is lost (1): the list, read after it, says the PIDs are
+ * assigned, and nothing is sent again. A request that is lost with the
+ * list not read after it (2): the PIDs asked for are in use until the list
+ * is read, which then says that the targets have none, and they are asked
+ * for again.
+ */
+static void test_pids_retry(void)
+{
+	const struct fmd_path none = FMD_PATH({ 0 });
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_switch *s0;
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_line(ep, 1);
+		sim_own_all(sim);
+		switch (mode) {
+		case 0:
+			sim_fault(sim, 0, 0x5704, 1, SIM_FAULT_RC,
+				  CXLMI_RET_RETRY);
+			sim_fault(sim, 0, 0x5704, 2, SIM_FAULT_RC,
+				  CXLMI_RET_RETRY);
+			break;
+		case 1:
+			sim_fault(sim, 0, 0x5704, 1, SIM_FAULT_DROP_REPLY, 0);
+			break;
+		default:
+			sim_fault(sim, 0, 0x5704, 1, SIM_FAULT_DROP, 0);
+			/* the first is of the switch's discovery */
+			sim_fault(sim, 0, 0x5703, 2, SIM_FAULT_RC,
+				  CXLMI_RET_BUSY);
+			break;
+		}
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		CHECK(rc == 1 && s0 &&
+		      crawl_count(sim, 0, 0, 0x5704, NULL) == 1 &&
+		      pids_assign_is(claim_entry(sim, 0, 0, 0x5704, 1), &none,
+				     4, 0, 0x002),
+		      "mode %d: fmd_discover %d: %u Configure PID Assignment",
+		      mode, rc, crawl_count(sim, 0, 0, 0x5704, NULL));
+		if (!s0)
+			goto next;
+
+		switch (mode) {
+		case 0:
+			CHECK(pids_sim_are(sim, 0, SIM_PID_NONE) &&
+			      s0->pbr.pids_retry.failures == 1 &&
+			      !pids_used(ctx, 0x002) &&
+			      journal_count(dir, "\"result\":\"failed\"") == 1,
+			      "mode 0: after Retry Required: %u failure(s), %d "
+			      "record(s) failed", s0->pbr.pids_retry.failures,
+			      journal_count(dir, "\"result\":\"failed\""));
+			/* the pass after: again, with the same PIDs */
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(crawl_count(sim, n0, 0, 0x5704, NULL) == 1 &&
+			      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 1),
+					     &none, 4, 0, 0x002) &&
+			      s0->pbr.pids_retry.failures == 2 &&
+			      !pids_tries(s0, 0) && !s0->pbr.pids_single,
+			      "mode 0: the pass after: %u Configure PID "
+			      "Assignment, %u failure(s)",
+			      crawl_count(sim, n0, 0, 0x5704, NULL),
+			      s0->pbr.pids_retry.failures);
+			/* one pass is let go by, and the next has them assigned */
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(!crawl_count(sim, n0, 0, 0x5704, NULL) &&
+			      pids_sim_are(sim, 0, SIM_PID_NONE),
+			      "mode 0: the pass let go by: %u Configure PID "
+			      "Assignment",
+			      crawl_count(sim, n0, 0, 0x5704, NULL));
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(crawl_count(sim, n0, 0, 0x5704, NULL) == 1 &&
+			      pids_sim_are(sim, 0, 0x002) &&
+			      pids_read_are(s0, 0x002) &&
+			      !s0->pbr.pids_retry.failures &&
+			      journal_count(dir, "\"result\":\"failed\"") == 2 &&
+			      journal_count(dir, "\"result\":\"done\"") == 1,
+			      "mode 0: the third: %u Configure PID Assignment, "
+			      "the first PID %03xh, %u failure(s)",
+			      crawl_count(sim, n0, 0, 0x5704, NULL),
+			      sim->sw[0].port[0].pid,
+			      s0->pbr.pids_retry.failures);
+			break;
+		case 1:
+			CHECK(pids_sim_are(sim, 0, 0x002) &&
+			      pids_read_are(s0, 0x002) &&
+			      !s0->pbr.pids_retry.failures && sim->lost == 1 &&
+			      journal_count(dir, "\"kind\":\"pbr_pids\"") == 1 &&
+			      journal_count(dir, "\"result\":\"done\"") == 1 &&
+			      !fmd_journal_open_ops(ctx),
+			      "mode 1: a reply that is lost: the first PID "
+			      "%03xh, as read %03xh, %d record(s) done",
+			      sim->sw[0].port[0].pid, s0->pbr.targets[0].pid,
+			      journal_count(dir, "\"result\":\"done\""));
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(!crawl_count(sim, n0, 0, 0x5704, NULL),
+			      "mode 1: the pass after: %u Configure PID "
+			      "Assignment",
+			      crawl_count(sim, n0, 0, 0x5704, NULL));
+			break;
+		default:
+			CHECK(pids_sim_are(sim, 0, SIM_PID_NONE) &&
+			      pids_read_are(s0, FMD_PID_NONE) &&
+			      pids_asked(s0, 0) == 0x002 &&
+			      pids_asked(s0, 3) == 0x005 &&
+			      pids_used(ctx, 0x002) && pids_used(ctx, 0x005) &&
+			      !pids_used(ctx, 0x006) && sim->faults == 2 &&
+			      journal_count(dir, "\"result\":\"unknown\"") == 1 &&
+			      !fmd_journal_open_ops(ctx),
+			      "mode 2: neither the request nor the list after "
+			      "it: 002h is %s, %d record(s) unknown",
+			      pids_used(ctx, 0x002) ? "in use" : "free",
+			      journal_count(dir, "\"result\":\"unknown\""));
+			/* the re-scan reads the list: none has a PID */
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(crawl_count(sim, n0, 0, 0x5704, NULL) == 1 &&
+			      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 1),
+					     &none, 4, 0, 0x002) &&
+			      pids_sim_are(sim, 0, 0x002) &&
+			      pids_read_are(s0, 0x002) &&
+			      pids_asked(s0, 0) == FMD_PID_NONE &&
+			      journal_count(dir, "\"result\":\"done\"") == 1,
+			      "mode 2: the pass after: %u Configure PID "
+			      "Assignment, the first PID %03xh",
+			      crawl_count(sim, n0, 0, 0x5704, NULL),
+			      sim->sw[0].port[0].pid);
+			break;
+		}
+		CHECK(!sim_check_invariants(sim, NULL, 0) && !sim->unmatched,
+		      "mode %d: something does not hold", mode);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: a Configure PID Assignment that fails for the "
+	       "moment is sent again, with backoff", before);
+}
+
+/* what the switch of a Configure PID Assignment under way shows a restart */
+enum pids_shows {
+	PIDS_ASSIGNED,		/* each target has the PID of the record */
+	PIDS_NOT_ASSIGNED,	/* one has not */
+	PIDS_UNREAD,		/* Get PID Target List fails */
+	PIDS_NO_SWITCH,		/* the switch is not found */
+	PIDS_SHOWS,
+};
+
+/*
+ * A Configure PID Assignment whose record is written and whose operation
+ * is not over when cxl-fmd stops, and a restart. The record says what was
+ * to be assigned; the switch says whether it was: the list is read once
+ * (Get PID Target List, 5703h, Table 7-120), and the record ends on that.
+ * Nothing is assigned from the record. A record that cannot be synced is
+ * an error: nothing may be sent then.
+ */
+static void test_pids_journal(void)
+{
+	static const struct cxlmi_cmd_fmapi_pid_assignment list[2] = {
+		{ .pid = 0x030, .target_id = 1 },
+		{ .pid = 0x031, .target_id = 3 },
+	};
+	int before = failures;
+
+	for (int shows = 0; shows < PIDS_SHOWS; shows++) {
+		char dir[64], id[FMD_TASK_ID_LEN], text[8192], log[4096];
+		const struct sim_log_entry *e;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_switch *s1;
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		int rc, open;
+
+		journal_tmpdir(dir, sizeof(dir));
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		fmd_discover(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (!s1) {
+			CHECK(0, "shows %d: no switch", shows);
+			sim_free(sim);
+			goto next;
+		}
+		fmd_op_id(ctx, id, sizeof(id));
+		if (!shows) {
+			fmd_journal_sync = j_sync_fails;
+			rc = fmd_journal_pbr_pids(ctx, id, s1, list, 2);
+			fmd_journal_sync = fdatasync;
+			CHECK(rc == -EIO, "a record that is not synced: %d", rc);
+			sim_free(sim);
+			fmd_ctx_free(ctx);
+			journal_rmdir(dir);
+			journal_tmpdir(dir, sizeof(dir));
+			ctx = pbr_journal_ctx(dir);
+			ep = new_device(ctx);
+			sim = sim_line(ep, 2);
+			sim_own_all(sim);
+			fmd_discover(ctx);
+			s1 = crawl_switch(ctx, 1);
+			if (!s1) {
+				CHECK(0, "shows %d: no switch", shows);
+				sim_free(sim);
+				goto next;
+			}
+		}
+		rc = fmd_journal_pbr_pids(ctx, id, s1, list, 2);
+		journal_size(dir, text, sizeof(text));
+		CHECK(rc == 0 && fmd_journal_open_ops(ctx) == 1 &&
+		      strstr(text, "\"kind\":\"pbr_pids\"") &&
+		      strstr(text, s1->base.id) &&
+		      strstr(text, "\"scope\":{\"path\":\"PBR_PORT 5\","
+			     "\"operation\":0,\"assignments\":[[48,1,0],"
+			     "[49,3,0]]}"),
+		      "shows %d: the record: %d, %d open: %s", shows, rc,
+		      fmd_journal_open_ops(ctx), text);
+		/* cxl-fmd stops: the command was sent, or it was not */
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		sim_port_pid(sim, 1, 4, 0x030);
+		if (shows != PIDS_NOT_ASSIGNED)
+			sim_port_pid(sim, 1, 8, 0x031);
+		if (shows != PIDS_NO_SWITCH)
+			fmd_discover(ctx);
+		if (shows == PIDS_UNREAD)
+			sim_fault(sim, 1, 0x5703, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INTERNAL);
+		n0 = sim->nlog;
+		recover_logged(ctx, log, sizeof(log));
+		open = fmd_journal_open_ops(ctx);
+		journal_size(dir, text, sizeof(text));
+		e = sim_last(sim);
+
+		switch (shows) {
+		case PIDS_ASSIGNED:
+		case PIDS_NOT_ASSIGNED:
+			/* one Get PID Target List, from the first target */
+			CHECK(sim->nlog - n0 == 1 && e && e->opcode == 0x5703 &&
+			      e->sw == 1 && e->payload_size == 4 &&
+			      e->payload[0] == 0 && e->payload[1] == 0,
+			      "shows %d: %u command(s), the last %04xh: not one "
+			      "Get PID Target List", shows, sim->nlog - n0,
+			      e ? e->opcode : 0);
+			CHECK(open == 0 && !strstr(text, "pbr_pids") &&
+			      strstr(log, shows == PIDS_ASSIGNED ? ": done" :
+				     ": failed") &&
+			      !sim->sw[1].pid_assigns,
+			      "shows %d: %d open, %u Configure PID Assignment: "
+			      "%s", shows, open, sim->sw[1].pid_assigns, log);
+			break;
+		default:
+			CHECK(sim->nlog - n0 == (shows == PIDS_UNREAD) &&
+			      open == 1 && strstr(text, "\"kind\":\"pbr_pids\"") &&
+			      strstr(text, id) &&
+			      strstr(log, "kept for the next start") &&
+			      !strstr(log, "is not known") &&
+			      !sim->sw[1].pid_assigns,
+			      "shows %d: %u command(s), %d open: %s", shows,
+			      sim->nlog - n0, open, log);
+			break;
+		}
+		/*
+		 * No route is written here (no --pbr-manage): all that does
+		 * not hold is the switch asked by a PID that is not routed
+		 */
+		CHECK(sim_check_invariants(sim, NULL, 0) ==
+		      (shows != PIDS_NO_SWITCH) &&
+		      sim->invalid == (shows != PIDS_NO_SWITCH),
+		      "shows %d: %d thing(s) that do not hold, %u invalid",
+		      shows, sim_check_invariants(sim, NULL, 0), sim->invalid);
+		sim_free(sim);
+next:
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: the record of a Configure PID Assignment, and "
+	       "a restart", before);
+}
+
+/* Whether a port of a simulated switch of @sim, or one cxl-fmd read, has @pid */
+static bool pids_any_is(const struct sim_fabric *sim, uint16_t pid)
+{
+	for (int i = 0; i < sim->nsw; i++)
+		for (int p = 0; p < sim->sw[i].nports; p++)
+			if (sim->sw[i].port[p].pid == pid)
+				return true;
+	return false;
+}
+
+/* Whether every port of the first @n switches of @sim has a PID */
+static bool pids_all_set(const struct sim_fabric *sim, int n)
+{
+	for (int i = 0; i < n; i++)
+		for (int p = 0; p < sim->sw[i].nports; p++)
+			if (sim->sw[i].port[p].pid == SIM_PID_NONE)
+				return false;
+	return true;
+}
+
+/*
+ * Which targets are assigned a PID, and what a command that is refused or
+ * not implemented does to the others.
+ *
+ * Mode 0: the first switch lists two targets that are none of its ports
+ * with the Instance ID 0: a second PID of its Host Edge Port (Instance ID
+ * 1) and one of a type Table 7-122 reserves. Neither is named in any
+ * Configure PID Assignment, and both are left with no PID.
+ *
+ * Mode 1: the list is sent in two commands, and the first is refused
+ * (Invalid Input): the second is for other targets and is sent in the same
+ * pass. The targets of the first are then asked for one at a time.
+ *
+ * Mode 2: the first switch does not implement the command (Unsupported):
+ * it is sent once and not again, and the second switch is assigned its
+ * PIDs all the same.
+ */
+static void test_pids_policy(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		const struct fmd_path none = FMD_PATH({ 0 });
+		struct sim_target *inst = NULL, *rsvd = NULL;
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s0, *s1;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128] = "";
+		unsigned int n0, named = 0;
+		int n;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		if (!mode) {
+			inst = sim_add_target(sim, 0, 0, SIM_PORT_HOST_EDGE, 1, 0);
+			rsvd = sim_add_target(sim, 0, 4, 7, 0, 9);
+			if (!inst || !rsvd) {
+				printf("FAIL  cannot add a simulated target\n");
+				exit(1);
+			}
+		}
+		fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(s0 && s1 && s0->pbr.targets_valid &&
+		      s0->pbr.ntargets == (mode ? 4 : 6) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x5704, NULL),
+		      "mode %d: two switches are not read, the first with %d "
+		      "target(s)", mode, s0 ? s0->pbr.ntargets : -1);
+		if (!s0 || !s1)
+			goto next;
+		if (mode == 1) {
+			/* 4 bytes and two entries of 5 */
+			s0->base.msg_limit = 14;
+			sim_fault(sim, 0, 0x5704, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INPUT);
+		}
+		if (mode == 2)
+			sim_fault(sim, 0, 0x5704, 1, SIM_FAULT_RC,
+				  CXLMI_RET_UNSUPPORTED);
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+
+		switch (mode) {
+		case 0:
+			for (unsigned int i = n0; i < sim->nlog; i++) {
+				const struct sim_log_entry *e = &sim->log[i];
+
+				if (e->opcode != 0x5704)
+					continue;
+				for (size_t k = 4; k + 5 <= e->payload_size &&
+				     k + 5 <= SIM_LOG_PAYLOAD; k += 5)
+					named += e->payload[k + 4] ||
+						 e->payload[k + 2] > 3 ||
+						 e->payload[k + 3];
+			}
+			CHECK(pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 1),
+					     &none, 4, 0, 0x002) &&
+			      crawl_count(sim, n0, 0, 0x5704, NULL) == 1 &&
+			      !named && pids_sim_are(sim, 0, 0x002) &&
+			      inst->pid == SIM_PID_NONE &&
+			      rsvd->pid == SIM_PID_NONE &&
+			      s0->pbr.ntargets == 6 &&
+			      s0->pbr.targets[4].instance == 1 &&
+			      s0->pbr.targets[4].pid == FMD_PID_NONE &&
+			      s0->pbr.targets[5].type == 7 &&
+			      s0->pbr.targets[5].pid == FMD_PID_NONE,
+			      "mode %d: %u Configure PID Assignment to the "
+			      "first switch, %u entries for a target that is "
+			      "not a port with the Instance ID 0; their PIDs "
+			      "%03xh and %03xh", mode,
+			      crawl_count(sim, n0, 0, 0x5704, NULL), named,
+			      inst->pid, rsvd->pid);
+			/* and not later either: nothing is due */
+			n0 = sim->nlog;
+			for (int i = 0; i < 4; i++)
+				fmd_rescan(ctx);
+			CHECK(!crawl_count(sim, n0, SIM_ANY, 0x5704, NULL) &&
+			      inst->pid == SIM_PID_NONE &&
+			      rsvd->pid == SIM_PID_NONE &&
+			      pids_sim_are(sim, 1, 0x006),
+			      "mode %d: %u Configure PID Assignment in the "
+			      "passes after", mode,
+			      crawl_count(sim, n0, SIM_ANY, 0x5704, NULL));
+			break;
+		case 1:
+			CHECK(sim->faults == 1 &&
+			      crawl_count(sim, n0, 0, 0x5704, NULL) == 2 &&
+			      pids_assign_is(claim_entry(sim, n0, 0, 0x5704, 2),
+					     &none, 2, 2, 0x004) &&
+			      sim->sw[0].pid_assigns == 1 &&
+			      sim->sw[0].port[0].pid == SIM_PID_NONE &&
+			      sim->sw[0].port[1].pid == SIM_PID_NONE &&
+			      sim->sw[0].port[2].pid == 0x004 &&
+			      sim->sw[0].port[3].pid == 0x005,
+			      "mode %d: the first of two commands refused: %u "
+			      "sent in the pass, %u carried out, the PIDs of "
+			      "the third and fourth targets %03xh and %03xh",
+			      mode, crawl_count(sim, n0, 0, 0x5704, NULL),
+			      sim->sw[0].pid_assigns, sim->sw[0].port[2].pid,
+			      sim->sw[0].port[3].pid);
+			for (int i = 0; i < 4 && !pids_all_set(sim, 2); i++)
+				fmd_rescan(ctx);
+			CHECK(pids_all_set(sim, 2) &&
+			      s0->pbr.pids_retry.failures == 0,
+			      "mode %d: the targets of the command refused: "
+			      "the PIDs %03xh and %03xh after %u commands "
+			      "carried out", mode, sim->sw[0].port[0].pid,
+			      sim->sw[0].port[1].pid, sim->sw[0].pid_assigns);
+			break;
+		default:
+			for (int i = 0; i < 40; i++)
+				fmd_rescan(ctx);
+			CHECK(sim->faults == 1 &&
+			      crawl_count(sim, n0, 0, 0x5704, NULL) == 1 &&
+			      pids_sim_are(sim, 0, SIM_PID_NONE) &&
+			      s0->pbr.pids_retry.failures == FMD_RETRY_MAX &&
+			      pids_sim_are(sim, 1, 0x002),
+			      "mode %d: a switch without the command: %u "
+			      "Configure PID Assignment to it in 41 passes, %u "
+			      "failure(s) counted; the first PID of the other "
+			      "switch %03xh", mode,
+			      crawl_count(sim, n0, 0, 0x5704, NULL),
+			      s0->pbr.pids_retry.failures,
+			      sim->sw[1].port[0].pid);
+			break;
+		}
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !sim->lost && !sim->unmatched &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s; %d record(s) "
+		      "open", mode, n, why, fmd_journal_open_ops(ctx));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: only a port with the Instance ID 0 is assigned "
+	       "one, and a command refused or not implemented", before);
+}
+
+/*
+ * A PID that a DRT of one of its switches has a valid entry for is not
+ * given to a port: the entry is the route to something cxl-fmd does not
+ * see. Two switches in a line. The table of the first has entries for the
+ * PIDs 002h and 003h, that of the second for 005h, none of which anything
+ * known has: the ports get 004h and then 006h on, and the entries are as
+ * they were.
+ *
+ * Mode 1: the table of the second switch cannot be read when the PIDs of
+ * the first are to be chosen (no answer): none is assigned to its ports in
+ * that pass, which goes on to the second switch, and they are assigned
+ * later, PIDs that have no entry as well.
+ */
+static void test_pids_routed(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		static const uint16_t first[4] = { 0x004, 0x006, 0x007, 0x008 };
+		static const uint16_t then[4] = { 0x009, 0x00a, 0x00b, 0x00c };
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s0, *s1;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128] = "";
+		unsigned int n0, gets;
+		bool ok = true;
+		int n, passes = 0;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		sim_drt_set(sim, 0, 0, 0x002, SIM_DRT_PORT, 4);
+		sim_drt_set(sim, 0, 0, 0x003, SIM_DRT_PORT, 4);
+		sim_drt_set(sim, 1, 0, 0x005, SIM_DRT_PORT, 5);
+		fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(s0 && s1 && route_by_pid(s1, SIM_PID + 1) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x5704, NULL),
+		      "mode %d: two switches are not read, the second by its "
+		      "PID", mode);
+		if (!s0 || !s1)
+			goto next;
+		n = route_entries(sim, 0, 0) + route_entries(sim, 1, 0);
+
+		if (mode)
+			sim_fault(sim, 1, 0x5708, 1, SIM_FAULT_DROP, 0);
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		gets = crawl_count(sim, n0, SIM_ANY, 0x5708, NULL);
+		if (mode) {
+			CHECK(sim->faults == 1 &&
+			      !crawl_count(sim, n0, 0, 0x5704, NULL) &&
+			      pids_sim_are(sim, 0, SIM_PID_NONE) &&
+			      s0->pbr.pids_retry.failures == 1 &&
+			      journal_count(dir, "\"kind\":\"pbr_pids\"") == 1,
+			      "mode %d: a table that is not read: %u Configure "
+			      "PID Assignment to the first switch in the pass, "
+			      "%u failure(s) counted", mode,
+			      crawl_count(sim, n0, 0, 0x5704, NULL),
+			      s0->pbr.pids_retry.failures);
+			for (; passes < 4 && !pids_all_set(sim, 2); passes++)
+				fmd_rescan(ctx);
+		}
+		/* the switch that is assigned its PIDs first has the lowest */
+		for (int p = 0; p < 4; p++)
+			ok &= sim->sw[mode].port[p].pid == first[p] &&
+			      sim->sw[!mode].port[p].pid == then[p];
+		CHECK(ok && !pids_any_is(sim, 0x002) &&
+		      !pids_any_is(sim, 0x003) && !pids_any_is(sim, 0x005) &&
+		      gets >= 2,
+		      "mode %d: the PIDs of the ports %03xh, %03xh .. and "
+		      "%03xh ..: one of them has an entry in a DRT, or is not "
+		      "the lowest that has none; %u Get DRT in the pass", mode,
+		      sim->sw[0].port[0].pid, sim->sw[0].port[1].pid,
+		      sim->sw[1].port[0].pid, gets);
+		CHECK(route_entry(sim, 0, 0, 0x002, 4) &&
+		      route_entry(sim, 0, 0, 0x003, 4) &&
+		      route_entry(sim, 1, 0, 0x005, 5) &&
+		      route_entries(sim, 0, 0) + route_entries(sim, 1, 0) >= n &&
+		      !journal_count(dir, "\"replaced\":[[1,"),
+		      "mode %d: the entries that were there: %d in all, were "
+		      "%d; %d record(s) of an entry written over", mode,
+		      route_entries(sim, 0, 0) + route_entries(sim, 1, 0), n,
+		      journal_count(dir, "\"replaced\":[[1,"));
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && sim->lost == (unsigned int)mode &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: a PID that a DRT has an entry for is not given "
+	       "to a port", before);
+}
+
+/*
+ * No port is assigned a PID while a switch may still be found. Four
+ * switches in a line. The last has the PID 002h, which it was given when it
+ * was made, and no primary FM. The third is routed, and then does not
+ * answer the Identify sent to its PID, four times: until it does it is
+ * reached out a port of the second, and what is behind it is too many
+ * layers away to be asked. The passes between two tries have nothing to
+ * send, and none of them takes the PID 002h, which nothing known has yet,
+ * for a port. The last switch is then found and claimed with the PID it
+ * has, and the ports get PIDs that are not it.
+ */
+static void test_pids_pending(void)
+{
+	struct cxlmi_endpoint *ep;
+	struct fmd_switch *s2, *s3 = NULL;
+	struct sim_fabric *sim;
+	int before = failures;
+	struct fmd_ctx *ctx;
+	char dir[64], why[128] = "";
+	unsigned int early = 0, idle = 0;
+	int n, passes;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ctx->pbr.budget = 1000;
+	ep = new_device(ctx);
+	sim = sim_line(ep, 4);
+	for (int i = 0; i < 3; i++)
+		sim_own(sim, i, SIM_PID + i, SIM_FM_PID, pbr_our_uuid);
+	sim_own(sim, 3, 0x002, SIM_PID_NONE, NULL);
+	for (unsigned int nth = 2; nth < 6; nth++)
+		sim_fault(sim, 2, 0x0001, nth, SIM_FAULT_DROP, 0);
+
+	fmd_discover(ctx);
+	s2 = crawl_switch(ctx, 2);
+	CHECK(s2 && fmd_path_len(&s2->path) == 2 && !crawl_switch(ctx, 3) &&
+	      sim->faults == 1,
+	      "the third switch is not left out a port of the second, or the "
+	      "fourth is found");
+	for (passes = 0; passes < 80; passes++) {
+		unsigned int n0 = sim->nlog;
+
+		s3 = crawl_switch(ctx, 3);
+		if (s3)
+			break;
+		fmd_rescan(ctx);
+		if (crawl_switch(ctx, 3))
+			continue;
+		early += crawl_count(sim, n0, SIM_ANY, 0x5704, NULL);
+		/* a pass with nothing to find: only what a re-scan reads */
+		idle += !crawl_count(sim, n0, 2, 0x0001, NULL);
+	}
+	CHECK(s3 && sim->faults == 4 && idle >= 2 && !early &&
+	      !pids_any_is(sim, 0x002),
+	      "before the fourth switch is found (%d passes, %u of them with "
+	      "no Identify to the third, %u Identify lost): %u Configure PID "
+	      "Assignment, and a port %s the PID 002h", passes, idle,
+	      sim->faults, early, pids_any_is(sim, 0x002) ? "has" : "has not");
+	for (int i = 0; i < 8 && !pids_all_set(sim, 4); i++)
+		fmd_rescan(ctx);
+	s3 = crawl_switch(ctx, 3);
+	CHECK(s3 && s3->pbr.owner == FMD_PBR_SELF && s3->pbr.id.pid == 0x002 &&
+	      !s3->pbr.pid_conflict && !s3->pbr.no_claim &&
+	      claim_took(sim, 3, 0x002) && route_by_pid(s3, 0x002) &&
+	      !fmd_pbr_pid_conflicts(ctx),
+	      "the fourth switch: %s, PID %03xh, %s", !s3 ? "not found" :
+	      s3->pbr.owner == FMD_PBR_SELF ? "this FM's" : "not this FM's",
+	      s3 ? s3->pbr.id.pid : 0xfff,
+	      s3 && s3->pbr.pid_conflict ? "which a port has too" :
+	      "which nothing else has");
+	CHECK(pids_all_set(sim, 4) && !pids_any_is(sim, 0x002) &&
+	      sim->sw[0].port[0].pid == 0x003,
+	      "the ports: %s has a PID, the first %03xh",
+	      pids_all_set(sim, 4) ? "each" : "not each",
+	      sim->sw[0].port[0].pid);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n && sim->lost == 4 && !fmd_journal_open_ops(ctx),
+	      "%d thing(s) that do not hold: %s; %u lost", n, why, sim->lost);
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR port PIDs: none is assigned while a switch may still be "
+	       "found", before);
+}
+
+/*
+ * The same of a switch that does not answer where it is looked for: two
+ * switches in a line, and the Identify sent out the port of the first is
+ * lost. Twice (mode 0): no port is assigned a PID in the passes between,
+ * and the second switch, when it is found, keeps the PID 002h it has. Each
+ * time (mode 1): what never answers is not waited for without end. After
+ * FMD_RETRY_MAX - 1 tries, from when it is asked every 16th pass only, the
+ * ports of the first switch are assigned their PIDs.
+ */
+static void test_pids_pending_port(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		const unsigned int drops = mode ? FMD_RETRY_MAX - 1 : 2;
+		unsigned int early = 0, asked;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_switch *s1;
+		struct fmd_ctx *ctx;
+		char dir[64];
+		int passes;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+		sim_own(sim, 1, 0x002, SIM_PID_NONE, NULL);
+		for (unsigned int nth = 1; nth <= drops; nth++)
+			sim_fault(sim, 1, 0x0001, nth, SIM_FAULT_DROP, 0);
+
+		fmd_discover(ctx);
+		for (passes = 1; passes < 80 && sim->faults < drops; passes++) {
+			unsigned int n0 = sim->nlog;
+
+			fmd_rescan(ctx);
+			early += crawl_count(sim, n0, SIM_ANY, 0x5704, NULL);
+		}
+		asked = crawl_count(sim, 0, 1, 0x0001, NULL);
+		CHECK(sim->faults == drops && asked == drops && !early &&
+		      !crawl_switch(ctx, 1) &&
+		      pids_sim_are(sim, 0, SIM_PID_NONE),
+		      "mode %d: %u Identify out the port lost in %d passes: %u "
+		      "Configure PID Assignment before the last of them", mode,
+		      sim->faults, passes, early);
+		for (int i = 0; i < 4; i++)
+			fmd_rescan(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (mode)
+			CHECK(!s1 && pids_sim_are(sim, 0, 0x002) &&
+			      crawl_count(sim, 0, 1, 0x0001, NULL) == drops,
+			      "mode %d: a switch that never answers: %s, the "
+			      "first port of the first switch has the PID %03xh",
+			      mode, s1 ? "found" : "not found",
+			      sim->sw[0].port[0].pid);
+		else
+			CHECK(s1 && s1->pbr.owner == FMD_PBR_SELF &&
+			      claim_took(sim, 1, 0x002) && !s1->pbr.pid_conflict &&
+			      pids_all_set(sim, 2) && !pids_any_is(sim, 0x002) &&
+			      !sim_check_invariants(sim, NULL, 0),
+			      "mode %d: the second switch %s, the first port of "
+			      "the first has the PID %03xh", mode,
+			      s1 ? "found" : "not found",
+			      sim->sw[0].port[0].pid);
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR port PIDs: a switch that does not answer out a port is "
+	       "waited for, and not without end", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -29807,6 +31294,17 @@ static void test_pbr_sim(void)
 	test_events_path();
 	test_events_moved();
 	test_events_other_logs();
+	test_sim_pids();
+	test_pids_assign();
+	test_pids_budget();
+	test_pids_off();
+	test_pids_collision();
+	test_pids_retry();
+	test_pids_journal();
+	test_pids_policy();
+	test_pids_routed();
+	test_pids_pending();
+	test_pids_pending_port();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

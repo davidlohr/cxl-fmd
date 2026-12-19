@@ -521,6 +521,18 @@ static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
 	for (int i = 0; sw->pbr.targets_valid && i < sw->pbr.ntargets; i++)
 		fmd_pid_use(map, sw->pbr.targets[i].pid);
 	/*
+	 * What a target may have, as it was asked for and the list not read
+	 * since, and what the switch refused a target: fmd_pbr_assign_pids()
+	 */
+	for (int i = 0; i < sw->pbr.npid_tries; i++) {
+		const struct fmd_pid_try *t = &sw->pbr.pid_tries[i];
+
+		if (t->asked)
+			fmd_pid_use(map, t->pid_asked);
+		for (int k = 0; k < t->tries && k < FMD_PBR_PID_TRIES; k++)
+			fmd_pid_use(map, t->refused[k]);
+	}
+	/*
 	 * What each port received as the PID of the far end of its link,
 	 * FFFh for one that is "un-initialized" (Section 7.7.11.5.1). What
 	 * @but says of itself is not the PID in use elsewhere than at @but.
@@ -814,6 +826,12 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 		.tables = sw->pbr.tables,
 		.ntables = sw->pbr.ntables,
 		.tables_valid = sw->pbr.tables_valid,
+		/* and what is kept of its targets (fmd_pbr_assign_pids()) */
+		.pids_retry = sw->pbr.pids_retry,
+		.pids_single = sw->pbr.pids_single,
+		.pids_none_said = sw->pbr.pids_none_said,
+		.pid_tries = sw->pbr.pid_tries,
+		.npid_tries = sw->pbr.npid_tries,
 	};
 	char claim[FMD_TASK_ID_LEN] = "";
 	/* found behind another switch: see fmd_pbr_sync() */
@@ -1095,6 +1113,12 @@ void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr)
 	pbr->tables = NULL;
 	pbr->ntables = 0;
 	pbr->tables_valid = false;
+	free(pbr->pid_tries);
+	pbr->pid_tries = NULL;
+	pbr->npid_tries = 0;
+	pbr->pids_single = false;
+	pbr->pids_none_said = false;
+	fmd_retry_reset(&pbr->pids_retry);
 }
 
 /* No port of @sw has a link partner that was read */
@@ -1335,6 +1359,9 @@ static int read_targets(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	sw->pbr.total_targets = (uint16_t)total;
 	sw->pbr.targets_valid = true;
 	list = NULL;
+	/* the list says what each target has: nothing is only asked for */
+	for (int i = 0; i < sw->pbr.npid_tries; i++)
+		sw->pbr.pid_tries[i].asked = false;
 out:
 	free(list);
 	free(rsp);
@@ -1413,6 +1440,13 @@ out:
 	free(list);
 	free(rsp);
 	return ret;
+}
+
+int fmd_pbr_targets_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	if (!pbr_readable(sw))
+		return -ENOTSUP;
+	return read_targets(ctx, sw);
 }
 
 int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
@@ -1774,7 +1808,10 @@ struct route_plan {
 	int ncells;
 };
 
-/* Whether routes are written: only with a journal to record each in */
+/*
+ * Whether routes are written, and PIDs assigned to ports: only with a
+ * journal to record each command in
+ */
 static bool route_managed(struct fmd_ctx *ctx)
 {
 	if (!ctx->config.pbr_manage)
@@ -1782,8 +1819,10 @@ static bool route_managed(struct fmd_ctx *ctx)
 	if (ctx->journal)
 		return true;
 	if (!ctx->pbr.no_journal_said)
-		fmd_warn(ctx, "PBR fabric: no route is written: there is no "
-			 "operation journal to record a Set DRT in");
+		fmd_warn(ctx, "PBR fabric: no route is written, and no PID is "
+			 "assigned to a port: there is no operation journal "
+			 "to record a Set DRT or a Configure PID Assignment "
+			 "in");
 	ctx->pbr.no_journal_said = true;
 	return false;
 }
@@ -2254,6 +2293,339 @@ out:
 }
 
 /*
+ * The PIDs of the targets of a switch: fmd_pbr_assign_pids()
+ */
+
+/* Whether @t, a target of @sw, is one cxl-fmd assigns a PID to now */
+static bool pids_due(const struct fmd_switch *sw, const struct fmd_pid_target *t)
+{
+	const struct fmd_pid_try *try;
+
+	if (t->pid != FMD_PID_NONE || t->instance)
+		return false;
+	switch (t->type) {
+	case FMD_PID_TARGET_FABRIC:
+	case FMD_PID_TARGET_HOST_EDGE:
+	case FMD_PID_TARGET_DS_EDGE:
+		break;
+	default:
+		return false;	/* "All other encodings are reserved" */
+	}
+	try = fmd_pbr_pid_try(sw, t->target_id, t->instance);
+	return !try || try->tries < FMD_PBR_PID_TRIES;
+}
+
+static unsigned int pids_due_count(const struct fmd_switch *sw)
+{
+	unsigned int n = 0;
+
+	for (int i = 0; sw->pbr.targets_valid && i < sw->pbr.ntargets; i++)
+		n += pids_due(sw, &sw->pbr.targets[i]);
+	return n;
+}
+
+/* What is kept of a target of @sw, made if there is nothing; NULL: no memory */
+static struct fmd_pid_try *pid_try_get(struct fmd_switch *sw, uint16_t target_id,
+				       uint8_t instance)
+{
+	struct fmd_pid_try *t;
+
+	for (int i = 0; i < sw->pbr.npid_tries; i++) {
+		t = &sw->pbr.pid_tries[i];
+		if (t->target_id == target_id && t->instance == instance)
+			return t;
+	}
+	t = realloc(sw->pbr.pid_tries,
+		    ((size_t)sw->pbr.npid_tries + 1) * sizeof(*t));
+	if (!t)
+		return NULL;
+	sw->pbr.pid_tries = t;
+	t += sw->pbr.npid_tries++;
+	*t = (struct fmd_pid_try) {
+		.target_id = target_id,
+		.instance = instance,
+	};
+	return t;
+}
+
+/* The target @target_id, @instance of @sw as last read, NULL if it has none */
+static const struct fmd_pid_target *pids_target(const struct fmd_switch *sw,
+						uint16_t target_id,
+						uint8_t instance)
+{
+	for (int i = 0; sw->pbr.targets_valid && i < sw->pbr.ntargets; i++) {
+		const struct fmd_pid_target *t = &sw->pbr.targets[i];
+
+		if (t->target_id == target_id && t->instance == instance)
+			return t;
+	}
+	return NULL;
+}
+
+/* What was asked of @sw failed for the moment (@opcode: @rc): backoff */
+static void pids_failed(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			uint16_t opcode, int rc)
+{
+	if (fmd_retry_failed(&sw->pbr.pids_retry))
+		fmd_err(ctx, "%s: no PID is assigned to its targets that have "
+			"none: %04xh failed in %d tries (%d), and it is not "
+			"tried again until cxl-fmd is restarted", sw->base.id,
+			opcode, FMD_RETRY_MAX, rc);
+	else
+		fmd_warn(ctx, "%s: no PID is assigned to its targets that have "
+			 "none, for now: %04xh failed (%d), and it is tried "
+			 "again later", sw->base.id, opcode, rc);
+}
+
+/* One Configure PID Assignment: its record, its entries, what it returned */
+struct pids_cmd {
+	char id[FMD_TASK_ID_LEN];
+	unsigned int first, n;
+	int rc;
+	bool absent;		/* the switch has the command not */
+};
+
+int fmd_pbr_assign_pids(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	struct cxlmi_cmd_fmapi_configure_pid_assignment_req *req = NULL;
+	struct cxlmi_cmd_fmapi_pid_assignment *list = NULL;
+	unsigned int due, n = 0, fit, ncmds = 0, took = 0;
+	bool unread = false, single = false, again = false, absent = false;
+	struct pids_cmd *cmd = NULL;
+	struct cxlmi_tunnel_info tbuf;
+	struct fmd_pid_map map;
+	int sent = 0, ret, rc = 0, free_pids;
+	uint16_t *pids = NULL;
+
+	if (!route_managed(ctx) || !pbr_readable(sw) || !sw->pbr.targets_valid)
+		return 0;
+	for (int i = 0; i < sw->pbr.npid_tries; i++)
+		unread |= sw->pbr.pid_tries[i].asked;
+	due = pids_due_count(sw);
+	if ((!unread && !due) || !fmd_retry_due(&sw->pbr.pids_retry))
+		return 0;
+
+	/* what was asked for may have been assigned: the list says */
+	if (unread) {
+		crawl_spend(ctx, 1);
+		sent++;
+		ret = read_targets(ctx, sw);
+		if (ret == -EAGAIN)
+			pids_failed(ctx, sw, 0x5703, ret);
+		if (ret)
+			return sent;
+		due = pids_due_count(sw);
+		if (!due) {
+			fmd_retry_reset(&sw->pbr.pids_retry);
+			return sent;
+		}
+	}
+
+	/*
+	 * A PID that nothing has for each, in the order of the list: and
+	 * that no DRT of a switch this FM reads has a valid entry for, which
+	 * is the route to something cxl-fmd does not see (pid_map_routed())
+	 */
+	list = calloc(due, sizeof(*list));
+	pids = calloc(due, sizeof(*pids));
+	if (!list || !pids)
+		goto no_memory;
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	free_pids = pid_alloc_unrouted(ctx, &map, pids, due);
+	if (free_pids == -ENOMEM)
+		goto no_memory;
+	if (free_pids < 0) {
+		pids_failed(ctx, sw, 0x5708, free_pids);
+		goto out;
+	}
+	for (int i = 0; i < sw->pbr.ntargets && n < (unsigned int)free_pids;
+	     i++) {
+		const struct fmd_pid_target *t = &sw->pbr.targets[i];
+
+		if (!pids_due(sw, t))
+			continue;
+		list[n] = (struct cxlmi_cmd_fmapi_pid_assignment) {
+			.pid = pids[n],
+			.target_id = t->target_id,
+			.instance_id = t->instance,
+		};
+		n++;
+	}
+	if (n < due && !sw->pbr.pids_none_said)
+		fmd_warn(ctx, "%s: %u of its targets are left with no PID: no "
+			 "PID of %03xh to %03xh (--pbr-pids) is free",
+			 sw->base.id, due - n, ctx->config.pid_first,
+			 ctx->config.pid_last);
+	sw->pbr.pids_none_said = n < due;
+	if (!n)
+		goto out;
+
+	/* Table 7-123: 4 bytes, then an entry of 5 for each target */
+	fit = sw->pbr.pids_single ? 1 :
+	      fmd_cci_list_fit(&sw->base, sizeof(*req), sizeof(*list), n);
+	cmd = calloc((n + fit - 1) / fit, sizeof(*cmd));
+	req = calloc(1, sizeof(*req) + fit * sizeof(*list));
+	if (!cmd || !req)
+		goto no_memory;
+	for (unsigned int done = 0; done < n; done += cmd[ncmds++].n) {
+		struct pids_cmd *c = &cmd[ncmds];
+
+		c->first = done;
+		c->n = n - done < fit ? n - done : fit;
+		/* Operation 000b, Assign PID; the byte at 1h is left 0 */
+		memset(req, 0, sizeof(*req));
+		req->num_targets = (uint16_t)c->n;
+		memcpy(req->pid_assignment_list, list + done,
+		       c->n * sizeof(*list));
+		fmd_op_id(ctx, c->id, sizeof(c->id));
+		if (fmd_journal_pbr_pids(ctx, c->id, sw, list + done, c->n) < 0) {
+			/* no record: nothing is sent */
+			rc = -EIO;
+			again = true;
+			break;
+		}
+		errno = 0;	/* see fmd_probe_result() */
+		c->rc = cxlmi_cmd_fmapi_configure_pid_assignment(sw->base.ep,
+						fmd_switch_tunnel(sw, &tbuf),
+						req);
+		c->absent = c->rc &&
+			    fmd_probe_result(c->rc) == FMD_PROBE_ABSENT;
+		crawl_spend(ctx, 1);
+		sent++;
+		/*
+		 * Refused, the next may still be carried out: it is for
+		 * other targets. Anything else is of the switch, or of the
+		 * way to it, and what is left waits.
+		 */
+		if (c->rc && c->rc != CXLMI_RET_INPUT) {
+			rc = c->rc;
+			absent = c->absent;
+			ncmds++;
+			break;
+		}
+	}
+	if (!ncmds) {
+		pids_failed(ctx, sw, 0x5704, rc);
+		goto out;
+	}
+
+	/*
+	 * What each target has now, whatever the commands returned: one
+	 * whose reply was lost may have been carried out, and nothing says
+	 * how much of a list that was refused was
+	 */
+	crawl_spend(ctx, 1);
+	sent++;
+	ret = read_targets(ctx, sw);
+	for (unsigned int k = 0; k < ncmds; k++) {
+		const struct pids_cmd *c = &cmd[k];
+		bool all = true;
+
+		for (unsigned int i = c->first; i < c->first + c->n; i++) {
+			const struct cxlmi_cmd_fmapi_pid_assignment *a = &list[i];
+			const struct fmd_pid_target *t;
+			struct fmd_pid_try *try;
+
+			/* incomplete from now on: nothing is kept of it */
+			if (ret == -ENOTSUP)
+				break;
+			try = NULL;
+			if (ret) {
+				/* not read: the target may have the PID */
+				try = pid_try_get(sw, a->target_id,
+						  a->instance_id);
+				if (try) {
+					try->asked = true;
+					try->pid_asked = a->pid;
+				}
+				continue;
+			}
+			t = pids_target(sw, a->target_id, a->instance_id);
+			if (t && t->pid == a->pid) {
+				took++;
+				continue;
+			}
+			all = false;
+			/* gone from the list, or it has a PID of another's */
+			if (!t || t->pid != FMD_PID_NONE)
+				continue;
+			if (c->rc && c->rc != CXLMI_RET_INPUT) {
+				again = true;
+				continue;
+			}
+			/* which entry of several was refused is not said */
+			if (c->n > 1) {
+				single = true;
+				continue;
+			}
+			try = pid_try_get(sw, a->target_id, a->instance_id);
+			if (!try) {
+				again = true;
+				continue;
+			}
+			if (try->tries < FMD_PBR_PID_TRIES)
+				try->refused[try->tries++] = a->pid;
+			if (try->tries < FMD_PBR_PID_TRIES)
+				fmd_warn(ctx, "%s: the PID %03xh is not assigned "
+					 "to its target %u (port %u): refused "
+					 "(%d). Another is asked for at the "
+					 "next pass.", sw->base.id, a->pid,
+					 t->target_id, t->port, c->rc);
+			else
+				fmd_err(ctx, "%s: the PID %03xh is not assigned "
+					"to its target %u (port %u): refused "
+					"(%d), as %d before it. The target is "
+					"left with no PID until cxl-fmd is "
+					"restarted.", sw->base.id, a->pid,
+					t->target_id, t->port, c->rc,
+					FMD_PBR_PID_TRIES - 1);
+		}
+		fmd_journal_end(ctx, c->id, !ret ? all ? FMD_PIDS_DONE :
+							 FMD_PIDS_FAILED :
+				!c->rc ? FMD_PIDS_DONE : FMD_PIDS_UNKNOWN);
+	}
+	if (ret == -ENOTSUP)
+		goto out;
+	if (took)
+		fmd_info(ctx, "%s: %u of its targets assigned a PID (Configure "
+			 "PID Assignment)", sw->base.id, took);
+
+	if (absent) {
+		/* "MPSW" (Table 8-397): it is not asked again */
+		sw->pbr.pids_retry.failures = FMD_RETRY_MAX;
+		sw->pbr.pids_retry.skip = 0;
+		fmd_err(ctx, "%s: Configure PID Assignment (5704h, MPSW) not "
+			"implemented (%d): its targets that have no PID are "
+			"left so", sw->base.id, rc);
+	} else if (ret) {
+		pids_failed(ctx, sw, 0x5703, ret);
+	} else if (again) {
+		pids_failed(ctx, sw, 0x5704, rc);
+	} else {
+		fmd_retry_reset(&sw->pbr.pids_retry);
+	}
+	if (single && !sw->pbr.pids_single)
+		fmd_warn(ctx, "%s: a Configure PID Assignment for several of "
+			 "its targets was refused: each is asked for on its "
+			 "own from the next pass on", sw->base.id);
+	if (single)
+		sw->pbr.pids_single = true;
+	else if (!ret && !pids_due_count(sw))
+		sw->pbr.pids_single = false;
+	goto out;
+
+no_memory:
+	fmd_err(ctx, "%s: out of memory: no PID is assigned to its targets "
+		"before the next pass", sw->base.id);
+out:
+	free(list);
+	free(pids);
+	free(cmd);
+	free(req);
+	return sent;
+}
+
+/*
  * @x, behind another switch and reached out a port of it, by its PID from
  * now on if it can be: with its routes written first where cxl-fmd writes
  * routes and @x is read, and as the fabric has them otherwise
@@ -2497,6 +2869,62 @@ static int crawl_port(struct fmd_ctx *ctx, struct fmd_switch *s,
 	return 0;
 }
 
+/*
+ * Whether a try that failed is still one to wait for: until it is made
+ * every 16th pass only (crawl_failed()), which is what a link partner that
+ * never answers comes to
+ */
+static bool crawl_waited(const struct fmd_retry *r)
+{
+	return r->failures < FMD_RETRY_MAX - 1;
+}
+
+/*
+ * Whether a later pass may still find a switch, or reach one by its PID:
+ * a port of one of the @n switches of @list has a link partner that is no
+ * switch of the topology yet, or one that is not where it was found, and is
+ * asked for again with backoff; or the switch behind it is this FM's and
+ * is not reached by its PID yet, with what is behind that one too many
+ * layers away until it is. A pass that had nothing to send can be one
+ * between two such tries.
+ *
+ * Not waited for: a link partner that is not asked for again (crawl_port()),
+ * and one that has not answered in FMD_RETRY_MAX - 1 tries. What such a
+ * switch has is not known to be in use, as what is behind a switch of
+ * another FM is not.
+ */
+static bool crawl_pending(struct fmd_ctx *ctx, const struct crawl_sw *list,
+			  int n)
+{
+	for (int i = 0; i < n; i++) {
+		struct fmd_switch *s = list[i].sw;
+
+		if (!pbr_readable(s))
+			continue;
+		for (int p = 0; p < 256; p++) {
+			struct fmd_port *port = fmd_switch_find_port(s, p);
+			const struct fmd_switch *x;
+
+			if (!crawl_link(port))
+				continue;
+			x = switch_by_link_id(ctx, port->lp.id);
+			if (x && !x->pbr.unreachable) {
+				if (crawl_by_pid_due(s, port, x) &&
+				    crawl_waited(&x->pbr.reach_retry))
+					return true;
+				continue;
+			}
+			/* behind @s, which is waited for where it was found */
+			if (port->lp_far)
+				continue;
+			if (port->lp_retry.failures < FMD_RETRY_MAX &&
+			    crawl_waited(&port->lp_retry))
+				return true;
+		}
+	}
+	return false;
+}
+
 int fmd_pbr_sync(struct fmd_ctx *ctx)
 {
 	struct fmd_pbr_cursor cur = ctx->pbr.cursor, last = cur;
@@ -2504,6 +2932,7 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 	struct fmd_component *comp;
 	struct fmd_switch *found;
 	int n = 0, cap = 0, cur_depth = 0;
+	unsigned int budget;
 	bool resume = false;
 
 	ctx->pbr.pass_added = 0;
@@ -2542,8 +2971,8 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 			cur_depth = switch_depth(ctx, sw);
 		}
 	}
-	ctx->pbr.pass_left = ctx->pbr.budget ? ctx->pbr.budget :
-					       FMD_PBR_PASS_BUDGET;
+	ctx->pbr.pass_left = budget = ctx->pbr.budget ? ctx->pbr.budget :
+							FMD_PBR_PASS_BUDGET;
 
 	/* the ports after the one the last pass stopped at, then the others */
 	for (int part = resume ? 0 : 1; part < 2; part++) {
@@ -2591,6 +3020,22 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 	}
 	/* the pass ended: the next begins at the first port */
 	memset(&ctx->pbr.cursor, 0, sizeof(ctx->pbr.cursor));
+
+	/*
+	 * The PIDs of the targets that have none, by a pass that had
+	 * nothing else to do: no switch to look for, to read or to route.
+	 * The switches come first. One needs its PID to be managed at all,
+	 * and the PID of one that is not found yet is not known to be in
+	 * use: it would be free to assign to a target here. A pass that
+	 * sent nothing has not for that found all there is to find: a
+	 * try that failed is made again some passes later, and none is
+	 * assigned while one is waited for (crawl_pending()).
+	 */
+	if (!ctx->pbr.pass_added && ctx->pbr.pass_left == budget &&
+	    !crawl_pending(ctx, list, n)) {
+		for (int i = 0; i < n && ctx->pbr.pass_left; i++)
+			fmd_pbr_assign_pids(ctx, list[i].sw);
+	}
 out:
 	free(list);
 	return ctx->pbr.pass_added;

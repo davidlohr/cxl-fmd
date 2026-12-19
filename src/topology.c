@@ -1003,6 +1003,8 @@ void fmd_component_free(struct fmd_component *comp)
 		/* what was read of a PBR switch: fmd_pbr_switch_read() */
 		free(fmd_to_switch(comp)->pbr.targets);
 		free(fmd_to_switch(comp)->pbr.tables);
+		/* and what fmd_pbr_assign_pids() kept of its targets */
+		free(fmd_to_switch(comp)->pbr.pid_tries);
 		break;
 	default:
 		break;

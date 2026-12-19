@@ -283,8 +283,9 @@ A range given here must not hold the PID of
 or
 .B cxl-fmd
 exits with status 1; the default range is taken as without it.
-A PID is assigned to a switch that has none when it is claimed (see PBR
-FABRICS): the lowest of the range that
+A PID is assigned to a switch that has none when it is claimed, and to each
+port of its own PBR switches that has none (see PBR FABRICS): the lowest of
+the range that
 .B cxl-fmd
 has not seen in use.
 .TP
@@ -512,6 +513,10 @@ and those they replace; for a record left open by a stop the entries are
 read (Get DRT), and the record ends on whether they are those it was to
 write.
 A Set DRT is never sent again from its record either.
+A Configure PID Assignment is recorded before it is sent, with the PID it
+asks for each target; for a record left open by a stop the targets are read
+(Get PID Target List), and the record ends on whether each has that PID.
+No PID is assigned from the record.
 A DELETE of the task monitor ends a task taken up again whose outcome no
 read has shown, and frees what it holds; one whose switch or device is not
 found waits for it, or for that DELETE.
@@ -759,6 +764,43 @@ the switch is then not routed.
 A switch that cannot be routed is still read out the port of the switch it
 is behind, is served with the reason (PBR switches in docs/Redfish-API.md),
 and is tried again at later re-scans.
+.PP
+With
+.B \-\-pbr\-manage
+and an operation journal, the ports of its own PBR switches are assigned
+PIDs as well (Configure PID Assignment, CXL r4.0 Tables 7-123 and 7-124):
+each target of Get PID Target List that has none and has the Instance ID 0,
+a Fabric Port, a Host Edge Port or a Downstream Edge Port, gets the lowest
+PID of
+.B \-\-pbr\-pids
+that
+.B cxl-fmd
+has not seen in use, which is never the PID of
+.BR \-\-fm\-pid ,
+and that no DPID Routing Table of its switches has a valid entry for (the
+tables are asked, and no PID is assigned while one cannot be read).
+No two ports are given one PID, Fabric Ports neither, and the further PIDs
+a Host Edge Port can have are left alone.
+This is done by a discovery or re-scan that has no switch left to find,
+claim or route, so the switches get their PIDs first.
+A switch that did not answer where it was looked for, or by its PID, is
+tried again some re-scans later: none is assigned while that is waited for
+either, for seven tries, after which the switch is taken to be gone and is
+looked for every sixteenth re-scan only.
+Each command is
+recorded in the journal before it is sent, and the targets are read again
+after it.
+A PID the switch refuses (Invalid Input: "PID has already been assigned to
+another target within the switch") is not asked for again, and the target
+is tried with another at the next re-scan, three times in all, after which
+it is left with none until
+.B cxl-fmd
+is restarted; a command that fails otherwise is sent again at later
+re-scans, less and less often, eight times in all.
+The switch does not update its routing tables for these PIDs (Section
+7.7.13.5), and
+.B cxl-fmd
+does not write routes for them yet.
 No command is sent through more than two layers of tunnelling (Section
 7.7.13.2), so a switch further away than that is found only once the one
 before it is reached by its PID.
