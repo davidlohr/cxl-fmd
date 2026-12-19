@@ -598,6 +598,22 @@ Manager.
 If it answers 5700h Unsupported, it is discovered as a switch that is not a
 PBR switch when it answers 5100h, and left alone when it refuses that too.
 .PP
+Of a PBR switch that is this Fabric Manager's, three things more are read
+when it is discovered and at each re-scan: what each port that is one end
+of a PBR link (a Fabric Port, or a downstream port with a PBR component on
+it) received from the far end of the link (Get PBR Link Partner Info,
+5702h), read with the state of the port; the targets a PID can be assigned
+to, with the PID each has (Get PID Target List, 5703h); and the routing
+tables it has, with the ports that use each (Get Table Descriptors, 5707h).
+The far end of a link is taken as the port of another switch when a switch
+that is known has the Link Partner ID the port received, and the link as
+one between two switches when that port received this one's in turn.
+A list that cannot be read for the moment is left as it was and read at the
+next re-scan.
+A switch that answers one of the three Unsupported is from then on read as a
+switch that is not a PBR switch, as one that answers 5700h so.
+None of what is read here is served yet.
+.PP
 A PBR switch with no primary Fabric Manager, or with another one, is kept
 and only observed: it has no ports and no VCSs, its event logs are not
 read, and each re-scan asks it again who its primary is and nothing else.
@@ -620,8 +636,9 @@ A switch that has none is assigned the lowest PID of
 that is not in use: not the PID of
 .BR \-\-fm\-pid ,
 of a switch or of the primary or secondary Fabric Manager a switch names,
-one a vPPB is bound to, or one a claim assigned to a switch that has not
-been read since.
+one a vPPB is bound to, one a PID target of a switch has or a port received
+from the far end of its link, or one a claim assigned to a switch that has
+not been read since.
 Such a switch is claimed once every switch found by the same discovery or
 re-scan has said the PID it has, so that it is not given the PID of one
 found after it.

@@ -6,7 +6,9 @@
  * switch and whose (fmd_pbr_probe()), and the registration as the primary
  * FM of one that has none (fmd_pbr_claim()), with the PIDs in use in the
  * fabric (fmd_pbr_pid_map()) and one that is not, for a switch that has
- * none (fmd_pid_alloc()).
+ * none (fmd_pid_alloc()); and what is read of a switch whose primary FM it
+ * is (fmd_pbr_link_partners(), fmd_pbr_switch_read()), with the far end of
+ * each of its PBR links (fmd_port_peer()).
  *
  * A PBR component names the FM registered as its primary by a PID and a
  * UUID (CXL r4.0 Table 8-303, Identify PBR Component), which the FM gives
@@ -372,6 +374,8 @@ uint16_t fmd_pid_alloc(struct fmd_pid_map *map, uint16_t first, uint16_t last)
 	return FMD_PID_NONE;
 }
 
+static bool link_id_names(const uint8_t id[16], const struct fmd_switch *sw);
+
 /*
  * Whether @sw was sent a claim that it has not been read since: one whose
  * outcome is not known, or one after which the switch could not be read
@@ -386,8 +390,11 @@ static bool claim_held(const struct fmd_switch *sw)
  * only with @own
  */
 static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
-			   bool own)
+			   bool own, const struct fmd_switch *but)
 {
+	const struct fmd_component *child;
+
+
 	/* what is no PBR switch was not asked: its 0700h fields are zeros */
 	if (sw->pbr.owner != FMD_PBR_NOT) {
 		/* FFFh, for none, is in the map from the start */
@@ -411,6 +418,21 @@ static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
 				fmd_pid_use(map, vcs->vppbs[i].bound_pbr_id);
 		}
 	}
+	/* "FFFh if unassigned" (Table 7-122) */
+	for (int i = 0; sw->pbr.targets_valid && i < sw->pbr.ntargets; i++)
+		fmd_pid_use(map, sw->pbr.targets[i].pid);
+	/*
+	 * What each port received as the PID of the far end of its link,
+	 * FFFh for one that is "un-initialized" (Section 7.7.11.5.1). What
+	 * @but says of itself is not the PID in use elsewhere than at @but.
+	 */
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
+		const struct fmd_link_partner *lp =
+			&fmd_container_of(child, const struct fmd_port, base)->lp;
+
+		if (lp->valid && !(but && link_id_names(lp->id, but)))
+			fmd_pid_use(map, lp->pid);
+	}
 }
 
 void fmd_pbr_pid_map(struct fmd_ctx *ctx, struct fmd_pid_map *map,
@@ -426,11 +448,13 @@ void fmd_pbr_pid_map(struct fmd_ctx *ctx, struct fmd_pid_map *map,
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
 		const struct fmd_switch *sw = fmd_to_switch(comp);
 
-		pid_map_switch(map, sw, sw != but);
+		/* @but below, once, whether it is of the topology or not */
+		if (sw != but)
+			pid_map_switch(map, sw, true, but);
 	}
 	/* a switch that is being discovered is not of the topology yet */
 	if (but)
-		pid_map_switch(map, but, false);
+		pid_map_switch(map, but, false, but);
 	for (int i = 0; i < ctx->pbr.npending; i++)
 		fmd_pid_use(map, ctx->pbr.pending[i].pid);
 }
@@ -453,8 +477,9 @@ int fmd_pbr_pid_conflicts(struct fmd_ctx *ctx)
 		if (conflict && !sw->pbr.pid_conflict)
 			fmd_warn(ctx, "%s: its PID %03xh is in use elsewhere "
 				 "in the fabric as well: the PID of another "
-				 "switch or of an FM, or one a vPPB is bound "
-				 "to", sw->base.id, pid);
+				 "switch or of an FM, one a vPPB is bound to, "
+				 "or one of a PID target or of a link partner",
+				 sw->base.id, pid);
 		else if (!conflict && sw->pbr.pid_conflict)
 			fmd_info(ctx, "%s: its PID is no longer in use "
 				 "elsewhere in the fabric", sw->base.id);
@@ -661,6 +686,8 @@ static void claim_end(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 	}
 }
 
+static void ports_unread(struct fmd_switch *sw);
+
 /*
  * fmd_pbr_probe(), or with @assign fmd_pbr_assign(): no Identify PBR
  * Component before the claim then, of a switch that said in this pass
@@ -674,6 +701,14 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 	struct fmd_pbr_switch pbr = {
 		.claim_retry = sw->pbr.claim_retry,
 		.pid_conflict = sw->pbr.pid_conflict,
+		/* the switch's, until it is seen not to be this FM's */
+		.targets = sw->pbr.targets,
+		.ntargets = sw->pbr.ntargets,
+		.total_targets = sw->pbr.total_targets,
+		.targets_valid = sw->pbr.targets_valid,
+		.tables = sw->pbr.tables,
+		.ntables = sw->pbr.ntables,
+		.tables_valid = sw->pbr.tables_valid,
 	};
 	char claim[FMD_TASK_ID_LEN] = "";
 	struct cxlmi_tunnel_info tbuf;
@@ -833,6 +868,11 @@ claim:
 		break;
 	}
 
+	/* nothing that was read of it as its primary FM is of it now */
+	if (pbr.owner != FMD_PBR_SELF || pbr.incomplete) {
+		fmd_pbr_switch_unread(&pbr);
+		ports_unread(sw);
+	}
 	sw->sw_identify = swid;
 	sw->pbr = pbr;
 	return ret;
@@ -848,4 +888,404 @@ int fmd_pbr_assign(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (!sw->pbr.assign_due)
 		return 1;
 	return pbr_probe(ctx, sw, true);
+}
+
+void fmd_switch_link_id(const struct fmd_switch *sw, uint8_t id[16])
+{
+	const struct cxlmi_cmd_identify_rsp *ident = &sw->identify;
+	uint64_t serial = ident->serial_num;
+
+	id[0] = (uint8_t)ident->vendor_id;
+	id[1] = (uint8_t)(ident->vendor_id >> 8);
+	id[2] = (uint8_t)ident->device_id;
+	id[3] = (uint8_t)(ident->device_id >> 8);
+	id[4] = (uint8_t)ident->subsys_vendor_id;
+	id[5] = (uint8_t)(ident->subsys_vendor_id >> 8);
+	id[6] = (uint8_t)ident->subsys_id;
+	id[7] = (uint8_t)(ident->subsys_id >> 8);
+	for (int i = 0; i < 8; i++)
+		id[8 + i] = (uint8_t)(serial >> (8 * i));
+}
+
+/*
+ * Whether the Link Partner ID @id is that of @sw. One with the Device
+ * Serial Number 0 is nobody's: see fmd_port_peer().
+ */
+static bool link_id_names(const uint8_t id[16], const struct fmd_switch *sw)
+{
+	uint8_t own[16];
+
+	if (!sw->identify.serial_num)
+		return false;
+	fmd_switch_link_id(sw, own);
+	return !memcmp(id, own, sizeof(own));
+}
+
+struct fmd_port *fmd_port_peer(struct fmd_topology *topo,
+			       const struct fmd_port *port)
+{
+	const struct fmd_link_partner *lp = &port->lp;
+	struct fmd_component *comp;
+
+	if (!lp->valid || lp->dev_type != FMD_LINK_PARTNER_SWITCH)
+		return NULL;
+	fmd_for_each_type(topo, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (link_id_names(lp->id, sw))
+			return fmd_switch_find_port(sw, lp->far_port);
+	}
+	return NULL;
+}
+
+bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port)
+{
+	const struct fmd_port *peer = fmd_port_peer(topo, port);
+
+	/* the peer of the peer: its switch has this switch's ID, and its port
+	 * received this port's number */
+	return peer && fmd_port_peer(topo, peer) == port;
+}
+
+void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr)
+{
+	free(pbr->targets);
+	pbr->targets = NULL;
+	pbr->ntargets = 0;
+	pbr->total_targets = 0;
+	pbr->targets_valid = false;
+	free(pbr->tables);
+	pbr->tables = NULL;
+	pbr->ntables = 0;
+	pbr->tables_valid = false;
+}
+
+/* No port of @sw has a link partner that was read */
+static void ports_unread(struct fmd_switch *sw)
+{
+	struct fmd_component *child;
+
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT)
+		memset(&fmd_to_port(child)->lp, 0, sizeof(struct fmd_link_partner));
+}
+
+/* A switch the commands of the PBR Switch command set are sent to */
+static bool pbr_readable(const struct fmd_switch *sw)
+{
+	return sw->base.ep && sw->pbr.owner == FMD_PBR_SELF &&
+	       !sw->pbr.incomplete;
+}
+
+/*
+ * What to make of @rc, which command @opcode, @name, returned of @sw: 0
+ * if it succeeded, and -EAGAIN if it failed for the moment. A switch that
+ * has the command not (enum fmd_probe) is incomplete from here on, with
+ * nothing of what was read of it as a PBR switch: -ENOTSUP.
+ */
+static int read_result(struct fmd_ctx *ctx, struct fmd_switch *sw,
+		       uint16_t opcode, const char *name, int rc)
+{
+	switch (fmd_probe_result(rc)) {
+	case FMD_PROBE_OK:
+		return 0;
+	case FMD_PROBE_TRANSIENT:
+		fmd_warn(ctx, "%s: %s (%04xh) failed for now (%d): what was "
+			 "read before stands, and it is read again later",
+			 sw->base.id, name, opcode, rc);
+		return -EAGAIN;
+	case FMD_PROBE_ABSENT:
+		break;
+	}
+	sw->pbr.incomplete = true;
+	sw->pbr.last_error.opcode = opcode;
+	sw->pbr.last_error.rc = rc;
+	snprintf(sw->pbr.last_error.msg, sizeof(sw->pbr.last_error.msg),
+		 "%s (%04xh, MPSW) not implemented", name, opcode);
+	fmd_warn(ctx, "%s: %s: no command of the PBR Switch command set is "
+		 "sent to it again, and no switch is reached through it",
+		 sw->base.id, sw->pbr.last_error.msg);
+	fmd_pbr_switch_unread(&sw->pbr);
+	ports_unread(sw);
+	return -ENOTSUP;
+}
+
+/*
+ * One Get PBR Link Partner Info for the @n ports of @ports, into the @lp
+ * of each port the switch returns a block for; what libcxlmi returned
+ */
+static int link_partners_ask(struct fmd_switch *sw,
+		struct cxlmi_cmd_fmapi_get_pbr_link_partner_info_req *req,
+		struct cxlmi_cmd_fmapi_get_pbr_link_partner_info_rsp *rsp,
+		const uint8_t *ports, int n, struct fmd_link_partner *lp)
+{
+	struct cxlmi_tunnel_info tbuf;
+	int rc;
+
+	req->num_ports = (uint8_t)n;
+	memcpy(req->port_id_list, ports, (size_t)n);
+	memset(rsp, 0, sizeof(*rsp));
+
+	errno = 0;	/* see fmd_probe_result() */
+	rc = cxlmi_cmd_fmapi_get_pbr_link_partner_info(sw->base.ep,
+						fmd_switch_tunnel(sw, &tbuf),
+						req, rsp);
+	if (rc)
+		return rc;
+	FMD_CCI_LIST_CLAMP(rsp->num_ports, n);
+
+	for (int i = 0; i < rsp->num_ports; i++) {
+		const struct cxlmi_cmd_fmapi_link_partner_info_block *b =
+			&rsp->link_partner_info_list[i];
+		struct fmd_link_partner *to = NULL;
+
+		/* by its Port ID: the block of a port that was asked for */
+		for (int k = 0; k < n && !to; k++) {
+			if (ports[k] == b->port_id && !lp[k].valid)
+				to = &lp[k];
+		}
+		if (!to)
+			continue;
+		to->valid = true;
+		to->far_port = b->far_end_port_id;
+		to->pid = b->pid_device_type & FMD_PID_MASK;
+		to->dev_type = (uint8_t)(b->pid_device_type >> 12);
+		memcpy(to->id, b->link_partner_id, sizeof(to->id));
+		to->std_vc = b->std_fc_vc_list;
+		to->uio_vc = b->uio_fc_vc_list;
+		memcpy(to->primary_fm_uuid, b->primary_fm_uuid,
+		       sizeof(to->primary_fm_uuid));
+		memcpy(to->secondary_fm_uuid, b->secondary_fm_uuid,
+		       sizeof(to->secondary_fm_uuid));
+	}
+	return 0;
+}
+
+int fmd_pbr_link_partners(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			  const uint8_t *ports, int nports,
+			  struct fmd_link_partner *lp)
+{
+	static const char name[] = "Get PBR Link Partner Info";
+	struct cxlmi_cmd_fmapi_get_pbr_link_partner_info_req *req;
+	struct cxlmi_cmd_fmapi_get_pbr_link_partner_info_rsp *rsp;
+	int ret = 0;
+
+	if (nports <= 0)
+		return 0;
+	memset(lp, 0, (size_t)nports * sizeof(*lp));
+	if (!pbr_readable(sw))
+		return 0;
+
+	req = calloc(1, sizeof(*req) + FMD_CCI_LIST_MAX);
+	rsp = calloc(1, sizeof(*rsp) + FMD_CCI_LIST_MAX *
+		     sizeof(rsp->link_partner_info_list[0]));
+	if (!req || !rsp) {
+		free(req);
+		free(rsp);
+		return -EAGAIN;
+	}
+
+	for (int done = 0, want; done < nports && !ret; done += want) {
+		int rc;
+
+		/* Table 7-118: 4 bytes, then a block of 36h for each port */
+		want = (int)fmd_cci_list_fit(&sw->base, sizeof(*rsp),
+				sizeof(rsp->link_partner_info_list[0]),
+				(unsigned int)(nports - done));
+		rc = link_partners_ask(sw, req, rsp, ports + done, want,
+				       lp + done);
+		/*
+		 * Invalid Input is of the request, and says not of which
+		 * port: each is asked for alone, and a port the switch
+		 * will not answer for has no link partner that is known
+		 */
+		if (rc == CXLMI_RET_INPUT && want > 1) {
+			rc = 0;
+			for (int i = 0; i < want && !rc; i++) {
+				rc = link_partners_ask(sw, req, rsp,
+						       ports + done + i, 1,
+						       lp + done + i);
+				if (rc == CXLMI_RET_INPUT)
+					rc = 0;
+			}
+		} else if (rc == CXLMI_RET_INPUT) {
+			rc = 0;
+		}
+		ret = read_result(ctx, sw, 0x5702, name, rc);
+	}
+	free(req);
+	free(rsp);
+
+	if (ret == -ENOTSUP) {
+		memset(lp, 0, (size_t)nports * sizeof(*lp));
+		ret = 0;
+	}
+	return ret;
+}
+
+/* Get PID Target List, whole: see fmd_pbr_switch_read() */
+static int read_targets(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	static const char name[] = "Get PID Target List";
+	struct cxlmi_cmd_fmapi_get_pid_target_list_rsp *rsp;
+	struct cxlmi_cmd_fmapi_get_pid_target_list_req req;
+	struct fmd_pid_target *list = NULL, *more;
+	struct cxlmi_tunnel_info tbuf;
+	unsigned int fit, want, got, n = 0, total = 0;
+	int rc, ret;
+
+	/* Table 7-121: 4 bytes, then a target of 8 for each */
+	fit = fmd_cci_list_fit(&sw->base, sizeof(*rsp),
+			       sizeof(rsp->target_list[0]), UINT16_MAX);
+	rsp = calloc(1, sizeof(*rsp) + fit * sizeof(rsp->target_list[0]));
+	if (!rsp)
+		return -EAGAIN;
+
+	for (;;) {
+		want = n && total - n < fit ? total - n : fit;
+		req.start_index = (uint16_t)n;
+		req.num_targets = (uint16_t)want;
+		memset(rsp, 0, sizeof(*rsp));
+
+		errno = 0;	/* see fmd_probe_result() */
+		rc = cxlmi_cmd_fmapi_get_pid_target_list(sw->base.ep,
+						fmd_switch_tunnel(sw, &tbuf),
+						&req, rsp);
+		ret = read_result(ctx, sw, 0x5703, name, rc);
+		if (ret)
+			goto out;
+		got = rsp->num_targets;
+		FMD_CCI_LIST_CLAMP(got, want);
+		/* the total is what the first response says it is */
+		if (!n)
+			total = rsp->total_num_targets;
+		if (!got)
+			break;
+
+		more = realloc(list, (n + got) * sizeof(*list));
+		if (!more) {
+			ret = -EAGAIN;
+			goto out;
+		}
+		list = more;
+		for (unsigned int i = 0; i < got; i++) {
+			const struct cxlmi_cmd_fmapi_pid_target *t =
+				&rsp->target_list[i];
+
+			list[n + i] = (struct fmd_pid_target) {
+				.target_id = t->target_id,
+				.type = t->target_type & 0x7,
+				.instance = t->instance_id,
+				.vcs_id = t->vcs_id,
+				.port = t->phys_port_id,
+				.pid = t->pid & FMD_PID_MASK,
+			};
+		}
+		n += got;
+		if (n >= total)
+			break;
+	}
+	if (n < total)
+		fmd_warn(ctx, "%s: %s gave %u of the %u targets it has",
+			 sw->base.id, name, n, total);
+
+	free(sw->pbr.targets);
+	sw->pbr.targets = list;
+	sw->pbr.ntargets = (int)n;
+	sw->pbr.total_targets = (uint16_t)total;
+	sw->pbr.targets_valid = true;
+	list = NULL;
+out:
+	free(list);
+	free(rsp);
+	return ret;
+}
+
+/* Get Table Descriptors, whole: see fmd_pbr_switch_read() */
+static int read_tables(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	static const char name[] = "Get Table Descriptors";
+	struct cxlmi_cmd_fmapi_get_table_descriptors_rsp *rsp;
+	struct cxlmi_cmd_fmapi_get_table_descriptors_req req;
+	struct fmd_table_desc *list = NULL, *more;
+	struct cxlmi_tunnel_info tbuf;
+	unsigned int fit, want, got, n = 0, total;
+	int rc, ret = 0;
+
+	/* Number of DRTs and Number of RGTs, Table 7-114 */
+	total = sw->pbr.ident_valid ?
+		sw->pbr.ident.num_drts + sw->pbr.ident.num_rgts : 0;
+	/* Table 7-129: 4 bytes, then a descriptor of 27h for each */
+	fit = fmd_cci_list_fit(&sw->base, sizeof(*rsp),
+			       sizeof(rsp->table_descriptors_list[0]),
+			       UINT16_MAX);
+	rsp = calloc(1, sizeof(*rsp) +
+		     fit * sizeof(rsp->table_descriptors_list[0]));
+	if (!rsp)
+		return -EAGAIN;
+
+	while (n < total) {
+		want = total - n < fit ? total - n : fit;
+		req.start_index = (uint16_t)n;
+		req.num_descriptors = (uint16_t)want;
+		memset(rsp, 0, sizeof(*rsp));
+
+		errno = 0;	/* see fmd_probe_result() */
+		rc = cxlmi_cmd_fmapi_get_table_descriptors(sw->base.ep,
+						fmd_switch_tunnel(sw, &tbuf),
+						&req, rsp);
+		ret = read_result(ctx, sw, 0x5707, name, rc);
+		if (ret)
+			goto out;
+		got = rsp->num_descriptors;
+		FMD_CCI_LIST_CLAMP(got, want);
+		if (!got)
+			break;
+
+		more = realloc(list, (n + got) * sizeof(*list));
+		if (!more) {
+			ret = -EAGAIN;
+			goto out;
+		}
+		list = more;
+		for (unsigned int i = 0; i < got; i++) {
+			const struct cxlmi_cmd_fmapi_table_descriptor *d =
+				&rsp->table_descriptors_list[i];
+			struct fmd_table_desc *t = &list[n + i];
+
+			t->type = d->table_type & 0x3;
+			t->index = d->table_index;
+			memcpy(t->active_ports, d->active_port_mask,
+			       sizeof(t->active_ports));
+		}
+		n += got;
+	}
+	if (n < total)
+		fmd_warn(ctx, "%s: %s gave %u descriptors, and Identify PBR "
+			 "Switch counts %u tables", sw->base.id, name, n, total);
+
+	free(sw->pbr.tables);
+	sw->pbr.tables = list;
+	sw->pbr.ntables = (int)n;
+	sw->pbr.tables_valid = true;
+	list = NULL;
+out:
+	free(list);
+	free(rsp);
+	return ret;
+}
+
+int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	int targets, tables;
+
+	if (!pbr_readable(sw))
+		return 0;
+
+	targets = read_targets(ctx, sw);
+	if (targets == -ENOTSUP)
+		return 0;
+	tables = read_tables(ctx, sw);
+	if (tables == -ENOTSUP)
+		return 0;
+	return targets || tables ? -EAGAIN : 0;
 }

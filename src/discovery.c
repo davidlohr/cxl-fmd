@@ -1771,9 +1771,14 @@ static enum fmd_conn_dev_type memdev_conn_type(struct fmd_component *dev)
  * a port that is not known yet is added, and one that is has its state
  * brought up to date. A device that has appeared on it is discovered, and
  * one that is no longer there is removed.
+ *
+ * @lp: what Get PBR Link Partner Info gave for the port, if it is one end
+ * of a PBR link (pinfo_pbr_link()). NULL if that was not read: the port
+ * then keeps the link partner it had, while it is still such a port.
  */
 static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
-			    struct cxlmi_cmd_fmapi_port_state_info_block *pinfo)
+			    struct cxlmi_cmd_fmapi_port_state_info_block *pinfo,
+			    const struct fmd_link_partner *lp)
 {
 	uint8_t state = pinfo->config_state & 0xf;
 	struct fmd_component *child, *dev = NULL;
@@ -1859,6 +1864,16 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	if (!known && discovered_add(ctx, &port->base, &sw->base))
 		return;
 
+	/*
+	 * What the far end of a PBR link said of itself, here and not
+	 * further down: a Fabric Port is not a DSP, and a DSP with a PBR
+	 * component on it has no device that is discovered through it.
+	 */
+	if (!fmd_port_pbr_link(port))
+		memset(&port->lp, 0, sizeof(port->lp));
+	else if (lp)
+		port->lp = *lp;
+
 	fmd_dbg(ctx, "%s: port %d conn_type=%d link=%s width=%d",
 		sw->base.id, port->port_number,
 		port->conn_dev_type,
@@ -1926,9 +1941,25 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 }
 
 /*
+ * Whether a port information block (Table 7-21) is of one end of a PBR
+ * link, as fmd_port_pbr_link() tells of the port it makes: Current Port
+ * Configuration State 5h, Fabric Port, or 3h, DSP, with the Connected
+ * Device Type 06h, PBR component
+ */
+static bool pinfo_pbr_link(const struct cxlmi_cmd_fmapi_port_state_info_block *pinfo)
+{
+	uint8_t state = pinfo->config_state & 0xf;
+
+	return state == 0x5 ||
+	       (state == 0x3 && pinfo->conn_dev_type == FMD_CONN_PBR);
+}
+
+/*
  * Get Physical Port State (5101h) for @nports ports of a switch, as many at
  * a time as fit a request and its response, and bring each of them up to
- * date: see add_switch_port().
+ * date: see add_switch_port(). The ports of each response that are ends of
+ * PBR links are asked what they received from the far end (Get PBR Link
+ * Partner Info, 5702h: fmd_pbr_link_partners()) before they are.
  */
 static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			     const uint8_t *port_ids, int nports)
@@ -1937,14 +1968,18 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	struct cxlmi_cmd_fmapi_get_phys_port_state_rsp *port_rsp;
 	struct cxlmi_tunnel_info tbuf;
 	struct fmd_component *child;
+	struct fmd_link_partner *lps;
+	uint8_t links[FMD_CCI_LIST_MAX];
 	int rc = 0;
 
 	port_req = calloc(1, sizeof(*port_req) + FMD_CCI_LIST_MAX);
 	port_rsp = calloc(1, sizeof(*port_rsp) + FMD_CCI_LIST_MAX *
 			  sizeof(struct cxlmi_cmd_fmapi_port_state_info_block));
-	if (!port_req || !port_rsp) {
+	lps = calloc(FMD_CCI_LIST_MAX, sizeof(*lps));
+	if (!port_req || !port_rsp || !lps) {
 		free(port_req);
 		free(port_rsp);
+		free(lps);
 		return -1;
 	}
 
@@ -1952,6 +1987,8 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		int want = fmd_cci_list_fit(&sw->base, 4,
 				sizeof(struct cxlmi_cmd_fmapi_port_state_info_block),
 				nports - done);
+		int nlinks;
+		bool lp_read;
 
 		port_req->num_ports = want;
 		memcpy(port_req->ports, port_ids + done, want);
@@ -1970,13 +2007,31 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		}
 		FMD_CCI_LIST_CLAMP(port_rsp->num_ports, want);
 
-		for (int i = 0; i < port_rsp->num_ports; i++)
-			add_switch_port(ctx, sw, &port_rsp->ports[i]);
+		nlinks = 0;
+		for (int i = 0; i < port_rsp->num_ports; i++) {
+			if (pinfo_pbr_link(&port_rsp->ports[i]))
+				links[nlinks++] = port_rsp->ports[i].port_id;
+		}
+		/* if it fails for the moment the ports keep what they had */
+		lp_read = !fmd_pbr_link_partners(ctx, sw, links, nlinks, lps);
+
+		nlinks = 0;
+		for (int i = 0; i < port_rsp->num_ports; i++) {
+			const struct fmd_link_partner *lp = NULL;
+
+			if (pinfo_pbr_link(&port_rsp->ports[i])) {
+				if (lp_read)
+					lp = &lps[nlinks];
+				nlinks++;
+			}
+			add_switch_port(ctx, sw, &port_rsp->ports[i], lp);
+		}
 		done += want;
 	}
 
 	free(port_req);
 	free(port_rsp);
+	free(lps);
 
 	/* what the ports are now */
 	sw->num_dsps = sw->num_usps = 0;
@@ -2015,6 +2070,8 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * 2. Get Physical Port State (5101h) - for each enabled port
  * 3. Get Virtual CXL Switch Info (5200h) - for each enabled VCS
  * 4. A host for each enabled VCS that has none yet
+ * 5. Of a PBR switch whose primary FM this is: Get PID Target List (5703h)
+ *    and Get Table Descriptors (5707h), fmd_pbr_switch_read()
  */
 static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
@@ -2111,6 +2168,14 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 
 	/* Resolve vPPB port and LD pointers now that all devices are discovered */
 	fmd_switch_resolve_vppb_bindings(&ctx->topology, sw);
+
+	/*
+	 * What only a PBR switch has, of one whose primary FM this is. A
+	 * command of it that fails says so, and is no failure of the
+	 * switch's discovery: it is sent again when the switch is read
+	 * again.
+	 */
+	fmd_pbr_switch_read(ctx, sw);
 
 	return 0;
 }

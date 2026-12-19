@@ -999,6 +999,11 @@ void fmd_component_free(struct fmd_component *comp)
 	case FMD_COMPONENT_MHD:
 		fmd_dcd_info_free(fmd_to_mhd(comp)->dcd);
 		break;
+	case FMD_COMPONENT_SWITCH:
+		/* what was read of a PBR switch: fmd_pbr_switch_read() */
+		free(fmd_to_switch(comp)->pbr.targets);
+		free(fmd_to_switch(comp)->pbr.tables);
+		break;
 	default:
 		break;
 	}

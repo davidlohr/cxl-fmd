@@ -574,11 +574,21 @@ re-scan, read: a `GET` sends nothing.
 | `PrimaryFM`, `SecondaryFM` | 0700h, the PID and UUID of each | `{"PID", "UUID"}`: the UUID as RFC 4122 writes it, bytes in the order of the field. Both `null` when the PID is FFFh, no such FM being registered: the UUID field then names nobody (cxl-fmd's reading: the table does not say what it holds) |
 | `FMPIDMismatch` | 0700h and `--fm-pid` | `true` when the primary FM has cxl-fmd's UUID and a PID that is not `--fm-pid`. Only reported: no operation of Claim Ownership changes the PID of a registered FM (Table 8-304). `false` without `--fm-pid` |
 | `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID: found so, or claimed with `--pbr-manage`), `Routed`, `Read`. Only `Identified` and `Owned` are served yet |
-| `Incomplete` | 5700h | `true` for a `Self` switch that answered 5700h, "MPSW = Mandatory for PBR Switches" (Table 8-397), Unsupported; `LastError` says why |
+| `Incomplete` | 5700h, 5702h, 5703h, 5707h | `true` for a `Self` switch that answered 5700h, or one of the three commands it is then read with, Unsupported: each is "MPSW = Mandatory for PBR Switches" (Table 8-397). `LastError` says which, and for 5700h why. No command of the PBR Switch command set is sent to it again |
 | `NumberOfDRTs`, `NumberOfRGTs` | 5700h, Number of DRTs and Number of RGTs (Table 7-114) | Absent unless 5700h was read: it is sent only to a `Self` switch |
 | `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
 | `DynamicRoutingModes` | 5700h, byte Bh | `Random` (Bit[0]), `CongestionAvoidance` (Bit[1], "Mix with CA"), `AdvancedCongestionAvoidance` (Bit[2], "Advanced CA"), `VendorSpecific1` (Bit[6]), `VendorSpecific2` (Bit[7]), each when set. Absent as above |
-| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. Absent when there is none |
+| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h, and 22274, 22275 and 22279 are 5702h, 5703h and 5707h, of an `Incomplete` switch; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. Absent when there is none |
+
+Of a `Self` switch cxl-fmd also reads, at discovery and at each re-scan,
+what each port that is one end of a PBR link received from the far end
+(Get PBR Link Partner Info, 5702h, Table 7-119: for a Fabric Port, and for
+a DSP whose Connected Device Type is 06h, "PBR component"), the targets a
+PID can be assigned to (Get PID Target List, 5703h, Table 7-122) and its
+routing tables (Get Table Descriptors, 5707h, Table 7-130; as many
+descriptors as 5700h counts DRTs and RGTs, the response having no total).
+None of it is in `Oem.Cxl.PBR` or in a `Port` yet. The PIDs among it count
+as in use when cxl-fmd assigns one (item 15 of "Known Gaps").
 
 `Status` of a PBR switch says whose it is, and the mapping is cxl-fmd's:
 
@@ -2742,10 +2752,12 @@ In summary:
     the PID of `--fm-pid` ("FMs connected to a PBR switch via an
     MCTP-based CCI also consume a PID", Section 7.7.6.5), of a switch or
     of the primary or secondary FM a switch names (0700h), one a vPPB is
-    bound to, or one a claim assigned to a switch that has not been read
-    since. Such a switch is claimed once every switch found by the same
-    discovery or re-scan has said the PID it has, so that it is not
-    given the PID of one found after it.
+    bound to, one a PID target of a `Self` switch has (5703h) or a port
+    of one received from the far end of its link (5702h), or one a claim
+    assigned to a switch that has not been read since. Such a switch is
+    claimed once every switch found by the same discovery or re-scan has
+    said the PID it has, so that it is not given the PID of one found
+    after it.
     PIDs in use behind a switch cxl-fmd does not read are not known to
     it.
     The claim is recorded in the operation journal first, and is not

@@ -18875,6 +18875,81 @@ static void answer_pbr_switch(struct cxlmi_endpoint *ep, uint64_t gae_map,
 }
 
 /*
+ * Target @i of the tests' PID Target List: every field from its index, the
+ * reserved bits of the two fields that have some set for the odd ones, and
+ * target 5 with no PID assigned
+ */
+static uint8_t target_type(int i) { return i % 3; }
+static uint16_t target_pid(int i) { return i == 5 ? 0xfff : 0x100 + i; }
+
+/*
+ * Get PID Target List (5703h): the response of Table 7-121 with @n targets
+ * of Table 7-122, 8 bytes each, the first of them target @first of @total
+ */
+static void answer_pid_targets(struct cxlmi_endpoint *ep, uint16_t total,
+			       int first, int n)
+{
+	uint8_t pl[4 + 64 * 8] = { 0 };
+
+	put16(pl + 0x0, total);			/* Total Number of Targets */
+	put16(pl + 0x2, n);			/* Number of Targets */
+	for (int k = 0; k < n; k++) {
+		uint8_t *b = pl + 4 + k * 8;
+		int i = first + k;
+
+		put16(b + 0x0, 0x0a00 + i);	/* Target ID */
+		/* Bits[2:0] Target Type, Bits[7:3] reserved */
+		b[0x2] = target_type(i) | (i & 1 ? 0xf8 : 0);
+		b[0x3] = i % 4;			/* Instance ID */
+		b[0x4] = i % 5;			/* VCS ID */
+		b[0x5] = 0x80 + i;		/* Physical Port ID */
+		/* Bits[11:0] PID, Bits[15:12] reserved */
+		put16(b + 0x6, target_pid(i) | (i & 1 ? 0xf000 : 0));
+	}
+	answer(ep, 0x5703, pl, 4 + n * 8);
+}
+
+/*
+ * Get Table Descriptors (5707h): the response of Table 7-129 with @n
+ * descriptors of Table 7-130, 27h bytes each, from descriptor @first. The
+ * first @drts descriptors of the list are of DRTs, the rest of RGTs.
+ * Descriptor i has the Table Index 1200h + i, and the ports i and 255 - i
+ * in its Active Port Mask.
+ */
+static void answer_table_desc(struct cxlmi_endpoint *ep, int drts, int first,
+			      int n)
+{
+	uint8_t pl[4 + 16 * 0x27] = { 0 };
+
+	put16(pl + 0x0, first);			/* Start Index */
+	put16(pl + 0x2, n);			/* Number of Descriptors */
+	for (int k = 0; k < n; k++) {
+		uint8_t *b = pl + 4 + k * 0x27;
+		int i = first + k;
+
+		/* Bits[1:0] Table Type: 00b DRT, 01b RGT; Bits[7:2] reserved */
+		b[0x00] = (i < drts ? 0x0 : 0x1) | (i & 1 ? 0xfc : 0);
+		put16(b + 0x01, 0x1200 + i);	/* Table Index */
+		/* Active Port Mask: a bit for each physical port number */
+		b[0x03 + i / 8] |= 1 << (i % 8);
+		b[0x03 + (255 - i) / 8] |= 1 << ((255 - i) % 8);
+		memset(b + 0x23, 0xff, 4);	/* Reserved */
+	}
+	answer(ep, 0x5707, pl, 4 + n * 0x27);
+}
+
+/*
+ * What a PBR switch with @tables tables, @drts of them DRTs, answers when
+ * its primary FM reads its lists: no PID target, and a descriptor of each
+ * table, which fit one response
+ */
+static void answer_pbr_lists(struct cxlmi_endpoint *ep, int drts, int tables)
+{
+	answer_pid_targets(ep, 0, 0, 0);
+	answer_table_desc(ep, drts, 0, tables);
+}
+
+/*
  * Get Supported Logs (0400h, Tables 8-249 and 8-250) with the CEL alone,
  * and Get Log (0401h) of it: a CEL Entry is the Opcode and the Command
  * Effect, 2 bytes each (Table 8-254). Up to 32 opcodes.
@@ -19210,6 +19285,7 @@ static void test_pbr_detect_self(unsigned int hbr)
 				    pbr_our_uuid, 0xfff, NULL);
 		answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 		answer_pbr_switch(ep, 0x8000000000000005ULL, 2, 1, 0xc3);
+		answer_pbr_lists(ep, 2, 3);
 		answer_remote_switch(ep, true);
 		answer_vcs(ep, 0, 0, unbound, unbound);
 
@@ -19258,10 +19334,13 @@ static void test_pbr_detect_self(unsigned int hbr)
 		CHECK(sw->num_usps == 1 && sw->num_dsps == 1 && sw->num_vcs == 1,
 		      "mode %d: %d USP(s), %d DSP(s), %d VCS(s)", mode,
 		      sw->num_usps, sw->num_dsps, sw->num_vcs);
-		/* 0400h, 0401h and 5700h more than a switch that is not PBR */
-		CHECK(commands_sent(ep) == hbr + 3,
+		/*
+		 * 0400h, 0401h and 5700h more than a switch that is not PBR,
+		 * and one 5703h and one 5707h when it has been read
+		 */
+		CHECK(commands_sent(ep) == hbr + 5,
 		      "mode %d: %u commands, not %u", mode, commands_sent(ep),
-		      hbr + 3);
+		      hbr + 5);
 		fmd_ctx_free(ctx);
 	}
 
@@ -19462,6 +19541,7 @@ static void pbr_redfish_case(const char *what, int kind, const char *state,
 		answer_pbr_identify(ep, 0x020, 0x005, pbr_our_uuid, 0xfff, NULL);
 		answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 		answer_pbr_switch(ep, 0x8000000000000005ULL, 2, 1, 0xc3);
+		answer_pbr_lists(ep, 2, 3);
 		answer_remote_switch(ep, true);
 		answer_vcs(ep, 0, 0, unbound, unbound);
 		break;
@@ -20367,6 +20447,7 @@ static void test_pbr_claim(unsigned int hbr)
 					    0xfff, NULL);
 			answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 			answer_pbr_switch(ep, 0, 2, 1, 0x01);
+			answer_pbr_lists(ep, 2, 3);
 			answer_remote_switch(ep, true);
 			answer_vcs(ep, 0, 0, unbound, unbound);
 		}
@@ -20435,12 +20516,14 @@ static void test_pbr_claim(unsigned int hbr)
 			      sw->num_usps, sw->num_dsps, sw->num_vcs);
 			/*
 			 * 0701h and the second 0700h more than a switch
-			 * that was found its own, and the 5100h it refused
-			 * while it had no PID
+			 * that was found its own (which is sent 0400h,
+			 * 0401h, 5700h, 5703h and 5707h more than one that
+			 * is not PBR), and the 5100h it refused while it
+			 * had no PID
 			 */
-			CHECK(commands_sent(ep) == hbr + 3 + first,
+			CHECK(commands_sent(ep) == hbr + 5 + first,
 			      "flow %d: %u commands, not %u", flow,
-			      commands_sent(ep), hbr + 3 + first);
+			      commands_sent(ep), hbr + 5 + first);
 			break;
 		case FLOW_OTHER:
 			CHECK(sw->pbr.owner == FMD_PBR_OTHER &&
@@ -20567,6 +20650,7 @@ static void test_pbr_claim_failed(void)
 	answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
 	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep, 2, 3);
 	answer_remote_switch(ep, true);
 	answer_vcs(ep, 0, 0, unbound, unbound);
 	fmd_rescan(ctx);
@@ -20613,6 +20697,7 @@ reread:
 	answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
 	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep, 2, 3);
 	answer_remote_switch(ep, true);
 	answer_vcs(ep, 0, 0, unbound, unbound);
 	/* a second claim would be answered Invalid Input, and counted */
@@ -20705,6 +20790,7 @@ reread:
 	answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
 	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep, 2, 3);
 	answer_remote_switch(ep, true);
 	answer_vcs(ep, 0, 0, unbound, unbound);
 	answer_rc(ep, 0x0701, CXLMI_RET_INPUT);
@@ -20924,6 +21010,7 @@ static void test_pbr_claim_unfound(void)
 	answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
 	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep, 2, 3);
 	answer_remote_switch(ep, true);
 	answer_vcs(ep, 0, 0, unbound, unbound);
 	fmd_rescan(ctx);
@@ -21363,6 +21450,7 @@ out:
 					    0xfff, NULL);
 			answer_cel(e, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 			answer_pbr_switch(e, 0, 2, 1, 0x01);
+			answer_pbr_lists(e, 2, 3);
 			answer_remote_switch(e, true);
 			answer_vcs(e, 0, 0, unbound, unbound);
 		}
@@ -21437,6 +21525,7 @@ out:
 			continue;
 		}
 		answer_pbr_switch(e, 0, 2, 1, 0x01);
+		answer_pbr_lists(e, 2, 3);
 		answer_remote_switch(e, true);
 		answer_vcs(e, 0, 0, unbound, unbound);
 	}
@@ -21476,6 +21565,7 @@ out:
 	answer_pbr_identify(ep, 0x021, 0x001, pbr_our_uuid, 0xfff, NULL);
 	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep, 2, 3);
 	answer_remote_switch(ep, true);
 	answer_vcs(ep, 0, 0, unbound, unbound);
 	answer_identify(ep2, 0x7e71, 0x00);
@@ -21507,6 +21597,7 @@ out:
 	answer_claim(ep2, 0x001, pbr_our_uuid);
 	answer_cel(ep2, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep2, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep2, 2, 3);
 	answer_remote_switch(ep2, true);
 	answer_vcs(ep2, 0, 0, unbound, unbound);
 	fmd_rescan(ctx);
@@ -21540,6 +21631,7 @@ out:
 	answer_pbr_identify(ep2, 0x004, 0x001, pbr_our_uuid, 0xfff, NULL);
 	answer_cel(ep2, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 	answer_pbr_switch(ep2, 0, 2, 1, 0x01);
+	answer_pbr_lists(ep2, 2, 3);
 	answer_remote_switch(ep2, true);
 	answer_vcs(ep2, 0, 0, unbound, unbound);
 	rc = fmd_discover(ctx);
@@ -21738,6 +21830,943 @@ out:
 	       "marked", before);
 }
 
+/*
+ * The Link Partner ID of the tests' component of Device Serial Number
+ * @serial: the first 16 bytes of what answer_identify() answers (Table
+ * 8-216), as Section 7.7.11.5.1 defines it
+ */
+static void link_partner_id(uint8_t id[16], uint64_t serial)
+{
+	memset(id, 0, 16);
+	put16(id + 0x00, 0x8086);		/* PCIe Vendor ID */
+	put16(id + 0x02, 0x0d93);		/* PCIe Device ID */
+	put64(id + 0x08, serial);		/* Device Serial Number */
+}
+
+/* what one port received, for answer_link_partners() */
+struct link_partner {
+	uint8_t port;		/* Port ID */
+	uint8_t far_port;	/* Far End Port ID */
+	uint16_t pid;		/* Bits[11:0] */
+	uint8_t dev_type;	/* Bits[15:12] */
+	uint64_t serial;	/* of the Link Partner ID */
+	uint8_t std_vc, uio_vc;
+	const uint8_t *primary, *secondary;	/* FM UUIDs, NULL for zeros */
+};
+
+/*
+ * Get PBR Link Partner Info (5702h): the response of Table 7-118, with a
+ * Link Partner Info block of Table 7-119, 36h bytes, for each of @lp
+ */
+static void answer_link_partners(struct cxlmi_endpoint *ep,
+				 const struct link_partner *lp, int n)
+{
+	uint8_t pl[4 + 8 * 0x36] = { 0 };
+
+	pl[0x0] = n;				/* Number of Ports */
+	for (int i = 0; i < n; i++) {
+		uint8_t *b = pl + 4 + i * 0x36;
+
+		b[0x00] = lp[i].port;		/* Port ID */
+		b[0x01] = lp[i].far_port;	/* Far End Port ID */
+		/* Bits[11:0] PID, Bits[15:12] Device Type */
+		put16(b + 0x02, (lp[i].pid & 0xfff) | lp[i].dev_type << 12);
+		link_partner_id(b + 0x04, lp[i].serial); /* Link Partner ID */
+		b[0x14] = lp[i].std_vc;		/* Standard FC VC List */
+		b[0x15] = lp[i].uio_vc;		/* UIO FC VC List */
+		if (lp[i].primary)		/* Primary FM UUID */
+			memcpy(b + 0x16, lp[i].primary, 0x10);
+		if (lp[i].secondary)		/* Secondary FM UUID */
+			memcpy(b + 0x26, lp[i].secondary, 0x10);
+	}
+	answer(ep, 0x5702, pl, 4 + n * 0x36);
+}
+
+/*
+ * Identify Switch Device (5100h, Table 7-18) and Get Physical Port State
+ * (5101h, Tables 7-20 and 7-21) of a switch with no VCS and the @n ports
+ * of @ports, each { Port ID, Current Port Configuration State, Connected
+ * Device Type }: 5h is a Fabric Port, and 06h a PBR component.
+ */
+static void answer_pbr_ports(struct cxlmi_endpoint *ep,
+			     const uint8_t (*ports)[3], int n)
+{
+	uint8_t id[0x49] = { 0 }, pl[4 + 16 * 16] = { 0 };
+
+	id[0x02] = n;				/* Number of Physical Ports */
+	pl[0] = n;				/* Number of Ports */
+	for (int i = 0; i < n; i++) {
+		/* Active Port Bitmask */
+		id[0x04 + ports[i][0] / 8] |= 1 << (ports[i][0] % 8);
+		port_block(pl + 4 + i * 16, ports[i][0], ports[i][1], 0,
+			   ports[i][2], 0x04, 0x0004);
+	}
+	answer(ep, 0x5100, id, sizeof(id));
+	answer(ep, 0x5101, pl, 4 + n * 16);
+}
+
+/*
+ * A PBR switch whose primary FM is the tests', with the PID @pid: what it
+ * answers until it is read as a switch. Its Message Payload limit is the
+ * 256 bytes of a component that does not say (0003h is not answered).
+ */
+static struct cxlmi_endpoint *new_pbr_self(struct fmd_ctx *ctx, uint64_t serial,
+					   uint16_t pid, uint8_t drts,
+					   uint8_t rgts)
+{
+	struct cxlmi_endpoint *ep = new_device(ctx);
+
+	answer_identify(ep, serial, 0x00);
+	answer_pbr_identify(ep, pid, 0x001, pbr_our_uuid, 0xfff, NULL);
+	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+	answer_pbr_switch(ep, 0, drts, rgts, 0);
+	return ep;
+}
+
+/* the ports of the switch of test_pbr_switch_read(): six ends of PBR links */
+static const uint8_t read_ports[][3] = {
+	{ 0, 0x04, 0x00 },	/* USP */
+	{ 1, 0x03, 0x01 },	/* DSP, PCIe device */
+	{ 2, 0x03, 0x06 },	/* DSP, PBR component */
+	{ 3, 0x00, 0x00 },	/* disabled */
+	{ 4, 0x05, 0x06 },	/* Fabric Ports */
+	{ 5, 0x05, 0x06 },
+	{ 6, 0x05, 0x06 },
+	{ 7, 0x05, 0x06 },
+	{ 8, 0x05, 0x00 },	/* with nothing said to be on it */
+};
+
+static const struct link_partner read_lp[] = {
+	{ 2, 0x11, 0x345, 1, 0x9001, 0x81, 0x42, pbr_other_uuid, pbr_our_uuid },
+	{ 4, 6, 0xfff, 0, 0x9002, 0x01, 0x00, pbr_our_uuid, NULL },
+	{ 5, 7, 0x031, 0, 0x9002, 0x01, 0x00, NULL, NULL },
+	{ 6, 0xff, 0x000, 0, 0x9003, 0xff, 0xff, NULL, NULL },
+	{ 7, 0, 0x032, 0xf, 0x9004, 0, 0, NULL, NULL },
+	{ 8, 1, 0x033, 0, 0x9005, 0, 0, NULL, NULL },
+};
+
+/* what the switch of test_pbr_switch_read() answers when it is read */
+static void answer_pbr_read(struct cxlmi_endpoint *ep)
+{
+	answer_pbr_ports(ep, read_ports, 9);
+	/* 4 blocks of 36h bytes fit the 256 bytes, after the 4 of Table 7-118 */
+	answer_link_partners(ep, read_lp, 4);
+	answer_link_partners(ep, read_lp + 4, 2);
+	/* 31 targets of 8 bytes do */
+	answer_pid_targets(ep, 40, 0, 31);
+	answer_pid_targets(ep, 40, 31, 9);
+	/* and 6 descriptors of 27h bytes: 5 DRTs and 3 RGTs */
+	answer_table_desc(ep, 5, 0, 6);
+	answer_table_desc(ep, 5, 6, 2);
+}
+
+static void check_pbr_read(struct fmd_switch *sw, const char *when)
+{
+	static const uint8_t zeros[16];
+	bool ok;
+
+	for (int i = 0; i < 9; i++) {
+		struct fmd_port *port = fmd_switch_find_port(sw, i);
+		const struct link_partner *want = NULL;
+		const struct fmd_link_partner *lp;
+		uint8_t id[16];
+
+		CHECK(port, "%s: no port %d", when, i);
+		if (!port)
+			continue;
+		for (int k = 0; k < 6; k++) {
+			if (read_lp[k].port == i)
+				want = &read_lp[k];
+		}
+		lp = &port->lp;
+		CHECK(fmd_port_pbr_link(port) == (want != NULL),
+		      "%s: port %d is%s one end of a PBR link", when, i,
+		      want ? " not" : "");
+		CHECK(lp->valid == (want != NULL),
+		      "%s: port %d: link partner valid %d", when, i, lp->valid);
+		if (!want || !lp->valid)
+			continue;
+		link_partner_id(id, want->serial);
+		CHECK(lp->far_port == want->far_port && lp->pid == want->pid &&
+		      lp->dev_type == want->dev_type,
+		      "%s: port %d: far port %d, PID %03xh, Device Type %d",
+		      when, i, lp->far_port, lp->pid, lp->dev_type);
+		CHECK(!memcmp(lp->id, id, 16), "%s: port %d: another Link "
+		      "Partner ID, of the serial %" PRIx64, when, i,
+		      get64(lp->id + 8));
+		CHECK(lp->std_vc == want->std_vc && lp->uio_vc == want->uio_vc,
+		      "%s: port %d: FC VC lists %02xh and %02xh", when, i,
+		      lp->std_vc, lp->uio_vc);
+		CHECK(!memcmp(lp->primary_fm_uuid,
+			      want->primary ? want->primary : zeros, 16) &&
+		      !memcmp(lp->secondary_fm_uuid,
+			      want->secondary ? want->secondary : zeros, 16),
+		      "%s: port %d: another FM UUID", when, i);
+	}
+
+	CHECK(sw->pbr.targets_valid && sw->pbr.ntargets == 40 &&
+	      sw->pbr.total_targets == 40 && sw->pbr.targets,
+	      "%s: targets valid %d, %d of %d", when, sw->pbr.targets_valid,
+	      sw->pbr.ntargets, sw->pbr.total_targets);
+	ok = sw->pbr.targets && sw->pbr.ntargets == 40;
+	for (int i = 0; ok && i < 40; i++) {
+		const struct fmd_pid_target *t = &sw->pbr.targets[i];
+
+		CHECK(t->target_id == 0x0a00 + i && t->type == target_type(i) &&
+		      t->instance == i % 4 && t->vcs_id == i % 5 &&
+		      t->port == 0x80 + i && t->pid == target_pid(i),
+		      "%s: target %d: ID %04xh, type %d, instance %d, VCS %d, "
+		      "port %d, PID %03xh", when, i, t->target_id, t->type,
+		      t->instance, t->vcs_id, t->port, t->pid);
+	}
+
+	CHECK(sw->pbr.tables_valid && sw->pbr.ntables == 8 && sw->pbr.tables,
+	      "%s: tables valid %d, %d", when, sw->pbr.tables_valid,
+	      sw->pbr.ntables);
+	ok = sw->pbr.tables && sw->pbr.ntables == 8;
+	for (int i = 0; ok && i < 8; i++) {
+		const struct fmd_table_desc *t = &sw->pbr.tables[i];
+		int active = 0;
+
+		for (int p = 0; p < 256; p++)
+			active += fmd_table_port_active(t, (uint8_t)p);
+		CHECK(t->type == (i < 5 ? FMD_TABLE_DRT : FMD_TABLE_RGT) &&
+		      t->index == 0x1200 + i,
+		      "%s: table %d: type %d, index %04xh", when, i, t->type,
+		      t->index);
+		CHECK(active == 2 && fmd_table_port_active(t, (uint8_t)i) &&
+		      fmd_table_port_active(t, (uint8_t)(255 - i)),
+		      "%s: table %d: %d active port(s), port %d %d, port %d %d",
+		      when, i, active, i, fmd_table_port_active(t, (uint8_t)i),
+		      255 - i, fmd_table_port_active(t, (uint8_t)(255 - i)));
+	}
+}
+
+/*
+ * A PBR switch whose primary FM is cxl-fmd is read with three commands
+ * more than a switch: Get PBR Link Partner Info (5702h) for the ports that
+ * are ends of PBR links (Fabric Ports, and DSPs with a PBR component on
+ * them), Get PID Target List (5703h) and Get Table Descriptors (5707h).
+ * Each list is asked for in as many requests as its entries need to fit
+ * the Message Payload the switch takes, every field of Tables 7-119, 7-122
+ * and 7-130 is decoded, and reserved bits are not. They go along the
+ * switch's path, and are read again whenever the switch is.
+ */
+static void test_pbr_switch_read(void)
+{
+	DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	static const uint8_t two[] = { 7, 8 };
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_pbr_self(ctx, 0x7f00, 0x020, 5, 3);
+	char id[FMD_MAX_ID_LEN];
+	int before = failures, rc;
+	struct fmd_pid_map map;
+	struct fmd_switch *sw;
+	struct fmd_port *port;
+	uint16_t opcode = 0;
+	unsigned int sent;
+	uint8_t pl[64];
+	size_t len;
+
+	answer_pbr_read(ep);
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1, "fmd_discover: %d", rc);
+	device_id(id, sizeof(id), 0x7f00);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sw, "no switch");
+	if (!sw)
+		goto out;
+	CHECK(sw->pbr.owner == FMD_PBR_SELF && !sw->pbr.incomplete &&
+	      !sw->pbr.last_error.opcode,
+	      "owner %d, incomplete %d, last error of %04xh", sw->pbr.owner,
+	      sw->pbr.incomplete, sw->pbr.last_error.opcode);
+	check_pbr_read(sw, "discovered");
+
+	/* the last request: Start Index 6, Number of Descriptors 2 */
+	len = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(opcode == 0x5707 && len == 4 && pl[0] == 6 && pl[1] == 0 &&
+	      pl[2] == 2 && pl[3] == 0,
+	      "the last command %04xh, %zu bytes: %02x %02x %02x %02x", opcode,
+	      len, pl[0], pl[1], pl[2], pl[3]);
+	CHECK(last_tunnel_is(ep, CXLMI_NO_TUNNEL),
+	      "5707h sent through a tunnel to a switch on its own endpoint");
+
+	/* every PID of the two lists is in use */
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(fmd_pid_used(&map, 0x345) && fmd_pid_used(&map, 0x031) &&
+	      fmd_pid_used(&map, 0x032) && fmd_pid_used(&map, 0x033) &&
+	      fmd_pid_used(&map, 0x000),
+	      "a PID a port received is free");
+	for (int i = 0; i < 40; i++)
+		CHECK(fmd_pid_used(&map, target_pid(i)),
+		      "the PID %03xh of target %d is free", target_pid(i), i);
+	/* FFFh, 001h of the FM, 020h, 5 of link partners, 39 of targets */
+	CHECK(pid_map_count(&map) == 3 + 5 + 39, "%d PIDs in use",
+	      pid_map_count(&map));
+
+	/*
+	 * Read again: 5100h, 5101h, two 5702h, two 5703h and two 5707h, and
+	 * what was read is replaced, not added to
+	 */
+	answer_pbr_read(ep);
+	sent = commands_sent(ep);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0 && commands_sent(ep) - sent == 8,
+	      "read again: %d, %u command(s), not 8", rc,
+	      commands_sent(ep) - sent);
+	check_pbr_read(sw, "read again");
+
+	/*
+	 * With no table to ask for the second Get PID Target List is the
+	 * last command: Start Index 31, Number of Targets 9, the ones that
+	 * are left. Along the switch's path, when it has one.
+	 */
+	sw->pbr.ident.num_drts = sw->pbr.ident.num_rgts = 0;
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	answer_pbr_read(ep);
+	sent = commands_sent(ep);
+	rc = fmd_switch_rediscover(ctx, sw);
+	len = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(rc == 0 && commands_sent(ep) - sent == 6,
+	      "read with no table: %d, %u command(s), not 6", rc,
+	      commands_sent(ep) - sent);
+	CHECK(opcode == 0x5703 && len == 4 && pl[0] == 31 && pl[1] == 0 &&
+	      pl[2] == 9 && pl[3] == 0,
+	      "the last command %04xh, %zu bytes: %02x %02x %02x %02x", opcode,
+	      len, pl[0], pl[1], pl[2], pl[3]);
+	CHECK(last_tunnel_is(ep, &want), "5703h not sent along the path");
+	CHECK(sw->pbr.tables_valid && sw->pbr.ntables == 0,
+	      "no table to read: valid %d, %d", sw->pbr.tables_valid,
+	      sw->pbr.ntables);
+	cxlmi_mock_clear_responses(ep);
+
+	/*
+	 * Ports an event names are read again with their link partners:
+	 * Number of Ports 2, then the Port ID List (Table 7-117)
+	 */
+	{
+		uint8_t ports[4 + 2 * 16] = { 0 };
+		struct link_partner lp[2] = { read_lp[4], read_lp[5] };
+
+		ports[0] = 2;
+		port_block(ports + 4, 7, 0x05, 0, 0x06, 0x04, 0x0004);
+		port_block(ports + 4 + 16, 8, 0x05, 0, 0x06, 0x04, 0x0004);
+		answer(ep, 0x5101, ports, sizeof(ports));
+		lp[0].pid = 0x0aa;
+		lp[1].far_port = 9;
+		answer_link_partners(ep, lp, 2);
+	}
+	sent = commands_sent(ep);
+	rc = fmd_switch_refresh_ports(ctx, sw, two, 2);
+	len = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(rc == 0 && commands_sent(ep) - sent == 2,
+	      "two ports read again: %d, %u command(s), not 2", rc,
+	      commands_sent(ep) - sent);
+	CHECK(opcode == 0x5702 && len == 3 && pl[0] == 2 && pl[1] == 7 &&
+	      pl[2] == 8,
+	      "the last command %04xh, %zu bytes: %02x %02x %02x", opcode, len,
+	      pl[0], pl[1], pl[2]);
+	CHECK(last_tunnel_is(ep, &want), "5702h not sent along the path");
+	port = fmd_switch_find_port(sw, 7);
+	CHECK(port && port->lp.valid && port->lp.pid == 0x0aa,
+	      "port 7 read again: PID %03xh", port ? port->lp.pid : 0);
+	port = fmd_switch_find_port(sw, 8);
+	CHECK(port && port->lp.valid && port->lp.far_port == 9,
+	      "port 8 read again: far port %d", port ? port->lp.far_port : 0);
+	port = fmd_switch_find_port(sw, 4);
+	CHECK(port && port->lp.valid && port->lp.far_port == 6,
+	      "port 4, which was not read again, lost its link partner");
+
+	/*
+	 * A port that is no longer one end of a PBR link has no link
+	 * partner, and is not asked for one
+	 */
+	{
+		uint8_t ports[4 + 2 * 16] = { 0 };
+
+		ports[0] = 2;
+		port_block(ports + 4, 7, 0x03, 0, 0x01, 0x04, 0x0004);
+		port_block(ports + 4 + 16, 8, 0x00, 0, 0x00, 0x00, 0x0000);
+		answer(ep, 0x5101, ports, sizeof(ports));
+	}
+	sent = commands_sent(ep);
+	rc = fmd_switch_refresh_ports(ctx, sw, two, 2);
+	CHECK(rc == 0 && commands_sent(ep) - sent == 1 &&
+	      last_opcode(ep) == 0x5101,
+	      "two ports that are no PBR links: %d, %u command(s), the last "
+	      "%04xh", rc, commands_sent(ep) - sent, last_opcode(ep));
+	port = fmd_switch_find_port(sw, 7);
+	CHECK(port && !port->lp.valid && !port->lp.pid,
+	      "a DSP with a PCIe device on it has a link partner");
+	port = fmd_switch_find_port(sw, 8);
+	CHECK(port && !port->lp.valid, "a disabled port has a link partner");
+
+	/* what was read is of a switch whose primary FM this is, alone */
+	answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid, 0xfff, NULL);
+	rc = fmd_pbr_probe(ctx, sw);
+	CHECK(rc == 1 && sw->pbr.owner == FMD_PBR_OTHER && !sw->pbr.targets &&
+	      !sw->pbr.ntargets && !sw->pbr.targets_valid && !sw->pbr.tables &&
+	      !sw->pbr.tables_valid,
+	      "another FM's now: %d, owner %d, %d target(s) valid %d, tables "
+	      "valid %d", rc, sw->pbr.owner, sw->pbr.ntargets,
+	      sw->pbr.targets_valid, sw->pbr.tables_valid);
+out:
+	fmd_ctx_free(ctx);
+	report("PBR switch read: link partners, PID targets and table "
+	       "descriptors, decoded and paged", before);
+}
+
+/* the ports of the switch of test_pbr_switch_read_fails() */
+static const uint8_t fail_ports[][3] = {
+	{ 0, 0x04, 0x00 },
+	{ 4, 0x05, 0x06 },
+	{ 5, 0x05, 0x06 },
+	{ 6, 0x05, 0x06 },
+};
+
+static const struct link_partner fail_lp[] = {
+	{ 4, 6, 0x031, 0, 0x9002, 0, 0, NULL, NULL },
+	{ 5, 7, 0x032, 0, 0x9002, 0, 0, NULL, NULL },
+	{ 6, 8, 0x033, 0, 0x9002, 0, 0, NULL, NULL },
+};
+
+/* how many of ports 4, 5 and 6 of @sw have a link partner, as a bitmap */
+static int fail_lp_valid(struct fmd_switch *sw)
+{
+	int map = 0;
+
+	for (int i = 4; i <= 6; i++) {
+		struct fmd_port *port = fmd_switch_find_port(sw, i);
+
+		if (port && port->lp.valid &&
+		    port->lp.far_port == fail_lp[i - 4].far_port)
+			map |= 1 << (i - 4);
+	}
+	return map;
+}
+
+/*
+ * What the three commands leave when one fails. For the moment (Busy):
+ * what was read before stands, and is read at the next re-scan.
+ * Unsupported: the command is mandatory for a PBR switch (MPSW, Table
+ * 8-397), the switch is incomplete with that as its last error, and no
+ * 57xxh command is sent to it again. A list the switch stops short of is
+ * kept as far as it went. And a Get PBR Link Partner Info the switch
+ * refuses for several ports is sent for each of them.
+ */
+static void test_pbr_switch_read_fails(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 9; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_pbr_self(ctx, 0x7f20 + mode,
+							 0x020, 2, 0);
+		struct link_partner lp[3];
+		char id[FMD_MAX_ID_LEN];
+		struct fmd_switch *sw;
+		unsigned int sent;
+		int rc, valid;
+
+		memcpy(lp, fail_lp, sizeof(lp));
+		answer_pbr_ports(ep, fail_ports, 4);
+		answer_link_partners(ep, fail_lp, 3);
+		answer_pid_targets(ep, 40, 0, 31);
+		answer_pid_targets(ep, 40, 31, 9);
+		answer_table_desc(ep, 2, 0, 2);
+		rc = fmd_discover(ctx);
+		device_id(id, sizeof(id), 0x7f20 + mode);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(rc == 1 && sw, "mode %d: fmd_discover: %d", mode, rc);
+		if (!sw) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		CHECK(!sw->pbr.incomplete && sw->pbr.ntargets == 40 &&
+		      sw->pbr.ntables == 2 && fail_lp_valid(sw) == 7,
+		      "mode %d: incomplete %d, %d target(s), %d table(s), link "
+		      "partners %x", mode, sw->pbr.incomplete, sw->pbr.ntargets,
+		      sw->pbr.ntables, fail_lp_valid(sw));
+
+		answer_pbr_ports(ep, fail_ports, 4);
+		sent = commands_sent(ep);
+		switch (mode) {
+		case 0:	/* 5703h fails for the moment, on its second page */
+			sw->pbr.targets[0].pid = 0x777;
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 40, 0, 31);
+			answer_rc(ep, 0x5703, CXLMI_RET_BUSY);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && !sw->pbr.incomplete &&
+			      !sw->pbr.last_error.opcode,
+			      "5703h Busy: %d, incomplete %d, last error %04xh",
+			      rc, sw->pbr.incomplete, sw->pbr.last_error.opcode);
+			CHECK(sw->pbr.targets_valid && sw->pbr.ntargets == 40 &&
+			      sw->pbr.targets[0].pid == 0x777,
+			      "5703h Busy: valid %d, %d target(s), the first "
+			      "with the PID %03xh: not what was read before",
+			      sw->pbr.targets_valid, sw->pbr.ntargets,
+			      sw->pbr.targets[0].pid);
+			/* 5707h is read all the same */
+			CHECK(commands_sent(ep) - sent == 6 &&
+			      last_opcode(ep) == 0x5707,
+			      "5703h Busy: %u command(s), the last %04xh",
+			      commands_sent(ep) - sent, last_opcode(ep));
+			/* and 5703h at the next reading */
+			answer_pbr_ports(ep, fail_ports, 4);
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && sw->pbr.ntargets == 3 &&
+			      sw->pbr.total_targets == 3 &&
+			      sw->pbr.targets[0].pid == target_pid(0),
+			      "5703h read again: %d, %d target(s)", rc,
+			      sw->pbr.ntargets);
+			break;
+		case 1:	/* 5703h Unsupported */
+			answer_link_partners(ep, fail_lp, 3);
+			answer_rc(ep, 0x5703, CXLMI_RET_UNSUPPORTED);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && sw->pbr.incomplete &&
+			      sw->pbr.last_error.opcode == 0x5703 &&
+			      sw->pbr.last_error.rc == CXLMI_RET_UNSUPPORTED &&
+			      !strcmp(sw->pbr.last_error.msg, "Get PID Target "
+				      "List (5703h, MPSW) not implemented"),
+			      "5703h Unsupported: %d, incomplete %d, last error "
+			      "of %04xh, %d, \"%s\"", rc, sw->pbr.incomplete,
+			      sw->pbr.last_error.opcode, sw->pbr.last_error.rc,
+			      sw->pbr.last_error.msg);
+			CHECK(!sw->pbr.targets_valid && !sw->pbr.ntargets &&
+			      !sw->pbr.tables_valid && !sw->pbr.ntables,
+			      "5703h Unsupported: %d target(s), %d table(s)",
+			      sw->pbr.ntargets, sw->pbr.ntables);
+			/* 5100h, 5101h, 5702h, 5703h, and no 5707h */
+			CHECK(commands_sent(ep) - sent == 4 &&
+			      last_opcode(ep) == 0x5703,
+			      "5703h Unsupported: %u command(s), the last %04xh",
+			      commands_sent(ep) - sent, last_opcode(ep));
+			CHECK(!fmd_pbr_observe_only(sw), "5703h Unsupported: "
+			      "the switch is only observed");
+			/* then as a switch that is not PBR: 5100h and 5101h */
+			cxlmi_mock_clear_responses(ep);
+			answer_pbr_ports(ep, fail_ports, 4);
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 3, 0, 3);
+			sent = commands_sent(ep);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && commands_sent(ep) - sent == 2 &&
+			      last_opcode(ep) == 0x5101 && !fail_lp_valid(sw),
+			      "incomplete, read again: %d, %u command(s), the "
+			      "last %04xh, link partners %x", rc,
+			      commands_sent(ep) - sent, last_opcode(ep),
+			      fail_lp_valid(sw));
+			break;
+		case 2:	/* 5703h stops short: no target in its second page */
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 40, 0, 31);
+			answer_pid_targets(ep, 40, 31, 0);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && !sw->pbr.incomplete &&
+			      sw->pbr.targets_valid && sw->pbr.ntargets == 31 &&
+			      sw->pbr.total_targets == 40,
+			      "5703h short: %d, incomplete %d, valid %d, %d of "
+			      "%d target(s)", rc, sw->pbr.incomplete,
+			      sw->pbr.targets_valid, sw->pbr.ntargets,
+			      sw->pbr.total_targets);
+			CHECK(commands_sent(ep) - sent == 6,
+			      "5703h short: %u command(s), not 6",
+			      commands_sent(ep) - sent);
+			break;
+		case 3:	/* 5707h Unsupported */
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_rc(ep, 0x5707, CXLMI_RET_UNSUPPORTED);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && sw->pbr.incomplete &&
+			      sw->pbr.last_error.opcode == 0x5707 &&
+			      sw->pbr.last_error.rc == CXLMI_RET_UNSUPPORTED &&
+			      !strcmp(sw->pbr.last_error.msg, "Get Table "
+				      "Descriptors (5707h, MPSW) not implemented"),
+			      "5707h Unsupported: %d, incomplete %d, last error "
+			      "of %04xh, \"%s\"", rc, sw->pbr.incomplete,
+			      sw->pbr.last_error.opcode, sw->pbr.last_error.msg);
+			CHECK(!sw->pbr.targets_valid && !sw->pbr.tables_valid,
+			      "5707h Unsupported: targets valid %d, tables "
+			      "valid %d", sw->pbr.targets_valid,
+			      sw->pbr.tables_valid);
+			break;
+		case 4:	/* 5707h Busy, and then one descriptor of two */
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_rc(ep, 0x5707, CXLMI_RET_BUSY);
+			sw->pbr.tables[1].index = 0x4444;
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && !sw->pbr.incomplete &&
+			      sw->pbr.tables_valid && sw->pbr.ntables == 2 &&
+			      sw->pbr.tables[1].index == 0x4444 &&
+			      sw->pbr.ntargets == 3,
+			      "5707h Busy: %d, incomplete %d, valid %d, %d "
+			      "table(s), %d target(s)", rc, sw->pbr.incomplete,
+			      sw->pbr.tables_valid, sw->pbr.ntables,
+			      sw->pbr.ntargets);
+			answer_pbr_ports(ep, fail_ports, 4);
+			answer_link_partners(ep, fail_lp, 3);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_table_desc(ep, 2, 0, 1);
+			answer_table_desc(ep, 2, 1, 0);
+			sent = commands_sent(ep);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && sw->pbr.tables_valid &&
+			      sw->pbr.ntables == 1 &&
+			      commands_sent(ep) - sent == 6,
+			      "5707h short: %d, valid %d, %d table(s), %u "
+			      "command(s)", rc, sw->pbr.tables_valid,
+			      sw->pbr.ntables, commands_sent(ep) - sent);
+			break;
+		case 5:	/* 5702h Unsupported */
+			answer_rc(ep, 0x5702, CXLMI_RET_UNSUPPORTED);
+			answer_pid_targets(ep, 3, 0, 3);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && sw->pbr.incomplete &&
+			      sw->pbr.last_error.opcode == 0x5702 &&
+			      !strcmp(sw->pbr.last_error.msg, "Get PBR Link "
+				      "Partner Info (5702h, MPSW) not "
+				      "implemented"),
+			      "5702h Unsupported: %d, incomplete %d, last error "
+			      "of %04xh, \"%s\"", rc, sw->pbr.incomplete,
+			      sw->pbr.last_error.opcode, sw->pbr.last_error.msg);
+			CHECK(!fail_lp_valid(sw) && !sw->pbr.targets_valid,
+			      "5702h Unsupported: link partners %x, targets "
+			      "valid %d", fail_lp_valid(sw),
+			      sw->pbr.targets_valid);
+			/* 5100h, 5101h, 5702h: no 5703h */
+			CHECK(commands_sent(ep) - sent == 3 &&
+			      last_opcode(ep) == 0x5702,
+			      "5702h Unsupported: %u command(s), the last %04xh",
+			      commands_sent(ep) - sent, last_opcode(ep));
+			break;
+		case 6:	/* 5702h Busy: the ports keep what they received */
+			answer_rc(ep, 0x5702, CXLMI_RET_BUSY);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			CHECK(rc == 0 && !sw->pbr.incomplete &&
+			      fail_lp_valid(sw) == 7 && sw->pbr.ntargets == 3,
+			      "5702h Busy: %d, incomplete %d, link partners %x, "
+			      "%d target(s)", rc, sw->pbr.incomplete,
+			      fail_lp_valid(sw), sw->pbr.ntargets);
+			CHECK(commands_sent(ep) - sent == 5,
+			      "5702h Busy: %u command(s), not 5",
+			      commands_sent(ep) - sent);
+			break;
+		case 7:	/* 5702h refused for three ports: asked for each */
+			answer_rc(ep, 0x5702, CXLMI_RET_INPUT);
+			answer_link_partners(ep, fail_lp, 1);
+			answer_rc(ep, 0x5702, CXLMI_RET_INPUT);
+			answer_link_partners(ep, fail_lp + 2, 1);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			valid = fail_lp_valid(sw);
+			CHECK(rc == 0 && !sw->pbr.incomplete && valid == 5,
+			      "5702h Invalid Input: %d, incomplete %d, link "
+			      "partners %x, not those of ports 4 and 6", rc,
+			      sw->pbr.incomplete, valid);
+			/* 5100h, 5101h, four 5702h, 5703h, 5707h */
+			CHECK(commands_sent(ep) - sent == 8,
+			      "5702h Invalid Input: %u command(s), not 8",
+			      commands_sent(ep) - sent);
+			break;
+		case 8:	/* blocks of other ports than asked for, and too few */
+			lp[0].port = 5;
+			lp[0].far_port = fail_lp[1].far_port;
+			lp[1].port = 9;
+			answer_link_partners(ep, lp, 2);
+			answer_pid_targets(ep, 3, 0, 3);
+			answer_table_desc(ep, 2, 0, 2);
+			rc = fmd_switch_rediscover(ctx, sw);
+			valid = fail_lp_valid(sw);
+			CHECK(rc == 0 && !sw->pbr.incomplete && valid == 2,
+			      "5702h with other blocks: %d, incomplete %d, "
+			      "link partners %x, not that of port 5 alone", rc,
+			      sw->pbr.incomplete, valid);
+			break;
+		}
+		fmd_ctx_free(ctx);
+	}
+
+	report("PBR switch read: a command that fails for now, is not there, "
+	       "or stops short", before);
+}
+
+/* the ports of the two switches of test_pbr_port_peer() */
+static const uint8_t peer_ports_a[][3] = {
+	{ 0, 0x04, 0x00 },
+	{ 4, 0x05, 0x06 },
+	{ 5, 0x05, 0x06 },
+	{ 6, 0x05, 0x06 },
+	{ 7, 0x05, 0x06 },
+	{ 8, 0x05, 0x06 },
+};
+
+static const uint8_t peer_ports_b[][3] = {
+	{ 0, 0x04, 0x00 },
+	{ 6, 0x05, 0x06 },
+	{ 7, 0x05, 0x06 },
+	{ 8, 0x05, 0x06 },
+};
+
+static struct fmd_port *peer_of(struct fmd_ctx *ctx, struct fmd_switch *sw,
+				int port)
+{
+	struct fmd_port *p = fmd_switch_find_port(sw, port);
+
+	return p ? fmd_port_peer(&ctx->topology, p) : NULL;
+}
+
+static bool isl_of(struct fmd_ctx *ctx, struct fmd_switch *sw, int port)
+{
+	struct fmd_port *p = fmd_switch_find_port(sw, port);
+
+	return p && fmd_port_isl(&ctx->topology, p);
+}
+
+/*
+ * The far end of a PBR link is found from what the port received: the
+ * switch of the topology with that Link Partner ID, and its port of that
+ * number. It is an Inter-Switch Link when the far end received this
+ * switch's ID and this port's number in turn. A partner that says
+ * otherwise makes the link asymmetric: the port has a peer, and no ISL.
+ *
+ *   A (7f10h, PID 020h)              B (7f11h, PID 021h)
+ *   port 4  <->  B port 6            port 6  <->  A port 4
+ *   port 5   ->  B port 7            port 7   ->  A port 9, which A has not
+ *   port 6   ->  B port 8            port 8   ->  port 6 of a switch unseen
+ *   port 7   ->  a GFD, with B's ID
+ *   port 8   ->  B port 0, a USP
+ */
+static void test_pbr_port_peer(void)
+{
+	static const struct link_partner lp_a[] = {
+		{ 4, 6, 0x021, 0, 0x7f11, 0, 0, NULL, NULL },
+		{ 5, 7, 0x021, 0, 0x7f11, 0, 0, NULL, NULL },
+		{ 6, 8, 0x021, 0, 0x7f11, 0, 0, NULL, NULL },
+		{ 7, 6, 0x040, 1, 0x7f11, 0, 0, NULL, NULL },
+		{ 8, 0, 0x021, 0, 0x7f11, 0, 0, NULL, NULL },
+	};
+	static const struct link_partner lp_b[] = {
+		{ 6, 4, 0x020, 0, 0x7f10, 0, 0, NULL, NULL },
+		{ 7, 9, 0x020, 0, 0x7f10, 0, 0, NULL, NULL },
+		{ 8, 6, 0x050, 0, 0x9999, 0, 0, NULL, NULL },
+	};
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *epa = new_pbr_self(ctx, 0x7f10, 0x020, 0, 0);
+	struct cxlmi_endpoint *epb = new_pbr_self(ctx, 0x7f11, 0x021, 0, 0);
+	struct fmd_port *a4, *a5, *b6, *b7, *b8, *b0;
+	uint8_t id[16], want[16];
+	char sw_id[FMD_MAX_ID_LEN];
+	struct fmd_switch *a, *b;
+	int before = failures, rc;
+
+	answer_pbr_ports(epa, peer_ports_a, 6);
+	answer_link_partners(epa, lp_a, 4);
+	answer_link_partners(epa, lp_a + 4, 1);
+	answer_pid_targets(epa, 0, 0, 0);
+	answer_pbr_ports(epb, peer_ports_b, 4);
+	answer_link_partners(epb, lp_b, 3);
+	answer_pid_targets(epb, 0, 0, 0);
+
+	rc = fmd_discover(ctx);
+	CHECK(rc == 2, "fmd_discover: %d", rc);
+	device_id(sw_id, sizeof(sw_id), 0x7f10);
+	a = fmd_topology_find_switch(&ctx->topology, sw_id);
+	device_id(sw_id, sizeof(sw_id), 0x7f11);
+	b = fmd_topology_find_switch(&ctx->topology, sw_id);
+	CHECK(a && b, "a switch is missing");
+	if (!a || !b)
+		goto out;
+	CHECK(!a->pbr.incomplete && !b->pbr.incomplete &&
+	      a->pbr.targets_valid && !a->pbr.ntargets,
+	      "incomplete %d and %d, targets valid %d, %d", a->pbr.incomplete,
+	      b->pbr.incomplete, a->pbr.targets_valid, a->pbr.ntargets);
+
+	/* what each sends as its Link Partner ID */
+	fmd_switch_link_id(a, id);
+	link_partner_id(want, 0x7f10);
+	CHECK(!memcmp(id, want, 16), "the Link Partner ID of a switch is not "
+	      "the first 16 bytes of its Identify");
+
+	a4 = fmd_switch_find_port(a, 4);
+	a5 = fmd_switch_find_port(a, 5);
+	b0 = fmd_switch_find_port(b, 0);
+	b6 = fmd_switch_find_port(b, 6);
+	b7 = fmd_switch_find_port(b, 7);
+	b8 = fmd_switch_find_port(b, 8);
+	CHECK(a4 && a5 && b0 && b6 && b7 && b8, "a port is missing");
+	if (!a4 || !a5 || !b0 || !b6 || !b7 || !b8)
+		goto out;
+
+	/* both ends agree */
+	CHECK(peer_of(ctx, a, 4) == b6 && peer_of(ctx, b, 6) == a4,
+	      "the peers of A port 4 and B port 6 are not each other");
+	CHECK(isl_of(ctx, a, 4) && isl_of(ctx, b, 6),
+	      "A port 4 - B port 6 is no ISL: %d, %d", isl_of(ctx, a, 4),
+	      isl_of(ctx, b, 6));
+
+	/* the far end names this switch, and another port of it */
+	CHECK(peer_of(ctx, a, 5) == b7 && !isl_of(ctx, a, 5),
+	      "A port 5: peer B port 7 %d, ISL %d", peer_of(ctx, a, 5) == b7,
+	      isl_of(ctx, a, 5));
+	CHECK(!peer_of(ctx, b, 7) && !isl_of(ctx, b, 7),
+	      "B port 7 has a peer, a port A has not: ISL %d",
+	      isl_of(ctx, b, 7));
+
+	/* the far end names another switch, one that is not known */
+	CHECK(peer_of(ctx, a, 6) == b8 && !isl_of(ctx, a, 6),
+	      "A port 6: peer B port 8 %d, ISL %d", peer_of(ctx, a, 6) == b8,
+	      isl_of(ctx, a, 6));
+	CHECK(!peer_of(ctx, b, 8) && !isl_of(ctx, b, 8),
+	      "B port 8 has a peer on a switch that is not known");
+
+	/* a GFD is no switch, whatever ID it sends */
+	CHECK(!peer_of(ctx, a, 7) && !isl_of(ctx, a, 7),
+	      "a GFD on A port 7 is the peer of it");
+
+	/* the far end has received nothing */
+	CHECK(peer_of(ctx, a, 8) == b0 && !isl_of(ctx, a, 8),
+	      "A port 8: peer B port 0 %d, ISL %d", peer_of(ctx, a, 8) == b0,
+	      isl_of(ctx, a, 8));
+	/* nor has a port that is no end of a PBR link a peer */
+	CHECK(!peer_of(ctx, b, 0) && !isl_of(ctx, b, 0),
+	      "a USP has a peer");
+
+	/* the same port number at the far end is not enough */
+	b6->lp.far_port = 5;
+	CHECK(peer_of(ctx, a, 4) == b6 && !isl_of(ctx, a, 4) &&
+	      peer_of(ctx, b, 6) == a5,
+	      "B port 6 names A port 5: A port 4 an ISL %d",
+	      isl_of(ctx, a, 4));
+	b6->lp.far_port = 4;
+
+	/*
+	 * What a port received from the far end is not the PID of the far
+	 * switch in use elsewhere: neither switch is in conflict, though
+	 * ports of each received the PID of the other
+	 */
+	CHECK(!a->pbr.pid_conflict && !b->pbr.pid_conflict,
+	      "PID conflict: %d and %d", a->pbr.pid_conflict,
+	      b->pbr.pid_conflict);
+
+	/* a Device Serial Number of 0 names no switch */
+	b->identify.serial_num = 0;
+	memset(a4->lp.id + 8, 0, 8);
+	CHECK(!peer_of(ctx, a, 4) && !isl_of(ctx, a, 4) && !isl_of(ctx, b, 6),
+	      "a Link Partner ID with the serial number 0 names a switch");
+	b->identify.serial_num = 0x7f11;
+	link_partner_id(a4->lp.id, 0x7f11);
+
+	/* a switch that goes leaves no peer behind */
+	fmd_topology_remove(&ctx->topology, &b->base);
+	CHECK(!peer_of(ctx, a, 4) && !peer_of(ctx, a, 5) && !isl_of(ctx, a, 4),
+	      "a port has a peer on a switch that is gone");
+out:
+	fmd_ctx_free(ctx);
+	report("PBR links: the peer of a port, and the ISL both ends agree on",
+	       before);
+}
+
+/*
+ * The PIDs of what is read are in use: of every PID target, and what every
+ * port received from its link partner. What a port received from a switch
+ * is not in use elsewhere than at that switch.
+ */
+static void test_pbr_pid_map_read(void)
+{
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct fmd_switch *a, *b;
+	struct fmd_port *pa, *pg;
+	struct fmd_pid_map map;
+	int before = failures, n;
+
+	a = pid_switch(ctx, "sw_a", FMD_PBR_SELF, 0x020, 0x001, 0xfff);
+	b = pid_switch(ctx, "sw_b", FMD_PBR_UNOWNED, 0x021, 0xfff, 0xfff);
+	a->identify.serial_num = 0x7f30;
+	b->identify.serial_num = 0x7f31;
+	pa = fmd_port_create("sw_a_dsp4", 4);
+	pg = fmd_port_create("sw_a_dsp5", 5);
+	if (!pa || !pg) {
+		printf("FAIL  cannot create a port\n");
+		exit(1);
+	}
+	pa->state = pg->state = FMD_PORT_FABRIC;
+	fmd_topology_add(&ctx->topology, &pa->base, &a->base);
+	fmd_topology_add(&ctx->topology, &pg->base, &a->base);
+	/* from B: the PID 021h, which is B's own */
+	pa->lp.valid = true;
+	pa->lp.pid = 0x021;
+	fmd_switch_link_id(b, pa->lp.id);
+	/* from a GFD */
+	pg->lp.valid = true;
+	pg->lp.pid = 0x060;
+	pg->lp.dev_type = FMD_LINK_PARTNER_GFD;
+	pg->lp.id[0] = 1;
+
+	a->pbr.targets = calloc(3, sizeof(*a->pbr.targets));
+	if (!a->pbr.targets) {
+		printf("FAIL  out of memory\n");
+		exit(1);
+	}
+	a->pbr.ntargets = 3;
+	a->pbr.targets_valid = true;
+	a->pbr.targets[0].pid = 0x070;
+	a->pbr.targets[1].pid = FMD_PID_NONE;
+	a->pbr.targets[2].pid = 0x071;
+
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(fmd_pid_used(&map, 0x070) && fmd_pid_used(&map, 0x071),
+	      "the PID of a PID target is free");
+	CHECK(fmd_pid_used(&map, 0x060), "the PID a port received is free");
+	/* FFFh, 001h, 020h, 021h, 060h, 070h, 071h */
+	CHECK(pid_map_count(&map) == 7, "%d PIDs in use, not 7",
+	      pid_map_count(&map));
+
+	/* elsewhere than at B: not what A's port received from B */
+	fmd_pbr_pid_map(ctx, &map, b);
+	CHECK(!fmd_pid_used(&map, 0x021) && fmd_pid_used(&map, 0x060) &&
+	      fmd_pid_used(&map, 0x070),
+	      "but B: its PID, which a port of A received from it, %d",
+	      fmd_pid_used(&map, 0x021));
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 0 && !b->pbr.pid_conflict, "%d switch(es) in conflict", n);
+
+	/* a GFD that says it has the PID of B does make it in use twice */
+	pg->lp.pid = 0x021;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && b->pbr.pid_conflict && !a->pbr.pid_conflict,
+	      "a GFD with the PID of a switch: %d in conflict, B %d", n,
+	      b->pbr.pid_conflict);
+	pg->lp.pid = 0x060;
+	/* and so does a PID target with the PID of its own switch */
+	a->pbr.targets[2].pid = 0x020;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && a->pbr.pid_conflict && !b->pbr.pid_conflict,
+	      "a PID target with the PID of its switch: %d in conflict, A %d",
+	      n, a->pbr.pid_conflict);
+	/* what is not valid is not looked at */
+	pg->lp.valid = false;
+	a->pbr.targets_valid = false;
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(!fmd_pid_used(&map, 0x060) && !fmd_pid_used(&map, 0x070),
+	      "a PID of what is not valid is in use");
+
+	fmd_ctx_free(ctx);
+	report("PID map: the PIDs of PID targets and of link partners", before);
+}
+
 int main(void)
 {
 	unsigned int hbr;
@@ -21927,6 +22956,10 @@ int main(void)
 	test_pbr_pid_map();
 	test_pbr_claim_pid();
 	test_pbr_pid_conflict();
+	test_pbr_pid_map_read();
+	test_pbr_switch_read();
+	test_pbr_switch_read_fails();
+	test_pbr_port_peer();
 	test_ioctl_memdev_no_identify();
 	test_ioctl_memdev_payload_max();
 	test_ioctl_memdev_serial_zero();

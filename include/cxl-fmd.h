@@ -634,6 +634,50 @@ enum fmd_pbr_state {
 	FMD_PBR_STATE_CONFIGURED,
 };
 
+/*
+ * A target of a PBR switch that a PID may be assigned to, as Get PID
+ * Target List (5703h) gives it: CXL r4.0 Table 7-122. vcs_id is "Valid only
+ * when Target Type is 1 (Host Edge Port)"; pid is FMD_PID_NONE, "FFFh if
+ * unassigned".
+ */
+enum fmd_pid_target_type {
+	FMD_PID_TARGET_FABRIC = 0,	/* Fabric Port */
+	FMD_PID_TARGET_HOST_EDGE = 1,	/* Host Edge Port (USP/GAE) */
+	FMD_PID_TARGET_DS_EDGE = 2,	/* Downstream Edge Port */
+};
+
+struct fmd_pid_target {
+	uint16_t target_id;	/* for Configure PID Assignment (5704h) */
+	uint8_t type;		/* enum fmd_pid_target_type; others reserved */
+	uint8_t instance;	/* Instance ID, of a target with several PIDs */
+	uint8_t vcs_id;
+	uint8_t port;		/* Physical Port ID */
+	uint16_t pid;
+};
+
+/*
+ * A DPID Routing Table or a Routing Group Table of a PBR switch, as Get
+ * Table Descriptors (5707h) gives it: Table 7-130. active_ports is the
+ * Active Port Mask, the ports that "actively use" the table: "Bit position
+ * corresponds to physical port number", see fmd_table_port_active().
+ */
+enum fmd_table_type {
+	FMD_TABLE_DRT = 0,
+	FMD_TABLE_RGT = 1,
+};
+
+struct fmd_table_desc {
+	uint8_t type;		/* enum fmd_table_type; others reserved */
+	uint16_t index;		/* Table Index */
+	uint8_t active_ports[32];
+};
+
+static inline bool fmd_table_port_active(const struct fmd_table_desc *t,
+					 uint8_t port)
+{
+	return t->active_ports[port / 8] & (1u << (port % 8));
+}
+
 /* The last command a PBR switch failed that keeps cxl-fmd from managing it */
 struct fmd_pbr_error {
 	uint16_t opcode;	/* 0 if none */
@@ -689,7 +733,10 @@ struct fmd_switch {
 		/*
 		 * Its primary FM is this one and it answered 5700h, which is
 		 * "MPSW = Mandatory for PBR Switches" (Table 8-397),
-		 * Unsupported: last_error says which of two causes. No other
+		 * Unsupported: last_error says which of two causes. Or it
+		 * answered so one of the other MPSW commands it is read with
+		 * (5702h, 5703h, 5707h: fmd_pbr_switch_read()), which
+		 * last_error then names. No other
 		 * command of the PBR Switch command set (57xxh) is sent to
 		 * it, and no switch is reached through it. One that is not
 		 * refused is otherwise set up, read and written as a switch
@@ -767,6 +814,22 @@ struct fmd_switch {
 		 * fmd_pbr_pid_conflicts()
 		 */
 		bool pid_conflict;
+		/*
+		 * What fmd_pbr_switch_read() read last, of a switch whose
+		 * primary FM is this one; none of it otherwise. The targets
+		 * of Get PID Target List (5703h), if targets_valid:
+		 * total_targets is its Total Number of Targets, and ntargets,
+		 * how many of them were read, is less if the switch stopped
+		 * short. The tables of Get Table Descriptors (5707h), if
+		 * tables_valid. Both are allocated, and the switch's.
+		 */
+		struct fmd_pid_target *targets;
+		int ntargets;
+		uint16_t total_targets;
+		bool targets_valid;
+		struct fmd_table_desc *tables;
+		int ntables;
+		bool tables_valid;
 	} pbr;
 
 	/* Port counts */
@@ -835,6 +898,31 @@ enum fmd_probe fmd_probe_result(int rc);
  *
  * Children: fmd_sld, fmd_mld
  */
+/*
+ * What the port of a PBR switch received in the latest Link Partner Info
+ * VDM, as Get PBR Link Partner Info (5702h) gives it: CXL r4.0 Table 7-119.
+ * It is what the far end of a PBR link said of itself (Section 7.7.11.5.1):
+ * the number of its port, that port's PID (FMD_PID_NONE: "un-initialized"),
+ * what it is, and its Link Partner ID, "the first 16 bytes of the Identify
+ * Output Payload" (Table 8-216) of the hardware, of which bytes 8 to 15 are
+ * the Device Serial Number. The FM UUIDs are as they came: one that "has
+ * not been initialized ... shall read all 0s".
+ */
+#define FMD_LINK_PARTNER_SWITCH	0	/* Device Type: PBR switch */
+#define FMD_LINK_PARTNER_GFD	1	/* Device Type: GFD */
+
+struct fmd_link_partner {
+	bool valid;		/* read; the rest is zeros otherwise */
+	uint8_t far_port;	/* Far End Port ID */
+	uint16_t pid;		/* Bits[11:0] */
+	uint8_t dev_type;	/* Bits[15:12]: FMD_LINK_PARTNER_*, others reserved */
+	uint8_t id[16];		/* Link Partner ID */
+	uint8_t std_vc;		/* Standard FC VC List */
+	uint8_t uio_vc;		/* UIO FC VC List */
+	uint8_t primary_fm_uuid[16];
+	uint8_t secondary_fm_uuid[16];
+};
+
 struct fmd_port {
 	struct fmd_component base;
 
@@ -870,7 +958,27 @@ struct fmd_port {
 	 * when it is asked again (fmd_retry).
 	 */
 	struct fmd_retry dev_retry;
+
+	/*
+	 * The far end of the PBR link the port is one end of
+	 * (fmd_port_pbr_link()), if lp.valid: see fmd_port_peer(). Read
+	 * with the port's state, of a switch whose primary FM is this one.
+	 */
+	struct fmd_link_partner lp;
 };
+
+/*
+ * Whether @port is one end of a PBR link, by what Get Physical Port State
+ * says of it: a Fabric Port (Current Port Configuration State 5h), or a
+ * DSP whose Connected Device Type is 06h, "PBR component" (Table 7-21).
+ * Those are the ports Get PBR Link Partner Info is sent for.
+ */
+static inline bool fmd_port_pbr_link(const struct fmd_port *port)
+{
+	return port->state == FMD_PORT_FABRIC ||
+	       (port->state == FMD_PORT_DSP &&
+		port->conn_dev_type == FMD_CONN_PBR);
+}
 
 /*
  * The Command Effect of one opcode in a component's CEL (CXL r4.0 Table
@@ -2805,10 +2913,14 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
  *    since: a claim whose outcome is not known, or a switch that could
  *    not be read after it (claim_id, claim_made and claim_pid of struct
  *    fmd_pbr_switch, and ctx->pbr.pending);
- *  - the Bound PID of every vPPB that is bound to one (5201h).
+ *  - the Bound PID of every vPPB that is bound to one (5201h);
+ *  - the PID of every target of Get PID Target List (5703h), and the PID
+ *    every port received from its link partner (5702h).
  * With @but, a switch that need not be in the topology, the PIDs in use
- * elsewhere than as the PID of @but: not its own PID nor that of a claim
- * of it, and the PIDs of the FMs it names.
+ * elsewhere than as the PID of @but: not its own PID, nor that of a claim
+ * of it, nor a PID a port received from @but itself (a link partner whose
+ * Link Partner ID is that of @but: what a port of @but says its PID is,
+ * is not in use elsewhere); and the PIDs of the FMs it names.
  *
  * The PIDs of what cxl-fmd does not read are not in it: those behind a
  * switch that is not this FM's, or that is not reached.
@@ -2817,14 +2929,84 @@ void fmd_pbr_pid_map(struct fmd_ctx *ctx, struct fmd_pid_map *map,
 		     const struct fmd_switch *but);
 
 /*
+ * Get PBR Link Partner Info (5702h, CXL r4.0 Tables 7-117 to 7-119) for
+ * @nports ports of @sw, which are ends of PBR links (fmd_port_pbr_link()),
+ * as many at a time as fit a response: into @lp, one for each port in the
+ * order of @ports, valid if the switch gave a block for that port. Nothing
+ * is sent, and none is valid, unless this FM is the switch's primary FM and
+ * the switch is not incomplete. A request of several ports that the switch
+ * refuses is sent again port by port, so that one port it will not answer
+ * for does not hide the others. Unsupported makes the switch incomplete,
+ * as 5702h is "MPSW = Mandatory for PBR Switches" (Table 8-397).
+ *
+ * Returns 0, or -EAGAIN if a request failed for the moment: what is in @lp
+ * then says nothing, and what the ports had stands.
+ */
+int fmd_pbr_link_partners(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			  const uint8_t *ports, int nports,
+			  struct fmd_link_partner *lp);
+
+/*
+ * Read what only a PBR switch has, of @sw whose primary FM is this one and
+ * that is not incomplete; nothing is sent to another. Called when the
+ * switch has been read as any switch is (5100h, 5101h with 5702h for its
+ * PBR links, 5200h), at discovery and at each re-scan:
+ *  - Get PID Target List (5703h, Tables 7-120 to 7-122), from Start Index
+ *    0 until Total Number of Targets are read, as many at a time as fit a
+ *    response, into pbr.targets;
+ *  - Get Table Descriptors (5707h, Tables 7-128 to 7-130) into pbr.tables.
+ *    Its response has no total: as many are asked for as Identify PBR
+ *    Switch (5700h) counts DRTs and RGTs, which is cxl-fmd's reading of
+ *    "descriptors of the DPID Routing Tables and Routing Group Tables in a
+ *    PBR Switch", until that many are read or the switch returns none.
+ * A list is replaced when it has been read whole, and is left as it was
+ * if a command fails for the moment (-EAGAIN: read at the next re-scan).
+ * A command answered Unsupported makes the switch incomplete, with it as
+ * the last error: both are "MPSW" (Table 8-397). Returns 0 otherwise.
+ */
+int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/* Free what fmd_pbr_switch_read() read of a switch, which then has none */
+void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr);
+
+/*
+ * The Link Partner ID @sw sends: the first 16 bytes of its Identify Output
+ * Payload (Section 7.7.11.5.1; Table 8-216: PCIe Vendor ID, Device ID,
+ * Subsystem Vendor ID, Subsystem ID, Device Serial Number, little-endian)
+ */
+void fmd_switch_link_id(const struct fmd_switch *sw, uint8_t id[16]);
+
+/*
+ * The port at the far end of the PBR link of @port, by what @port received
+ * (lp): the port numbered Far End Port ID of the switch of the topology
+ * whose Link Partner ID it names. NULL if @port has received none, if the
+ * partner is not a PBR switch (a GFD), if no switch of the topology has
+ * that ID, or that switch no such port. A Device Serial Number of 0 names
+ * no switch, as it names no device at discovery. Nothing is kept: it is
+ * looked up each time, so nothing is left behind when a switch goes.
+ */
+struct fmd_port *fmd_port_peer(struct fmd_topology *topo,
+			       const struct fmd_port *port);
+
+/*
+ * Whether @port is one end of an Inter-Switch Link both ends agree on: it
+ * has a peer (fmd_port_peer()), and the peer has received this switch's
+ * Link Partner ID and this port's number. A peer that says otherwise, or
+ * has not been read (a switch that is not this FM's), makes the link
+ * asymmetric: it is known, and is not to be routed over.
+ */
+bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
+
+/*
  * Mark each PBR switch of the topology whose PID is in use elsewhere as
  * well (fmd_pbr_pid_map() but the switch): the PID of another switch, as
  * fabrics that were initialized statically, or by different FMs, can
- * have; of an FM; or one a vPPB is bound to. Each such switch is marked
- * (pbr.pid_conflict), with a warning when that is new, and nothing is
- * sent: which of them is to have another PID is not cxl-fmd's to tell
- * here. Called when the topology was discovered, and at every re-scan.
- * Returns how many switches are marked.
+ * have; of an FM; one a vPPB is bound to; or one a PID target has or a
+ * port received from a link partner that is not the switch itself. Each
+ * such switch is marked (pbr.pid_conflict), with a warning when that is
+ * new, and nothing is sent: which of them is to have another PID is not
+ * cxl-fmd's to tell here. Called when the topology was discovered, and at
+ * every re-scan. Returns how many switches are marked.
  */
 int fmd_pbr_pid_conflicts(struct fmd_ctx *ctx);
 
