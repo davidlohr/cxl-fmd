@@ -154,6 +154,11 @@ def unknown_port_device_type(t):
     port(t, 2)["conn_dev_type"] = "ssd"
 
 
+def misspelt_port_type(t):
+    # used to load as a downstream port
+    port(t, 5)["type"] = "fabrik"
+
+
 # single-sld.json
 def capacity_not_256mb(t):
     ident = t["devices"][0]["identify_memory_device"]
@@ -407,6 +412,8 @@ BROKEN = [
     ("multi-host-vcs.json", duplicate_device_id, "two components with ID"),
     ("multi-host-vcs.json", misspelt_binding_status, "is not unbound, busy"),
     ("multi-host-vcs.json", unknown_port_device_type, "is not none, pcie"),
+    ("multi-host-vcs.json", misspelt_port_type,
+     "port 5: type \"fabrik\" is not upstream, downstream or fabric"),
     ("single-sld.json", capacity_not_256mb, "is not a multiple of 256 MB"),
     ("single-sld.json", capacity_parts_exceed_total, "is more than the total capacity"),
     ("mld-device.json", mld_with_17_lds, "more than 16 LDs in an MLD"),
@@ -515,9 +522,29 @@ def same_dpa_two_hosts_different_tags(t):
     perhost(t)["extents"][2]["tag"] = "6f1a2c3e-0000-4000-8000-0000000000d0"
 
 
+# multi-host-vcs.json: a Fabric Port, Current Port Configuration State 5h,
+# with a PBR component on it, Connected Device Type 06h (Table 7-21)
+def fabric_port(t):
+    t["switches"][0]["ports"].append(
+        {"port_number": 6, "type": "fabric", "link_status": "up",
+         "conn_dev_type": "pbr"})
+
+
+# A VCS whose USP ID is that port: "the current VCS's fabric physical Port ID
+# of a Downstream ES VCS" (Table 7-34). A downstream port there is refused,
+# so this passes only if the port is loaded as a Fabric Port.
+def vcs_on_a_fabric_port(t):
+    t["switches"][0]["ports"].append(
+        {"port_number": 6, "type": "fabric", "link_status": "up"})
+    t["switches"][0]["vcs"].append(
+        {"vcs_id": 2, "upstream_port_id": 6, "vppbs": []})
+
+
 ACCEPTED = [
     # (base topology, what to change)
     ("multi-host-vcs.json", disabled_vcs_with_a_stale_usp),
+    ("multi-host-vcs.json", fabric_port),
+    ("multi-host-vcs.json", vcs_on_a_fabric_port),
     ("multi-host-vcs.json", device_on_a_port_that_is_down),
     ("unit/unit-switch-mhsld.json", head_on_a_port_that_is_down),
     ("dcd-device.json", region_with_no_length),

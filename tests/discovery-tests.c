@@ -44,6 +44,7 @@
 #include <cxlmi/test.h>
 
 #include "cxl-fmd.h"
+#include "mock.h"
 
 static int failures, checks;
 
@@ -9525,6 +9526,90 @@ static void test_mailbox_events_are_the_hosts(void)
 	report("event logs behind the kernel's mailbox", before);
 }
 
+/*
+ * A Fabric Port of a mock switch, "type": "fabric": Current Port
+ * Configuration State 5h (Get Physical Port State, CXL r4.0 Table 7-21).
+ * It is neither a USP nor a DSP, so the switch does not count it among
+ * its DSPs, and it is one of the switch's physical ports: "Number of
+ * Physical Ports: Total number of physical ports in the CXL switch,
+ * including inactive/disabled ports" (Identify Switch Device, Table 7-18).
+ * Connected Device Mode "is reserved for all values of Current
+ * Port Configuration State except DSP", so it is 0h by default whatever
+ * is on the port and with its link up, where a DSP with the same device
+ * gets a mode, and it is not published; one the file gives is kept.
+ */
+static void test_mock_fabric_port(void)
+{
+	static const char topology[] =
+		"{\"switches\": [{\"id\": \"sw_fab\", \"ports\": ["
+		"{\"port_number\": 0, \"type\": \"upstream\", \"link_status\": \"up\"},"
+		"{\"port_number\": 1, \"type\": \"downstream\", \"link_status\": \"up\","
+		" \"conn_dev_type\": \"sld\"},"
+		"{\"port_number\": 2, \"type\": \"fabric\", \"link_status\": \"up\","
+		" \"conn_dev_type\": \"sld\"},"
+		"{\"port_number\": 3, \"type\": \"fabric\", \"link_status\": \"up\","
+		" \"conn_dev_type\": \"pbr\", \"conn_dev_cxl_ver\": 5}]}]}";
+	char path[] = "/tmp/cxl-fmd-mock-XXXXXX";
+	struct fmd_ctx *ctx = new_ctx();
+	int before = failures, fd = mkstemp(path), rc;
+	struct fmd_port *dsp, *fab, *pbr;
+	struct fmd_switch *sw;
+	json_t *j, *cxl;
+
+	if (fd < 0 || write(fd, topology, strlen(topology)) !=
+		      (ssize_t)strlen(topology)) {
+		printf("FAIL  cannot write a mock topology\n");
+		exit(1);
+	}
+	close(fd);
+	/* as --mock has it: the context is a mock one, of that file */
+	ctx->config.mock_topology_path = strdup(path);
+	rc = ctx->config.mock_topology_path ? fmd_mock_load(ctx, path) : -1;
+	unlink(path);
+	CHECK(rc == 0, "the topology is not loaded: %d", rc);
+
+	sw = fmd_topology_find_switch(&ctx->topology, "sw_fab");
+	dsp = fmd_topology_find_port(&ctx->topology, "sw_fab", 1);
+	fab = fmd_topology_find_port(&ctx->topology, "sw_fab", 2);
+	pbr = fmd_topology_find_port(&ctx->topology, "sw_fab", 3);
+	CHECK(sw && dsp && fab && pbr, "no switch sw_fab with ports 1 to 3");
+	if (!sw || !dsp || !fab || !pbr)
+		goto out;
+
+	CHECK(sw->num_usps == 1 && sw->num_dsps == 1, "%d USP(s) and %d "
+	      "DSP(s), not 1 and 1: a Fabric Port counted", sw->num_usps,
+	      sw->num_dsps);
+	/* every port of the switch, of whatever kind (Table 7-18) */
+	CHECK(sw->sw_identify.num_physical_ports == 4, "Number of Physical "
+	      "Ports %d, not the 4 ports the switch has",
+	      sw->sw_identify.num_physical_ports);
+	CHECK(dsp->state == FMD_PORT_DSP && fab->state == FMD_PORT_FABRIC &&
+	      pbr->state == FMD_PORT_FABRIC, "port states %d, %d and %d",
+	      dsp->state, fab->state, pbr->state);
+	CHECK(fab->conn_dev_type == FMD_CONN_SLD &&
+	      pbr->conn_dev_type == FMD_CONN_PBR,
+	      "Connected Device Types %d and %d", fab->conn_dev_type,
+	      pbr->conn_dev_type);
+	CHECK(dsp->conn_dev_cxl_ver == 2 && fab->conn_dev_cxl_ver == 0 &&
+	      pbr->conn_dev_cxl_ver == 5,
+	      "Connected Device Mode %d of the DSP, %d of the Fabric Port by "
+	      "default, %d of the one that gives 5",
+	      dsp->conn_dev_cxl_ver, fab->conn_dev_cxl_ver,
+	      pbr->conn_dev_cxl_ver);
+
+	j = fmd_redfish_port(ctx, "CXL", "sw_fab", fab->base.id);
+	cxl = json_object_get(j, "CXL");
+	CHECK(cxl && !json_object_get(cxl, "ConnectedDeviceMode") &&
+	      json_object_get(cxl, "ConnectedDeviceType"),
+	      "the Fabric Port has a ConnectedDeviceMode, or no "
+	      "ConnectedDeviceType");
+	json_decref(j);
+out:
+	fmd_ctx_free(ctx);
+	report("mock: a Fabric Port is no DSP, and has no Connected Device Mode",
+	       before);
+}
+
 static void test_not_ready(void)
 {
 	struct fmd_ctx *ctx = new_ctx();
@@ -17355,6 +17440,7 @@ int main(void)
 	test_chunk_delete_partition_refused();
 	test_notification_ack();
 	test_log_ring();
+	test_mock_fabric_port();
 	test_overcount_switch();
 	test_overcount_mld();
 	test_mld_ld_counts();

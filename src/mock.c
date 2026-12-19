@@ -2101,6 +2101,8 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 {
 	const char *id;
 	struct fmd_switch *sw;
+	struct fmd_component *child;
+	int num_ports = 0;
 
 	id = json_str_or(jsw, "id", NULL);
 	if (!id || id[0] == '\0') {
@@ -2136,7 +2138,13 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 			uint8_t port_num = (uint8_t)json_int_or(jport, "port_number", port_idx);
 			const char *type_str = json_str_or(jport, "type", "downstream");
 			bool is_upstream = (strcmp(type_str, "upstream") == 0);
+			bool is_fabric = (strcmp(type_str, "fabric") == 0);
 
+			if (!is_upstream && !is_fabric && strcmp(type_str, "downstream") != 0)
+				load_error("port %d: type \"%s\" is not upstream, "
+					   "downstream or fabric", port_num, type_str);
+
+			/* a port that is not a USP is named as discovery names it */
 			char port_id[FMD_MAX_ID_LEN];
 			if (is_upstream)
 				(void)snprintf(port_id, sizeof(port_id), "%s_usp%d", id, port_num);
@@ -2180,7 +2188,14 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				continue;
 			}
 
-			/* DSP configuration */
+			/*
+			 * DSP or Fabric Port configuration. Current Port
+			 * Configuration State 5h is Fabric Port (Table 7-21);
+			 * fmd_port_create() starts a port as a DSP.
+			 */
+			if (is_fabric)
+				port->state = FMD_PORT_FABRIC;
+
 			/* Connected Device Type, Get Physical Port State (Table 7-21) */
 			const char *conn = json_str_or(jport, "conn_dev_type", "none");
 			if (strcmp(conn, "none") == 0)
@@ -2195,9 +2210,12 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				port->conn_dev_type = FMD_CONN_SLD;
 			else if (strcmp(conn, "mld") == 0)
 				port->conn_dev_type = FMD_CONN_MLD;
+			else if (strcmp(conn, "pbr") == 0)
+				port->conn_dev_type = FMD_CONN_PBR;
 			else
 				load_error("port %d: conn_dev_type \"%s\" is not none, "
-					   "pcie, type1, type2, sld or mld", port_num, conn);
+					   "pcie, type1, type2, sld, mld or pbr",
+					   port_num, conn);
 
 			port->max_link_width = (uint8_t)json_int_or(jport, "max_link_width", 16);
 			port->negotiated_link_width = (uint8_t)json_int_or(jport, "negotiated_link_width", 16);
@@ -2209,12 +2227,15 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 			 * disconnected" (Table 7-21): a CXL device on a port whose
 			 * link is up is given 2h, CXL 68B Flit and VH mode, one of
 			 * the modes of the default Supported CXL Modes below. That
-			 * default is the mock's choice.
+			 * default is the mock's choice. The field is reserved
+			 * unless the port is a DSP, so a Fabric Port's default
+			 * is 0h.
 			 */
-			bool cxl_dev = port->conn_dev_type == FMD_CONN_TYPE1 ||
-				       port->conn_dev_type == FMD_CONN_TYPE2 ||
-				       port->conn_dev_type == FMD_CONN_SLD ||
-				       port->conn_dev_type == FMD_CONN_MLD;
+			bool cxl_dev = !is_fabric &&
+				       (port->conn_dev_type == FMD_CONN_TYPE1 ||
+					port->conn_dev_type == FMD_CONN_TYPE2 ||
+					port->conn_dev_type == FMD_CONN_SLD ||
+					port->conn_dev_type == FMD_CONN_MLD);
 			port->conn_dev_cxl_ver = (uint8_t)json_int_or(jport, "conn_dev_cxl_ver",
 				(cxl_dev && port->link_status == FMD_LINK_UP) ?
 				MOCK_PORT_DEV_MODE : 0);
@@ -2225,16 +2246,21 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 
 			if (!mock_add(ctx, &port->base, &sw->base))
 				continue;
-			sw->num_dsps++;
+			/* a Fabric Port is neither a USP nor a DSP */
+			if (!is_fabric)
+				sw->num_dsps++;
 
-			fmd_dbg(ctx, "Mock port %s: conn=%d link=%s",
+			fmd_dbg(ctx, "Mock %s %s: conn=%d link=%s",
+				is_fabric ? "Fabric Port" : "port",
 				port_id, port->conn_dev_type,
 				port->link_status == FMD_LINK_UP ? "up" : "down");
 		}
 	} else {
 		/* Create default ports based on physical_ports count */
-		int num_ports = (int)json_int_or(jsw, "physical_ports", 8);
-		for (int i = 1; i < num_ports; i++) { /* Skip port 0 (USP) */
+		int default_ports = (int)json_int_or(jsw, "physical_ports", 8);
+
+		num_ports = 1;	/* port 0, the USP, is not created */
+		for (int i = 1; i < default_ports; i++) { /* Skip port 0 (USP) */
 			char port_id[FMD_MAX_ID_LEN];
 			(void)snprintf(port_id, sizeof(port_id), "%s_dsp%d", id, i);
 
@@ -2329,9 +2355,16 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 	/*
 	 * Populate sw_identify (Identify Switch Device response) per DSP0288.
 	 * These values are used by Redfish handlers for Switch resource.
+	 * "Number of Physical Ports: Total number of physical ports in the
+	 * CXL switch, including inactive/disabled ports" (CXL r4.0 Table
+	 * 7-18): every port the switch has, a USP, a DSP or a Fabric Port,
+	 * and the USP that a switch given no ports array has as its port 0,
+	 * which has no port of its own here.
 	 */
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT)
+		num_ports++;
 	sw->sw_identify.num_vcs = sw->num_vcs;
-	sw->sw_identify.num_physical_ports = sw->num_dsps + 1;  /* DSPs + USP */
+	sw->sw_identify.num_physical_ports = (uint8_t)num_ports;
 	sw->sw_identify.num_total_vppb = 0;
 	sw->sw_identify.num_active_vppb = 0;
 	for (int i = 0; i < sw->num_vcs; i++) {

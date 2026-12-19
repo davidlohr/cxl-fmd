@@ -785,7 +785,7 @@ Each port in the `ports` array defines a physical switch port.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port_number` | integer | array index | Physical port number |
-| `type` | string | "downstream" | Port type: "upstream" or "downstream" |
+| `type` | string | "downstream" | Port type: "upstream", "downstream" or "fabric". Any other value is an error. "fabric" is a Fabric Port of a PBR switch, Current Port Configuration State 5h (Table 7-21) |
 | `link_status` | string | "down" | Link status: "up", "down" or "training" |
 | `conn_dev_type` | string | "none" | Connected device type (see below) |
 | `max_link_width` | integer | 16 | Maximum link width (lanes) |
@@ -805,8 +805,18 @@ Each port in the `ports` array defines a physical switch port.
 | `"type2"` | CXL Type 2 device or HBR switch |
 | `"sld"` | CXL Type 3 Single Logical Device |
 | `"mld"` | CXL Type 3 Multi-Logical Device |
+| `"pbr"` | PBR component |
 
-Any other value is an error. A port with a memory device in `devices` has
+Any other value is an error. The field is for downstream and fabric ports:
+Connected Device Type "is reserved for all values of Current Port
+Configuration State except 3h (DSP) or 5h (Fabric Port)" (Table 7-21).
+
+A fabric port is named as a downstream port is, `{switch}_dsp{N}`, as
+discovery names every port that is not a USP. It is published with
+`PortType` `InterswitchPort` and `CurrentPortConfigurationState`
+`FabricLink`, and is not counted among the DSPs of the switch. Its
+`link_status` default is "down", and its `conn_dev_cxl_ver` default is 0:
+Connected Device Mode is reserved unless the port is a DSP. A port with a memory device in `devices` has
 `"sld"` or `"mld"`, the type of that device. Its link is not checked: a
 device can be on a port whose link is down, as after a surprise Link Down,
 when "the presence pin ... will remain asserted" (CXL r4.0 Section 7.6.6.8).
