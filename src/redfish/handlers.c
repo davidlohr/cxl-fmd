@@ -2558,10 +2558,18 @@ json_t *fmd_redfish_vcs(struct fmd_ctx *ctx, const char *fabric_id,
 		"VPPBs", "@odata.id", vppbs_uri
 	);
 
-	/* Add Links to upstream port */
-	json_t *links = rf_links_single("Port",
-			"/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s_usp%d",
-			switch_id, switch_id, vcs->upstream_port_id);
+	/*
+	 * Links to the port the USP ID names: "Physical Port ID of the current
+	 * VCS's Upstream Port, or the current VCS's fabric physical Port ID of
+	 * a Downstream ES VCS. Valid only when the VCS is enabled." (CXL r4.0
+	 * Table 7-34). The port is found by its number, as a Fabric Port is
+	 * not named as a USP is; a USP ID that names no port of the switch
+	 * gives no link.
+	 */
+	struct fmd_port *usp = fmd_switch_find_port(sw, vcs->upstream_port_id);
+	json_t *links = usp ? rf_links_single("Port",
+			"/redfish/v1/Fabrics/CXL/Switches/%s/Ports/%s",
+			switch_id, usp->base.id) : json_object();
 
 	/*
 	 * Endpoints, "the endpoints for this Virtual CXL Switch"

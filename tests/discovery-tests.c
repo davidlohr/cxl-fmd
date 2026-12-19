@@ -9604,6 +9604,67 @@ static void test_validate_usp_id(void)
 	report("USP ID of a Downstream ES VCS and of a disabled VCS", before);
 }
 
+/*
+ * A VirtualCXLSwitch's Links.Port is the port its USP ID names: "Physical
+ * Port ID of the current VCS's Upstream Port, or the current VCS's fabric
+ * physical Port ID of a Downstream ES VCS. Valid only when the VCS is
+ * enabled." (CXL r4.0 Table 7-34). A Fabric Port is not named as a USP is, so
+ * the link is the Id of the port found by its number; a USP ID that names no
+ * port of the switch gives no link.
+ */
+static void test_vcs_link_fabric_usp(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct fmd_switch *sw = fmd_switch_create("sw_link");
+	int before = failures;
+	const char *link;
+	json_t *vcs;
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	add_port(ctx, sw, 0, FMD_PORT_USP);
+	add_port(ctx, sw, 5, FMD_PORT_FABRIC);
+
+	sw->num_vcs = 3;
+	sw->vcs[0].vcs_id = 0;			/* on the USP */
+	sw->vcs[0].state = 0x01;
+	sw->vcs[0].upstream_port_id = 0;
+	sw->vcs[1].vcs_id = 1;			/* a Downstream ES VCS */
+	sw->vcs[1].state = 0x01;
+	sw->vcs[1].upstream_port_id = 5;
+	sw->vcs[2].vcs_id = 2;			/* disabled: USP ID not valid */
+	sw->vcs[2].state = 0x00;
+	sw->vcs[2].upstream_port_id = 9;
+
+	vcs = fmd_redfish_vcs(ctx, "CXL", "sw_link", "sw_link_vcs0");
+	link = json_string_value(json_object_get(json_object_get(
+			json_object_get(vcs, "Links"), "Port"), "@odata.id"));
+	CHECK(link && !strcmp(link, "/redfish/v1/Fabrics/CXL/Switches/sw_link/"
+			      "Ports/sw_link_port0"),
+	      "Links.Port of the VCS on the USP is %s", link ? link : "(none)");
+	json_decref(vcs);
+
+	vcs = fmd_redfish_vcs(ctx, "CXL", "sw_link", "sw_link_vcs1");
+	link = json_string_value(json_object_get(json_object_get(
+			json_object_get(vcs, "Links"), "Port"), "@odata.id"));
+	CHECK(link && !strcmp(link, "/redfish/v1/Fabrics/CXL/Switches/sw_link/"
+			      "Ports/sw_link_port5"),
+	      "Links.Port of the Downstream ES VCS is %s", link ? link : "(none)");
+	json_decref(vcs);
+
+	vcs = fmd_redfish_vcs(ctx, "CXL", "sw_link", "sw_link_vcs2");
+	CHECK(vcs != NULL, "no VirtualCXLSwitch for the disabled VCS");
+	CHECK(!json_object_get(json_object_get(vcs, "Links"), "Port"),
+	      "Links.Port to port 9, which the switch does not have");
+	json_decref(vcs);
+
+	fmd_ctx_free(ctx);
+	report("vcs_link_fabric_usp: Links.Port is the port the USP ID names", before);
+}
+
 /* fmd_topology_validate(), with what it logs at warning level and above in @buf */
 static int validate_logged(struct fmd_ctx *ctx, char *buf, size_t len)
 {
@@ -17352,6 +17413,7 @@ int main(void)
 		test_m7_fmld_head(mode);
 	test_not_ready();
 	test_validate_usp_id();
+	test_vcs_link_fabric_usp();
 	test_bound_ld_sentinel();
 	test_bound_pid_decode();
 	test_disabled_vcs_has_no_host();

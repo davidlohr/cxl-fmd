@@ -1210,6 +1210,13 @@ is each target Endpoint at the other end of its link; a
 `CXLLogicalDevice`'s `Links.Endpoints` is its own Endpoint; a
 `VirtualCXLSwitch`'s `Links.Endpoints` is its Zone's.
 
+A `VirtualCXLSwitch`'s `Links.Port` is the `Port` its USP ID names, found by
+its Physical Port ID: "Physical Port ID of the current VCS's Upstream Port,
+or the current VCS's fabric physical Port ID of a Downstream ES VCS. Valid
+only when the VCS is enabled." (CXL r4.0 Table 7-34). So it is an Upstream
+Port or, for a Downstream ES VCS, a Fabric Port, whatever the Id of that
+`Port`; a USP ID that names no port of the switch gives no `Links.Port`.
+
 `POST /redfish/v1/Fabrics/CXL/Connections` takes an LD Endpoint as the
 target, with or without chunks of that LD (400 for a chunk on another LD),
 and a head Endpoint is refused with 400. For compatibility, the ID of an
