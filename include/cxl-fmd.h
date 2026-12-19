@@ -551,6 +551,33 @@ struct fmd_path {
 #define FMD_PATH(...) ((struct fmd_path){ { __VA_ARGS__ } })
 
 /*
+ * A discovery step that failed for the moment, tried again with backoff
+ * and up to a cap. The specification says only "An optional single retry
+ * may resolve the issue" (Retry Required, Table 8-208): the cadence and
+ * the cap are cxl-fmd's. After the first failure the step is tried the
+ * next time it can be (a --rescan, or a read of a switch's ports), then
+ * with 1, 3, 7 and 15 such times let pass between tries, and after
+ * FMD_RETRY_MAX failures not again until cxl-fmd is restarted (or, for a
+ * switch port, until the port reports another kind of device, or none).
+ */
+#define FMD_RETRY_MAX	8
+
+struct fmd_retry {
+	uint8_t failures;	/* in a row */
+	uint8_t skip;		/* times left to let pass before the next try */
+};
+
+/* Whether to try now: not while backing off, and not once given up */
+bool fmd_retry_due(struct fmd_retry *r);
+/* A try failed for the moment; returns true when it was the last one */
+bool fmd_retry_failed(struct fmd_retry *r);
+static inline void fmd_retry_reset(struct fmd_retry *r)
+{
+	r->failures = 0;
+	r->skip = 0;
+}
+
+/*
  * What cxl-fmd is to a switch of a PBR fabric, from Identify PBR Component
  * (0700h, CXL r4.0 Table 8-303): see fmd_pbr_probe(). "Management of a PBR
  * device requires that a primary FM is registered" (Section 7.7.12.2).
@@ -666,6 +693,25 @@ struct fmd_switch {
 		char parent[FMD_MAX_ID_LEN];
 		uint8_t parent_port;
 		struct fmd_pbr_error last_error;
+		/*
+		 * A claim (fmd_pbr_claim()) left it with no primary FM: when
+		 * it is claimed again
+		 */
+		struct fmd_retry claim_retry;
+		/*
+		 * fmd_pbr_claim() sent nothing, and said why: it is not
+		 * called again while the switch has the PID it had
+		 */
+		bool no_claim;
+		/*
+		 * A claim was sent, and Identify PBR Component then did
+		 * not say whose the switch is: the Id of its record, ""
+		 * if there is none, and what Claim Ownership returned. The
+		 * switch is sent no other claim until it has said, and
+		 * the record ends on that answer.
+		 */
+		char claim_id[FMD_TASK_ID_LEN];
+		int claim_rc;
 	} pbr;
 
 	/* Port counts */
@@ -728,33 +774,6 @@ enum fmd_probe {
  * call it before anything else can change errno.
  */
 enum fmd_probe fmd_probe_result(int rc);
-
-/*
- * A discovery step that failed for the moment, tried again with backoff
- * and up to a cap. The specification says only "An optional single retry
- * may resolve the issue" (Retry Required, Table 8-208): the cadence and
- * the cap are cxl-fmd's. After the first failure the step is tried the
- * next time it can be (a --rescan, or a read of a switch's ports), then
- * with 1, 3, 7 and 15 such times let pass between tries, and after
- * FMD_RETRY_MAX failures not again until cxl-fmd is restarted (or, for a
- * switch port, until the port reports another kind of device, or none).
- */
-#define FMD_RETRY_MAX	8
-
-struct fmd_retry {
-	uint8_t failures;	/* in a row */
-	uint8_t skip;		/* times left to let pass before the next try */
-};
-
-/* Whether to try now: not while backing off, and not once given up */
-bool fmd_retry_due(struct fmd_retry *r);
-/* A try failed for the moment; returns true when it was the last one */
-bool fmd_retry_failed(struct fmd_retry *r);
-static inline void fmd_retry_reset(struct fmd_retry *r)
-{
-	r->failures = 0;
-	r->skip = 0;
-}
 
 /*
  * Switch Port (DSP - Downstream Switch Port)
@@ -1915,8 +1934,8 @@ struct fmd_ctx {
 		char *state_dir;		/* --state-dir: the journal's */
 		/*
 		 * --pbr-manage: register as the primary FM of PBR switches
-		 * and write to them. Without it cxl-fmd only observes a PBR
-		 * fabric. Never set with --check.
+		 * (fmd_pbr_claim()) and write to them. Without it cxl-fmd
+		 * only observes a PBR fabric. Never set with --check.
 		 */
 		bool pbr_manage;
 		/* --fm-pid: this FM's own PID, FMD_PID_NONE if not given */
@@ -1937,6 +1956,20 @@ struct fmd_ctx {
 		 */
 		uint8_t fm_uuid[16];
 		bool fm_uuid_valid;
+		/*
+		 * The claims whose outcome was not read (claim_id of struct
+		 * fmd_pbr_switch) of switches that were being discovered,
+		 * and so were not kept: each by the endpoint and the Device
+		 * Serial Number of Identify, with the Id of its record and
+		 * what Claim Ownership returned. See fmd_pbr_claim_keep().
+		 */
+		struct fmd_pbr_pending {
+			struct cxlmi_endpoint *ep;
+			uint64_t serial;
+			char id[FMD_TASK_ID_LEN];
+			int rc;
+		} *pending;
+		int npending;
 	} pbr;
 };
 
@@ -2609,6 +2642,18 @@ void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
  *    which lists the five commands alone to any other FM, and Identify
  *    PBR Switch (5700h) sent; see incomplete and refused.
  *  - A primary FM with another UUID: FMD_PBR_OTHER.
+ *  - With --pbr-manage, an FMD_PBR_UNOWNED switch is claimed
+ *    (fmd_pbr_claim()), and 0700h sent again whatever the claim returned:
+ *    the switch is what that answer says, by the rules above, and the
+ *    record of the claim ends on it. Still FMD_PBR_UNOWNED, the claim is
+ *    its last_error, and it is claimed again at a later call, when
+ *    claim_retry says. If that 0700h fails, nothing is known of the
+ *    claim: the switch keeps the record (claim_id), is sent no claim at
+ *    the next call, and the record ends on the 0700h of that call, by the
+ *    same rules. A switch that is in no topology is not kept: its caller
+ *    keeps the claim for it (fmd_pbr_claim_keep(), fmd_pbr_claim_take()).
+ *    A record cxl-fmd stops with is left for the next start to end
+ *    (fmd_journal_recover()).
  *
  * Returns 0 if the switch is to be read (it is not a PBR switch, or it is
  * this FM's own and not refused), 1 if it is only to be observed
@@ -2616,6 +2661,53 @@ void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
  * (enum fmd_probe): then @sw is as it was, and is to be asked again.
  */
 int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * A claim whose outcome fmd_pbr_probe() could not read (sw->pbr.claim_id)
+ * is lost with a switch that is freed because it could not be discovered
+ * for the moment, and the switch as it is found again would be claimed a
+ * second time, with the record of the first still open. So the claim
+ * outlives the switch, in ctx->pbr.pending, by the endpoint the switch is
+ * on and its serial number:
+ *
+ *  - fmd_pbr_claim_keep() before @sw is freed. Returns 0, also if @sw has
+ *    no such claim, and -ENOMEM if the claim could not be kept: then the
+ *    switch is not to be discovered again in this run.
+ *  - fmd_pbr_claim_take() gives a claim that was kept back to @sw, the
+ *    same switch found again, before fmd_pbr_probe() is called for it.
+ *  - fmd_pbr_cleanup() frees those that are left, of endpoints cxl-fmd
+ *    stopped trying or stops with. Their records stay open for the next
+ *    start (fmd_journal_recover()).
+ */
+int fmd_pbr_claim_keep(struct fmd_ctx *ctx, const struct fmd_switch *sw);
+void fmd_pbr_claim_take(struct fmd_ctx *ctx, struct fmd_switch *sw);
+void fmd_pbr_cleanup(struct fmd_ctx *ctx);
+
+/*
+ * Register this FM as the primary FM of @sw, a PBR switch whose Identify
+ * PBR Component as last read (sw->pbr.id) shows none: Claim Ownership
+ * (0701h), Operation "00h = Register Primary FM and assign PID" (CXL r4.0
+ * Table 8-304), with the FM PID of --fm-pid, the FM UUID, and as Assigned
+ * PID the PID the switch has, which it keeps. It is sent along the
+ * switch's path, after its record (fmd_journal_pbr_claim()) is synced.
+ *
+ * Nothing is sent, and nothing recorded: without --pbr-manage; to a
+ * switch with a primary FM, or reached through no endpoint (a mock's);
+ * with no FM UUID, no FM PID or no journal; to a switch with no PID, as
+ * cxl-fmd assigns none yet; to one whose PID is the FM's; and if the
+ * record cannot be synced.
+ *
+ * Returns 0 if the claim was sent: @id (of @len bytes, FMD_TASK_ID_LEN)
+ * is then its record and *@cmd_rc what libcxlmi returned. That is not
+ * what came of it: a response lost can be of a registration made, and
+ * Table 8-304 has no operation that gives one up. The caller reads
+ * Identify PBR Component again, and ends the record on what it shows
+ * (FMD_CLAIM_DONE, FMD_CLAIM_LOST, FMD_CLAIM_FAILED). Returns 1 if the
+ * switch is not to be claimed, and -EIO if the record could not be
+ * written.
+ */
+int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
+		  size_t len, int *cmd_rc);
 
 /*
  * A switch cxl-fmd only observes: a PBR switch whose primary FM it is not,

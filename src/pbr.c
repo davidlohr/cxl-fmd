@@ -2,8 +2,9 @@
 /*
  * CXL Fabric Manager Daemon - PBR fabric management
  *
- * What cxl-fmd is to a PBR fabric: the FM UUID, and whether a switch is a
- * PBR switch and whose (fmd_pbr_probe()).
+ * What cxl-fmd is to a PBR fabric: the FM UUID, whether a switch is a PBR
+ * switch and whose (fmd_pbr_probe()), and the registration as the primary
+ * FM of one that has none (fmd_pbr_claim()).
  *
  * A PBR component names the FM registered as its primary by a PID and a
  * UUID (CXL r4.0 Table 8-303, Identify PBR Component), which the FM gives
@@ -18,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/random.h>
@@ -354,15 +356,194 @@ static int probe_own(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	return 1;
 }
 
+int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
+		  size_t len, int *cmd_rc)
+{
+	struct cxlmi_cmd_claim_ownership_req req = { 0 };
+	struct cxlmi_cmd_claim_ownership_rsp rsp;
+	uint16_t pid = sw->pbr.id.pid;
+	struct cxlmi_tunnel_info tbuf;
+
+	if (!ctx->config.pbr_manage || !sw->base.ep ||
+	    sw->pbr.id.primary_fm_pid != FMD_PID_NONE)
+		return 1;
+	if (!ctx->pbr.fm_uuid_valid || ctx->config.fm_pid == FMD_PID_NONE) {
+		fmd_warn(ctx, "%s: not claimed: this FM has no %s to register "
+			 "with", sw->base.id, ctx->pbr.fm_uuid_valid ? "PID" :
+			 "UUID");
+		return 1;
+	}
+	/* the record is what a restart knows a claim by */
+	if (!ctx->journal) {
+		fmd_warn(ctx, "%s: not claimed: there is no operation journal "
+			 "to record the claim in", sw->base.id);
+		return 1;
+	}
+	/*
+	 * "Attempting to register or assign a PID of FFFh shall result in
+	 * an Invalid Input failure return code" (Section 8.2.10.8.2)
+	 */
+	if (pid == FMD_PID_NONE) {
+		fmd_warn(ctx, "%s: not claimed: it has no PID, and cxl-fmd "
+			 "assigns none yet", sw->base.id);
+		return 1;
+	}
+	/*
+	 * "FMs connected to a PBR switch via an MCTP-based CCI also consume
+	 * a PID" (Section 7.7.6.5): not the switch's
+	 */
+	if (pid == ctx->config.fm_pid) {
+		fmd_warn(ctx, "%s: not claimed: its PID %03xh is the PID of "
+			 "--fm-pid", sw->base.id, pid);
+		return 1;
+	}
+
+	fmd_op_id(ctx, id, len);
+	if (fmd_journal_pbr_claim(ctx, id, sw, pid) < 0)
+		return -EIO;
+
+	/* Table 8-304; Operation 00h, Register Primary FM and assign PID */
+	req.operation = 0x00;
+	req.fm_pid = ctx->config.fm_pid;
+	memcpy(req.uuid, ctx->pbr.fm_uuid, sizeof(req.uuid));
+	req.assigned_pid = pid;
+	fmd_info(ctx, "%s: Claim Ownership: registering as its primary FM "
+		 "(PID %03xh), its PID %03xh kept (%s)", sw->base.id,
+		 ctx->config.fm_pid, pid, id);
+	*cmd_rc = cxlmi_cmd_claim_ownership(sw->base.ep,
+					    fmd_switch_tunnel(sw, &tbuf), &req,
+					    &rsp);
+	return 0;
+}
+
+/*
+ * Identify PBR Component after the claim of record @id, which returned
+ * @cmd_rc, did not say whose @sw is. The record stays, and is kept on the
+ * switch: the next fmd_pbr_probe() of it sends no claim, and ends the
+ * record on what the switch shows then. Another claim before that would
+ * be a second one of a switch that may be this FM's already, with a
+ * second record, and at every re-scan. A switch that is in no topology
+ * yet is not kept: the claim then is, by fmd_pbr_claim_keep().
+ */
+static void claim_unread(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			 const char *id, int cmd_rc)
+{
+	/* said when the claim was sent, not each time 0700h fails after */
+	if (strcmp(sw->pbr.claim_id, id))
+		fmd_warn(ctx, "%s: what came of Claim Ownership (%s) is not "
+			 "known: it is not claimed again before it says who "
+			 "its primary FM is, and the record is kept",
+			 sw->base.id, id);
+	snprintf(sw->pbr.claim_id, sizeof(sw->pbr.claim_id), "%s", id);
+	sw->pbr.claim_rc = cmd_rc;
+}
+
+int fmd_pbr_claim_keep(struct fmd_ctx *ctx, const struct fmd_switch *sw)
+{
+	struct fmd_pbr_pending *tmp;
+
+	if (!sw->pbr.claim_id[0])
+		return 0;
+	tmp = realloc(ctx->pbr.pending,
+		      (ctx->pbr.npending + 1) * sizeof(*tmp));
+	if (!tmp) {
+		fmd_err(ctx, "%s: out of memory: what came of Claim Ownership "
+			"(%s) is left for the next start to tell, and the "
+			"switch is not discovered again before",
+			sw->base.id, sw->pbr.claim_id);
+		return -ENOMEM;
+	}
+	ctx->pbr.pending = tmp;
+	tmp += ctx->pbr.npending++;
+	memset(tmp, 0, sizeof(*tmp));
+	tmp->ep = sw->base.ep;
+	tmp->serial = sw->identify.serial_num;
+	snprintf(tmp->id, sizeof(tmp->id), "%s", sw->pbr.claim_id);
+	tmp->rc = sw->pbr.claim_rc;
+	return 0;
+}
+
+void fmd_pbr_claim_take(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	for (int i = 0; i < ctx->pbr.npending; i++) {
+		struct fmd_pbr_pending *p = &ctx->pbr.pending[i];
+
+		if (p->ep != sw->base.ep ||
+		    p->serial != sw->identify.serial_num)
+			continue;
+		snprintf(sw->pbr.claim_id, sizeof(sw->pbr.claim_id), "%s",
+			 p->id);
+		sw->pbr.claim_rc = p->rc;
+		*p = ctx->pbr.pending[--ctx->pbr.npending];
+		return;
+	}
+}
+
+void fmd_pbr_cleanup(struct fmd_ctx *ctx)
+{
+	free(ctx->pbr.pending);
+	ctx->pbr.pending = NULL;
+	ctx->pbr.npending = 0;
+}
+
+/*
+ * What came of the claim of record @id, which returned @cmd_rc: @pbr is
+ * @sw as Identify PBR Component shows it after the claim
+ */
+static void claim_end(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+		      struct fmd_pbr_switch *pbr, const char *id, int cmd_rc)
+{
+	/* that of an earlier claim, if any */
+	memset(&pbr->last_error, 0, sizeof(pbr->last_error));
+
+	switch (pbr->owner) {
+	case FMD_PBR_SELF:
+		fmd_info(ctx, "%s: claimed: this FM is its primary FM (%s)",
+			 sw->base.id, id);
+		fmd_journal_end(ctx, id, FMD_CLAIM_DONE);
+		break;
+	case FMD_PBR_OTHER:
+		/* fmd_pbr_probe() says which FM */
+		fmd_warn(ctx, "%s: Claim Ownership returned %d, and another FM "
+			 "is its primary FM (%s)", sw->base.id, cmd_rc, id);
+		fmd_journal_end(ctx, id, FMD_CLAIM_LOST);
+		break;
+	default:
+		pbr->last_error.opcode = 0x0701;
+		pbr->last_error.rc = cmd_rc;
+		snprintf(pbr->last_error.msg, sizeof(pbr->last_error.msg),
+			 "Claim Ownership left it with no primary FM");
+		if (fmd_retry_failed(&pbr->claim_retry))
+			fmd_warn(ctx, "%s: %s (returned %d) %d times: not "
+				 "claimed again until cxl-fmd is restarted "
+				 "(%s)", sw->base.id, pbr->last_error.msg,
+				 cmd_rc, FMD_RETRY_MAX, id);
+		else
+			fmd_warn(ctx, "%s: %s (returned %d): claimed again "
+				 "later (%s)", sw->base.id, pbr->last_error.msg,
+				 cmd_rc, id);
+		fmd_journal_end(ctx, id, FMD_CLAIM_FAILED);
+		break;
+	}
+}
+
 int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	struct cxlmi_cmd_fmapi_identify_sw_device_rsp swid = sw->sw_identify;
 	bool known = sw->pbr.owner != FMD_PBR_NOT;
-	struct fmd_pbr_switch pbr = { 0 };
+	struct fmd_pbr_switch pbr = { .claim_retry = sw->pbr.claim_retry };
+	char claim[FMD_TASK_ID_LEN] = "";
 	struct cxlmi_tunnel_info tbuf;
 	char uuid[FMD_UUID_STR_LEN];
-	int rc, ret = 1;
+	int rc, claim_rc = 0, ret = 1;
 
+	/* a claim an earlier call could not read the outcome of */
+	if (sw->pbr.claim_id[0]) {
+		snprintf(claim, sizeof(claim), "%s", sw->pbr.claim_id);
+		claim_rc = sw->pbr.claim_rc;
+	}
+
+again:
 	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_identify_pbr_component(sw->base.ep,
 					      fmd_switch_tunnel(sw, &tbuf),
@@ -374,9 +555,13 @@ int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		fmd_warn(ctx, "%s: Identify PBR Component failed for now (%d): "
 			 "%s", sw->base.id, rc, known ? "asked again later" :
 			 "discovered later");
+		if (claim[0])
+			claim_unread(ctx, sw, claim, claim_rc);
 		return -EAGAIN;
 	case FMD_PROBE_ABSENT:
 		/* "MP = Mandatory for PBR Components" (Table 8-215) */
+		if (claim[0])
+			claim_unread(ctx, sw, claim, claim_rc);
 		if (known) {
 			fmd_warn(ctx, "%s: a PBR switch no longer answers "
 				 "Identify PBR Component (%d): kept as it was",
@@ -427,6 +612,41 @@ int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
 			break;
 		}
 		pbr.owner = FMD_PBR_UNOWNED;
+	}
+
+	/*
+	 * With --pbr-manage a switch with no primary FM is claimed, and
+	 * what Identify PBR Component then says is what it is: asked
+	 * whatever Claim Ownership returned, as no response, or one that
+	 * is not Success, can be of a registration that was made. One that
+	 * a claim left with no primary FM is claimed again later, with
+	 * backoff (struct fmd_retry). The claim is this call's, or that of
+	 * an earlier one whose 0700h failed (claim_unread()): then this
+	 * answer ends it, and no claim is sent on it.
+	 */
+	if (pbr.owner != FMD_PBR_UNOWNED)
+		fmd_retry_reset(&pbr.claim_retry);
+	if (claim[0]) {
+		claim_end(ctx, sw, &pbr, claim, claim_rc);
+		/* ended: not again if the rest of this call fails */
+		sw->pbr.claim_id[0] = '\0';
+	} else if (pbr.owner == FMD_PBR_UNOWNED && ctx->config.pbr_manage) {
+		pbr.state = FMD_PBR_STATE_IDENTIFIED;
+		pbr.no_claim = sw->pbr.no_claim && sw->pbr.id.pid == pbr.id.pid;
+		/* the claim that failed stands as its last error until the next */
+		if (pbr.claim_retry.failures)
+			pbr.last_error = sw->pbr.last_error;
+		if (!pbr.no_claim && fmd_retry_due(&pbr.claim_retry)) {
+			/* the claim, and its record, are of the switch as read */
+			sw->pbr = pbr;
+			if (!fmd_pbr_claim(ctx, sw, claim, sizeof(claim),
+					   &claim_rc)) {
+				known = true;
+				goto again;
+			}
+			claim[0] = '\0';
+			pbr.no_claim = true;
+		}
 	}
 
 	switch (pbr.owner) {

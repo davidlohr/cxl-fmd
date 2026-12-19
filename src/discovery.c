@@ -2399,12 +2399,18 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		 * Whether it is a PBR switch, and whose, before anything
 		 * else is sent: one that is not this FM's accepts nothing
 		 * else (fmd_pbr_observe_only()), and is added as it is. One
-		 * that cannot say for the moment is not added.
+		 * that cannot say for the moment is not added. A claim of
+		 * it whose outcome is not known outlives it: the switch
+		 * found again has it, and is not claimed a second time.
 		 */
 		observe = 0;
 		if (ctx->config.pbr_probe) {
+			fmd_pbr_claim_take(ctx, sw);
 			observe = fmd_pbr_probe(ctx, sw);
 			if (observe < 0) {
+				/* not again, if the claim cannot be kept */
+				if (fmd_pbr_claim_keep(ctx, sw))
+					observe = -ENOMEM;
 				fmd_component_free(&sw->base);
 				return observe;
 			}

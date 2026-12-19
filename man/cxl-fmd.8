@@ -497,7 +497,9 @@ The logical device of a Set LD Allocations, and the SLD of a Set Partition
 Info, are read again, and no memory chunk of them changes until they are;
 a chunk whose Set Partition Info the SLD shows staged is made again under
 its ID.
-The record of a Claim Ownership holds nothing: its switch is asked who its
+A Claim Ownership is recorded before it is sent, and its record ends in the
+same run on what the switch then shows; one left open by a stop holds
+nothing: its switch is asked who its
 primary Fabric Manager is (Identify PBR Component), and the record ends on
 the answer.
 A claim is never sent again from its record.
@@ -598,12 +600,30 @@ read, and each re-scan asks it again who its primary is and nothing else.
 A PBR switch accepts only Identify, Get Supported Logs, Get Log, Identify
 PBR Component and Claim Ownership from a Fabric Manager that is not its
 primary (Section 7.7.12.2).
-This version of
-.B cxl-fmd
-does not send Claim Ownership yet, with
+Without
 .B \-\-pbr\-manage
-or without: a switch is its own only if it was registered with its UUID by
-other means.
+no Claim Ownership is sent.
+With it, a PBR switch on an endpoint of its own that has a PID and no
+primary Fabric Manager is claimed, when it is found and at a re-scan that
+finds it so: Claim Ownership (0701h) with the operation Register Primary FM
+and assign PID, the PID of
+.BR \-\-fm\-pid ,
+the UUID of
+.I fm\-uuid
+and, as the PID assigned, the PID the switch has.
+The claim is recorded in the operation journal before it is sent, and is not
+sent without one.
+Whatever the command returns, the switch is then asked again who its
+primary is, and is what it answers: this Fabric Manager's, and discovered
+as above; another's, and only observed; or still nobody's, and then claimed
+again at later re-scans, with backoff, up to 8 times.
+A switch that does not answer then is sent no other claim until a re-scan
+at which it does, and that answer is what came of the claim.
+A claim cannot be taken back.
+A switch with no PID is not claimed, as this version of
+.B cxl-fmd
+assigns none; neither is one whose PID is that of
+.BR \-\-fm\-pid .
 With
 .B \-\-no\-pbr
 none of this is done, and every switch is discovered as one that is not a
@@ -624,8 +644,10 @@ of its own), and another Fabric Manager are not detected.
 CXL r4.0 defines registration of a primary Fabric Manager for PBR
 components (Claim Ownership, Section 8.2.10.8.2);
 .B cxl-fmd
-reads it as giving HBR switches and MLDs none, and does not send Claim
-Ownership (see
+reads it as giving HBR switches and MLDs none, and sends Claim Ownership
+only with
+.B \-\-pbr\-manage
+(see
 .B PBR FABRICS
 above).
 Of components with several CCIs the specification says that

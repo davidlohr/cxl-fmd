@@ -573,12 +573,12 @@ re-scan, read: a `GET` sends nothing.
 | `PID` | 0700h, PID, Bits[11:0] | The PID of the switch; `null` for FFFh, "no PID has been assigned" |
 | `PrimaryFM`, `SecondaryFM` | 0700h, the PID and UUID of each | `{"PID", "UUID"}`: the UUID as RFC 4122 writes it, bytes in the order of the field. Both `null` when the PID is FFFh, no such FM being registered: the UUID field then names nobody (cxl-fmd's reading: the table does not say what it holds) |
 | `FMPIDMismatch` | 0700h and `--fm-pid` | `true` when the primary FM has cxl-fmd's UUID and a PID that is not `--fm-pid`. Only reported: no operation of Claim Ownership changes the PID of a registered FM (Table 8-304). `false` without `--fm-pid` |
-| `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID), `Routed`, `Read`. Only `Identified` and `Owned` are served yet |
+| `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID: found so, or claimed with `--pbr-manage`), `Routed`, `Read`. Only `Identified` and `Owned` are served yet |
 | `Incomplete` | 5700h | `true` for a `Self` switch that answered 5700h, "MPSW = Mandatory for PBR Switches" (Table 8-397), Unsupported; `LastError` says why |
 | `NumberOfDRTs`, `NumberOfRGTs` | 5700h, Number of DRTs and Number of RGTs (Table 7-114) | Absent unless 5700h was read: it is sent only to a `Self` switch |
 | `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
 | `DynamicRoutingModes` | 5700h, byte Bh | `Random` (Bit[0]), `CongestionAvoidance` (Bit[1], "Mix with CA"), `AdvancedCongestionAvoidance` (Bit[2], "Advanced CA"), `VendorSpecific1` (Bit[6]), `VendorSpecific2` (Bit[7]), each when set. Absent as above |
-| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h), the Return Code of Table 8-208 (`null` if no response was read), and cxl-fmd's reading of it. Absent when there is none |
+| `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. Absent when there is none |
 
 `Status` of a PBR switch says whose it is, and the mapping is cxl-fmd's:
 
@@ -2325,10 +2325,13 @@ require a task to outlive a restart.
     `POST`ed is made again, staged, under its Id, if the device has the
     Next Volatile Capacity it asked for; a chunk `DELETE`d is deleted if
     the device has the decrease;
-  - a Claim Ownership (0701h; a record of kind `pbr_claim`, with the
-    switch, its path, the FM PID and UUID claimed with and the PID
-    assigned, which cxl-fmd does not write yet: see item 15 of "Known
-    Gaps") holds nothing. Its switch is asked who its primary FM is
+  - a Claim Ownership (0701h, sent only with `--pbr-manage`: see item 15
+    of "Known Gaps"; a record of kind `pbr_claim`, with the switch, its
+    path, the FM PID and UUID claimed with and the PID assigned) holds
+    nothing. Its record is on the disk before it is sent, and ends in the
+    same run on what Identify PBR Component shows after it; a record left
+    open is of a claim cxl-fmd stopped in, or after which the switch did
+    not answer. Its switch is asked who its primary FM is
     (Identify PBR Component, 0700h), and the record ends on the answer:
     `done` if it is the FM UUID of the record, `lost` if it is another,
     `failed` if the switch has no primary FM. The claim is never sent
@@ -2719,14 +2722,35 @@ In summary:
     following commands from an FM that is not registered as the primary
     FM" (Section 7.7.12.2), and "Registration of FMs and assignment of a
     PID apply to all CCIs on a PBR component" (Claim Ownership, opcode
-    0701h, Section 8.2.10.8.2). cxl-fmd does not send Claim Ownership.
+    0701h, Section 8.2.10.8.2). Without `--pbr-manage` cxl-fmd does not
+    send Claim Ownership.
     It asks each switch who its primary FM is (Identify PBR Component,
     opcode 0700h, not sent with `--no-pbr`), and reads a PBR switch only
     if the primary FM has its own UUID, the one kept in `fm-uuid` of the
     state directory. A PBR switch with no primary FM, or with another
     one, is kept as a `Switch` without ports or VCSs and is only
     observed: it is sent nothing but commands of that list, and each
-    re-scan asks it again who its primary FM is. Its `Oem.Cxl.PBR` and
+    re-scan asks it again who its primary FM is. With `--pbr-manage`, a
+    switch on an endpoint of its own that has a PID and no primary FM is
+    claimed when it is found, and at a re-scan that finds it so:
+    Operation "00h = Register Primary FM and assign PID" (Table 8-304)
+    with the PID of `--fm-pid`, the UUID of `fm-uuid`, and as Assigned
+    PID the PID the switch has, so that what routes to it still does.
+    The claim is recorded in the operation journal first, and is not
+    sent without one. Whatever it returns, the switch is asked again who
+    its primary FM is, as a response that is lost can be of a
+    registration that was made, and it is what that answer says: `Self`,
+    and then read; `OtherFM` ("Operation 0 ... shall fail with Invalid
+    Input if a device already has a primary FM registered"); or still
+    `Unowned`, with the claim as its `LastError`, and claimed again at
+    later re-scans (the next, then with 1, 3, 7 and 15 let pass, 8 times
+    in all). A switch that does not answer that question is sent no
+    other claim until a re-scan at which it does, and that answer is what
+    came of the claim. A claim cannot be taken back: Table 8-304 has no operation
+    for it. Not claimed: a switch with no PID, as cxl-fmd assigns none
+    yet ("Attempting to register or assign a PID of FFFh shall result in
+    an Invalid Input failure return code"); one whose PID is that of
+    `--fm-pid`; and anything in a mock topology. Its `Oem.Cxl.PBR` and
     its `Status` say whose it is (see "PBR switches"). A switch that answers
     0700h Unsupported is not a PBR switch; neither is one that answers
     it with no PID in any field and then answers Identify Switch Device
@@ -2757,8 +2781,9 @@ In summary:
     a staged SLD chunk is; that needs a means to tell that the reset has
     come, which 5401h cannot give.
 17. The operation journal (see "Operations under way across a restart")
-    covers Bind vPPB, Unbind vPPB, Set LD Allocations, Set Partition Info
-    and Initiate Dynamic Capacity Add and Release only. A task taken up
+    covers Bind vPPB, Unbind vPPB, Set LD Allocations, Set Partition Info,
+    Initiate Dynamic Capacity Add and Release and Claim Ownership only. A
+    task taken up
     again after a restart cannot tell, from 5603h and 5608h, a DC add that
     was never sent from one the host has not answered: it ends after 3
     reads that show nothing, or on an operator's `DELETE` of its monitor.

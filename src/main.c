@@ -290,6 +290,7 @@ void fmd_ctx_free(struct fmd_ctx *ctx)
 	fmd_journal_close(ctx);
 	free(ctx->known_eps);
 	free(ctx->retry_eps);
+	fmd_pbr_cleanup(ctx);
 	free(ctx->ioctl_eps);
 	for (int i = 0; i < ctx->nioctl_nodes; i++)
 		free(ctx->ioctl_nodes[i].sysfs_dir);
