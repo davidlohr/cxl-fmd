@@ -491,9 +491,26 @@
         </Property>
         <Property Name="LastError" Type="Cxl.v1_0_0.PBRLastError" Nullable="false">
           <Annotation Term="OData.Description" String="The last command the switch failed that keeps the service from managing it."/>
-          <Annotation Term="OData.LongDescription" String="This property shall contain the last command the switch failed that keeps the service from managing it.  It shall be absent when there is none."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the last command the switch failed that keeps the service from managing it, or the command and the DPID Routing Table entry that keep the service from routing it: Message names the switch, the table and the entry.  It shall be absent when there is none."/>
+        </Property>
+        <Property Name="Conditions" Type="Collection(Cxl.v1_0_0.PBRCondition)" Nullable="false">
+          <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
+          <Annotation Term="OData.Description" String="What keeps the service from reaching the switch by its PID."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain what keeps the service, which is the primary FM of the switch and writes the routes of the fabric, from reaching the switch by its PID.  LastError says where.  It shall be absent when there is nothing to report."/>
         </Property>
       </ComplexType>
+
+      <EnumType Name="PBRCondition">
+        <Member Name="RouteConflict">
+          <Annotation Term="OData.Description" String="A DPID Routing Table entry the switch needs is for a PID that is not this service's alone, and is not what the service would write.  The service does not write it, nor any other entry for the switch."/>
+        </Member>
+        <Member Name="RouteUnverified">
+          <Annotation Term="OData.Description" String="An entry the switch needs could not be read or written, or the switch does not answer by its PID as itself with its entries written.  The service tries again."/>
+        </Member>
+        <Member Name="RouteDependencyCycle">
+          <Annotation Term="OData.Description" String="The routes the switch needs would close a loop of forwarding dependencies, or lead back to where they came from.  The service writes none of them."/>
+        </Member>
+      </EnumType>
 
       <EnumType Name="PBROwnership">
         <Member Name="Self">

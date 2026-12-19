@@ -23,18 +23,23 @@
  * - PIDs: of a switch (0700h) and of its ports (5703h).
  * - Fabric Ports and the links between them, and what each end received
  *   from the other in its latest Link Partner Info VDM (5702h).
- * - DRTs (5707h for their descriptors). A hop by PID is walked through
- *   them switch by switch, and so is the way back of the reply.
+ * - DRTs (5707h for their descriptors, 5708h and 5709h for their entries).
+ *   A hop by PID is walked through them switch by switch, and so is the way
+ *   back of the reply.
  * - The limit of two layers of tunnelling (Section 7.7.13.2).
  * - What a fabric manager reads of any switch, as far as discovery needs
  *   it to read a PBR switch: its ports (5100h, 5101h), a Fabric Port with a
  *   PBR component on it while its link is up, and no VCS (5200h).
  * - Faults: the Nth request of an opcode to a switch is dropped, or its
- *   reply is, or it is answered a return code.
+ *   reply is, or it is answered a return code, or by another switch.
+ * - The Message Payload a switch takes and gives: a request over its
+ *   Maximum Supported Message Size, at the switch it is for or at one that
+ *   is to tunnel it, and a response over its Response Message Limit, are
+ *   refused.
  *
- * What it does not: RGTs (a switch has none), Configure PID Assignment,
- * Get/Set DRT and PID bindings (the commits that send those commands add
- * them), VCSs and what is bound in them, devices on Edge Ports, the other
+ * What it does not: RGTs (a switch has none), Configure PID Assignment
+ * and PID bindings (the commits that send those commands add them), VCSs
+ * and what is bound in them, devices on Edge Ports, the other
  * commands of a switch (Get Response Message Limit, the event logs and
  * their MCTP notifications, background operations), GFDs, and hops made
  * with the Tunnel Management Command (5300h). A Fabric Crawl Out (5701h)
@@ -123,6 +128,11 @@ struct sim_switch {
 	uint64_t serial;
 	uint8_t msg_size;	/* Maximum Supported Message Size, as 2^n */
 	/*
+	 * Response Message Limit, as 2^n (Table 8-218): what the switch
+	 * holds its responses to. No command reads or sets it.
+	 */
+	uint8_t rsp_size;
+	/*
 	 * The Device Type its ports send in the Link Partner Info VDM: "0 =
 	 * PBR switch, 1 = GFD" (Section 7.7.11.5.1). It answers as a switch
 	 * whatever this is: what it says of itself over a link is all that
@@ -150,6 +160,7 @@ struct sim_switch {
 				 * and the faults */
 	unsigned int refused;	/* commands it answered Unsupported as it is not
 				 * the sender's */
+	unsigned int drt_writes; /* Set DRT commands it carried out */
 };
 
 /* What sim_fault() does to a request */
@@ -158,6 +169,10 @@ enum sim_fault_action {
 				 * done, and there is no reply */
 	SIM_FAULT_DROP_REPLY,	/* carried out, and the reply is lost */
 	SIM_FAULT_RC,		/* not carried out: answered a return code */
+	SIM_FAULT_AS,		/* carried out, and answered, by the switch
+				 * whose index is given in place of a return
+				 * code: a message that is led to another
+				 * component than the one it was for */
 };
 
 struct sim_fault {
@@ -210,6 +225,14 @@ struct sim_fabric {
 
 	struct sim_fault fault[SIM_MAX_FAULTS];
 
+	/*
+	 * A reply along a hop by PID is lost unless the switch that answers
+	 * routes the PID of the FM, the primary FM PID of the first switch,
+	 * back to the first switch as well as the PID of the switch that
+	 * made the hop. Not set, only the latter is needed.
+	 */
+	bool fm_route;
+
 	/* counters of requests */
 	unsigned int handled;
 	unsigned int unmatched;	/* a tunnel of no path looked for: Unsupported */
@@ -218,6 +241,10 @@ struct sim_fabric {
 	unsigned int invalid;	/* SIM_NO_PORT and SIM_NO_ENTRY */
 	unsigned int lost;	/* no reply, for a route or for a fault */
 	unsigned int unmodelled; /* an opcode the simulator has not: Unsupported */
+	unsigned int over_size;	/* a request over the Maximum Supported Message
+				 * Size of a switch it came to (Invalid Payload
+				 * Length), or one whose response would be over
+				 * a Response Message Limit (Invalid Input) */
 	unsigned int faults;	/* faults that fired */
 
 	/* the first SIM_LOG_MAX requests; nlog counts on past that */
@@ -237,6 +264,17 @@ struct sim_fabric *sim_new(struct cxlmi_endpoint *ep,
 
 /* @ep answers from its queued responses again; frees the fabric */
 void sim_free(struct sim_fabric *sim);
+
+/*
+ * The command @opcode with the @in_size bytes at @in as its payload, given
+ * to switch @sw as by its primary FM, with no tunnel, gate, fault or limit
+ * and nothing logged or counted but what the command itself counts: for a
+ * payload that libcxlmi does not make, one that is longer or shorter than
+ * the command's. Returns the return code, with the size of the output
+ * payload in @out_size if that is not NULL.
+ */
+uint16_t sim_raw(struct sim_fabric *sim, int sw, uint16_t opcode,
+		 const uint8_t *in, size_t in_size, size_t *out_size);
 
 /* The requests are from the FM with @fm_uuid from now on */
 void sim_set_fm(struct sim_fabric *sim, const uint8_t fm_uuid[16]);
@@ -338,5 +376,30 @@ int sim_walk(const struct sim_fabric *sim, int from, uint16_t dpid);
 
 /* The log entry of the last request, NULL if none is kept */
 const struct sim_log_entry *sim_last(const struct sim_fabric *sim);
+
+/*
+ * What has to hold of a fabric whatever its FM did to it, and of what it
+ * was sent. Returns how many of these do not, 0 if all do, with the first
+ * that does not in @why (which may be NULL):
+ *
+ * - every request came along a path the simulator looks for;
+ * - none was sent through a switch that is not the FM's, and no switch
+ *   refused a command as one of an FM that is not its primary: nothing but
+ *   the five commands of Section 7.7.12.2 step 1 is sent before the claim;
+ * - no request (of those the log has kept) made a hop to a PID that the
+ *   DRTs did not carry there and back: a route is written before it is
+ *   used;
+ * - the forwarding dependencies of the DRTs as they are form no closed
+ *   loop (Section 7.7.5.1): from a link, in one direction, to each link the
+ *   switch at its far end sends on what came in by it;
+ * - each switch of the FM that the DRTs lead to from the first switch, by
+ *   its PID, routes the PID of the first switch and that of the FM (the
+ *   primary FM PID of the first switch) back to the first switch;
+ * - no two of the FM's have one PID: the FM itself (the primary FM PID of
+ *   the first switch), its switches and their ports, but for Fabric Ports
+ *   of one switch, which may share one (Section 7.7.13.4). This counts as
+ *   one thing, however many have a PID of another.
+ */
+int sim_check_invariants(const struct sim_fabric *sim, char *why, size_t len);
 
 #endif /* FMD_TESTS_PBR_SIM_H */

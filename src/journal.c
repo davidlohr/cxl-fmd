@@ -17,7 +17,10 @@
  * report back the UUID it was claimed with (Identify PBR Component, 0700h,
  * Table 8-303): no operation of Table 8-304 gives a registration up, so
  * that one was asked for, of which switch and with which PID, is kept
- * where an operator can read it, whatever became of it.
+ * where an operator can read it, whatever became of it. So has a Set DRT
+ * (5709h), with the entries it writes and those it writes over: Get DRT
+ * (5708h) gives a table back as it is, not who wrote what in it, nor what
+ * an entry was before.
  *
  * With --state-dir (src/main.c), each such command has a record written to
  * DIR/journal.jsonl, one JSON object a line, and synced (fdatasync) before
@@ -56,6 +59,10 @@
  *    this FM ("done"), another ("lost"), or none ("failed"). It holds
  *    nothing, and is never sent again from its record: Table 8-304 has no
  *    operation that gives a registration up.
+ *  - a Set DRT: the entries it was to write are read (Get DRT, 5708h), and
+ *    the record ends on whether the table has them ("done") or not
+ *    ("failed"). It is never sent again from its record: what a table is
+ *    to hold is worked out again of what the fabric is then.
  * A task made again is served Interrupted, with Oem.Cxl.OperatorDecision
  * "Required", until it ends, and a DELETE of its monitor ends it. One whose
  * switch or device is not found keeps its hold until it is, or until that
@@ -822,6 +829,44 @@ int fmd_journal_pbr_claim(struct fmd_ctx *ctx, const char *id,
 		"baseline", "pid", sw->pbr.id.pid));
 }
 
+/* The entries of a DPID Routing Table: [Entry Type, Routing Target] each */
+static json_t *drt_json(const struct cxlmi_cmd_fmapi_drt_entry *e,
+			unsigned int n)
+{
+	json_t *a = json_array();
+
+	for (unsigned int i = 0; a && i < n; i++)
+		json_array_append_new(a, json_pack("[i, i]", e[i].entry_type & 0x3,
+						   e[i].routing_target));
+	return a;
+}
+
+/*
+ * What is asked is the request of Table 7-134 (DRT Index, Start Entry and
+ * the DRT Entry List, of Table 7-133 entries); what the entries were is
+ * the baseline, kept with it. The path is how the switch was reached then,
+ * as text for the operator.
+ */
+int fmd_journal_pbr_drt(struct fmd_ctx *ctx, const char *id,
+			const struct fmd_switch *sw, uint8_t drt, uint16_t start,
+			unsigned int n,
+			const struct cxlmi_cmd_fmapi_drt_entry *entries,
+			const struct cxlmi_cmd_fmapi_drt_entry *replaced)
+{
+	char path[128];
+
+	if (!ctx->journal)
+		return 0;
+	fmd_path_format(&sw->path, path, sizeof(path));
+	return journal_intent(ctx, id, json_pack(
+		"{s:s, s:o, s:{s:s, s:i, s:i, s:o, s:o}}",
+		"kind", "pbr_drt",
+		"dev", dev_json(&sw->base),
+		"scope", "path", path, "drt", drt, "start", start,
+			 "entries", drt_json(entries, n),
+			 "replaced", drt_json(replaced, n)));
+}
+
 /* ---- start-up ---- */
 
 static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
@@ -1063,6 +1108,81 @@ static void recover_pbr_claim(struct fmd_ctx *ctx, const char *id,
 	fmd_journal_end(ctx, id, FMD_CLAIM_DONE);
 }
 
+/*
+ * A Set DRT whose record has no end: sent or not, carried out or not. The
+ * table says which: the entries are read once (Get DRT, 5708h), along the
+ * switch's path as discovery found it, and the record ends on whether they
+ * are those it was to write. A switch that is not this FM's, or that
+ * cannot be asked, keeps its record. Nothing is written from the record:
+ * the routes of the fabric are worked out again (fmd_pbr_sync()), and what
+ * is missing of them is written then, with a record of its own.
+ */
+static void recover_pbr_drt(struct fmd_ctx *ctx, const char *id,
+			    const json_t *rec)
+{
+	const json_t *scope = json_object_get(rec, "scope");
+	const json_t *want = json_object_get(scope, "entries"), *e;
+	int drt = get_int(scope, "drt", -1), start = get_int(scope, "start", -1);
+	struct fmd_component *c = find_dev(ctx, rec);
+	struct cxlmi_cmd_fmapi_drt_entry *now;
+	size_t n = json_array_size(want), i;
+	struct fmd_switch *sw;
+	bool same = true;
+	int rc;
+
+	if (!c || c->type != FMD_COMPONENT_SWITCH) {
+		fmd_warn(ctx, "journal: %s: Set DRT of a switch not found: kept "
+			 "for the next start", id);
+		return;
+	}
+	sw = fmd_to_switch(c);
+	if (!c->ep || sw->pbr.owner != FMD_PBR_SELF || sw->pbr.incomplete ||
+	    sw->pbr.unreachable) {
+		fmd_warn(ctx, "journal: %s: Set DRT of %s: it is not read as a "
+			 "PBR switch of this FM, and its tables are not: kept "
+			 "for the next start", id, c->id);
+		return;
+	}
+	if (drt < 0 || drt > 0xff || start < 0 || !n ||
+	    start + n > FMD_PID_MASK + 1) {
+		fmd_err(ctx, "journal: %s: Set DRT of %s: the record names no "
+			"entries of a DRT: " FMD_DRT_FAILED, id, c->id);
+		fmd_journal_end(ctx, id, FMD_DRT_FAILED);
+		return;
+	}
+	now = calloc(n, sizeof(*now));
+	if (!now) {
+		fmd_warn(ctx, "journal: %s: Set DRT of %s: out of memory: kept "
+			 "for the next start", id, c->id);
+		return;
+	}
+	rc = fmd_pbr_drt_get(sw, (uint8_t)drt, (uint16_t)start, (unsigned int)n,
+			     now);
+	if (rc) {
+		fmd_warn(ctx, "journal: %s: Set DRT of %s: Get DRT failed (%d): "
+			 "kept for the next start", id, c->id, rc);
+		free(now);
+		return;
+	}
+	json_array_foreach(want, i, e)
+		same &= json_integer_value(json_array_get(e, 0)) ==
+			(now[i].entry_type & 0x3) &&
+			json_integer_value(json_array_get(e, 1)) ==
+			now[i].routing_target;
+	free(now);
+	if (same) {
+		fmd_info(ctx, "journal: %s: Set DRT of %s: the %zu entries from "
+			 "%03xh of DRT %d are what it was to write: "
+			 FMD_DRT_DONE, id, c->id, n, start, drt);
+		fmd_journal_end(ctx, id, FMD_DRT_DONE);
+		return;
+	}
+	fmd_warn(ctx, "journal: %s: Set DRT of %s: the %zu entries from %03xh "
+		 "of DRT %d are not what it was to write: " FMD_DRT_FAILED, id,
+		 c->id, n, start, drt);
+	fmd_journal_end(ctx, id, FMD_DRT_FAILED);
+}
+
 void fmd_journal_recover(struct fmd_ctx *ctx)
 {
 	struct fmd_journal *j = ctx->journal;
@@ -1088,6 +1208,8 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 			recover_dc(ctx, id, rec, !strcmp(kind, "dc_add"));
 		else if (!strcmp(kind, "pbr_claim"))
 			recover_pbr_claim(ctx, id, rec);
+		else if (!strcmp(kind, "pbr_drt"))
+			recover_pbr_drt(ctx, id, rec);
 		else
 			fmd_err(ctx, "journal: %s: an operation of kind \"%s\" "
 				"is not known: kept", id, kind);

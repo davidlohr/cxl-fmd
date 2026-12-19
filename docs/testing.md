@@ -188,6 +188,9 @@ What the simulator models, each from the CXL r4.0 text it names:
   each Invalid Input condition.
 - **PIDs**, of a switch (0700h) and of its ports (5703h), and the DRT
   descriptors (5707h) with the ports that use each DRT.
+- **DRT entries**: Get DRT (5708h) and Set DRT (5709h), with the entry of
+  Table 7-133. A test can set one with `sim_drt_set()` as well, as a fabric
+  that was routed before its FM started has them.
 - **Fabric Ports and links**: what each end received in the latest Link
   Partner Info VDM (5702h), sent again when something in it changes and not
   over a link that is down.
@@ -200,7 +203,13 @@ What the simulator models, each from the CXL r4.0 text it names:
   each switch after it. A request of more than two hops is answered
   Unsupported (Section 7.7.13.2).
 - **Faults**: the Nth request of an opcode to a switch is dropped, or carried
-  out with its reply dropped, or answered a return code.
+  out with its reply dropped, or answered a return code, or answered by
+  another switch, as a message that is led to the wrong component is.
+- **Message Payload limits** (Tables 8-216 and 8-218): a request over the
+  Maximum Supported Message Size of a switch it comes to, the one it is for
+  or one that is to tunnel it, is answered Invalid Payload Length. A
+  Fabric Crawl Out adds 18 bytes a hop to a request and 16 to a response
+  (Tables 7-115 and 7-116, and a CCI message header).
 - **The ports of a switch**, as its primary FM reads them: Identify Switch
   Device (5100h), Get Physical Port State (5101h), where a Fabric Port
   whose link is up has a PBR component on it, and Get Virtual CXL Switch
@@ -214,10 +223,30 @@ entry in the DRT of the switch that is asked fails with Invalid Input, and a
 message a later switch cannot route is dropped, so the command times out; and
 the reply to a hop by PID is routed back to the PID of the switch that sent
 it, so a route that leads there and not back gives a command that is carried
-out and never answered.
+out and never answered; and Get DRT and Set DRT of a table the switch has
+not, or of entries past the 4096 of a table, fail with Invalid Input; a
+switch has a Response Message Limit too, which no command reads, and a
+command whose response would be over it, there or at a switch that tunnelled
+the request, fails with Invalid Input. A switch is made with 1024 bytes for
+both limits, and a test of how cxl-fmd holds to the 256 it can count on
+gives the switches those (`sim_small()`).
+A test can ask for one thing more than the text does (`fm_route`): that the
+switch that answers a hop by PID routes the PID of the FM back to the first
+switch too, so that the entries cxl-fmd writes for its own PID are needed
+for an answer.
 
-Not modelled yet: RGTs, Configure PID Assignment (5704h), Get and Set DRT
-(5708h, 5709h; a test sets DRT entries with `sim_drt_set()`), PID bindings
+`sim_check_invariants()` says what has to hold of a fabric whatever its FM
+did to it, and counts what does not: every request came along a path the
+simulator looks for; none was sent through a switch that is not the FM's,
+and no switch refused a command as one of an FM that is not its primary; no
+request made a hop to a PID that the DRTs did not carry there and back; the
+forwarding dependencies of the DRTs form no closed loop (Section 7.7.5.1);
+each switch of the FM that the first switch routes to routes the PID of
+the first switch, and that of the FM, back to it; and no two of the FM's,
+itself, its switches and their ports, have one PID, but for Fabric Ports of
+one switch.
+
+Not modelled yet: RGTs, Configure PID Assignment (5704h), PID bindings
 (5705h, 5706h), VCSs and what is bound to them, devices, Get Response
 Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h) and the
 event logs, GFDs, and hops made with the Tunnel Management Command (5300h).
@@ -251,7 +280,27 @@ assigned one that no switch found in the same pass has, and by no pass that
 stopped on its budget before it had looked at every port; no claim is sent
 along a path that no longer leads to the switch, or through a switch that
 turned incomplete; and a switch that cannot be added, as a component has its
-serial number, is not claimed.
+serial number, is not claimed. With `--pbr-manage` as well (`test_drt_*`),
+the routes of a switch behind another are written: in a line of four
+switches each is routed far side first, every Set DRT checked byte by byte
+against Table 7-134 and recorded in the journal before it is sent, then
+asked by its PID and reached by it, with `sim_check_invariants()` holding of
+the fabric after it; without the option, or without a journal, no Get DRT
+and no Set DRT is sent; an entry for a PID that another component has too
+is left as it is, and the switch is served with the condition
+`RouteConflict`; a Set DRT that is lost on the way leaves the switch reached
+out the port, and the next pass writes only what is missing; a fabric that
+is routed already keeps its routes and its PIDs, unless a route goes out a
+port with no link or the switch does not answer by it; and a Set DRT under
+way when cxl-fmd stops ends, at the next start, on what Get DRT shows.
+No Set DRT is sent when its record cannot be synced; a switch is not taken as
+routed when what answers Identify PBR Component by its PID has another PID,
+another primary FM or none, or when the Identify that follows gets lost; an
+entry that the DRTs of a switch do not all have, or that closes a loop, is
+written and not adopted, the latter before a command is sent round the loop;
+each Get DRT and Set DRT counts against what a pass may spend; and a switch
+with no PID is not given one that a DRT of a switch cxl-fmd reads has a
+valid entry for, which stays as it was.
 
 ## Mock Topologies
 

@@ -375,6 +375,105 @@ uint16_t fmd_pid_alloc(struct fmd_pid_map *map, uint16_t first, uint16_t last)
 }
 
 static bool link_id_names(const uint8_t id[16], const struct fmd_switch *sw);
+static bool pbr_readable(const struct fmd_switch *sw);
+
+/*
+ * The PIDs of @first to @last that a DRT of a switch this FM reads has a
+ * valid entry for, into @map: each is in use as far as the fabric goes. An
+ * entry that is there for a PID nothing known has was written by a static
+ * initialization or by an earlier FM, for something cxl-fmd does not see:
+ * "PIDs used behind foreign or unreachable switches are invisible". Such a
+ * PID is never given to anything. Given to a switch or to a port, it would
+ * be this FM's alone, and its entries this FM's to write over.
+ *
+ * A switch that has no Get DRT is not asked: none of its entries is ever
+ * written, as each is read first. Returns 0, -ENOMEM, or -EAGAIN if a table
+ * could not be read for now: what is free is then not known.
+ */
+static int pid_map_routed(struct fmd_ctx *ctx, struct fmd_pid_map *map,
+			  uint16_t first, uint16_t last)
+{
+	unsigned int n = (unsigned int)last - first + 1;
+	struct cxlmi_cmd_fmapi_drt_entry *buf;
+	struct fmd_component *comp;
+	int ret = 0;
+
+	buf = calloc(n, sizeof(*buf));
+	if (!buf)
+		return -ENOMEM;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (!pbr_readable(sw) || !sw->pbr.tables_valid)
+			continue;
+		for (int i = 0; i < sw->pbr.ntables; i++) {
+			const struct fmd_table_desc *t = &sw->pbr.tables[i];
+			int rc;
+
+			/* one a Get DRT cannot name is not one a Set DRT can */
+			if (t->type != FMD_TABLE_DRT || t->index > 0xff)
+				continue;
+			errno = 0;	/* see fmd_probe_result() */
+			rc = fmd_pbr_drt_get(sw, (uint8_t)t->index, first, n, buf);
+			if (rc && fmd_probe_result(rc) == FMD_PROBE_ABSENT)
+				break;
+			if (rc) {
+				fmd_warn(ctx, "%s: DRT %u, entries %03xh to %03xh: "
+					 "not read (%d): no PID is assigned "
+					 "before they are", sw->base.id, t->index,
+					 first, last, rc);
+				ret = -EAGAIN;
+				goto out;
+			}
+			/* Entry Type, Bits[1:0]: "00b = Invalid" (Table 7-133) */
+			for (unsigned int k = 0; k < n; k++) {
+				if (buf[k].entry_type & 0x3)
+					fmd_pid_use(map, (uint16_t)(first + k));
+			}
+		}
+	}
+out:
+	free(buf);
+	return ret;
+}
+
+/*
+ * The @n lowest PIDs of --pbr-pids that nothing known has (@map) and that
+ * no DRT has a valid entry for (pid_map_routed()), into @pids and into
+ * @map. Returns how many there are, which is less than @n if no more are
+ * free, or what pid_map_routed() returned: then none is taken.
+ */
+static int pid_alloc_unrouted(struct fmd_ctx *ctx, struct fmd_pid_map *map,
+			      uint16_t *pids, unsigned int n)
+{
+	for (;;) {
+		struct fmd_pid_map try = *map;
+		unsigned int k = 0, i;
+		int rc;
+
+		while (k < n) {
+			uint16_t pid = fmd_pid_alloc(&try, ctx->config.pid_first,
+						     ctx->config.pid_last);
+
+			if (pid == FMD_PID_NONE)
+				break;
+			pids[k++] = pid;
+		}
+		if (!k)
+			return 0;
+		rc = pid_map_routed(ctx, map, pids[0], pids[k - 1]);
+		if (rc)
+			return rc;
+		/* each round that goes on has one PID more in use */
+		for (i = 0; i < k && !fmd_pid_used(map, pids[i]); i++)
+			;
+		if (i < k)
+			continue;
+		for (i = 0; i < k; i++)
+			fmd_pid_use(map, pids[i]);
+		return (int)k;
+	}
+}
 
 /*
  * Whether @sw was sent a claim that it has not been read since: one whose
@@ -539,9 +638,12 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 			return 1;
 		}
 	} else {
-		pid = fmd_pid_alloc(&map, ctx->config.pid_first,
-				    ctx->config.pid_last);
-		if (pid == FMD_PID_NONE) {
+		int n = pid_alloc_unrouted(ctx, &map, &pid, 1);
+
+		/* what the DRTs route is not known for now: claimed later */
+		if (n < 0)
+			return -EAGAIN;
+		if (!n) {
 			fmd_warn(ctx, "%s: not claimed: it has no PID, and "
 				 "none of %03xh to %03xh (--pbr-pids) is free",
 				 sw->base.id, ctx->config.pid_first,
@@ -853,13 +955,22 @@ claim:
 		} else if (fmd_retry_due(&pbr.claim_retry)) {
 			/* the claim, and its record, are of the switch as read */
 			sw->pbr = pbr;
-			if (!fmd_pbr_claim(ctx, sw, claim, sizeof(claim),
-					   &claim_rc)) {
+			rc = fmd_pbr_claim(ctx, sw, claim, sizeof(claim),
+					   &claim_rc);
+			if (!rc) {
 				known = true;
 				goto again;
 			}
 			claim[0] = '\0';
-			pbr.no_claim = true;
+			/*
+			 * Not claimed, and that stands: but for one that no
+			 * PID could be told free for, which is tried again
+			 * as a claim that failed is
+			 */
+			if (rc == -EAGAIN)
+				fmd_retry_failed(&pbr.claim_retry);
+			else
+				pbr.no_claim = true;
 		}
 	}
 
@@ -1479,8 +1590,10 @@ static bool crawl_by_pid_due(const struct fmd_switch *s,
 			     const struct fmd_port *port,
 			     const struct fmd_switch *x)
 {
+	/* not yet by its PID alone: out a port, of a switch that may be */
 	return fmd_path_len(&x->path) &&
-	       x->path.hop[0].type != CXLMI_TUNNEL_HOP_PBR_PID &&
+	       x->path.hop[fmd_path_len(&x->path) - 1].type !=
+	       CXLMI_TUNNEL_HOP_PBR_PID &&
 	       x->pbr.owner == FMD_PBR_SELF && !x->pbr.refused &&
 	       x->pbr.id.pid != FMD_PID_NONE &&
 	       !strcmp(x->pbr.parent, s->base.id) &&
@@ -1497,6 +1610,624 @@ static bool crawl_link(const struct fmd_port *port)
 	       port->link_status == FMD_LINK_UP && port->lp.valid &&
 	       port->lp.dev_type == FMD_LINK_PARTNER_SWITCH &&
 	       get_le64(port->lp.id + 8);
+}
+
+/*
+ * The routes of a switch behind another: written under --pbr-manage, so
+ * that the switch is reached by its PID. See fmd_pbr_sync().
+ */
+
+int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
+		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries)
+{
+	/* the DRT Entry List is at 8h of the response (Table 7-132) */
+	unsigned int fit = fmd_cci_list_fit(&sw->base, 8, sizeof(*entries), n);
+	struct cxlmi_cmd_fmapi_get_drt_req req = { .drt_index = drt };
+	struct cxlmi_cmd_fmapi_get_drt_rsp *rsp;
+	struct cxlmi_tunnel_info tbuf;
+	unsigned int done = 0;
+	int rc = 0;
+
+	rsp = calloc(1, sizeof(*rsp) + fit * sizeof(*entries));
+	if (!rsp) {
+		errno = ENOMEM;
+		return -1;
+	}
+	while (done < n) {
+		unsigned int ask = n - done < fit ? n - done : fit;
+
+		req.num_entries = (uint16_t)ask;
+		req.start_entry = (uint16_t)(start + done);
+		rc = cxlmi_cmd_fmapi_get_drt(sw->base.ep,
+					     fmd_switch_tunnel(sw, &tbuf), &req,
+					     rsp);
+		if (rc)
+			break;
+		/* other entries than those asked for say nothing of them */
+		if (rsp->num_entries != ask ||
+		    rsp->start_entry != req.start_entry) {
+			errno = EPROTO;
+			rc = -1;
+			break;
+		}
+		memcpy(entries + done, rsp->drt_entry_list,
+		       ask * sizeof(*entries));
+		done += ask;
+	}
+	free(rsp);
+	return rc;
+}
+
+/*
+ * Set DRT (5709h, Table 7-134) of @sw, along its path: the @n entries from
+ * @start of its DRT @drt become @entries, and were @replaced. Each command
+ * has its record, synced before it is sent and ended on what it returned
+ * (fmd_journal_pbr_drt()). Returns 0 with what libcxlmi returned of the
+ * last command sent in @cmd_rc, which is of the first that failed if one
+ * did; and -EIO, or -ENOMEM, if a command was not sent.
+ */
+static int drt_set(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t drt,
+		   uint16_t start, unsigned int n,
+		   const struct cxlmi_cmd_fmapi_drt_entry *entries,
+		   const struct cxlmi_cmd_fmapi_drt_entry *replaced, int *cmd_rc)
+{
+	/* the DRT Entry List is at 6h of the request (Table 7-134) */
+	unsigned int fit = fmd_cci_list_fit(&sw->base, 6, sizeof(*entries), n);
+	struct cxlmi_cmd_fmapi_set_drt_req *req;
+	struct cxlmi_tunnel_info tbuf;
+	char id[FMD_TASK_ID_LEN];
+	unsigned int done = 0;
+
+	*cmd_rc = 0;
+	req = calloc(1, sizeof(*req) + fit * sizeof(*entries));
+	if (!req)
+		return -ENOMEM;
+	while (done < n) {
+		unsigned int ask = n - done < fit ? n - done : fit;
+
+		req->drt_index = drt;
+		req->num_entries = (uint16_t)ask;
+		req->start_entry = (uint16_t)(start + done);
+		memcpy(req->drt_entry_list, entries + done,
+		       ask * sizeof(*entries));
+		fmd_op_id(ctx, id, sizeof(id));
+		if (fmd_journal_pbr_drt(ctx, id, sw, drt, req->start_entry, ask,
+					entries + done, replaced + done) < 0) {
+			free(req);
+			return -EIO;
+		}
+		*cmd_rc = cxlmi_cmd_fmapi_set_drt(sw->base.ep,
+						  fmd_switch_tunnel(sw, &tbuf),
+						  req);
+		crawl_spend(ctx, 1);
+		/* no response: it may have been carried out all the same */
+		fmd_journal_end(ctx, id, !*cmd_rc ? FMD_DRT_DONE :
+				*cmd_rc > 0 ? FMD_DRT_FAILED : FMD_DRT_UNKNOWN);
+		if (*cmd_rc)
+			break;
+		done += ask;
+	}
+	free(req);
+	return 0;
+}
+
+/*
+ * One entry a switch is to have for another to be reached by its PID, and
+ * what each DRT of the switch has for it: see route_switch()
+ */
+struct route_step {
+	struct fmd_switch *sw;
+	uint16_t pid;		/* the entry: a DPID */
+	bool ours;		/* the PID is this FM's alone */
+	uint8_t want;		/* the port fmd_route_compute() gives */
+	uint8_t port;		/* the port it is to have: that, or the adopted */
+	bool adopted;
+	int first, n;		/* its cells: one for each DRT of sw */
+};
+
+struct route_cell {
+	uint8_t drt;
+	struct cxlmi_cmd_fmapi_drt_entry had;	/* as last read, or written */
+	bool write;
+};
+
+struct route_plan {
+	struct route_step *step;
+	int nsteps;
+	struct route_cell *cell;
+	int ncells;
+};
+
+/* Whether routes are written: only with a journal to record each in */
+static bool route_managed(struct fmd_ctx *ctx)
+{
+	if (!ctx->config.pbr_manage)
+		return false;
+	if (ctx->journal)
+		return true;
+	if (!ctx->pbr.no_journal_said)
+		fmd_warn(ctx, "PBR fabric: no route is written: there is no "
+			 "operation journal to record a Set DRT in");
+	ctx->pbr.no_journal_said = true;
+	return false;
+}
+
+/* Whether the routes of @x, which is behind another switch, are written */
+static bool route_due(struct fmd_ctx *ctx, const struct fmd_switch *x)
+{
+	return route_managed(ctx) && pbr_readable(x) && x->pbr.tables_valid &&
+	       x->pbr.state >= FMD_PBR_STATE_READ;
+}
+
+/*
+ * Whether the PID of @sw is this FM's alone: its own switch has it, and
+ * nothing else that is known has (fmd_pbr_pid_map()). An entry for a PID
+ * that is not is never written: it may be what leads to the other.
+ */
+static bool route_pid_ours(struct fmd_ctx *ctx, const struct fmd_switch *sw)
+{
+	struct fmd_pid_map map;
+
+	fmd_pbr_pid_map(ctx, &map, sw);
+	return sw->pbr.owner == FMD_PBR_SELF &&
+	       !fmd_pid_used(&map, sw->pbr.id.pid);
+}
+
+/*
+ * Whether an entry of @sw out @num, which is not what cxl-fmd would write,
+ * can lead to another switch of this FM: a Fabric Port whose link is up
+ * and that both ends agree on (fmd_port_isl())
+ */
+static bool route_port_usable(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			      uint8_t num)
+{
+	const struct fmd_port *port = fmd_switch_find_port(sw, num);
+
+	return port && port->state == FMD_PORT_FABRIC &&
+	       port->link_status == FMD_LINK_UP &&
+	       fmd_port_isl(&ctx->topology, port);
+}
+
+/* What keeps @x from being routed: the command, and of what */
+static void route_error(struct fmd_ctx *ctx, struct fmd_switch *x,
+			uint16_t opcode, int rc, const char *fmt, ...)
+	__attribute__((format(printf, 5, 6)));
+static void route_error(struct fmd_ctx *ctx, struct fmd_switch *x,
+			uint16_t opcode, int rc, const char *fmt, ...)
+{
+	struct fmd_pbr_error *e = &x->pbr.last_error;
+	char was[sizeof(e->msg)];
+	va_list ap;
+
+	snprintf(was, sizeof(was), "%s", e->msg);
+	e->opcode = opcode;
+	e->rc = rc;
+	va_start(ap, fmt);
+	vsnprintf(e->msg, sizeof(e->msg), fmt, ap);
+	va_end(ap);
+	/* said once, while it stays the same */
+	if (strcmp(was, e->msg))
+		fmd_warn(ctx, "%s: not routed: %s (%04xh: %d)", x->base.id,
+			 e->msg, opcode, rc);
+}
+
+/* Whether @x has an error of its routing: see route_error() */
+static bool route_error_set(const struct fmd_switch *x)
+{
+	switch (x->pbr.last_error.opcode) {
+	case 0x0001:
+	case 0x0700:
+	case 0x5707:
+	case 0x5708:
+	case 0x5709:
+		return x->pbr.route_cond != FMD_ROUTE_COND_NONE;
+	default:
+		return false;
+	}
+}
+
+/*
+ * One more entry for @x to be reached: @pid in each DRT of @sw, as @set
+ * has it. Returns 0, 1 with why not in the last error of @x, or -ENOMEM.
+ */
+static int plan_add(struct fmd_ctx *ctx, struct fmd_switch *x,
+		    struct route_plan *plan, const struct fmd_route_set *set,
+		    const struct fmd_switch *of, uint16_t pid, bool ours)
+{
+	struct fmd_switch *sw = fmd_topology_find_switch(&ctx->topology,
+							 of->base.id);
+	const struct fmd_pid_route *r;
+	struct route_step *step;
+	struct route_cell *cell;
+	int n = 0;
+
+	if (!sw || !pbr_readable(sw) || !sw->pbr.tables_valid) {
+		route_error(ctx, x, 0x5707, 0, "the DRTs of %s are not known",
+			    of->base.id);
+		return 1;
+	}
+	r = fmd_route_find(set, sw, pid);
+	if (!r) {
+		/* two of this FM's have it: fmd_route_compute() */
+		route_error(ctx, x, 0x0700, 0, "the PID %03xh has no route: "
+			    "more than one has it", pid);
+		return 1;
+	}
+	for (int i = 0; i < sw->pbr.ntables; i++)
+		n += sw->pbr.tables[i].type == FMD_TABLE_DRT;
+	/*
+	 * Every DRT of the switch gets the entry: the Active Port Mask of a
+	 * descriptor says which ports use a table, and nothing says which
+	 * the switch's own CCI does. They are as many as Identify PBR
+	 * Switch counts, or the descriptors are not what the switch has.
+	 */
+	if (!n || (sw->pbr.ident_valid && n != sw->pbr.ident.num_drts)) {
+		route_error(ctx, x, 0x5707, 0, "%s lists %d DRT(s), and counts "
+			    "%u", sw->base.id, n, sw->pbr.ident.num_drts);
+		return 1;
+	}
+	step = realloc(plan->step, (size_t)(plan->nsteps + 1) * sizeof(*step));
+	if (!step)
+		return -ENOMEM;
+	plan->step = step;
+	cell = realloc(plan->cell, (size_t)(plan->ncells + n) * sizeof(*cell));
+	if (!cell)
+		return -ENOMEM;
+	plan->cell = cell;
+
+	step += plan->nsteps;
+	memset(step, 0, sizeof(*step));
+	step->sw = sw;
+	step->pid = pid;
+	step->ours = ours;
+	step->want = step->port = r->port;
+	step->first = plan->ncells;
+	for (int i = 0; i < sw->pbr.ntables; i++) {
+		const struct fmd_table_desc *t = &sw->pbr.tables[i];
+
+		if (t->type != FMD_TABLE_DRT)
+			continue;
+		/*
+		 * "DRT Index" is one byte in Get DRT and Set DRT (Tables
+		 * 7-131 and 7-134), and the Table Index of a descriptor two
+		 * (Table 7-130)
+		 */
+		if (t->index > 0xff) {
+			route_error(ctx, x, 0x5707, 0, "DRT %u of %s has no "
+				    "index a Set DRT can name", t->index,
+				    sw->base.id);
+			return 1;
+		}
+		cell = &plan->cell[plan->ncells++];
+		memset(cell, 0, sizeof(*cell));
+		cell->drt = (uint8_t)t->index;
+		step->n++;
+	}
+	plan->nsteps++;
+	return 0;
+}
+
+/*
+ * Read each entry of @plan, and say what is to become of it:
+ *
+ *  - what cxl-fmd would write: left;
+ *  - Invalid: written;
+ *  - another, for a PID that is this FM's alone: adopted if every DRT of
+ *    the switch has it out the same port, and that port is one end of a
+ *    link to another of this FM's switches (a fabric that was initialized
+ *    statically, or routed before, keeps its routes); written otherwise;
+ *  - for a PID that is not this FM's alone, anything but what cxl-fmd
+ *    would write: never written, and @x is not routed.
+ *
+ * Returns 0, or 1 with the condition in @cond and the entry in the last
+ * error of @x.
+ */
+static int plan_read(struct fmd_ctx *ctx, struct fmd_switch *x,
+		     struct route_plan *plan, int *cond)
+{
+	for (int i = 0; i < plan->nsteps; i++) {
+		struct route_step *s = &plan->step[i];
+		const struct route_cell *differs = NULL;
+		bool same = true;
+		int port = -1;
+
+		for (int j = 0; j < s->n; j++) {
+			struct route_cell *c = &plan->cell[s->first + j];
+			int rc, type;
+
+			errno = 0;
+			rc = fmd_pbr_drt_get(s->sw, c->drt, s->pid, 1, &c->had);
+			crawl_spend(ctx, 1);
+			if (rc) {
+				route_error(ctx, x, 0x5708, rc, "DRT %u of %s, "
+					    "entry %03xh: not read", c->drt,
+					    s->sw->base.id, s->pid);
+				return 1;
+			}
+			/* Entry Type, Bits[1:0]: 01b, a physical port number */
+			type = c->had.entry_type & 0x3;
+			c->write = type != 1 || c->had.routing_target != s->want;
+			if (c->write && !differs)
+				differs = c;
+			if (type != 1 || (port >= 0 &&
+					  port != c->had.routing_target))
+				same = false;
+			else
+				port = c->had.routing_target;
+		}
+		if (!differs)
+			continue;
+		if (!s->ours) {
+			route_error(ctx, x, 0x5708, 0, "DRT %u of %s, entry "
+				    "%03xh: the PID is not this FM's alone, "
+				    "and the entry is not written",
+				    differs->drt,
+				    s->sw->base.id, s->pid);
+			*cond = FMD_ROUTE_COND_CONFLICT;
+			return 1;
+		}
+		if (!same || !route_port_usable(ctx, s->sw, (uint8_t)port))
+			continue;
+		s->adopted = true;
+		s->port = (uint8_t)port;
+		for (int j = 0; j < s->n; j++)
+			plan->cell[s->first + j].write = false;
+	}
+	return 0;
+}
+
+/*
+ * The entries that were adopted are written after all, as cxl-fmd would
+ * have them: in @plan, and in @set. Returns whether there were any.
+ */
+static bool plan_unadopt(struct route_plan *plan, struct fmd_route_set *set)
+{
+	bool any = false;
+
+	for (int i = 0; i < plan->nsteps; i++) {
+		struct route_step *s = &plan->step[i];
+
+		if (!s->adopted)
+			continue;
+		any = true;
+		s->adopted = false;
+		s->port = s->want;
+		for (int j = 0; j < s->n; j++)
+			plan->cell[s->first + j].write = true;
+		/* it was there before: no allocation */
+		fmd_route_put(set, s->sw, s->pid, s->want);
+	}
+	return any;
+}
+
+/*
+ * Write what is to be written of @plan, in its order: the far side first.
+ * It stops at the first Set DRT that fails: what was written stays, as
+ * every entry is one the fabric is to have, and none leads anywhere before
+ * the last is there. Returns 0, or 1 with the entry in the last error of
+ * @x.
+ */
+static int plan_write(struct fmd_ctx *ctx, struct fmd_switch *x,
+		      struct route_plan *plan)
+{
+	for (int i = 0; i < plan->nsteps; i++) {
+		struct route_step *s = &plan->step[i];
+		/* Table 7-133: Entry Type 01b, and the physical port number */
+		struct cxlmi_cmd_fmapi_drt_entry e = { 0x1, s->want };
+
+		for (int j = 0; j < s->n; j++) {
+			struct route_cell *c = &plan->cell[s->first + j];
+			int rc, cmd_rc = 0;
+
+			if (!c->write)
+				continue;
+			errno = 0;
+			rc = drt_set(ctx, s->sw, c->drt, s->pid, 1, &e, &c->had,
+				     &cmd_rc);
+			if (rc || cmd_rc) {
+				route_error(ctx, x, 0x5709, rc ? -1 : cmd_rc,
+					    "DRT %u of %s, entry %03xh: not %s",
+					    c->drt, s->sw->base.id, s->pid,
+					    rc ? "sent" : "written");
+				return 1;
+			}
+			fmd_info(ctx, "%s: DRT %u, entry %03xh: out port %u, "
+				 "for %s to be reached by its PID",
+				 s->sw->base.id, c->drt, s->pid, s->want,
+				 x->base.id);
+			c->had = e;
+			c->write = false;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Whether @x answers Identify PBR Component along the path of its PID
+ * alone as itself: with that PID, and this FM as its primary. What
+ * libcxlmi returned is in @cmd_rc.
+ */
+static bool route_verify(struct fmd_ctx *ctx, struct fmd_switch *x,
+			 int *cmd_rc)
+{
+	struct fmd_path path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					  x->pbr.id.pid });
+	struct cxlmi_cmd_identify_pbr_component_rsp id = { 0 };
+	struct cxlmi_tunnel_info tbuf;
+
+	errno = 0;
+	*cmd_rc = cxlmi_cmd_identify_pbr_component(x->base.ep,
+						   fmd_path_tunnel(&path, &tbuf),
+						   &id);
+	crawl_spend(ctx, 1);
+	return !*cmd_rc && id.pid == x->pbr.id.pid &&
+	       id.primary_fm_pid != FMD_PID_NONE &&
+	       !memcmp(id.primary_fm_uuid, ctx->pbr.fm_uuid,
+		       sizeof(ctx->pbr.fm_uuid));
+}
+
+/*
+ * Route @x, this FM's, which is read and reached out a port of the switch
+ * it is behind: write what its PID needs to lead to it and its replies to
+ * lead back, and then reach it by its PID (crawl_by_pid()).
+ *
+ * The entries are those fmd_route_compute() gives, far side first, which
+ * is the order they are written in:
+ *
+ *  - on @x, the PID of the FM and that of the switch on the endpoint,
+ *    whose CCI its replies go back to: out the port it was found behind.
+ *    It is reached out that port with no entry at all: "The FM uses the
+ *    Fabric Crawl Out command [...] using switch port number as the
+ *    target" (Section 7.7.12.2 step 3).
+ *  - on each switch from the one it is behind back to the one on the
+ *    endpoint, the PID of @x. The last is the one that makes the PID lead
+ *    anywhere: before it "a PID with no valid entry in the DRT" is Invalid
+ *    Input (Section 7.7.13.2), and nothing is sent to it.
+ *
+ * All are read first (plan_read()), and nothing is written if one of them
+ * is not this FM's to write, or if the routes are not safe
+ * (fmd_route_check()). Adopted entries with which they are not, or by
+ * which the switch does not answer, are written as cxl-fmd would have
+ * them. What fails is in
+ * route_cond and last_error of @x, and is tried again with the backoff of
+ * reach_retry.
+ */
+static void route_switch(struct fmd_ctx *ctx, struct fmd_switch *x)
+{
+	uint16_t fm_pid = ctx->config.fm_pid, pid = x->pbr.id.pid;
+	const struct fmd_route_node *node, *up, *root;
+	int cond = FMD_ROUTE_COND_UNVERIFIED, rc, cmd_rc;
+	struct fmd_route_set set = { 0 };
+	struct route_plan plan = { 0 };
+	struct fmd_route_result res;
+	bool adopted = false;
+
+	rc = fmd_route_compute(&ctx->topology, fm_pid, &set);
+	if (rc)
+		goto fail;
+	node = fmd_route_node(&set, x);
+	if (!node || !node->parent) {
+		if (x->pbr.route_cond == FMD_ROUTE_COND_NONE)
+			fmd_warn(ctx, "%s: not routed: no link that both ends "
+				 "agree on leads to it from a switch of this "
+				 "FM's that is on an endpoint", x->base.id);
+		goto fail;
+	}
+	for (root = node; root && root->parent;)
+		root = fmd_route_node(&set, root->parent);
+	/* the switch whose CCI sends what is sent to it, and gets the replies */
+	if (!root || root->sw->base.ep != x->base.ep ||
+	    fmd_path_len(&root->sw->path)) {
+		if (x->pbr.route_cond == FMD_ROUTE_COND_NONE)
+			fmd_warn(ctx, "%s: not routed: the fabric it is in is "
+				 "routed from another endpoint than the one it "
+				 "is reached on", x->base.id);
+		goto fail;
+	}
+
+	if (fm_pid != FMD_PID_NONE)
+		rc = plan_add(ctx, x, &plan, &set, x, fm_pid, true);
+	if (!rc)
+		rc = plan_add(ctx, x, &plan, &set, x, root->sw->pbr.id.pid,
+			      route_pid_ours(ctx, root->sw));
+	for (up = fmd_route_node(&set, node->parent); up && !rc;
+	     up = up->parent ? fmd_route_node(&set, up->parent) : NULL)
+		rc = plan_add(ctx, x, &plan, &set, up->sw, pid,
+			      route_pid_ours(ctx, x));
+	if (rc || plan_read(ctx, x, &plan, &cond))
+		goto fail;
+
+	/* the routes as they would be, with what the fabric has and is kept */
+	for (int i = 0; i < plan.nsteps; i++) {
+		const struct route_step *s = &plan.step[i];
+
+		if (!s->adopted)
+			continue;
+		adopted = true;
+		fmd_info(ctx, "%s: DRT entry %03xh is out port %u, where "
+			 "cxl-fmd would have it out port %u: kept",
+			 s->sw->base.id, s->pid, s->port, s->want);
+		if (fmd_route_put(&set, s->sw, s->pid, s->port))
+			goto fail;
+	}
+	rc = fmd_route_check(&ctx->topology, fm_pid, &set, &res);
+	if (rc > 0 && adopted) {
+		fmd_warn(ctx, "%s: the routes the fabric has for it are not "
+			 "safe (fault %d, PID %03xh at %s): written over",
+			 x->base.id, res.fault, res.pid,
+			 res.sw ? res.sw->base.id : "?");
+		adopted = !plan_unadopt(&plan, &set);
+		rc = fmd_route_check(&ctx->topology, fm_pid, &set, &res);
+	}
+	if (rc) {
+		if (rc > 0) {
+			cond = FMD_ROUTE_COND_CYCLE;
+			if (x->pbr.route_cond != cond)
+				fmd_err(ctx, "%s: not routed: the routes are "
+					"not safe (fault %d, PID %03xh at %s): "
+					"none is written", x->base.id,
+					res.fault, res.pid,
+					res.sw ? res.sw->base.id : "?");
+		}
+		goto fail;
+	}
+
+	if (plan_write(ctx, x, &plan))
+		goto fail;
+	if (!route_verify(ctx, x, &cmd_rc)) {
+		/* what was found does not carry it: what cxl-fmd would write */
+		if (adopted && plan_unadopt(&plan, &set)) {
+			fmd_warn(ctx, "%s: it does not answer by its PID %03xh "
+				 "over the routes the fabric has (%d): they are "
+				 "written over", x->base.id, pid, cmd_rc);
+			if (plan_write(ctx, x, &plan))
+				goto fail;
+			if (route_verify(ctx, x, &cmd_rc))
+				goto reach;
+		}
+		route_error(ctx, x, 0x0700, cmd_rc, "it does not answer by its "
+			    "PID %03xh, as itself", pid);
+		goto fail;
+	}
+reach:
+	/* who answers there, by the Identify that says: then that is its path */
+	crawl_by_pid(ctx, x);
+	/*
+	 * Not the first hop alone: one that is behind a switch reached by
+	 * its PID has that PID as the first hop of the path out the port
+	 */
+	if (fmd_path_len(&x->path) != 1 ||
+	    x->path.hop[0].type != CXLMI_TUNNEL_HOP_PBR_PID ||
+	    x->path.hop[0].id != pid) {
+		route_error(ctx, x, 0x0001, 0, "another answers Identify by "
+			    "its PID %03xh, or none", pid);
+		x->pbr.route_cond = cond;
+		goto out;
+	}
+	if (route_error_set(x))
+		memset(&x->pbr.last_error, 0, sizeof(x->pbr.last_error));
+	x->pbr.route_cond = FMD_ROUTE_COND_NONE;
+	goto out;
+fail:
+	x->pbr.route_cond = (uint8_t)cond;
+	crawl_failed(&x->pbr.reach_retry);
+out:
+	fmd_route_set_free(&set);
+	free(plan.step);
+	free(plan.cell);
+}
+
+/*
+ * @x, behind another switch and reached out a port of it, by its PID from
+ * now on if it can be: with its routes written first where cxl-fmd writes
+ * routes and @x is read, and as the fabric has them otherwise
+ */
+static void crawl_reach(struct fmd_ctx *ctx, struct fmd_switch *x)
+{
+	if (route_due(ctx, x))
+		route_switch(ctx, x);
+	else
+		crawl_by_pid(ctx, x);
 }
 
 bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw)
@@ -1612,7 +2343,7 @@ static int crawl_port(struct fmd_ctx *ctx, struct fmd_switch *s,
 		if (!ctx->pbr.pass_left)
 			return -ENOSPC;
 		if (fmd_retry_due(&x->pbr.reach_retry))
-			crawl_by_pid(ctx, x);
+			crawl_reach(ctx, x);
 		return 0;
 	}
 
@@ -1713,10 +2444,18 @@ static int crawl_port(struct fmd_ctx *ctx, struct fmd_switch *s,
 		return 0;
 	}
 
-	if (crawl_by_pid_due(s, port, x))
+	/*
+	 * By its PID if the fabric routes it. Where cxl-fmd writes routes it
+	 * is read first, out the port: its routes are made of what it says of
+	 * its ports and its tables, and no PID is asked before it is routed.
+	 */
+	if (!route_managed(ctx) && crawl_by_pid_due(s, port, x))
 		crawl_by_pid(ctx, x);
 	fmd_switch_set_up(ctx, x);
 	crawl_spend(ctx, FMD_PBR_COST_READ);
+	if (route_managed(ctx) && crawl_by_pid_due(s, port, x) &&
+	    ctx->pbr.pass_left)
+		crawl_reach(ctx, x);
 	if (pbr_readable(x))
 		*found = x;
 	return 0;

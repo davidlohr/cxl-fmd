@@ -26,8 +26,38 @@
  *   request.
  * - Get PBR Link Partner Info for a port that has received no Link
  *   Partner Info VDM fails with Invalid Input.
+ * - Get DRT and Set DRT of a table the switch has not, or of entries past
+ *   the 4096 a table has, fail with Invalid Input, and so does a Set DRT
+ *   with an entry of the reserved Entry Type 11b: none of its entries is
+ *   written then. The reserved bits of an entry are not looked at, a
+ *   Routing Target is not checked to be a port the switch has, and the
+ *   Associated RGT Index of a switch with no RGT is 0.
+ * - A switch takes a request whose Message Payload is no longer than its
+ *   Maximum Supported Message Size (Identify), and answers Invalid Payload
+ *   Length for a longer one, as Table 8-216 has it; so does a switch that
+ *   is asked to tunnel one, the Fabric Crawl Out being a request to it:
+ *   6 bytes (Table 7-115) and the 12 of a CCI message header a hop. Its
+ *   Response Message Limit is what a test gives it (rsp_size), as its
+ *   Maximum Supported Message Size is (msg_size), and neither is read or
+ *   set by a command (0003h and 0004h are not modelled): "the component
+ *   shall limit the output payload size of commands with variably sized
+ *   outputs" to it (Section 8.2.10.1.3), and nothing says how for a
+ *   command that is asked for a number of entries. Here a response that
+ *   would be longer, at the switch that answers or with the 4 bytes of
+ *   Table 7-116 and a CCI message header at one that tunnelled the
+ *   request, is Invalid Input in its place. Such requests are counted
+ *   (over_size). A switch is made with 2^10 bytes for both, the most
+ *   there is; an FM that does not know better holds to 2^8, the least,
+ *   and a test of how it does gives the switches that.
+ * - With fm_route set, a reply along a hop by PID needs the PID of the FM
+ *   routed back to the first switch as well, by the switch that answers.
+ *   Nothing in the text has a reply go by that PID: it is for a test of
+ *   the entries an FM writes for its own PID, which nothing else here
+ *   would miss.
  */
 #include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,6 +74,15 @@
 #define WALK_NO_ENTRY	(-1)
 #define WALK_DROPPED	(-2)
 
+/*
+ * What a hop adds to a Message Payload: the request is the Management
+ * Command of a Fabric Crawl Out, at 6h of its payload (Table 7-115), and
+ * the response its Response Message, at 4h (Table 7-116), each with the 12
+ * bytes of a CCI message header (Figure 7-19)
+ */
+#define SIM_HOP_REQUEST		(0x6 + 12)
+#define SIM_HOP_RESPONSE	(0x4 + 12)
+
 /* the opcodes the simulator has */
 static const uint16_t sim_opcodes[] = {
 	0x0001,		/* Identify */
@@ -59,6 +98,8 @@ static const uint16_t sim_opcodes[] = {
 	0x5100,		/* Identify Switch Device */
 	0x5101,		/* Get Physical Port State */
 	0x5200,		/* Get Virtual CXL Switch Info */
+	0x5708,		/* Get DRT */
+	0x5709,		/* Set DRT */
 };
 #define SIM_NOPCODES (sizeof(sim_opcodes) / sizeof(sim_opcodes[0]))
 
@@ -217,10 +258,15 @@ int sim_walk(const struct sim_fabric *sim, int from, uint16_t dpid)
 	return WALK_DROPPED;
 }
 
-enum sim_reach sim_route(const struct sim_fabric *sim,
-			 const struct fmd_path *path, int *swp)
+static bool walk_to_fm(const struct sim_fabric *sim, int from);
+
+/*
+ * sim_route(), with the switches on the way in @at: at[i] is the one that
+ * is asked to make hop i, and the last is the one the request reaches
+ */
+static enum sim_reach route_hops(const struct sim_fabric *sim,
+				 const struct fmd_path *path, int *at, int *swp)
 {
-	int at[CXLMI_TUNNEL_MAX_HOPS + 1] = { 0 };
 	int len = fmd_path_len(path), i, sw = -1;
 	enum sim_reach reach = SIM_REACHED;
 
@@ -276,7 +322,8 @@ enum sim_reach sim_route(const struct sim_fabric *sim,
 		if (path->hop[j].type != CXLMI_TUNNEL_HOP_PBR_PID)
 			continue;
 		if (s->pid == SIM_PID_NONE ||
-		    sim_walk(sim, at[j + 1], s->pid) != at[j]) {
+		    sim_walk(sim, at[j + 1], s->pid) != at[j] ||
+		    (sim->fm_route && !walk_to_fm(sim, at[j + 1]))) {
 			reach = SIM_NO_RETURN;
 			break;
 		}
@@ -284,6 +331,14 @@ enum sim_reach sim_route(const struct sim_fabric *sim,
 	if (swp)
 		*swp = sw;
 	return reach;
+}
+
+enum sim_reach sim_route(const struct sim_fabric *sim,
+			 const struct fmd_path *path, int *swp)
+{
+	int at[CXLMI_TUNNEL_MAX_HOPS + 1] = { 0 };
+
+	return route_hops(sim, path, at, swp);
 }
 
 /*
@@ -745,6 +800,62 @@ static uint16_t cmd_vcs_info(const uint8_t *in, size_t in_size, uint8_t *out,
 	return RC_SUCCESS;
 }
 
+/* Get DRT (5708h): Tables 7-131, 7-132 and 7-133 */
+static uint16_t cmd_get_drt(const struct sim_switch *s, const uint8_t *in,
+			    size_t in_size, uint8_t *out, size_t *out_size)
+{
+	unsigned int drt, n, start;
+
+	if (in_size != 0x6)
+		return RC_INVALID_PAYLOAD_LEN;
+	drt = in[0x0];				/* DRT Index */
+	n = get16(in + 0x2);			/* Number of Entries */
+	start = get16(in + 0x4);		/* Start Entry */
+	if (drt >= s->ndrts || start + n > SIM_DRT_ENTRIES)
+		return RC_INVALID_INPUT;
+	out[0x0] = drt;				/* DRT Index */
+	put16(out + 0x2, n);			/* Number of Entries */
+	put16(out + 0x4, start);		/* Start Entry */
+	out[0x6] = 0;				/* Associated RGT Index */
+	for (unsigned int i = 0; i < n; i++) {
+		const struct sim_drt_entry *e = &s->drt[drt][start + i];
+
+		out[0x8 + 2 * i] = e->type & 0x3;	/* Entry Type, Bits[1:0] */
+		out[0x9 + 2 * i] = e->target;		/* Routing Target */
+	}
+	*out_size = 0x8 + 2 * n;
+	return RC_SUCCESS;
+}
+
+/* Set DRT (5709h): Tables 7-134 and 7-133. It has no output payload. */
+static uint16_t cmd_set_drt(struct sim_fabric *sim, struct sim_switch *s,
+			    const uint8_t *in, size_t in_size)
+{
+	unsigned int drt, n, start;
+
+	if (in_size < 0x6)
+		return RC_INVALID_PAYLOAD_LEN;
+	drt = in[0x0];				/* DRT Index */
+	n = get16(in + 0x2);			/* Number of Entries */
+	start = get16(in + 0x4);		/* Start Entry */
+	if (in_size != 0x6 + 2 * (size_t)n)
+		return RC_INVALID_PAYLOAD_LEN;
+	if (drt >= s->ndrts || start + n > SIM_DRT_ENTRIES)
+		return RC_INVALID_INPUT;
+	for (unsigned int i = 0; i < n; i++)
+		if ((in[0x6 + 2 * i] & 0x3) == 0x3)	/* "11b = Reserved" */
+			return RC_INVALID_INPUT;
+	for (unsigned int i = 0; i < n; i++) {
+		unsigned int dpid = start + i;
+
+		s->drt[drt][dpid].type = in[0x6 + 2 * i] & 0x3;
+		s->drt[drt][dpid].target = in[0x7 + 2 * i];
+		sim->routed[dpid / 64] |= 1ULL << (dpid % 64);
+	}
+	s->drt_writes++;
+	return RC_SUCCESS;
+}
+
 /* carry out a command that passed the gate, at @s */
 static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 			    bool primary, uint16_t opcode, const uint8_t *in,
@@ -783,6 +894,10 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_port_state(s, in, in_size, out, out_size);
 	case 0x5200:
 		return cmd_vcs_info(in, in_size, out, out_size);
+	case 0x5708:
+		return cmd_get_drt(s, in, in_size, out, out_size);
+	case 0x5709:
+		return cmd_set_drt(sim, s, in, in_size);
 	}
 	/* 5701h too: a Fabric Crawl Out of its own is not unwrapped */
 	sim->unmodelled++;
@@ -842,13 +957,14 @@ static void sim_handle(struct cxlmi_endpoint *ep,
 {
 	uint16_t opcode = req->command_set << 8 | req->command, rc;
 	struct sim_log_entry scratch, *log = &scratch;
+	int at[CXLMI_TUNNEL_MAX_HOPS + 1] = { 0 };
 	struct sim_fabric *sim = priv;
 	struct sim_fault *fault;
 	struct sim_switch *s;
 	enum sim_reach reach;
 	size_t out_size = 0;
 	bool primary;
-	int sw;
+	int sw, len;
 
 	(void)ep;
 
@@ -874,7 +990,8 @@ static void sim_handle(struct cxlmi_endpoint *ep,
 		return;
 	}
 
-	reach = sim_route(sim, &log->path, &sw);
+	reach = route_hops(sim, &log->path, at, &sw);
+	len = fmd_path_len(&log->path);
 	log->reach = reach;
 	log->sw = sw;
 	switch (reach) {
@@ -904,6 +1021,27 @@ static void sim_handle(struct cxlmi_endpoint *ep,
 	default:
 		sim->unmatched++;
 		sim_reply(rsp, log, RC_UNSUPPORTED, NULL, 0);
+		return;
+	}
+
+	/*
+	 * "The component shall return a response message with the 'Invalid
+	 * Payload Length' return code for all received request messages with
+	 * Message Payload Length that exceeds the maximum size advertised"
+	 * (Table 8-216): the first switch that has it so, the request being
+	 * the payload of a Fabric Crawl Out for each hop still to be made
+	 */
+	for (int j = 0; j <= len; j++) {
+		size_t size = req->payload_size +
+			      (size_t)(len - j) * SIM_HOP_REQUEST;
+
+		if (size <= (size_t)1 << sim->sw[at[j]].msg_size)
+			continue;
+		sim->over_size++;
+		if (reach == SIM_NO_RETURN)
+			sim_no_reply(sim, rsp);
+		else
+			sim_reply(rsp, log, RC_INVALID_PAYLOAD_LEN, NULL, 0);
 		return;
 	}
 
@@ -941,11 +1079,39 @@ static void sim_handle(struct cxlmi_endpoint *ep,
 			sim_reply(rsp, log, fault->rc, NULL, 0);
 		return;
 	}
+	if (fault && fault->action == SIM_FAULT_AS) {
+		/* at another switch, which answers it as its own */
+		if (fault->rc >= sim->nsw) {
+			sim_no_reply(sim, rsp);
+			return;
+		}
+		s = &sim->sw[fault->rc];
+		primary = sim_is_primary(sim, s);
+		for (int i = 0; !primary && i < SIM_NOPEN; i++)
+			primary |= sim_opcodes[i] == opcode;
+		if (!primary) {
+			s->refused++;
+			sim_reply(rsp, log, RC_UNSUPPORTED, NULL, 0);
+			return;
+		}
+		primary = sim_is_primary(sim, s);
+		fault = NULL;
+	}
 
 	s->requests++;
 	memset(sim->rsp, 0, sizeof(sim->rsp));
 	rc = sim_command(sim, s, primary, opcode, req->payload,
 			 req->payload_size, &out_size);
+	/* a response that is over the limit of a switch that is to send it */
+	for (int j = len; rc == RC_SUCCESS && j >= 0; j--) {
+		size_t size = out_size + (size_t)(len - j) * SIM_HOP_RESPONSE;
+
+		if (size <= (size_t)1 << sim->sw[at[j]].rsp_size)
+			continue;
+		sim->over_size++;
+		rc = RC_INVALID_INPUT;
+		out_size = 0;
+	}
 	if (reach == SIM_NO_RETURN || fault)
 		sim_no_reply(sim, rsp);
 	else
@@ -976,6 +1142,21 @@ void sim_free(struct sim_fabric *sim)
 	free(sim);
 }
 
+uint16_t sim_raw(struct sim_fabric *sim, int sw, uint16_t opcode,
+		 const uint8_t *in, size_t in_size, size_t *out_size)
+{
+	size_t size = 0;
+	uint16_t rc;
+
+	if (sw < 0 || sw >= sim->nsw)
+		return RC_INVALID_INPUT;
+	memset(sim->rsp, 0, sizeof(sim->rsp));
+	rc = sim_command(sim, &sim->sw[sw], true, opcode, in, in_size, &size);
+	if (out_size)
+		*out_size = rc == RC_SUCCESS ? size : 0;
+	return rc;
+}
+
 void sim_set_fm(struct sim_fabric *sim, const uint8_t fm_uuid[16])
 {
 	memcpy(sim->fm_uuid, fm_uuid, sizeof(sim->fm_uuid));
@@ -993,6 +1174,7 @@ int sim_add_switch(struct sim_fabric *sim, uint64_t serial)
 	s->device = 0x0d93;
 	s->serial = serial;
 	s->msg_size = 10;	/* 1024 bytes, the most there is */
+	s->rsp_size = 10;
 	s->pid = SIM_PID_NONE;
 	s->primary_pid = SIM_PID_NONE;
 	s->secondary_pid = SIM_PID_NONE;
@@ -1162,4 +1344,268 @@ const struct sim_log_entry *sim_last(const struct sim_fabric *sim)
 	if (!sim->nlog || sim->nlog > SIM_LOG_MAX)
 		return NULL;
 	return &sim->log[sim->nlog - 1];
+}
+
+/*
+ * Whether a message from the CCI of switch @from to the PID of the FM, the
+ * primary FM of the first switch, gets to the first switch, which the FM
+ * is on: as sim_walk() goes
+ */
+static bool walk_to_fm(const struct sim_fabric *sim, int from)
+{
+	uint16_t dpid = sim->sw[0].primary_pid;
+	int cur = from, drt = 0;
+
+	if (dpid >= SIM_PID_NONE)
+		return false;
+	for (int n = 0; n <= SIM_MAX_SWITCHES * SIM_MAX_PORTS; n++) {
+		const struct sim_switch *s = &sim->sw[cur];
+		const struct sim_drt_entry *e = &s->drt[drt][dpid];
+		const struct sim_port *out, *in;
+
+		if (!cur)
+			return true;
+		if (e->type != SIM_DRT_PORT)
+			return false;
+		out = find_port(s, e->target);
+		if (!port_linked(out))
+			return false;
+		cur = out->peer_sw;
+		in = find_port(&sim->sw[cur], out->peer_port);
+		if (!in)
+			return false;
+		drt = in->drt;
+	}
+	return false;
+}
+
+/*
+ * Whether the forwarding dependencies of the DRTs form a closed loop
+ * (Section 7.7.5.1). A channel is a link in one direction, by the port
+ * that sends; it depends on another if a switch sends a message with some
+ * DPID out the first, and the switch at its far end, which does not take
+ * that message, sends it on out the second, by the DRT of the port it came
+ * in. The first of a loop is in @sw and @port.
+ */
+static bool drt_cycle(const struct sim_fabric *sim, int *sw, uint8_t *port)
+{
+	enum { NCH = SIM_MAX_SWITCHES * SIM_MAX_PORTS };
+	static uint8_t dep[NCH][NCH], state[NCH];
+	static int stack[NCH], next[NCH];
+	uint16_t fm_pid = sim->nsw ? sim->sw[0].primary_pid : SIM_PID_NONE;
+
+	memset(dep, 0, sizeof(dep));
+	memset(state, 0, sizeof(state));
+	for (int y = 0; y < sim->nsw; y++) {
+		const struct sim_switch *s = &sim->sw[y];
+
+		for (int d = 0; d < s->ndrts; d++) {
+			for (int pid = 0; pid < SIM_PID_NONE; pid++) {
+				const struct sim_drt_entry *e = &s->drt[d][pid];
+				const struct sim_port *out, *in, *on;
+				const struct sim_switch *x;
+
+				if (e->type != SIM_DRT_PORT || s->pid == pid)
+					continue;
+				out = find_port(s, e->target);
+				if (!port_linked(out))
+					continue;
+				x = &sim->sw[out->peer_sw];
+				in = find_port(x, out->peer_port);
+				/* taken there: its own PID, or the FM's */
+				if (!in || x->pid == pid ||
+				    (!out->peer_sw && pid == fm_pid))
+					continue;
+				e = &x->drt[in->drt][pid];
+				if (e->type != SIM_DRT_PORT)
+					continue;
+				on = find_port(x, e->target);
+				if (!port_linked(on))
+					continue;
+				dep[y * SIM_MAX_PORTS + (out - s->port)]
+				   [out->peer_sw * SIM_MAX_PORTS +
+				    (on - x->port)] = 1;
+			}
+		}
+	}
+	/* depth first: a channel that is reached while it is being left */
+	for (int c = 0; c < NCH; c++) {
+		int top = 0;
+
+		if (state[c])
+			continue;
+		stack[0] = c;
+		next[c] = 0;
+		state[c] = 1;
+		while (top >= 0) {
+			int a = stack[top], b = next[a]++;
+
+			if (b == NCH) {
+				state[a] = 2;
+				top--;
+				continue;
+			}
+			if (!dep[a][b] || state[b] == 2)
+				continue;
+			if (state[b] == 1) {
+				*sw = a / SIM_MAX_PORTS;
+				*port = sim->sw[*sw].port[a % SIM_MAX_PORTS].num;
+				return true;
+			}
+			state[b] = 1;
+			next[b] = 0;
+			stack[++top] = b;
+		}
+	}
+	return false;
+}
+
+/* one more thing that does not hold: the first is kept in @why */
+static int broken(int n, char *why, size_t len, const char *fmt, ...)
+	__attribute__((format(printf, 4, 5)));
+static int broken(int n, char *why, size_t len, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (!n && why && len) {
+		va_start(ap, fmt);
+		vsnprintf(why, len, fmt, ap);
+		va_end(ap);
+	}
+	return n + 1;
+}
+
+/*
+ * One thing of the FM's that has a PID: a switch (@port NULL) or a port of
+ * one
+ */
+struct pid_owner {
+	int sw;
+	const struct sim_port *port;
+	uint16_t pid;
+};
+
+/*
+ * Whether @a and @b may both have the PID they have: only Fabric Ports of
+ * one switch may ("A fabric port may be assigned one PID that can be
+ * shared among multiple fabric ports", Section 7.7.13.4)
+ */
+static bool pid_shared_ok(const struct pid_owner *a, const struct pid_owner *b)
+{
+	return a->pid != b->pid ||
+	       (a->sw == b->sw && a->port && b->port &&
+		a->port->type == SIM_PORT_FABRIC &&
+		b->port->type == SIM_PORT_FABRIC);
+}
+
+/*
+ * How many pairs among the switches of the FM and their ports, and the FM
+ * itself, have one PID and may not; the first of them in @a and @b
+ */
+static int pid_duplicates(const struct sim_fabric *sim, struct pid_owner *a,
+			  struct pid_owner *b)
+{
+	static struct pid_owner own[1 + SIM_MAX_SWITCHES * (SIM_MAX_PORTS + 1)];
+	int n = 0, dup = 0;
+
+	if (sim->nsw && sim_is_primary(sim, &sim->sw[0]) &&
+	    sim->sw[0].primary_pid != SIM_PID_NONE)
+		own[n++] = (struct pid_owner) { -1, NULL,
+						sim->sw[0].primary_pid };
+	for (int i = 0; i < sim->nsw; i++) {
+		const struct sim_switch *s = &sim->sw[i];
+
+		if (!sim_is_primary(sim, s))
+			continue;
+		if (s->pid != SIM_PID_NONE)
+			own[n++] = (struct pid_owner) { i, NULL, s->pid };
+		for (int k = 0; k < s->nports; k++)
+			if (s->port[k].pid != SIM_PID_NONE)
+				own[n++] = (struct pid_owner) { i, &s->port[k],
+								s->port[k].pid };
+	}
+	for (int i = 0; i < n; i++) {
+		for (int k = i + 1; k < n; k++) {
+			if (pid_shared_ok(&own[i], &own[k]))
+				continue;
+			if (!dup++) {
+				*a = own[i];
+				*b = own[k];
+			}
+		}
+	}
+	return dup;
+}
+
+/* what @o is, for a message */
+static const char *pid_owner_name(const struct pid_owner *o, char *buf,
+				  size_t len)
+{
+	if (o->sw < 0)
+		snprintf(buf, len, "the FM");
+	else if (o->port)
+		snprintf(buf, len, "port %u of switch %d", o->port->num, o->sw);
+	else
+		snprintf(buf, len, "switch %d", o->sw);
+	return buf;
+}
+
+int sim_check_invariants(const struct sim_fabric *sim, char *why, size_t len)
+{
+	struct pid_owner a = { 0 }, b = { 0 };
+	char na[32], nb[32];
+	unsigned int kept = sim->nlog < SIM_LOG_MAX ? sim->nlog : SIM_LOG_MAX;
+	uint8_t port = 0;
+	int n = 0, sw = 0;
+
+	if (why && len)
+		why[0] = '\0';
+	if (sim->unmatched)
+		n = broken(n, why, len, "%u request(s) along a path that was "
+			   "not looked for", sim->unmatched);
+	if (sim->gated)
+		n = broken(n, why, len, "%u request(s) through a switch that "
+			   "is not the FM's", sim->gated);
+	for (int i = 0; i < sim->nsw; i++)
+		if (sim->sw[i].refused)
+			n = broken(n, why, len, "switch %d refused %u "
+				   "command(s) of an FM that is not its primary",
+				   i, sim->sw[i].refused);
+	/* a hop by PID that the DRTs did not carry there and back */
+	for (unsigned int i = 0; i < kept; i++) {
+		const struct sim_log_entry *e = &sim->log[i];
+		bool by_pid = false;
+
+		for (int h = 0; h < fmd_path_len(&e->path); h++)
+			by_pid |= e->path.hop[h].type == CXLMI_TUNNEL_HOP_PBR_PID;
+		if (by_pid && (e->reach == SIM_NO_ENTRY ||
+			       e->reach == SIM_DROPPED ||
+			       e->reach == SIM_NO_RETURN))
+			n = broken(n, why, len, "request %u (%04xh) to a PID "
+				   "that was not routed there and back", i,
+				   e->opcode);
+	}
+	if (drt_cycle(sim, &sw, &port))
+		n = broken(n, why, len, "the forwarding dependencies form a "
+			   "closed loop, through port %u of switch %d", port, sw);
+	/* one PID for two of the FM's: once, however many pairs there are */
+	if (pid_duplicates(sim, &a, &b))
+		n = broken(n, why, len, "the PID %03xh is that of %s and of %s",
+			   a.pid, pid_owner_name(&a, na, sizeof(na)),
+			   pid_owner_name(&b, nb, sizeof(nb)));
+	/* a switch that is routed to is routed back from */
+	for (int i = 1; i < sim->nsw; i++) {
+		const struct sim_switch *s = &sim->sw[i];
+
+		if (!sim_is_primary(sim, s) || s->pid == SIM_PID_NONE ||
+		    sim_walk(sim, 0, s->pid) != i)
+			continue;
+		if (sim_walk(sim, i, sim->sw[0].pid) != 0)
+			n = broken(n, why, len, "switch %d does not route the "
+				   "PID of the first switch back to it", i);
+		if (!walk_to_fm(sim, i))
+			n = broken(n, why, len, "switch %d does not route the "
+				   "PID of the FM back to the first switch", i);
+	}
+	return n;
 }

@@ -703,6 +703,28 @@ struct fmd_pbr_error {
 };
 
 /*
+ * Why a switch behind another, which this FM is the primary FM of, is not
+ * reached by its PID though cxl-fmd writes routes (--pbr-manage): what the
+ * last try to route it ended on, see fmd_pbr_sync(). The names are
+ * cxl-fmd's.
+ */
+enum fmd_route_cond {
+	FMD_ROUTE_COND_NONE,
+	/*
+	 * An entry it needs is for a PID that is not this FM's alone, and
+	 * is not what cxl-fmd would write: left as it is
+	 */
+	FMD_ROUTE_COND_CONFLICT,
+	/*
+	 * An entry could not be read or written, or the switch did not
+	 * answer by its PID once they all were: tried again later
+	 */
+	FMD_ROUTE_COND_UNVERIFIED,
+	/* fmd_route_check() refuses the routes: none is written */
+	FMD_ROUTE_COND_CYCLE,
+};
+
+/*
  * CXL Switch
  *
  * Children: fmd_port nodes (both USPs and DSPs in component tree)
@@ -801,6 +823,12 @@ struct fmd_switch {
 		 * (fmd_pbr_sync())
 		 */
 		struct fmd_retry reach_retry;
+		/*
+		 * What the last try to route it ended on (enum
+		 * fmd_route_cond): last_error then names the command, the
+		 * switch and the entry of its DPID Routing Table
+		 */
+		uint8_t route_cond;
 		struct fmd_pbr_error last_error;
 		/*
 		 * A claim (fmd_pbr_claim()) left it with no primary FM: when
@@ -2202,6 +2230,8 @@ struct fmd_ctx {
 			char sw[FMD_MAX_ID_LEN];
 			int port;
 		} cursor;
+		/* said once: no route is written without a journal */
+		bool no_journal_said;
 	} pbr;
 };
 
@@ -2815,6 +2845,22 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task);
 int fmd_journal_pbr_claim(struct fmd_ctx *ctx, const char *id,
 			  const struct fmd_switch *sw, uint16_t assigned_pid);
 /*
+ * Set DRT (5709h) of @sw, about to be sent along the switch's path: the @n
+ * entries from @start of its DPID Routing Table @drt become @entries, and
+ * were @replaced as last read. It ends FMD_DRT_DONE if the switch returned
+ * Success, FMD_DRT_FAILED if it returned anything else, and
+ * FMD_DRT_UNKNOWN if no response was read: the entries are read again
+ * before anything more is made of them (fmd_pbr_sync()).
+ */
+#define FMD_DRT_DONE    "done"
+#define FMD_DRT_FAILED  "failed"
+#define FMD_DRT_UNKNOWN "unknown"
+int fmd_journal_pbr_drt(struct fmd_ctx *ctx, const char *id,
+			const struct fmd_switch *sw, uint8_t drt, uint16_t start,
+			unsigned int n,
+			const struct cxlmi_cmd_fmapi_drt_entry *entries,
+			const struct cxlmi_cmd_fmapi_drt_entry *replaced);
+/*
  * The operation of record @id is over, @result saying how: written, not
  * synced (a record lost only has a restart look again). Nothing for an @id
  * with no record.
@@ -2946,8 +2992,13 @@ void fmd_pbr_cleanup(struct fmd_ctx *ctx);
  * Table 8-304), with the FM PID of --fm-pid, the FM UUID, and as Assigned
  * PID the PID the switch has, which it keeps; for a switch that has none,
  * the lowest PID of --pbr-pids that is not in use (fmd_pbr_pid_map(),
- * fmd_pid_alloc()). It is sent along the switch's path, after its record
- * (fmd_journal_pbr_claim()) is synced.
+ * fmd_pid_alloc()) and that no DPID Routing Table of a switch this FM
+ * reads has a valid entry for: each such table is asked for the entry (Get
+ * DRT, 5708h) before the claim. An entry for a PID that nothing known has
+ * is the route to something cxl-fmd does not see, and a PID this FM
+ * assigned would be its own to write the entries of. The claim is sent
+ * along the switch's path, after its record (fmd_journal_pbr_claim()) is
+ * synced.
  *
  * Nothing is sent, and nothing recorded: without --pbr-manage; to a
  * switch with a primary FM, or reached through no endpoint (a mock's);
@@ -2961,8 +3012,9 @@ void fmd_pbr_cleanup(struct fmd_ctx *ctx);
  * Table 8-304 has no operation that gives one up. The caller reads
  * Identify PBR Component again, and ends the record on what it shows
  * (FMD_CLAIM_DONE, FMD_CLAIM_LOST, FMD_CLAIM_FAILED). Returns 1 if the
- * switch is not to be claimed, and -EIO if the record could not be
- * written.
+ * switch is not to be claimed, -EIO if the record could not be written,
+ * and -EAGAIN if a table could not be read for now, so that no PID is
+ * known to be free: the caller tries again later (claim_retry).
  */
 int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 		  size_t len, int *cmd_rc);
@@ -3108,7 +3160,25 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
  *
  * A switch found before that is this FM's, has a PID and is still reached
  * out a port is tried by its PID again, from the port it was found
- * through. What fails is tried again at later passes with backoff (lp_retry
+ * through.
+ *
+ * Under --pbr-manage, and with a journal, a switch that is read is routed
+ * before it is asked by its PID: the DRT entries it needs, as
+ * fmd_route_compute() gives them, are read (Get DRT, 5708h) and those that
+ * are missing written (Set DRT, 5709h), each with a record
+ * (fmd_journal_pbr_drt()), far side first: on the switch its entries for
+ * the PID of the FM and of the switch on the endpoint, then its PID on
+ * each switch from the one it is behind back to the one on the endpoint.
+ * It is then asked Identify PBR Component by its PID, and reached by it.
+ * An entry that is valid and is another, for a PID that is this FM's
+ * alone, is adopted if it goes out a link both ends agree on, the routes
+ * with it pass fmd_route_check() and the switch answers by it, and written
+ * over otherwise; one for a PID that is not this FM's alone is never
+ * written. Why a switch is not routed is its pbr.route_cond, and the
+ * switch, the DRT and the entry are in its pbr.last_error. Nothing is
+ * written, nor read of a DRT, without --pbr-manage.
+ *
+ * What fails is tried again at later passes with backoff (lp_retry
  * of the port, reach_retry of the switch), and never given up, but for a
  * switch that was sent a claim that could not be kept for it, and for one
  * that cannot be added as a component has its name.
@@ -3118,6 +3188,15 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
  * the first. Returns how many switches it added.
  */
 int fmd_pbr_sync(struct fmd_ctx *ctx);
+
+/*
+ * Get DRT (5708h, CXL r4.0 Tables 7-131 to 7-133) of @sw, along its path:
+ * the @n entries from @start of its DPID Routing Table @drt, into @entries,
+ * in as many commands as the switch's Message Payload limit asks for.
+ * Returns what libcxlmi returned of the first that failed, 0 if none did.
+ */
+int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
+		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries);
 
 /*
  * Whether @sw, a switch of the topology, is still where its path leads:

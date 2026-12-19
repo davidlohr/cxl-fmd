@@ -23692,6 +23692,17 @@ static struct sim_fabric *sim_line(struct cxlmi_endpoint *ep, int n)
 	return sim;
 }
 
+/*
+ * Every switch of @sim takes and gives a Message Payload of 256 bytes, the
+ * least there is, and all that an FM that was not told more can count on:
+ * a request or a response of cxl-fmd's that is over it is refused
+ */
+static void sim_small(struct sim_fabric *sim)
+{
+	for (int i = 0; i < sim->nsw; i++)
+		sim->sw[i].msg_size = sim->sw[i].rsp_size = 8;
+}
+
 /* every switch of @sim is the test FM's, with the PID SIM_PID + its index */
 static void sim_own_all(struct sim_fabric *sim)
 {
@@ -26164,6 +26175,14 @@ static void test_crawl_claim(void)
 	for (int mode = 0; mode < 3; mode++) {
 		/* 002h is the first that nothing has: the FM has 001h */
 		uint16_t pid = mode == 1 ? 0x002 : SIM_PID + 1;
+		/*
+		 * One that has its PID when it is found is routed, and
+		 * reached by its PID, in the pass that claims it; one that is
+		 * assigned its PID when the pass ends, in the next
+		 */
+		const struct fmd_path at = mode == 1 ? out4 :
+			(struct fmd_path)FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						    pid });
 		const struct sim_log_entry *e;
 		struct fmd_switch *s0, *s1;
 		struct cxlmi_endpoint *ep;
@@ -26225,7 +26244,7 @@ static void test_crawl_claim(void)
 		      s1->pbr.id.pid == pid && !fmd_pbr_observe_only(s1) &&
 		      s1->pbr.ident_valid && s1->pbr.targets_valid &&
 		      s1->pbr.ntargets == 4 && crawl_ports(s1) == 4 &&
-		      crawl_behind(s1, s0, 4, &out4),
+		      crawl_behind(s1, s0, 4, &at),
 		      "mode %d: the second: owner %d, state %d, PID %03xh, %d "
 		      "port(s), behind %s port %u", mode, s1->pbr.owner,
 		      s1->pbr.state, s1->pbr.id.pid, crawl_ports(s1),
@@ -26240,7 +26259,9 @@ static void test_crawl_claim(void)
 		/* the record: where, what it had and what it is given; ended */
 		journal_size(dir, text, sizeof(text));
 		CHECK(journal_count(dir, "\"kind\":\"pbr_claim\"") == 1 &&
-		      journal_count(dir, "\"result\":\"done\"") == 1 &&
+		      /* and the three Set DRTs that route it, each done */
+		      journal_count(dir, "\"result\":\"done\"") ==
+		      (mode == 1 ? 1 : 4) &&
 		      !fmd_journal_open_ops(ctx) &&
 		      strstr(text, "\"path\":\"PBR_PORT 4\"") &&
 		      strstr(text, mode == 1 ? "\"assigned_pid\":2" :
@@ -26262,7 +26283,7 @@ static void test_crawl_claim(void)
 		rc = fmd_rescan(ctx);
 		CHECK(rc == 0 && crawl_switch(ctx, 1) == s1 &&
 		      !crawl_count(sim, n0, SIM_ANY, 0x0701, NULL) &&
-		      crawl_count(sim, n0, 1, 0x5703, &out4) >= 1 &&
+		      crawl_count(sim, n0, 1, 0x5703, &at) >= 1 &&
 		      s1->pbr.owner == FMD_PBR_SELF &&
 		      s1->pbr.state == FMD_PBR_STATE_READ &&
 		      journal_count(dir, "\"kind\":\"pbr_claim\"") == 1,
@@ -26289,6 +26310,9 @@ next:
 static void test_crawl_claim_retry(void)
 {
 	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	/* once claimed and read it is routed, and reached by its PID */
+	const struct fmd_path pid1 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						SIM_PID + 1 });
 	int before = failures;
 
 	for (int mode = 0; mode < 2; mode++) {
@@ -26356,7 +26380,7 @@ static void test_crawl_claim_retry(void)
 		s1 = crawl_switch(ctx, 1);
 		CHECK(s1 && s1->pbr.owner == FMD_PBR_SELF &&
 		      s1->pbr.state == FMD_PBR_STATE_READ &&
-		      crawl_ports(s1) == 4 && crawl_behind(s1, s0, 4, &out4) &&
+		      crawl_ports(s1) == 4 && crawl_behind(s1, s0, 4, &pid1) &&
 		      !s1->pbr.claim_id[0] && !ctx->pbr.npending &&
 		      !s1->pbr.last_error.opcode &&
 		      !s1->pbr.claim_retry.failures,
@@ -26369,7 +26393,8 @@ static void test_crawl_claim_retry(void)
 		      (mode == 0 ? 2 : 1) && claim_took(sim, 1, SIM_PID + 1) &&
 		      journal_count(dir, "\"kind\":\"pbr_claim\"") ==
 		      (mode == 0 ? 2 : 1) &&
-		      journal_count(dir, "\"result\":\"done\"") == 1 &&
+		      /* the claim, and the three Set DRTs that route it */
+		      journal_count(dir, "\"result\":\"done\"") == 4 &&
 		      !fmd_journal_open_ops(ctx),
 		      "mode %d: a re-scan: %u claim(s) in all, %d record(s), %d "
 		      "done, %d open", mode,
@@ -26406,6 +26431,19 @@ static void test_crawl_claim_through(void)
 	int before = failures;
 
 	for (int mode = 0; mode < 4; mode++) {
+		/*
+		 * A switch that is claimed, and has a PID, is routed and
+		 * reached by its PID once it is read: what is behind it is
+		 * claimed, and read, through its PID and out its port
+		 */
+		const uint16_t pid1 = mode == 2 ? 0x002 : SIM_PID + 1;
+		const struct fmd_path by1 = FMD_PATH(
+			{ CXLMI_TUNNEL_HOP_PBR_PID, pid1 });
+		const struct fmd_path by1out5 = FMD_PATH(
+			{ CXLMI_TUNNEL_HOP_PBR_PID, pid1 },
+			{ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+		const struct fmd_path by2 = FMD_PATH(
+			{ CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
 		struct cxlmi_endpoint *ep;
 		struct fmd_switch *s[3];
 		struct sim_fabric *sim;
@@ -26468,17 +26506,19 @@ static void test_crawl_claim_through(void)
 				      claim_is(claim_entry(sim, 0, 1, 0x0701, 1),
 					       &out5, SIM_PID + 1) &&
 				      claim_is(claim_entry(sim, 0, 2, 0x0701, 1),
-					       &out55, SIM_PID + 2) &&
+					       &by1out5, SIM_PID + 2) &&
+				      crawl_behind(s[1], s[0], 5, &by1) &&
 				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL)
 				      == 2 && claim_took(sim, 1, SIM_PID + 1) &&
 				      claim_took(sim, 2, SIM_PID + 2) &&
 				      s[1]->pbr.state == FMD_PBR_STATE_READ &&
 				      s[2]->pbr.owner == FMD_PBR_SELF &&
 				      s[2]->pbr.state == FMD_PBR_STATE_READ &&
-				      crawl_behind(s[2], s[1], 5, &out55) &&
+				      crawl_behind(s[2], s[1], 5, &by2) &&
 				      crawl_ports(s[2]) == 4 &&
+				      /* 2 claims, and 3 + 4 Set DRTs */
 				      journal_count(dir, "\"result\":\"done\"")
-				      == 2 && !fmd_journal_open_ops(ctx),
+				      == 9 && !fmd_journal_open_ops(ctx),
 				      "mode 1: pass %d: %d, %u claim(s), the "
 				      "third %s, %d done", pass, rc,
 				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
@@ -26491,7 +26531,9 @@ static void test_crawl_claim_through(void)
 				      claim_took(sim, 1, 0x002) &&
 				      s[1]->pbr.owner == FMD_PBR_SELF &&
 				      s[1]->pbr.state == FMD_PBR_STATE_READ &&
-				      crawl_behind(s[1], s[0], 5, &out5),
+				      /* routed by the pass after its claim */
+				      crawl_behind(s[1], s[0], 5,
+						   pass ? &by1 : &out5),
 				      "mode 2: pass %d: the second: owner %d, "
 				      "state %d, PID %03xh", pass,
 				      s[1]->pbr.owner, s[1]->pbr.state,
@@ -26508,14 +26550,15 @@ static void test_crawl_claim_through(void)
 				}
 				CHECK(s[2] && rc > 0 &&
 				      claim_is(claim_entry(sim, 0, 2, 0x0701, 1),
-					       &out55, 0x003) &&
+					       &by1out5, 0x003) &&
 				      claim_took(sim, 2, 0x003) &&
 				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL)
 				      == 2 && s[2]->pbr.owner == FMD_PBR_SELF &&
 				      s[2]->pbr.state == FMD_PBR_STATE_READ &&
-				      crawl_behind(s[2], s[1], 5, &out55) &&
+				      crawl_behind(s[2], s[1], 5, &by1out5) &&
+				      /* 2 claims, and 3 Set DRTs for the second */
 				      journal_count(dir, "\"result\":\"done\"")
-				      == 2 && !fmd_journal_open_ops(ctx),
+				      == 5 && !fmd_journal_open_ops(ctx),
 				      "mode 2: pass 1: %d, the third %s, PID "
 				      "%03xh, %u claim(s)", rc,
 				      s[2] ? "found" : "not found",
@@ -26596,8 +26639,11 @@ static void test_crawl_claim_pid(void)
 	      !s[2]->pbr.pid_conflict &&
 	      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) == 2 &&
 	      journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
-	      journal_count(dir, "\"result\":\"done\"") == 2 &&
-	      !fmd_journal_open_ops(ctx),
+	      /* and the 3 Set DRTs that route the one that kept its PID */
+	      journal_count(dir, "\"result\":\"done\"") == 5 &&
+	      journal_count(dir, "\"kind\":\"pbr_drt\"") == 3 &&
+	      sim->sw[3].drt_writes == 2 && !sim->sw[1].drt_writes &&
+	      !sim->sw[2].drt_writes && !fmd_journal_open_ops(ctx),
 	      "the other FM's: sent %u command(s); %u claim(s), %d record(s)",
 	      sim->sw[2].requests, crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
 	      journal_count(dir, "\"kind\":\"pbr_claim\""));
@@ -26732,6 +26778,9 @@ next:
 static void test_crawl_claim_moved(void)
 {
 	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	/* a switch that is claimed and read is routed, and reached by its PID */
+	const struct fmd_path by2 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					       SIM_PID + 2 });
 	int before = failures;
 
 	for (int mode = 0; mode < 3; mode++) {
@@ -26812,7 +26861,7 @@ static void test_crawl_claim_moved(void)
 		      crawl_count(sim, n0, 1, 0, NULL), sim->sw[1].primary_pid);
 		if (mode == 0) {
 			/* S2: asked who it is first, and claimed as itself */
-			CHECK(s2 && crawl_behind(s2, s0, 4, &out4) &&
+			CHECK(s2 && crawl_behind(s2, s0, 4, &by2) &&
 			      crawl_first(sim, n0, 2) == 0x0001 &&
 			      crawl_count(sim, n0, 2, 0x0701, NULL) == 1 &&
 			      claim_is(claim_entry(sim, n0, 2, 0x0701, 1),
@@ -26829,10 +26878,13 @@ static void test_crawl_claim_moved(void)
 			      crawl_first(sim, n0, 2),
 			      crawl_count(sim, n0, 2, 0x0701, NULL),
 			      sim->sw[2].pid);
-			/* one record for each: failed, and done */
+			/*
+			 * one record for each: failed, and done; and done
+			 * are the 3 Set DRTs that route S2
+			 */
 			CHECK(journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
 			      journal_count(dir, "\"result\":\"failed\"") == 1 &&
-			      journal_count(dir, "\"result\":\"done\"") == 1 &&
+			      journal_count(dir, "\"result\":\"done\"") == 4 &&
 			      !fmd_journal_open_ops(ctx),
 			      "mode 0: %d record(s), %d failed, %d done",
 			      journal_count(dir, "\"kind\":\"pbr_claim\""),
@@ -26919,13 +26971,21 @@ static void test_crawl_claim_same_serial(void)
 	      sim->sw[2].primary_pid == SIM_PID_NONE &&
 	      !crawl_count(sim, 0, 2, 0x0701, NULL) &&
 	      journal_count(dir, "\"kind\":\"pbr_claim\"") == 1 &&
-	      journal_count(dir, "\"result\":\"done\"") == 1 &&
+	      /*
+	       * the claim of S1, and the 3 Set DRTs that route each of S1
+	       * and S3, which is this FM's as the star is made
+	       */
+	      journal_count(dir, "\"result\":\"done\"") == 7 &&
+	      journal_count(dir, "\"kind\":\"pbr_drt\"") == 6 &&
+	      !sim->sw[2].drt_writes &&
 	      !fmd_journal_open_ops(ctx) && !ctx->pbr.npending,
 	      "the switch with a serial number that is taken: sent %u "
 	      "command(s), %u of them a claim; it has the primary FM %03xh; "
-	      "%d record(s)", sim->sw[2].requests,
+	      "%d record(s), %d done, %d Set DRT", sim->sw[2].requests,
 	      crawl_count(sim, 0, 2, 0x0701, NULL), sim->sw[2].primary_pid,
-	      journal_count(dir, "\"kind\":\"pbr_claim\""));
+	      journal_count(dir, "\"kind\":\"pbr_claim\""),
+	      journal_count(dir, "\"result\":\"done\""),
+	      journal_count(dir, "\"kind\":\"pbr_drt\""));
 	CHECK(p5->lp_retry.failures == FMD_RETRY_MAX,
 	      "port 5: %u failure(s)", p5->lp_retry.failures);
 
@@ -26948,6 +27008,1844 @@ out:
 	       before);
 }
 
+/*
+ * The simulator's Get DRT (5708h) and Set DRT (5709h): CXL r4.0 Tables
+ * 7-131 to 7-134. An entry is two bytes, the Entry Type in Bits[1:0] of
+ * the first and the Routing Target in the second (Table 7-133); the list
+ * is at 8h of the Get DRT response and at 6h of the Set DRT request.
+ */
+static void test_sim_drt(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	uint8_t sbuf[sizeof(struct cxlmi_cmd_fmapi_set_drt_req) + 3 * 2] = { 0 };
+	uint8_t gbuf[sizeof(struct cxlmi_cmd_fmapi_get_drt_rsp) + 4 * 2];
+	struct cxlmi_cmd_fmapi_set_drt_req *set = (void *)sbuf;
+	struct cxlmi_cmd_fmapi_get_drt_rsp *got = (void *)gbuf;
+	struct cxlmi_cmd_fmapi_get_drt_req get = { 0 };
+	const struct sim_log_entry *e;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	int before = failures, n;
+	struct fmd_ctx *ctx;
+	uint16_t cel[64];
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+
+	/* three entries from 100h: a port, none, and an RGT index */
+	set->drt_index = 0;
+	set->num_entries = 3;
+	set->start_entry = 0x100;
+	set->drt_entry_list[0].entry_type = 1;
+	set->drt_entry_list[0].routing_target = 5;
+	set->drt_entry_list[2].entry_type = 2;
+	set->drt_entry_list[2].routing_target = 7;
+	n = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, set);
+	CHECK(!n && sim->sw[0].drt_writes == 1 &&
+	      sim->sw[0].drt[0][0x100].type == SIM_DRT_PORT &&
+	      sim->sw[0].drt[0][0x100].target == 5 &&
+	      sim->sw[0].drt[0][0x101].type == SIM_DRT_INVALID &&
+	      sim->sw[0].drt[0][0x102].type == SIM_DRT_RGT &&
+	      sim->sw[0].drt[0][0x102].target == 7 &&
+	      sim->sw[0].drt[0][0x0ff].type == SIM_DRT_INVALID &&
+	      sim->sw[0].drt[0][0x103].type == SIM_DRT_INVALID,
+	      "5709h %d: %u write(s), entry 100h of type %u to %u", n,
+	      sim->sw[0].drt_writes, sim->sw[0].drt[0][0x100].type,
+	      sim->sw[0].drt[0][0x100].target);
+	/* the request as Table 7-134 has it */
+	e = sim_last(sim);
+	CHECK(e && e->opcode == 0x5709 && e->payload_size == 6 + 3 * 2 &&
+	      e->payload[0] == 0 && e->payload[1] == 0 && e->payload[2] == 3 &&
+	      e->payload[3] == 0 && e->payload[4] == 0x00 &&
+	      e->payload[5] == 0x01 && e->payload[6] == 0x01 &&
+	      e->payload[7] == 5 && e->payload[10] == 0x02 &&
+	      e->payload[11] == 7,
+	      "5709h: a request of %zu byte(s)", e ? e->payload_size : 0);
+
+	/* read back, with the entry before them: Table 7-132 */
+	get.drt_index = 0;
+	get.num_entries = 4;
+	get.start_entry = 0x0ff;
+	memset(gbuf, 0xa5, sizeof(gbuf));
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(!n && got->drt_index == 0 && got->num_entries == 4 &&
+	      got->start_entry == 0x0ff && got->rgt_index == 0 &&
+	      got->drt_entry_list[0].entry_type == 0 &&
+	      got->drt_entry_list[1].entry_type == 1 &&
+	      got->drt_entry_list[1].routing_target == 5 &&
+	      got->drt_entry_list[2].entry_type == 0 &&
+	      got->drt_entry_list[3].entry_type == 2 &&
+	      got->drt_entry_list[3].routing_target == 7,
+	      "5708h %d: %u entries from %03xh, the second of type %u to %u",
+	      n, got->num_entries, got->start_entry,
+	      got->drt_entry_list[1].entry_type,
+	      got->drt_entry_list[1].routing_target);
+	e = sim_last(sim);
+	CHECK(e && e->opcode == 0x5708 && e->payload_size == 6 &&
+	      e->payload[0] == 0 && e->payload[1] == 0 && e->payload[2] == 4 &&
+	      e->payload[3] == 0 && e->payload[4] == 0xff && e->payload[5] == 0,
+	      "5708h: a request of %zu byte(s)", e ? e->payload_size : 0);
+	/* what a test sets is read as well */
+	sim_drt_set(sim, 0, 0, 0x0ff, SIM_DRT_PORT, 4);
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(!n && got->drt_entry_list[0].entry_type == 1 &&
+	      got->drt_entry_list[0].routing_target == 4,
+	      "5708h %d of an entry a test set: type %u", n,
+	      got->drt_entry_list[0].entry_type);
+
+	/* a table it has not, and one it has: each has its own entries */
+	set->drt_index = 1;
+	get.drt_index = 1;
+	n = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, set);
+	CHECK(n == CXLMI_RET_INPUT && sim->sw[0].drt_writes == 1,
+	      "5709h of a DRT it has not: %d", n);
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(n == CXLMI_RET_INPUT, "5708h of a DRT it has not: %d", n);
+	sim_set_drts(sim, 0, 2);
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(!n && got->drt_index == 1 &&
+	      got->drt_entry_list[1].entry_type == 0,
+	      "5708h %d of a second DRT: entry 100h of type %u", n,
+	      got->drt_entry_list[1].entry_type);
+	n = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, set);
+	CHECK(!n && sim->sw[0].drt[1][0x100].type == SIM_DRT_PORT &&
+	      sim->sw[0].drt_writes == 2, "5709h %d of a second DRT", n);
+
+	/* "A DRT has 4096 entries" */
+	get.drt_index = 0;
+	get.num_entries = 2;
+	get.start_entry = 4095;
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(n == CXLMI_RET_INPUT, "5708h past the last entry: %d", n);
+	get.num_entries = 1;
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(!n && got->num_entries == 1, "5708h of the last entry: %d", n);
+	set->drt_index = 0;
+	set->start_entry = 4094;
+	n = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, set);
+	CHECK(n == CXLMI_RET_INPUT && sim->sw[0].drt_writes == 2 &&
+	      sim->sw[0].drt[0][4094].type == SIM_DRT_INVALID,
+	      "5709h past the last entry: %d", n);
+
+	/*
+	 * What libcxlmi does not send. An entry of the Entry Type "11b =
+	 * Reserved", the second of three: Invalid Input, and none of the
+	 * entries is written. And a payload that is not the 6 bytes and the
+	 * entries it counts: one entry more, one less, and not all of the 6
+	 * bytes are Invalid Payload Length, and nothing is written.
+	 */
+	{
+		static const uint8_t raw[6 + 4 * 2] = {
+			0, 0, 3, 0, 0x00, 0x02, 1, 5, 0, 0, 2, 7, 1, 4 };
+		static const uint8_t rsvd[6 + 3 * 2] = {
+			0, 0, 3, 0, 0x00, 0x02, 1, 5, 3, 0, 2, 7 };
+		uint16_t rc[4];
+
+		rc[0] = sim_raw(sim, 0, 0x5709, rsvd, sizeof(rsvd), NULL);
+		CHECK(rc[0] == CXLMI_RET_INPUT && sim->sw[0].drt_writes == 2 &&
+		      sim->sw[0].drt[0][0x200].type == SIM_DRT_INVALID &&
+		      sim->sw[0].drt[0][0x201].type == SIM_DRT_INVALID &&
+		      sim->sw[0].drt[0][0x202].type == SIM_DRT_INVALID,
+		      "5709h with an entry of the reserved type: %04xh, %u "
+		      "write(s), entry 200h of type %u", rc[0],
+		      sim->sw[0].drt_writes, sim->sw[0].drt[0][0x200].type);
+		rc[0] = sim_raw(sim, 0, 0x5709, raw, 6 + 4 * 2, NULL);
+		rc[1] = sim_raw(sim, 0, 0x5709, raw, 6 + 2 * 2, NULL);
+		rc[2] = sim_raw(sim, 0, 0x5709, raw, 5, NULL);
+		CHECK(rc[0] == 0x16 && rc[1] == 0x16 && rc[2] == 0x16 &&
+		      sim->sw[0].drt_writes == 2 &&
+		      sim->sw[0].drt[0][0x200].type == SIM_DRT_INVALID &&
+		      sim->sw[0].drt[0][0x203].type == SIM_DRT_INVALID,
+		      "5709h of another length than its entries: %04xh, %04xh "
+		      "and %04xh, %u write(s)", rc[0], rc[1], rc[2],
+		      sim->sw[0].drt_writes);
+		rc[3] = sim_raw(sim, 0, 0x5709, raw, 6 + 3 * 2, NULL);
+		CHECK(!rc[3] && sim->sw[0].drt_writes == 3 &&
+		      sim->sw[0].drt[0][0x200].type == SIM_DRT_PORT &&
+		      sim->sw[0].drt[0][0x202].target == 7 &&
+		      sim->sw[0].drt[0][0x203].type == SIM_DRT_INVALID,
+		      "5709h of the length of its entries: %04xh", rc[3]);
+		rc[0] = sim_raw(sim, 0, 0x5708, raw, 5, NULL);
+		rc[1] = sim_raw(sim, 0, 0x5708, raw, 7, NULL);
+		CHECK(rc[0] == 0x16 && rc[1] == 0x16,
+		      "5708h of another length than 6: %04xh and %04xh", rc[0],
+		      rc[1]);
+	}
+
+	/*
+	 * The Message Payload a switch gives, once that is 256 bytes: 8 and
+	 * 124 entries, and with a hop the 16 bytes that takes, so 116. And
+	 * the one it takes, once that is 256 bytes too: 6 and 125 entries, or
+	 * with a hop, which takes 18, 116.
+	 */
+	{
+		DEFINE_CXLMI_TUNNEL(hop, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+		static uint8_t gbig[8 + 130 * 2], sbig[6 + 130 * 2];
+		struct cxlmi_cmd_fmapi_get_drt_rsp *g = (void *)gbig;
+		struct cxlmi_cmd_fmapi_set_drt_req *st = (void *)sbig;
+		int rc[4];
+
+		get.drt_index = 0;
+		get.start_entry = 0x400;
+		get.num_entries = 125;
+		/* 1024 bytes are given as the switch is made */
+		rc[2] = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, g);
+		sim->sw[0].rsp_size = 8;
+		rc[1] = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, g);
+		get.num_entries = 124;
+		rc[0] = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &get, g);
+		CHECK(!rc[0] && rc[1] == CXLMI_RET_INPUT && !rc[2] &&
+		      sim->over_size == 1,
+		      "5708h of 125 entries, and of 125 and of 124 from a switch "
+		      "that gives 256 bytes: %d, %d and %d, %u over the size",
+		      rc[2], rc[1], rc[0], sim->over_size);
+
+		st->drt_index = 0;
+		st->start_entry = 0x400;
+		st->num_entries = 126;
+		for (int i = 0; i < 130; i++) {
+			st->drt_entry_list[i].entry_type = 1;
+			st->drt_entry_list[i].routing_target = 4;
+		}
+		/* 1024 bytes are taken as the switch is made */
+		rc[0] = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, st);
+		sim->sw[0].msg_size = 8;
+		st->start_entry = 0x500;
+		rc[1] = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, st);
+		st->num_entries = 125;
+		rc[2] = cxlmi_cmd_fmapi_set_drt(ep, CXLMI_NO_TUNNEL, st);
+		CHECK(!rc[0] && rc[1] == CXLMI_RET_PAYLOADLEN && !rc[2] &&
+		      sim->over_size == 2 &&
+		      sim->sw[0].drt[0][0x400 + 125].type == SIM_DRT_PORT &&
+		      sim->sw[0].drt[0][0x500 + 124].type == SIM_DRT_PORT &&
+		      sim->sw[0].drt[0][0x500 + 125].type == SIM_DRT_INVALID,
+		      "5709h of 126 entries, and of 126 and of 125 to a switch "
+		      "that takes 256 bytes: %d, %d and %d, %u over the size",
+		      rc[0], rc[1], rc[2], sim->over_size);
+
+		/* through the first switch, to the second */
+		sim_own(sim, 1, SIM_PID + 1, SIM_FM_PID, pbr_our_uuid);
+		get.num_entries = 116;
+		rc[0] = cxlmi_cmd_fmapi_get_drt(ep, &hop, &get, g);
+		get.num_entries = 117;
+		rc[1] = cxlmi_cmd_fmapi_get_drt(ep, &hop, &get, g);
+		st->num_entries = 117;
+		rc[2] = cxlmi_cmd_fmapi_set_drt(ep, &hop, st);
+		st->num_entries = 116;
+		rc[3] = cxlmi_cmd_fmapi_set_drt(ep, &hop, st);
+		CHECK(!rc[0] && rc[1] == CXLMI_RET_INPUT &&
+		      rc[2] == CXLMI_RET_PAYLOADLEN && !rc[3] &&
+		      sim->over_size == 4 && sim->sw[1].drt_writes == 1 &&
+		      sim->sw[1].drt[0][0x500 + 115].type == SIM_DRT_PORT &&
+		      sim->sw[1].drt[0][0x500 + 116].type == SIM_DRT_INVALID,
+		      "through a hop, 5708h of 116 and of 117 entries, 5709h of "
+		      "117 and of 116: %d, %d, %d and %d, %u over the size",
+		      rc[0], rc[1], rc[2], rc[3], sim->over_size);
+		sim->sw[0].msg_size = 10;
+		sim->sw[0].rsp_size = 10;
+		memset(sim->sw[1].drt, 0, sizeof(sim->sw[1].drt));
+		sim->sw[1].drt_writes = 0;
+		sim_own(sim, 1, SIM_PID_NONE, SIM_PID_NONE, NULL);
+	}
+
+	/* its primary FM is told it has them, and nobody else is answered */
+	n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(sim_cel_has(cel, n, 0x5708) && sim_cel_has(cel, n, 0x5709),
+	      "the CEL of %d commands lacks one", n);
+	set->drt_index = 0;
+	set->start_entry = 0x100;
+	n = cxlmi_cmd_fmapi_set_drt(ep, &to1, set);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[1].refused == 1 &&
+	      !sim->sw[1].drt_writes &&
+	      sim->sw[1].drt[0][0x100].type == SIM_DRT_INVALID,
+	      "5709h to a switch that is nobody's: %d", n);
+	get.start_entry = 0x100;
+	n = cxlmi_cmd_fmapi_get_drt(ep, &to1, &get, got);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[1].refused == 2,
+	      "5708h to a switch that is nobody's: %d", n);
+	CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+	      "%u unmatched, %u unmodelled, %u lost", sim->unmatched,
+	      sim->unmodelled, sim->lost);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: Get DRT and Set DRT", before);
+}
+
+/*
+ * What sim_check_invariants() holds a fabric to: three switches in a line,
+ * all the test FM's, routed by hand, and then one thing wrong at a time.
+ */
+static void test_sim_invariants(void)
+{
+	DEFINE_CXLMI_TUNNEL(nobody, { CXLMI_TUNNEL_HOP_PBR_PID, 0x123 });
+	DEFINE_CXLMI_TUNNEL(to2, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct cxlmi_cmd_fmapi_identify_sw_device_rsp id;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	int before = failures, n;
+	struct fmd_ctx *ctx;
+	uint64_t serial;
+	char why[128];
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 3);
+	sim_own_all(sim);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n && !why[0], "a fabric with no route: %d (%s)", n, why);
+
+	/* there and back, along the line */
+	sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	for (int i = 1; i < 3; i++) {
+		sim_drt_set(sim, i, 0, SIM_PID, SIM_DRT_PORT, 4);
+		sim_drt_set(sim, i, 0, SIM_FM_PID, SIM_DRT_PORT, 4);
+	}
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n && !why[0], "a line that is routed: %d (%s)", n, why);
+
+	/* a switch that is routed to, and does not route back */
+	sim_drt_set(sim, 2, 0, SIM_FM_PID, SIM_DRT_INVALID, 0);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "switch 2") && strstr(why, "the FM"),
+	      "no route back to the FM: %d (%s)", n, why);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_INVALID, 0);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 2 && strstr(why, "switch 2") && strstr(why, "first switch"),
+	      "no route back at all: %d (%s)", n, why);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+	sim_drt_set(sim, 2, 0, SIM_FM_PID, SIM_DRT_PORT, 4);
+	/* one that is not routed to need not */
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_INVALID, 0);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_INVALID, 0);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n, "a switch that is not routed to: %d (%s)", n, why);
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+
+	/* a PID that two switches send to each other */
+	sim_drt_set(sim, 0, 0, 0x300, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, 0x300, SIM_DRT_PORT, 4);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "closed loop"),
+	      "a closed loop of dependencies: %d (%s)", n, why);
+	sim_drt_set(sim, 1, 0, 0x300, SIM_DRT_INVALID, 0);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n, "the loop opened: %d (%s)", n, why);
+
+	/* one PID for two of the FM's: a switch and a port of another */
+	sim_port_pid(sim, 1, 8, SIM_PID + 2);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "012h") && strstr(why, "port 8 of switch 1") &&
+	      strstr(why, "switch 2"), "a PID of a switch and of a port: %d (%s)",
+	      n, why);
+	/* two ports, an edge port and a Fabric Port, of one switch */
+	sim_port_pid(sim, 1, 8, 0x040);
+	sim_port_pid(sim, 1, 4, 0x040);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "040h"), "a PID of two ports: %d (%s)", n,
+	      why);
+	/* Fabric Ports of one switch may share one, and of two may not */
+	sim_port_pid(sim, 1, 8, SIM_PID_NONE);
+	sim_port_pid(sim, 1, 5, 0x040);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n, "a PID of two Fabric Ports of a switch: %d (%s)", n, why);
+	sim_port_pid(sim, 2, 4, 0x040);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "040h"),
+	      "a PID of Fabric Ports of two switches: %d (%s)", n, why);
+	sim_port_pid(sim, 2, 4, SIM_PID_NONE);
+	sim_port_pid(sim, 1, 5, SIM_PID_NONE);
+	/* and the PID of the FM is nothing else's */
+	sim_port_pid(sim, 1, 4, SIM_FM_PID);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "the FM"), "the PID of the FM: %d (%s)", n,
+	      why);
+	sim_port_pid(sim, 1, 4, SIM_PID_NONE);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n, "each PID of one: %d (%s)", n, why);
+
+	/* a PID that is used and not routed */
+	n = sim_serial(ep, &nobody, &serial);
+	CHECK(n == CXLMI_RET_INPUT &&
+	      sim_check_invariants(sim, why, sizeof(why)) == 1 &&
+	      strstr(why, "not routed"), "a PID that nothing routes: %d (%s)",
+	      n, why);
+	/* and a command that a switch of another FM refuses */
+	sim_own(sim, 2, SIM_PID + 2, 0x003, pbr_other_uuid);
+	n = cxlmi_cmd_fmapi_identify_sw_device(ep, &to2, &id);
+	CHECK(n == CXLMI_RET_UNSUPPORTED &&
+	      sim_check_invariants(sim, NULL, 0) == 2,
+	      "a command of another FM's switch: %d, %d not held", n,
+	      sim_check_invariants(sim, NULL, 0));
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: what holds of a fabric, whatever was done to it",
+	       before);
+}
+
+/*
+ * Two things a test can ask of the simulator: that a reply along a hop by
+ * PID needs the PID of the FM routed back as well (fm_route), and that a
+ * request is answered by another switch than the one it was for
+ * (SIM_FAULT_AS).
+ */
+static void test_sim_knobs(void)
+{
+	DEFINE_CXLMI_TUNNEL(pid2, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ps;
+	struct cxlmi_cmd_identify_pbr_component_rsp id;
+	struct fmd_path path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					  SIM_PID + 2 });
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	int before = failures, n, sw = -1;
+	struct fmd_ctx *ctx;
+	uint64_t serial;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 4);
+	sim_own_all(sim);
+	sim_own(sim, 3, SIM_PID + 1, 0x003, pbr_other_uuid);
+	sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+
+	/* the third routes the PID of the first back, and not that of the FM */
+	CHECK(sim_reaches(ep, &pid2, 2) &&
+	      sim_route(sim, &path, &sw) == SIM_REACHED && sw == 2,
+	      "a reply with no route for the PID of the FM is lost");
+	sim->fm_route = true;
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n) && sim->lost == 1 &&
+	      sim_route(sim, &path, &sw) == SIM_NO_RETURN && sw == 2 &&
+	      sim->sw[2].requests == 2,
+	      "fm_route: a reply with no route for the PID of the FM: %d, %u "
+	      "lost", n, sim->lost);
+	/* and the second has to have it too */
+	sim_drt_set(sim, 2, 0, SIM_FM_PID, SIM_DRT_PORT, 4);
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n) && sim->lost == 2,
+	      "fm_route: a route for the PID of the FM that ends at the "
+	      "second switch: %d", n);
+	sim_drt_set(sim, 1, 0, SIM_FM_PID, SIM_DRT_PORT, 4);
+	CHECK(sim_reaches(ep, &pid2, 2) && sim->lost == 2,
+	      "fm_route: a reply with a route for the PID of the FM is lost");
+	/* a hop out a port is answered over the link, as ever */
+	sim_drt_set(sim, 1, 0, SIM_FM_PID, SIM_DRT_INVALID, 0);
+	CHECK(sim_reaches(ep, &to1, 1), "fm_route: a hop out a port is lost");
+	sim->fm_route = false;
+
+	/* Identify PBR Component of the second switch, answered by the third */
+	sim_fault(sim, 1, 0x0700, 2, SIM_FAULT_AS, 2);
+	n = cxlmi_cmd_identify_pbr_component(ep, &to1, &id);
+	CHECK(!n && id.pid == SIM_PID + 1 && !sim->faults,
+	      "the first 0700h to the second switch: %d, PID %03xh", n, id.pid);
+	n = cxlmi_cmd_identify_pbr_component(ep, &to1, &id);
+	CHECK(!n && id.pid == SIM_PID + 2 && sim->faults == 1 &&
+	      sim_last(sim)->sw == 1,
+	      "the second, answered by the third: %d, PID %03xh, %u fault(s)",
+	      n, id.pid, sim->faults);
+	n = cxlmi_cmd_identify_pbr_component(ep, &to1, &id);
+	CHECK(!n && id.pid == SIM_PID + 1, "the third: %d, PID %03xh", n, id.pid);
+	/* by one of another FM: one of the five commands, and one that is not */
+	sim_fault(sim, 1, 0x0700, 1, SIM_FAULT_AS, 3);
+	sim_fault(sim, 1, 0x5700, 1, SIM_FAULT_AS, 3);
+	n = cxlmi_cmd_identify_pbr_component(ep, &to1, &id);
+	CHECK(!n && id.primary_fm_pid == 0x003 &&
+	      !memcmp(id.primary_fm_uuid, pbr_other_uuid, 16),
+	      "0700h answered by a switch of another FM: %d, its primary %03xh",
+	      n, id.primary_fm_pid);
+	n = cxlmi_cmd_fmapi_identify_pbr_switch(ep, &to1, &ps);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[3].refused == 1 &&
+	      sim->faults == 3,
+	      "5700h answered by a switch of another FM: %d, %u refused", n,
+	      sim->sw[3].refused);
+	CHECK(!sim->unmatched && !sim->unmodelled,
+	      "%u unmatched, %u unmodelled", sim->unmatched, sim->unmodelled);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: a reply that needs the PID of the FM routed, and "
+	       "a request answered by another switch", before);
+}
+
+/*
+ * cxl-fmd on a simulated fabric, under --pbr-manage: the routes of a switch
+ * found behind another are written (Set DRT, 5709h), and it is reached by
+ * its PID from then on.
+ */
+
+/* whether entry @dpid of DRT @drt of switch @sw is out @port, or none (-1) */
+static bool route_entry(const struct sim_fabric *sim, int sw, int drt,
+			uint16_t dpid, int port)
+{
+	const struct sim_drt_entry *e = &sim->sw[sw].drt[drt][dpid];
+
+	return port < 0 ? e->type == SIM_DRT_INVALID :
+			  e->type == SIM_DRT_PORT && e->target == port;
+}
+
+/* how many entries of DRT @drt of switch @sw are not Invalid */
+static int route_entries(const struct sim_fabric *sim, int sw, int drt)
+{
+	int n = 0;
+
+	for (int i = 0; i < SIM_DRT_ENTRIES; i++)
+		n += sim->sw[sw].drt[drt][i].type != SIM_DRT_INVALID;
+	return n;
+}
+
+/*
+ * Whether @e is a Set DRT of the one entry @dpid of DRT @drt, to the
+ * physical port @port: the 8 bytes of Table 7-134, with the DRT Index at
+ * 0h, a reserved byte, the Number of Entries at 2h, the Start Entry at 4h
+ * and the entry at 6h, of Entry Type 01b with its Routing Target after it
+ * (Table 7-133)
+ */
+static bool route_set_is(const struct sim_log_entry *e, uint8_t drt,
+			 uint16_t dpid, uint8_t port)
+{
+	return e && e->opcode == 0x5709 && e->payload_size == 8 &&
+	       e->payload[0] == drt && e->payload[1] == 0 &&
+	       e->payload[2] == 1 && e->payload[3] == 0 &&
+	       e->payload[4] == (dpid & 0xff) && e->payload[5] == dpid >> 8 &&
+	       e->payload[6] == 0x01 && e->payload[7] == port;
+}
+
+/*
+ * The switches the Set DRTs of entry @dpid, from the @from-th request on,
+ * reached, in the order they were sent: a digit for each, in @buf
+ */
+static const char *route_order(const struct sim_fabric *sim, unsigned int from,
+			       uint16_t dpid, char *buf, size_t len)
+{
+	size_t n = 0;
+
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		const struct sim_log_entry *e = &sim->log[i];
+
+		if (e->opcode == 0x5709 && e->sw >= 0 && e->payload_size >= 6 &&
+		    (e->payload[4] | e->payload[5] << 8) == dpid && n + 1 < len)
+			buf[n++] = '0' + e->sw;
+	}
+	buf[n] = '\0';
+	return buf;
+}
+
+/* whether @sw is reached by its PID @pid alone */
+static bool route_by_pid(const struct fmd_switch *sw, uint16_t pid)
+{
+	const struct fmd_path path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, pid });
+
+	return sw && fmd_path_equal(&sw->path, &path);
+}
+
+/*
+ * Four switches in a line, and nothing routed. With PIDs and no primary FM
+ * (mode 0), they are claimed, routed and read one behind the other in one
+ * pass; with no PID either (1), each is assigned one when a pass ends, and
+ * routed by the next. Each is routed far side first: its own entries for
+ * the PID of the FM and of the first switch, out the port it was found
+ * behind, then its PID on each switch from the one in front of it back to
+ * the first, whose entry is the one that makes the PID lead anywhere. Then
+ * it is asked by its PID, and that is its path. Every entry is written to
+ * every DRT of a switch: the second has two.
+ */
+static void test_drt_line(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		static char text[262144];
+		const struct sim_log_entry *e, *root, *verify;
+		struct fmd_path pid1, none = FMD_PATH({ 0 });
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[4];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128], order[16];
+		unsigned int n0;
+		uint16_t p[4];
+		bool ok = true;
+		int rc, n, passes = 0;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_line(ep, 4);
+		if (!mode) {
+			/* what one pass may spend is not what is tested here */
+			ctx->pbr.budget = 1000;
+			for (int i = 0; i < 4; i++)
+				sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+		}
+		/* the port the second is reached by uses a DRT of its own */
+		sim_set_drts(sim, 1, 2);
+		sim_port_drt(sim, 1, 4, 1);
+		/* no reply by PID without the entries for the PID of the FM */
+		sim->fm_route = true;
+		sim_small(sim);
+
+		rc = fmd_discover(ctx);
+		for (int i = 0; i < 4; i++)
+			s[i] = crawl_switch(ctx, i);
+		while (mode && passes < 8 &&
+		       !(s[3] && route_by_pid(s[3], sim->sw[3].pid))) {
+			fmd_rescan(ctx);
+			passes++;
+			for (int i = 0; i < 4; i++)
+				s[i] = crawl_switch(ctx, i);
+		}
+		for (int i = 0; i < 4; i++)
+			p[i] = sim->sw[i].pid;
+		CHECK(rc == 1 && s[0] && s[1] && s[2] && s[3] &&
+		      ctx->topology.root->switch_count == 4 &&
+		      (mode ? passes == 3 : !passes),
+		      "mode %d: fmd_discover %d and %d re-scan(s): %d "
+		      "switch(es)", mode, rc, passes,
+		      ctx->topology.root->switch_count);
+		if (!s[0] || !s[1] || !s[2] || !s[3])
+			goto next;
+		CHECK(p[0] == (mode ? 0x002 : SIM_PID) && p[1] == p[0] + 1 &&
+		      p[2] == p[0] + 2 && p[3] == p[0] + 3,
+		      "mode %d: the PIDs %03xh, %03xh, %03xh and %03xh", mode,
+		      p[0], p[1], p[2], p[3]);
+
+		/* all Routed, and Read */
+		for (int i = 1; i < 4; i++)
+			ok &= route_by_pid(s[i], p[i]) &&
+			      s[i]->pbr.owner == FMD_PBR_SELF &&
+			      s[i]->pbr.state == FMD_PBR_STATE_READ &&
+			      s[i]->pbr.targets_valid && crawl_ports(s[i]) == 4 &&
+			      s[i]->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+			      !s[i]->pbr.last_error.opcode &&
+			      !strcmp(s[i]->pbr.parent, s[i - 1]->base.id) &&
+			      s[i]->pbr.parent_port == 5;
+		CHECK(ok && !fmd_path_len(&s[0]->path),
+		      "mode %d: not all reached by their PID and read: the "
+		      "fourth along %d hop(s), the first of type %u to %03xh, "
+		      "state %d, condition %u", mode, fmd_path_len(&s[3]->path),
+		      s[3]->path.hop[0].type, s[3]->path.hop[0].id,
+		      s[3]->pbr.state, s[3]->pbr.route_cond);
+
+		/* the tables: what was written, and nothing else */
+		ok = route_entries(sim, 0, 0) == 3 &&
+		     route_entries(sim, 2, 0) == 3 &&
+		     route_entries(sim, 3, 0) == 2;
+		for (int i = 1; i < 4; i++) {
+			ok &= route_entry(sim, 0, 0, p[i], 5) &&
+			      route_entry(sim, i, 0, SIM_FM_PID, 4) &&
+			      route_entry(sim, i, 0, p[0], 4);
+			for (int j = 1; j < i; j++)
+				ok &= route_entry(sim, j, 0, p[i], 5);
+		}
+		/* both DRTs of the second switch */
+		for (int d = 0; d < 2; d++)
+			ok &= route_entries(sim, 1, d) == 4 &&
+			      route_entry(sim, 1, d, SIM_FM_PID, 4) &&
+			      route_entry(sim, 1, d, p[0], 4) &&
+			      route_entry(sim, 1, d, p[2], 5) &&
+			      route_entry(sim, 1, d, p[3], 5);
+		CHECK(ok, "mode %d: the DRTs: %d, %d + %d, %d and %d entries",
+		      mode, route_entries(sim, 0, 0), route_entries(sim, 1, 0),
+		      route_entries(sim, 1, 1), route_entries(sim, 2, 0),
+		      route_entries(sim, 3, 0));
+		/*
+		 * All that does not hold is from before a route was written:
+		 * the switch on the endpoint, with no PID to be known as a
+		 * PBR switch by, was asked Identify Switch Device (5100h)
+		 * before it was claimed (mode 1)
+		 */
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(n == mode && sim->sw[0].refused == (unsigned int)mode &&
+		      !sim->sw[1].refused && !sim->sw[2].refused &&
+		      !sim->sw[3].refused &&
+		      (!mode || claim_entry(sim, 0, 0, 0x5100, 1)->seq <
+		       claim_entry(sim, 0, 0, 0x0701, 1)->seq),
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+		/* no PID was asked before it was routed, and nothing was lost */
+		CHECK(!sim->invalid && !sim->lost && !sim->unmatched &&
+		      !sim->over_limit && !sim->gated && !sim->over_size,
+		      "mode %d: %u invalid, %u lost, %u unmatched, %u over the "
+		      "limit, %u gated, %u over the size", mode, sim->invalid,
+		      sim->lost, sim->unmatched, sim->over_limit, sim->gated,
+		      sim->over_size);
+
+		/*
+		 * 16 Set DRTs: 5 for the second switch (2 entries in each
+		 * of its 2 DRTs, 1 in the first switch), 5 for the third (2,
+		 * 2 in the second, 1) and 6 for the fourth (2, 1, 2, 1)
+		 */
+		CHECK(crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) == 16 &&
+		      sim->sw[0].drt_writes == 3 && sim->sw[1].drt_writes == 8 &&
+		      sim->sw[2].drt_writes == 3 && sim->sw[3].drt_writes == 2,
+		      "mode %d: %u Set DRT: %u, %u, %u and %u", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL),
+		      sim->sw[0].drt_writes, sim->sw[1].drt_writes,
+		      sim->sw[2].drt_writes, sim->sw[3].drt_writes);
+		/*
+		 * Far side first. The second switch: its own entries, in
+		 * each DRT, out the port it was found behind and along
+		 * [PBR_PORT 5], as Table 7-134 has a Set DRT; then the entry
+		 * of the first switch, with no tunnel; then Identify PBR
+		 * Component along its PID, and nothing along it before.
+		 */
+		pid1 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, p[1] });
+		e = claim_entry(sim, 0, 1, 0x5709, 1);
+		root = claim_entry(sim, 0, 0, 0x5709, 1);
+		/* its third 0700h: two were of its claim, out the port */
+		verify = claim_entry(sim, 0, 1, 0x0700, 3);
+		CHECK(route_set_is(e, 0, SIM_FM_PID, 4) &&
+		      fmd_path_equal(&e->path, &out5) &&
+		      route_set_is(claim_entry(sim, 0, 1, 0x5709, 2), 1,
+				   SIM_FM_PID, 4) &&
+		      route_set_is(claim_entry(sim, 0, 1, 0x5709, 3), 0, p[0],
+				   4) &&
+		      route_set_is(claim_entry(sim, 0, 1, 0x5709, 4), 1, p[0],
+				   4),
+		      "mode %d: the first Set DRTs of the second switch: %zu "
+		      "byte(s), DRT %u, entry %02x%02xh", mode,
+		      e ? e->payload_size : 0, e ? e->payload[0] : 0,
+		      e ? e->payload[5] : 0, e ? e->payload[4] : 0);
+		CHECK(route_set_is(root, 0, p[1], 5) &&
+		      fmd_path_equal(&root->path, &none) &&
+		      claim_entry(sim, 0, 1, 0x5709, 4) &&
+		      claim_entry(sim, 0, 1, 0x5709, 4)->seq < root->seq,
+		      "mode %d: the entry of the first switch for the second: "
+		      "not the last, or not as Table 7-134 has it", mode);
+		CHECK(verify && root && verify->seq > root->seq &&
+		      fmd_path_equal(&verify->path, &pid1) &&
+		      crawl_count(sim, 0, SIM_ANY, 0, &pid1) ==
+		      crawl_count(sim, root - sim->log, SIM_ANY, 0, &pid1),
+		      "mode %d: Identify PBR Component along the PID of the "
+		      "second: not sent after its routes were written", mode);
+		/* the fourth: its PID on the third, the second (twice), the first */
+		CHECK(!strcmp(route_order(sim, 0, p[3], order, sizeof(order)),
+			      "2110") &&
+		      !strcmp(route_order(sim, 0, p[2], order, sizeof(order)),
+			      "110") &&
+		      claim_entry(sim, 0, 3, 0x5709, 2) &&
+		      claim_entry(sim, 0, 2, 0x5709, 3) &&
+		      claim_entry(sim, 0, 3, 0x5709, 2)->seq <
+		      claim_entry(sim, 0, 2, 0x5709, 3)->seq &&
+		      sim->nlog < SIM_LOG_MAX,
+		      "mode %d: the entries for the PID of the fourth switch "
+		      "were written in the order %s", mode,
+		      route_order(sim, 0, p[3], order, sizeof(order)));
+
+		/* each on the disk before it is sent, and ended */
+		journal_size(dir, text, sizeof(text));
+		CHECK(journal_count(dir, "\"kind\":\"pbr_drt\"") == 16 &&
+		      journal_count(dir, "\"result\":\"done\"") == 16 + 4 &&
+		      !fmd_journal_open_ops(ctx) &&
+		      strstr(text, "\"path\":\"PBR_PORT 5\",\"drt\":1,"
+			     "\"start\":1,\"entries\":[[1,4]],"
+			     "\"replaced\":[[0,0]]"),
+		      "mode %d: the journal: %d record(s), %d done, %d open",
+		      mode, journal_count(dir, "\"kind\":\"pbr_drt\""),
+		      journal_count(dir, "\"result\":\"done\""),
+		      fmd_journal_open_ops(ctx));
+
+		/* a re-scan of a fabric that is routed writes nothing */
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		ok = true;
+		for (int i = 1; i < 4; i++)
+			ok &= crawl_switch(ctx, i) == s[i] &&
+			      route_by_pid(s[i], p[i]) &&
+			      s[i]->pbr.state == FMD_PBR_STATE_READ;
+		CHECK(rc == 0 && ok &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x5709, NULL) &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x0701, NULL) &&
+		      journal_count(dir, "\"kind\":\"pbr_drt\"") == 16 &&
+		      sim_check_invariants(sim, NULL, 0) == mode,
+		      "mode %d: a re-scan: %d, %u Set DRT, %u claim(s)", mode,
+		      rc, crawl_count(sim, n0, SIM_ANY, 0x5709, NULL),
+		      crawl_count(sim, n0, SIM_ANY, 0x0701, NULL));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: a line of four switches, each routed far side "
+	       "first and then reached by its PID", before);
+}
+
+/*
+ * Without --pbr-manage (mode 0) no route is written, nor read: the
+ * switches of this FM are reached as the fabric has them, out the ports
+ * here. Nor is one without a journal to record it in (1). With both, and
+ * a journal that cannot be synced (2), the entries are read and no Set DRT
+ * is sent: each has its record on the disk first.
+ */
+static void test_drt_off(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s1, *s2;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64] = "", why[128];
+		int rc, n;
+
+		if (mode == 2) {
+			ctx = claim_ctx(dir, sizeof(dir));
+			fmd_journal_sync = j_sync_fails;
+		} else if (mode) {
+			ctx = new_pbr_ctx();
+			ctx->config.pbr_manage = true;
+		} else {
+			journal_tmpdir(dir, sizeof(dir));
+			ctx = pbr_journal_ctx(dir);
+		}
+		ep = new_device(ctx);
+		sim = sim_line(ep, 4);
+		sim_own_all(sim);
+
+		rc = fmd_discover(ctx);
+		fmd_rescan(ctx);
+		s1 = crawl_switch(ctx, 1);
+		s2 = crawl_switch(ctx, 2);
+		CHECK(rc == 1 && s1 && s2 && !crawl_switch(ctx, 3) &&
+		      fmd_path_equal(&s1->path, &out5) &&
+		      fmd_path_len(&s2->path) == 2 &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      s1->pbr.route_cond == (mode == 2 ?
+					     FMD_ROUTE_COND_UNVERIFIED :
+					     FMD_ROUTE_COND_NONE),
+		      "mode %d: fmd_discover %d: the second %s, the third %s",
+		      mode, rc, s1 ? "found" : "not found",
+		      s2 ? "found" : "not found");
+		fmd_journal_sync = fdatasync;
+		/* read, and the Set DRT that had no record not sent */
+		if (mode == 2 && s1)
+			CHECK(crawl_count(sim, 0, SIM_ANY, 0x5708, NULL) &&
+			      s1->pbr.last_error.opcode == 0x5709 &&
+			      s1->pbr.last_error.rc == -1 &&
+			      strstr(s1->pbr.last_error.msg, "not sent") &&
+			      strstr(s1->pbr.last_error.msg, s1->base.id) &&
+			      s1->pbr.reach_retry.failures,
+			      "mode %d: %u Get DRT; the last error %04xh, %d, "
+			      "\"%s\"", mode,
+			      crawl_count(sim, 0, SIM_ANY, 0x5708, NULL),
+			      s1->pbr.last_error.opcode, s1->pbr.last_error.rc,
+			      s1->pbr.last_error.msg);
+		CHECK(!crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) &&
+		      (mode == 2 ||
+		       !crawl_count(sim, 0, SIM_ANY, 0x5708, NULL)) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) &&
+		      !route_entries(sim, 0, 0) && !route_entries(sim, 1, 0) &&
+		      !route_entries(sim, 2, 0),
+		      "mode %d: %u Set DRT, %u Get DRT, %u entries in the "
+		      "first switch", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL),
+		      crawl_count(sim, 0, SIM_ANY, 0x5708, NULL),
+		      route_entries(sim, 0, 0));
+		if (!mode)
+			CHECK(!journal_count(dir, "pbr_drt"),
+			      "mode %d: a record of a Set DRT", mode);
+		/*
+		 * All that does not hold: where no route is written, each
+		 * switch is asked by its PID as it is found, for the routes a
+		 * fabric may have, and the first switch has no entry
+		 */
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(n == (int)sim->invalid && (mode == 2 ? !n : n > 0) &&
+		      !sim->lost,
+		      "mode %d: %d thing(s) that do not hold, %u invalid: %s",
+		      mode, n, sim->invalid, why);
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		if (mode != 1)
+			journal_rmdir(dir);
+	}
+	report("PBR routes: none is written without --pbr-manage, without a "
+	       "journal, or without its record", before);
+}
+
+/*
+ * S0 with a switch of another FM behind its port 4 and S1, this FM's,
+ * behind its port 5: both have the PID 011h, and the DRT of S0 has an
+ * entry for it, out port 4, which is the other FM's. The PID is not this
+ * FM's alone, so the entry is not this FM's to write: it is left, nothing
+ * is written anywhere for S1, and S1 stays reached out the port, with the
+ * condition and the entry said. Once the other switch has another PID and
+ * the entry is gone, S1 is routed.
+ */
+static void test_drt_conflict(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct sim_fabric *sim;
+	struct cxlmi_endpoint *ep;
+	struct fmd_switch *s0, *s1, *other;
+	int before = failures, rc;
+	struct fmd_ctx *ctx;
+	json_t *j, *pbr;
+	bool ok;
+	char dir[64], *body;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ep = new_device(ctx);
+	sim = sim_new(ep, pbr_our_uuid);
+	ok = sim != NULL;
+	/* switch 1 is the other FM's, switch 2 is S1 */
+	for (int i = 0; ok && i < 3; i++)
+		ok = sim_add_switch(sim, SIM_SERIAL + (i == 1 ? 2 : i == 2 ? 1 :
+						       0)) == i &&
+		     sim_add_port(sim, i, 0, SIM_PORT_HOST_EDGE) &&
+		     sim_add_port(sim, i, 4, SIM_PORT_FABRIC) &&
+		     sim_add_port(sim, i, 5, SIM_PORT_FABRIC);
+	if (!ok || sim_link(sim, 0, 4, 1, 4) || sim_link(sim, 0, 5, 2, 4)) {
+		printf("FAIL  cannot make a simulated fabric\n");
+		exit(1);
+	}
+	sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+	sim_own(sim, 1, 0x011, 0x003, pbr_other_uuid);
+	sim_own(sim, 2, 0x011, SIM_FM_PID, pbr_our_uuid);
+	sim_drt_set(sim, 0, 0, 0x011, SIM_DRT_PORT, 4);
+
+	rc = fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	other = crawl_switch(ctx, 2);
+	CHECK(rc == 1 && s0 && s1 && other &&
+	      other->pbr.owner == FMD_PBR_OTHER &&
+	      s1->pbr.owner == FMD_PBR_SELF,
+	      "fmd_discover %d: %d switch(es)", rc,
+	      ctx->topology.root->switch_count);
+	if (!s0 || !s1 || !other)
+		goto out;
+	CHECK(fmd_path_equal(&s1->path, &out5) &&
+	      s1->pbr.state == FMD_PBR_STATE_READ &&
+	      s1->pbr.route_cond == FMD_ROUTE_COND_CONFLICT,
+	      "the switch whose PID another has: %d hop(s), the first of "
+	      "type %u, condition %u", fmd_path_len(&s1->path),
+	      s1->path.hop[0].type, s1->pbr.route_cond);
+	/* which switch, and which entry */
+	CHECK(s1->pbr.last_error.opcode == 0x5708 &&
+	      s1->pbr.last_error.rc == 0 &&
+	      strstr(s1->pbr.last_error.msg, s0->base.id) &&
+	      strstr(s1->pbr.last_error.msg, "011h") &&
+	      strstr(s1->pbr.last_error.msg, "DRT 0"),
+	      "its last error: %04xh, %d, \"%s\"", s1->pbr.last_error.opcode,
+	      s1->pbr.last_error.rc, s1->pbr.last_error.msg);
+	/* nothing is written, to either switch, and the PID is not asked */
+	CHECK(!crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) &&
+	      route_entry(sim, 0, 0, 0x011, 4) &&
+	      route_entries(sim, 0, 0) == 1 && !route_entries(sim, 2, 0) &&
+	      !journal_count(dir, "pbr_drt") && !sim->sw[1].drt_writes &&
+	      sim->sw[1].requests == crawl_count(sim, 0, 1, 0x0001, NULL) +
+				     crawl_count(sim, 0, 1, 0x0700, NULL) &&
+	      !sim->gated && !sim->sw[1].refused,
+	      "%u Set DRT, %d entries in the first switch and %d in the "
+	      "second, %u command(s) to the other FM's",
+	      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL),
+	      route_entries(sim, 0, 0), route_entries(sim, 2, 0),
+	      sim->sw[1].requests);
+	/* served: the condition, the entry, and a Health that is not OK */
+	j = fmd_redfish_switch(ctx, "CXL", s1->base.id);
+	pbr = json_object_get(json_object_get(json_object_get(j, "Oem"),
+					      "Cxl"), "PBR");
+	body = json_dumps(json_object_get(pbr, "Conditions"), JSON_COMPACT);
+	CHECK(body && !strcmp(body, "[\"RouteConflict\"]") &&
+	      !strcmp(json_string_value(json_object_get(json_object_get(j,
+				"Status"), "Health")), "Warning") &&
+	      json_integer_value(json_object_get(json_object_get(pbr,
+				"LastError"), "Opcode")) == 0x5708,
+	      "Oem.Cxl.PBR Conditions %s", body ? body : "absent");
+	free(body);
+	json_decref(j);
+	j = fmd_redfish_switch(ctx, "CXL", s0->base.id);
+	pbr = json_object_get(json_object_get(json_object_get(j, "Oem"),
+					      "Cxl"), "PBR");
+	CHECK(pbr && !json_object_get(pbr, "Conditions"),
+	      "Oem.Cxl.PBR of a switch with no condition has Conditions");
+	json_decref(j);
+
+	/* the same at a re-scan */
+	rc = fmd_rescan(ctx);
+	CHECK(fmd_path_equal(&s1->path, &out5) &&
+	      s1->pbr.route_cond == FMD_ROUTE_COND_CONFLICT &&
+	      !crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) &&
+	      route_entry(sim, 0, 0, 0x011, 4),
+	      "a re-scan: condition %u, %u Set DRT", s1->pbr.route_cond,
+	      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL));
+
+	/* the other FM gives its switch another PID, and takes its entry */
+	sim_own(sim, 1, 0x021, 0x003, pbr_other_uuid);
+	sim_drt_set(sim, 0, 0, 0x011, SIM_DRT_INVALID, 0);
+	for (int i = 0; i < 4 && !route_by_pid(s1, 0x011); i++)
+		fmd_rescan(ctx);
+	CHECK(route_by_pid(s1, 0x011) &&
+	      s1->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+	      !s1->pbr.last_error.opcode && route_entry(sim, 0, 0, 0x011, 5) &&
+	      route_entry(sim, 2, 0, SIM_PID, 4) &&
+	      route_entry(sim, 2, 0, SIM_FM_PID, 4) &&
+	      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) == 3 &&
+	      !sim->sw[1].drt_writes,
+	      "the PID its alone: %d hop(s), condition %u, %u Set DRT",
+	      fmd_path_len(&s1->path), s1->pbr.route_cond,
+	      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL));
+	j = fmd_redfish_switch(ctx, "CXL", s1->base.id);
+	pbr = json_object_get(json_object_get(json_object_get(j, "Oem"),
+					      "Cxl"), "PBR");
+	CHECK(pbr && !json_object_get(pbr, "Conditions") &&
+	      !json_object_get(pbr, "LastError"),
+	      "Oem.Cxl.PBR of the switch once routed has a condition");
+	json_decref(j);
+	{
+		char why[128];
+		int n = sim_check_invariants(sim, why, sizeof(why));
+
+		CHECK(!n && !sim->lost && !sim->invalid,
+		      "%d thing(s) that do not hold: %s", n, why);
+	}
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR routes: an entry for a PID that is not this FM's alone is "
+	       "left as it is", before);
+}
+
+/*
+ * Three switches in a line, and the Set DRT for the third's PID in the
+ * second switch gets lost: the request (mode 0), or its reply (1). The
+ * third is not asked by its PID, as the first switch has no entry for it
+ * yet: what was written on the far side stays, nothing is undone, and the
+ * next pass reads what is there and writes what is missing. Or every Set
+ * DRT is carried out, the third answers Identify PBR Component by its PID,
+ * and the Identify by its PID that says who answers there gets lost (2):
+ * it stays reached out the port of the second, along the PID of the
+ * second, and says so, until the next pass.
+ */
+static void test_drt_dropped(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		const struct fmd_path far = FMD_PATH(
+			{ CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 },
+			{ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[3];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128];
+		unsigned int n0;
+		int rc, n;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 3);
+		for (int i = 0; i < 3; i++)
+			sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+		/* its third Set DRT: two were of its own routing */
+		if (mode < 2)
+			sim_fault(sim, 1, 0x5709, 3, mode ? SIM_FAULT_DROP_REPLY :
+				  SIM_FAULT_DROP, 0);
+		else
+			/* its second Identify: the first was out the port */
+			sim_fault(sim, 2, 0x0001, 2, SIM_FAULT_DROP, 0);
+
+		rc = fmd_discover(ctx);
+		for (int i = 0; i < 3; i++)
+			s[i] = crawl_switch(ctx, i);
+		CHECK(rc == 1 && s[0] && s[1] && s[2] && sim->faults == 1 &&
+		      sim->lost == 1,
+		      "mode %d: fmd_discover %d: %d switch(es), %u fault(s)",
+		      mode, rc, ctx->topology.root->switch_count, sim->faults);
+		if (!s[0] || !s[1] || !s[2])
+			goto next;
+		if (mode == 2) {
+			const struct fmd_path pid2 = FMD_PATH(
+				{ CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
+			json_t *j, *pbr;
+			char *body;
+
+			/* the Identify that was lost was along its PID */
+			CHECK(crawl_count(sim, 0, SIM_ANY, 0x0001, &pid2) == 1 &&
+			      crawl_count(sim, 0, 2, 0x0700, &pid2) == 1 &&
+			      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) == 7,
+			      "mode %d: %u Identify and %u 0700h along its PID, "
+			      "%u Set DRT", mode,
+			      crawl_count(sim, 0, SIM_ANY, 0x0001, &pid2),
+			      crawl_count(sim, 0, 2, 0x0700, &pid2),
+			      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL));
+			CHECK(route_by_pid(s[1], SIM_PID + 1) &&
+			      fmd_path_equal(&s[2]->path, &far) &&
+			      s[2]->pbr.state == FMD_PBR_STATE_READ &&
+			      s[2]->pbr.route_cond == FMD_ROUTE_COND_UNVERIFIED &&
+			      s[2]->pbr.reach_retry.failures == 1 &&
+			      s[2]->pbr.last_error.opcode == 0x0001 &&
+			      strstr(s[2]->pbr.last_error.msg, "012h"),
+			      "mode %d: the third: %d hop(s), condition %u, %u "
+			      "failure(s), last error %04xh", mode,
+			      fmd_path_len(&s[2]->path), s[2]->pbr.route_cond,
+			      s[2]->pbr.reach_retry.failures,
+			      s[2]->pbr.last_error.opcode);
+			j = fmd_redfish_switch(ctx, "CXL", s[2]->base.id);
+			pbr = json_object_get(json_object_get(json_object_get(j,
+							"Oem"), "Cxl"), "PBR");
+			body = json_dumps(json_object_get(pbr, "Conditions"),
+					  JSON_COMPACT);
+			CHECK(body && !strcmp(body, "[\"RouteUnverified\"]") &&
+			      !strcmp(json_string_value(json_object_get(
+					json_object_get(j, "Status"), "Health")),
+				      "Warning"),
+			      "mode %d: Oem.Cxl.PBR Conditions %s", mode,
+			      body ? body : "absent");
+			free(body);
+			json_decref(j);
+
+			n0 = sim->nlog;
+			rc = fmd_rescan(ctx);
+			CHECK(route_by_pid(s[2], SIM_PID + 2) &&
+			      s[2]->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+			      !s[2]->pbr.last_error.opcode &&
+			      !s[2]->pbr.reach_retry.failures &&
+			      !crawl_count(sim, n0, SIM_ANY, 0x5709, NULL),
+			      "mode %d: the next pass: %d hop(s), condition %u, "
+			      "%u Set DRT", mode, fmd_path_len(&s[2]->path),
+			      s[2]->pbr.route_cond,
+			      crawl_count(sim, n0, SIM_ANY, 0x5709, NULL));
+			/* lost by the fault, and not for want of a route */
+			n = sim_check_invariants(sim, why, sizeof(why));
+			CHECK(!n && sim->lost == 1 && !sim->invalid &&
+			      !fmd_journal_open_ops(ctx),
+			      "mode %d: %d thing(s) that do not hold: %s", mode,
+			      n, why);
+			goto next;
+		}
+		CHECK(route_by_pid(s[1], SIM_PID + 1) &&
+		      fmd_path_equal(&s[2]->path, &far) &&
+		      s[2]->pbr.state == FMD_PBR_STATE_READ &&
+		      s[2]->pbr.route_cond == FMD_ROUTE_COND_UNVERIFIED &&
+		      s[2]->pbr.reach_retry.failures == 1,
+		      "mode %d: the third: %d hop(s), condition %u, %u "
+		      "failure(s)", mode, fmd_path_len(&s[2]->path),
+		      s[2]->pbr.route_cond, s[2]->pbr.reach_retry.failures);
+		/* which command, of which switch, for which entry */
+		CHECK(s[2]->pbr.last_error.opcode == 0x5709 &&
+		      s[2]->pbr.last_error.rc == -1 &&
+		      strstr(s[2]->pbr.last_error.msg, s[1]->base.id) &&
+		      strstr(s[2]->pbr.last_error.msg, "012h"),
+		      "mode %d: its last error: %04xh, %d, \"%s\"", mode,
+		      s[2]->pbr.last_error.opcode, s[2]->pbr.last_error.rc,
+		      s[2]->pbr.last_error.msg);
+		/* the far side stays; the first switch was not written to */
+		CHECK(route_entry(sim, 2, 0, SIM_FM_PID, 4) &&
+		      route_entry(sim, 2, 0, SIM_PID, 4) &&
+		      route_entry(sim, 1, 0, SIM_PID + 2, mode ? 5 : -1) &&
+		      route_entry(sim, 0, 0, SIM_PID + 2, -1) &&
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) == 3 + 3 &&
+		      !sim->invalid,
+		      "mode %d: %u Set DRT, %u invalid", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL), sim->invalid);
+		CHECK(journal_count(dir, "\"kind\":\"pbr_drt\"") == 6 &&
+		      journal_count(dir, "\"result\":\"unknown\"") == 1 &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: the journal: %d record(s), %d unknown, %d open",
+		      mode, journal_count(dir, "\"kind\":\"pbr_drt\""),
+		      journal_count(dir, "\"result\":\"unknown\""),
+		      fmd_journal_open_ops(ctx));
+
+		/* the next pass: what is missing, and no more */
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		CHECK(route_by_pid(s[2], SIM_PID + 2) &&
+		      s[2]->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+		      !s[2]->pbr.last_error.opcode &&
+		      !s[2]->pbr.reach_retry.failures &&
+		      route_entry(sim, 1, 0, SIM_PID + 2, 5) &&
+		      route_entry(sim, 0, 0, SIM_PID + 2, 5) &&
+		      crawl_count(sim, n0, SIM_ANY, 0x5709, NULL) ==
+		      (mode ? 1 : 2) &&
+		      crawl_count(sim, n0, 2, 0x5709, NULL) == 0,
+		      "mode %d: the next pass: %d hop(s), condition %u, %u Set "
+		      "DRT", mode, fmd_path_len(&s[2]->path),
+		      s[2]->pbr.route_cond,
+		      crawl_count(sim, n0, SIM_ANY, 0x5709, NULL));
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !fmd_journal_open_ops(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: a Set DRT that is lost on the way is made up for "
+	       "at the next pass", before);
+}
+
+/*
+ * A fabric that was initialized statically: three switches with PIDs, no
+ * primary FM, and DRTs that route them, over the second of two links
+ * between the first two, which is not the one cxl-fmd would take. They
+ * are claimed with the PIDs they have, and the routes are kept: an entry
+ * for a PID of this FM's that is valid, goes out a link both ends agree
+ * on, and by which the switch answers, is adopted (mode 0). If the switch
+ * does not answer by its PID, the entries adopted for it are written as
+ * cxl-fmd would have them (1). An entry out a port that has no link is
+ * written over (2).
+ */
+static void test_drt_static(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path none = FMD_PATH({ 0 });
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		static char text[65536];
+		unsigned int writes = mode == 1 ? 3 : mode == 2 ? 1 : 0;
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[3];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128];
+		bool ok = true;
+		int rc, n;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 3);
+		if (!sim_add_port(sim, 0, 6, SIM_PORT_FABRIC) ||
+		    !sim_add_port(sim, 1, 6, SIM_PORT_FABRIC) ||
+		    sim_link(sim, 0, 6, 1, 6)) {
+			printf("FAIL  cannot make a simulated fabric\n");
+			exit(1);
+		}
+		for (int i = 0; i < 3; i++)
+			sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+		sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT,
+			    mode == 2 ? 4 : 6);
+		sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 6);
+		sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 6);
+		sim_drt_set(sim, 1, 0, SIM_FM_PID, SIM_DRT_PORT, 6);
+		sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+		sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+		sim_drt_set(sim, 2, 0, SIM_FM_PID, SIM_DRT_PORT, 4);
+		/* its third 0700h: two were of its claim, out the port */
+		if (mode == 1)
+			sim_fault(sim, 1, 0x0700, 3, SIM_FAULT_DROP, 0);
+
+		rc = fmd_discover(ctx);
+		for (int i = 0; i < 3; i++)
+			s[i] = crawl_switch(ctx, i);
+		CHECK(rc == 1 && s[0] && s[1] && s[2],
+		      "mode %d: fmd_discover %d: %d switch(es)", mode, rc,
+		      ctx->topology.root->switch_count);
+		if (!s[0] || !s[1] || !s[2])
+			goto next;
+		/* claimed with the PIDs they have */
+		CHECK(crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) == 3 &&
+		      claim_is(claim_entry(sim, 0, 0, 0x0701, 1), &none,
+			       SIM_PID) &&
+		      claim_is(claim_entry(sim, 0, 1, 0x0701, 1), &out5,
+			       SIM_PID + 1) &&
+		      claim_entry(sim, 0, 2, 0x0701, 1) &&
+		      claim_entry(sim, 0, 2, 0x0701, 1)->payload[0x13] ==
+		      SIM_PID + 2 && claim_took(sim, 0, SIM_PID) &&
+		      claim_took(sim, 1, SIM_PID + 1) &&
+		      claim_took(sim, 2, SIM_PID + 2),
+		      "mode %d: %u claim(s), the PIDs %03xh, %03xh and %03xh",
+		      mode, crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+		      sim->sw[0].pid, sim->sw[1].pid, sim->sw[2].pid);
+		for (int i = 1; i < 3; i++)
+			ok &= route_by_pid(s[i], SIM_PID + i) &&
+			      s[i]->pbr.state == FMD_PBR_STATE_READ &&
+			      s[i]->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+			      !s[i]->pbr.last_error.opcode;
+		CHECK(ok, "mode %d: not both reached by their PID: the second "
+		      "along %d hop(s), condition %u, the third along %d", mode,
+		      fmd_path_len(&s[1]->path), s[1]->pbr.route_cond,
+		      fmd_path_len(&s[2]->path));
+		/* what the fabric had is what it has, but for what did not work */
+		CHECK(crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) == writes &&
+		      journal_count(dir, "\"kind\":\"pbr_drt\"") == (int)writes &&
+		      route_entry(sim, 0, 0, SIM_PID + 1, mode ? 5 : 6) &&
+		      route_entry(sim, 0, 0, SIM_PID + 2, 6) &&
+		      route_entry(sim, 1, 0, SIM_PID, mode == 1 ? 4 : 6) &&
+		      route_entry(sim, 1, 0, SIM_FM_PID, mode == 1 ? 4 : 6) &&
+		      route_entry(sim, 1, 0, SIM_PID + 2, 5) &&
+		      route_entry(sim, 2, 0, SIM_PID, 4) &&
+		      route_entry(sim, 2, 0, SIM_FM_PID, 4) &&
+		      route_entries(sim, 0, 0) == 2 &&
+		      route_entries(sim, 1, 0) == 3 &&
+		      route_entries(sim, 2, 0) == 2,
+		      "mode %d: %u Set DRT, not %u; the first switch sends the "
+		      "PID of the second out port %u", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL), writes,
+		      sim->sw[0].drt[0][SIM_PID + 1].target);
+		journal_size(dir, text, sizeof(text));
+		if (mode == 1)
+			/* far side first, and what each entry was is kept */
+			CHECK(crawl_count(sim, 0, 1, 0x5709, NULL) == 2 &&
+			      claim_entry(sim, 0, 0, 0x5709, 1) &&
+			      claim_entry(sim, 0, 1, 0x5709, 2)->seq <
+			      claim_entry(sim, 0, 0, 0x5709, 1)->seq &&
+			      route_set_is(claim_entry(sim, 0, 0, 0x5709, 1), 0,
+					   SIM_PID + 1, 5) &&
+			      strstr(text, "\"start\":17,\"entries\":[[1,5]],"
+				     "\"replaced\":[[1,6]]") &&
+			      crawl_count(sim, 0, 1, 0x0700, NULL) == 4 &&
+			      sim->lost == 1,
+			      "mode %d: the entries adopted for the second "
+			      "switch were not written over, far side first: %s",
+			      mode, text);
+		if (mode == 2)
+			CHECK(strstr(text, "\"start\":17,\"entries\":[[1,5]],"
+				     "\"replaced\":[[1,4]]"),
+			      "mode %d: the record: %s", mode, text);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !sim->invalid && !fmd_journal_open_ops(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: a fabric that is routed keeps its routes, and its "
+	       "PIDs", before);
+}
+
+/* what the entry of a Set DRT under way shows a restart */
+enum drt_shows {
+	DRT_WRITTEN,
+	DRT_NOT_WRITTEN,
+	DRT_UNREAD,
+	DRT_NO_SWITCH,
+	DRT_SHOWS,
+};
+
+/*
+ * A Set DRT (5709h) whose record is written and whose operation is not
+ * over when cxl-fmd stops, and a restart: the entries are read (Get DRT,
+ * 5708h), once, and the record ends on whether they are what it was to
+ * write. Nothing is written from the record. And a record that cannot be
+ * synced, which has nothing sent.
+ */
+static void test_drt_journal(void)
+{
+	static const struct cxlmi_cmd_fmapi_drt_entry want[2] = {
+		{ 1, 5 }, { 1, 4 } }, had[2] = { { 0, 0 }, { 2, 9 } };
+	int before = failures;
+
+	for (int shows = 0; shows < DRT_SHOWS; shows++) {
+		char dir[64], id[FMD_TASK_ID_LEN], text[8192], log[4096];
+		const struct sim_log_entry *e;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_switch *s1;
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		int rc, open;
+
+		journal_tmpdir(dir, sizeof(dir));
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		fmd_discover(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (!s1) {
+			CHECK(0, "shows %d: no switch", shows);
+			sim_free(sim);
+			goto next;
+		}
+		fmd_op_id(ctx, id, sizeof(id));
+		if (!shows) {
+			fmd_journal_sync = j_sync_fails;
+			rc = fmd_journal_pbr_drt(ctx, id, s1, 0, 0x020, 2, want,
+						 had);
+			fmd_journal_sync = fdatasync;
+			CHECK(rc == -EIO, "a record that is not synced: %d", rc);
+			sim_free(sim);
+			fmd_ctx_free(ctx);
+			journal_rmdir(dir);
+			journal_tmpdir(dir, sizeof(dir));
+			ctx = pbr_journal_ctx(dir);
+			ep = new_device(ctx);
+			sim = sim_line(ep, 2);
+			sim_own_all(sim);
+			fmd_discover(ctx);
+			s1 = crawl_switch(ctx, 1);
+			if (!s1) {
+				CHECK(0, "shows %d: no switch", shows);
+				sim_free(sim);
+				goto next;
+			}
+		}
+		rc = fmd_journal_pbr_drt(ctx, id, s1, 0, 0x020, 2, want, had);
+		journal_size(dir, text, sizeof(text));
+		CHECK(rc == 0 && fmd_journal_open_ops(ctx) == 1 &&
+		      strstr(text, "\"kind\":\"pbr_drt\"") &&
+		      strstr(text, s1->base.id) &&
+		      strstr(text, "\"scope\":{\"path\":\"PBR_PORT 5\","
+			     "\"drt\":0,\"start\":32,\"entries\":[[1,5],[1,4]],"
+			     "\"replaced\":[[0,0],[2,9]]}"),
+		      "shows %d: the record: %d, %d open: %s", shows, rc,
+		      fmd_journal_open_ops(ctx), text);
+		/* cxl-fmd stops: the Set DRT was sent, or it was not */
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own_all(sim);
+		sim_drt_set(sim, 1, 0, 0x020, SIM_DRT_PORT, 5);
+		if (shows != DRT_NOT_WRITTEN)
+			sim_drt_set(sim, 1, 0, 0x021, SIM_DRT_PORT, 4);
+		if (shows != DRT_NO_SWITCH)
+			fmd_discover(ctx);
+		if (shows == DRT_UNREAD)
+			sim_fault(sim, 1, 0x5708, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INTERNAL);
+		n0 = sim->nlog;
+		recover_logged(ctx, log, sizeof(log));
+		open = fmd_journal_open_ops(ctx);
+		journal_size(dir, text, sizeof(text));
+		e = sim_last(sim);
+
+		switch (shows) {
+		case DRT_WRITTEN:
+		case DRT_NOT_WRITTEN:
+			/* one Get DRT of the two entries, as Table 7-131 has it */
+			CHECK(sim->nlog - n0 == 1 && e && e->opcode == 0x5708 &&
+			      e->sw == 1 && e->payload_size == 6 &&
+			      e->payload[0] == 0 && e->payload[1] == 0 &&
+			      e->payload[2] == 2 && e->payload[3] == 0 &&
+			      e->payload[4] == 0x20 && e->payload[5] == 0,
+			      "shows %d: %u command(s), the last %04xh: not one "
+			      "Get DRT", shows, sim->nlog - n0,
+			      e ? e->opcode : 0);
+			CHECK(open == 0 && !strstr(text, "pbr_drt") &&
+			      strstr(log, shows == DRT_WRITTEN ? ": done" :
+				     ": failed") &&
+			      !sim->sw[1].drt_writes,
+			      "shows %d: %d open, %u Set DRT: %s", shows, open,
+			      sim->sw[1].drt_writes, log);
+			break;
+		default:
+			CHECK(sim->nlog - n0 == (shows == DRT_UNREAD) &&
+			      open == 1 && strstr(text, "\"kind\":\"pbr_drt\"") &&
+			      strstr(text, id) &&
+			      strstr(log, "kept for the next start") &&
+			      !strstr(log, "is not known") &&
+			      !sim->sw[1].drt_writes,
+			      "shows %d: %u command(s), %d open: %s", shows,
+			      sim->nlog - n0, open, log);
+			break;
+		}
+		{
+			char why[128];
+			int n = sim_check_invariants(sim, why, sizeof(why));
+
+			/* no route is written here: the one Identify by PID */
+			CHECK(n == (shows != DRT_NO_SWITCH) &&
+			      (int)sim->invalid == n && !sim->lost,
+			      "shows %d: %d thing(s) that do not hold: %s",
+			      shows, n, why);
+		}
+		sim_free(sim);
+next:
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: the record of a Set DRT, and a restart", before);
+}
+
+/*
+ * What Identify PBR Component by its PID has to say for a switch to be
+ * taken as routed: three switches in a line, all this FM's, and the 0700h
+ * that follows the Set DRTs of the second is answered by another
+ * component, as it would be if the PID led there. By the third switch,
+ * which has another PID (mode 0); by a switch with that PID whose primary
+ * FM is another (1); by one with that PID and no primary FM (2). The second
+ * stays reached out the port, and says so; what was written stays, and the
+ * next pass, which is answered by the switch itself, has it routed.
+ */
+static void test_drt_verify(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path pid1 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						SIM_PID + 1 });
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		const struct sim_log_entry *e;
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s1;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128];
+		unsigned int n0;
+		json_t *j, *pbr;
+		char *body;
+		int rc, n;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 3);
+		sim_own_all(sim);
+		/* a switch that nothing is linked to: what the PID could lead to */
+		if (sim_add_switch(sim, SIM_SERIAL + 9) != 3) {
+			printf("FAIL  cannot make a simulated switch\n");
+			exit(1);
+		}
+		if (mode == 1)
+			sim_own(sim, 3, SIM_PID + 1, 0x003, pbr_other_uuid);
+		else
+			sim_own(sim, 3, SIM_PID + 1, SIM_PID_NONE, NULL);
+		/* its second 0700h: the first was out the port, as it was found */
+		sim_fault(sim, 1, 0x0700, 2, SIM_FAULT_AS, mode ? 3 : 2);
+
+		rc = fmd_discover(ctx);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s1 && sim->faults == 1,
+		      "mode %d: fmd_discover %d: %d switch(es), %u fault(s)",
+		      mode, rc, ctx->topology.root->switch_count, sim->faults);
+		if (!s1)
+			goto next;
+		/* the 0700h that another answered was the one along its PID */
+		e = claim_entry(sim, 0, 1, 0x0700, 2);
+		CHECK(e && fmd_path_equal(&e->path, &pid1) &&
+		      crawl_count(sim, 0, 1, 0x0700, &pid1) == 1 &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x0001, &pid1),
+		      "mode %d: %u 0700h and %u Identify along the PID of the "
+		      "second", mode, crawl_count(sim, 0, 1, 0x0700, &pid1),
+		      crawl_count(sim, 0, SIM_ANY, 0x0001, &pid1));
+		CHECK(fmd_path_equal(&s1->path, &out5) &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      s1->pbr.route_cond == FMD_ROUTE_COND_UNVERIFIED &&
+		      s1->pbr.reach_retry.failures == 1 &&
+		      s1->pbr.last_error.opcode == 0x0700 &&
+		      s1->pbr.last_error.rc == 0 &&
+		      strstr(s1->pbr.last_error.msg, "011h"),
+		      "mode %d: the second: %d hop(s), the first of type %u, "
+		      "condition %u, %u failure(s), last error %04xh (%d)", mode,
+		      fmd_path_len(&s1->path), s1->path.hop[0].type,
+		      s1->pbr.route_cond, s1->pbr.reach_retry.failures,
+		      s1->pbr.last_error.opcode, s1->pbr.last_error.rc);
+		j = fmd_redfish_switch(ctx, "CXL", s1->base.id);
+		pbr = json_object_get(json_object_get(json_object_get(j, "Oem"),
+						      "Cxl"), "PBR");
+		body = json_dumps(json_object_get(pbr, "Conditions"),
+				  JSON_COMPACT);
+		CHECK(body && !strcmp(body, "[\"RouteUnverified\"]") &&
+		      json_integer_value(json_object_get(json_object_get(pbr,
+					"LastError"), "Opcode")) == 0x0700,
+		      "mode %d: Oem.Cxl.PBR Conditions %s", mode,
+		      body ? body : "absent");
+		free(body);
+		json_decref(j);
+		/* what was written stays: each is an entry the fabric is to have */
+		CHECK(route_entry(sim, 0, 0, SIM_PID + 1, 5) &&
+		      route_entry(sim, 1, 0, SIM_PID, 4) &&
+		      route_entry(sim, 1, 0, SIM_FM_PID, 4) &&
+		      !sim->sw[3].drt_writes && !sim->lost,
+		      "mode %d: the entries of the second switch are not as "
+		      "they were written", mode);
+
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		CHECK(route_by_pid(s1, SIM_PID + 1) &&
+		      s1->pbr.route_cond == FMD_ROUTE_COND_NONE &&
+		      !s1->pbr.last_error.opcode &&
+		      !s1->pbr.reach_retry.failures &&
+		      !crawl_count(sim, n0, 1, 0x5709, NULL) &&
+		      !crawl_count(sim, n0, 0, 0x5709, NULL),
+		      "mode %d: the next pass: %d hop(s), condition %u, %u Set "
+		      "DRT", mode, fmd_path_len(&s1->path), s1->pbr.route_cond,
+		      crawl_count(sim, n0, SIM_ANY, 0x5709, NULL));
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !sim->invalid && !fmd_journal_open_ops(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: a switch is routed once it answers by its PID as "
+	       "itself, with this FM its primary", before);
+}
+
+/*
+ * What is adopted of the entries a fabric has, and what is not. Two
+ * switches with two links between them, the first with two DRTs that have
+ * the PID of the second out different ports: an entry is adopted only if
+ * every DRT of the switch has it out the same port, so the one that is not
+ * what cxl-fmd would write is written, and the other left (mode 0). Three
+ * switches in a line, the second with the PID of the third back out the
+ * port to the first: with that entry the routes are a closed loop, which
+ * fmd_route_check() says before anything is sent along them, and it is
+ * written over without the PID being asked first (1).
+ */
+static void test_drt_adopt(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		static char text[65536];
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[3] = { NULL };
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128];
+		int rc, n, nsw = mode ? 3 : 2;
+		bool ok = true;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_line(ep, nsw);
+		sim_own_all(sim);
+		if (!mode) {
+			if (!sim_add_port(sim, 0, 6, SIM_PORT_FABRIC) ||
+			    !sim_add_port(sim, 1, 6, SIM_PORT_FABRIC) ||
+			    sim_link(sim, 0, 6, 1, 6) || sim_set_drts(sim, 0, 2)) {
+				printf("FAIL  cannot make a simulated fabric\n");
+				exit(1);
+			}
+			sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 6);
+			sim_drt_set(sim, 0, 1, SIM_PID + 1, SIM_DRT_PORT, 5);
+		} else {
+			sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 4);
+		}
+
+		rc = fmd_discover(ctx);
+		for (int i = 0; i < nsw; i++) {
+			s[i] = crawl_switch(ctx, i);
+			ok &= s[i] && (!i || (route_by_pid(s[i], SIM_PID + i) &&
+				       s[i]->pbr.route_cond ==
+				       FMD_ROUTE_COND_NONE &&
+				       !s[i]->pbr.last_error.opcode));
+		}
+		CHECK(rc == 1 && ok, "mode %d: fmd_discover %d: %d switch(es), "
+		      "not all reached by their PID", mode, rc,
+		      ctx->topology.root->switch_count);
+		if (!ok)
+			goto next;
+		journal_size(dir, text, sizeof(text));
+		if (!mode)
+			/* the first DRT written, the second as it was */
+			CHECK(route_entry(sim, 0, 0, SIM_PID + 1, 5) &&
+			      route_entry(sim, 0, 1, SIM_PID + 1, 5) &&
+			      sim->sw[0].drt_writes == 1 &&
+			      route_set_is(claim_entry(sim, 0, 0, 0x5709, 1), 0,
+					   SIM_PID + 1, 5) &&
+			      sim->sw[1].drt_writes == 2 &&
+			      strstr(text, "\"drt\":0,\"start\":17,\"entries\":"
+				     "[[1,5]],\"replaced\":[[1,6]]"),
+			      "mode %d: the first switch sends the PID of the "
+			      "second out port %u and %u, after %u Set DRT",
+			      mode, sim->sw[0].drt[0][SIM_PID + 1].target,
+			      sim->sw[0].drt[1][SIM_PID + 1].target,
+			      sim->sw[0].drt_writes);
+		else
+			/* written over before a command went round the loop */
+			CHECK(route_entry(sim, 1, 0, SIM_PID + 2, 5) &&
+			      sim->sw[1].drt_writes == 3 && !sim->lost &&
+			      strstr(text, "\"start\":18,\"entries\":[[1,5]],"
+				     "\"replaced\":[[1,4]]"),
+			      "mode %d: the second switch sends the PID of the "
+			      "third out port %u, after %u Set DRT and %u "
+			      "command(s) lost", mode,
+			      sim->sw[1].drt[0][SIM_PID + 2].target,
+			      sim->sw[1].drt_writes, sim->lost);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !sim->invalid && !sim->lost &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: an entry is adopted only if every DRT has it, and "
+	       "the routes with it are safe", before);
+}
+
+/*
+ * What routing a switch costs a pass: three switches in a line, all this
+ * FM's. Finding the second and reading it is 10 of what a pass may spend;
+ * its routing is three Get DRT, three Set DRT, Identify PBR Component and
+ * Identify, each 1. With 18 nothing is left for the Identify out the port
+ * of the second, and the third is found by the next pass; with 19 it is
+ * found by the first.
+ */
+static void test_drt_budget(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s1, *s2;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = mode ? 19 : 18;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 3);
+		sim_own_all(sim);
+
+		rc = fmd_discover(ctx);
+		s1 = crawl_switch(ctx, 1);
+		s2 = crawl_switch(ctx, 2);
+		CHECK(rc == 1 && s1 && route_by_pid(s1, SIM_PID + 1) &&
+		      crawl_count(sim, 0, SIM_ANY, 0x5708, NULL) == 3 &&
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL) == 3 &&
+		      (mode ? s2 && !ctx->pbr.pass_left :
+			      !s2 && ctx->pbr.cursor.sw[0] &&
+			      !ctx->pbr.pass_left),
+		      "mode %d: fmd_discover %d with %u to spend: the second %s, "
+		      "%u Get DRT, %u Set DRT, the third %s, %u left", mode, rc,
+		      ctx->pbr.budget, s1 ? "found" : "not found",
+		      crawl_count(sim, 0, SIM_ANY, 0x5708, NULL),
+		      crawl_count(sim, 0, SIM_ANY, 0x5709, NULL),
+		      s2 ? "found" : "not found", ctx->pbr.pass_left);
+		if (!mode) {
+			fmd_rescan(ctx);
+			CHECK(crawl_switch(ctx, 2) != NULL,
+			      "mode %d: the third is not found by the next pass",
+			      mode);
+		}
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: each Get DRT and Set DRT of a routing counts "
+	       "against what a pass may spend", before);
+}
+
+/*
+ * A PID that the fabric routes already is not given to a switch. S0 has a
+ * switch of another FM on its port 6, and entries in its DRT, out that
+ * port, for PIDs that nothing cxl-fmd sees has: the routes to what is
+ * behind the other FM's switch. S1, behind port 5 of S0, has no PID and no
+ * primary FM. S0 is this FM's (mode 0): each PID that would be free is
+ * asked of the DRT of S0 before S1 is claimed, S1 is given the first that
+ * has no entry, and the entries stay as they were. S0 has no PID and no
+ * primary FM either (1): it is claimed first, with the lowest PID, as its
+ * table cannot be read before that, and S1 is given the first PID with no
+ * entry.
+ */
+static void test_drt_pid_routed(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		const uint16_t pid0 = mode ? 0x002 : SIM_PID;
+		const uint16_t pid1 = mode ? 0x006 : 0x004;
+		const uint16_t last = pid1 - 1, first = 0x002;
+		const struct sim_log_entry *get, *claim;
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s1 = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[128];
+		bool ok;
+		int n;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_new(ep, pbr_our_uuid);
+		ok = sim != NULL;
+		/* switch 2 is the other FM's */
+		for (int i = 0; ok && i < 3; i++)
+			ok = sim_add_switch(sim, SIM_SERIAL + i) == i &&
+			     sim_add_port(sim, i, 0, SIM_PORT_HOST_EDGE) &&
+			     sim_add_port(sim, i, 4, SIM_PORT_FABRIC) &&
+			     sim_add_port(sim, i, 5, SIM_PORT_FABRIC) &&
+			     sim_add_port(sim, i, 6, SIM_PORT_FABRIC);
+		if (!ok || sim_link(sim, 0, 5, 1, 4) || sim_link(sim, 0, 6, 2, 4)) {
+			printf("FAIL  cannot make a simulated fabric\n");
+			exit(1);
+		}
+		if (!mode)
+			sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+		sim_own(sim, 2, 0x300, 0x3f0, pbr_other_uuid);
+		for (uint16_t pid = first; pid <= last; pid++)
+			sim_drt_set(sim, 0, 0, pid, SIM_DRT_PORT, 6);
+
+		fmd_discover(ctx);
+		for (int i = 0; i < 6; i++) {
+			s1 = crawl_switch(ctx, 1);
+			if (s1 && route_by_pid(s1, sim->sw[1].pid))
+				break;
+			fmd_rescan(ctx);
+		}
+		CHECK(s1 && claim_took(sim, 0, pid0) && claim_took(sim, 1, pid1) &&
+		      route_by_pid(s1, pid1) &&
+		      s1->pbr.route_cond == FMD_ROUTE_COND_NONE,
+		      "mode %d: the PIDs %03xh and %03xh, not %03xh and %03xh",
+		      mode, sim->sw[0].pid, sim->sw[1].pid, pid0, pid1);
+		/* what the fabric had it has, and the routes of S1 besides */
+		ok = route_entries(sim, 0, 0) == last - first + 1 + 1;
+		for (uint16_t pid = first; pid <= last; pid++)
+			ok &= route_entry(sim, 0, 0, pid, 6);
+		CHECK(ok && route_entry(sim, 0, 0, pid1, 5) &&
+		      sim->sw[0].drt_writes == 1 &&
+		      !journal_count(dir, "\"replaced\":[[1,"),
+		      "mode %d: %d entries in the DRT of S0 after %u Set DRT, "
+		      "entry %03xh out port %u; %d record(s) of an entry "
+		      "written over", mode, route_entries(sim, 0, 0),
+		      sim->sw[0].drt_writes, first,
+		      sim->sw[0].drt[0][first].target,
+		      journal_count(dir, "\"replaced\":[[1,"));
+		/*
+		 * Asked before the claim, of S0: Get DRT of one entry (Table
+		 * 7-131), for each PID that nothing known has until one has no
+		 * entry
+		 */
+		claim = claim_entry(sim, 0, 1, 0x0701, 1);
+		get = claim_entry(sim, 0, 0, 0x5708, 1);
+		n = 0;
+		for (unsigned int i = 0; claim && i < sim->nlog &&
+		     i < SIM_LOG_MAX && sim->log[i].seq < claim->seq; i++)
+			n += sim->log[i].opcode == 0x5708;
+		CHECK(claim && get && get->seq < claim->seq &&
+		      get->payload_size == 6 && get->payload[0] == 0 &&
+		      get->payload[2] == 1 && get->payload[3] == 0 &&
+		      get->payload[4] == (mode ? 0x003 : first) &&
+		      get->payload[5] == 0 && n == (mode ? 4 : 3) &&
+		      claim_is(claim, &FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 }),
+			       pid1),
+		      "mode %d: %d Get DRT before the claim of S1, the first of "
+		      "entry %03xh", mode, n,
+		      get ? get->payload[4] | get->payload[5] << 8 : 0xfff);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(n == mode && !sim->lost && !sim->invalid &&
+		      !fmd_journal_open_ops(ctx) && !sim->sw[2].drt_writes,
+		      "mode %d: %d thing(s) that do not hold: %s", mode, n, why);
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: a PID that a DRT has an entry for is not given to a "
+	       "switch", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -26958,6 +28856,9 @@ static void test_pbr_sim(void)
 	test_sim_reads();
 	test_sim_faults();
 	test_sim_switch();
+	test_sim_drt();
+	test_sim_invariants();
+	test_sim_knobs();
 	test_crawl_observe();
 	test_crawl_read();
 	test_crawl_depth();
@@ -26977,6 +28878,16 @@ static void test_pbr_sim(void)
 	test_crawl_claim_pid_budget();
 	test_crawl_claim_moved();
 	test_crawl_claim_same_serial();
+	test_drt_line();
+	test_drt_off();
+	test_drt_conflict();
+	test_drt_dropped();
+	test_drt_static();
+	test_drt_journal();
+	test_drt_verify();
+	test_drt_adopt();
+	test_drt_budget();
+	test_drt_pid_routed();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

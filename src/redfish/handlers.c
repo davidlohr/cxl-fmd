@@ -2105,6 +2105,20 @@ static json_t *switch_pbr_oem(const struct fmd_switch *sw)
 					json_null(),
 				  "Message", pbr->last_error.msg));
 
+	/*
+	 * What keeps the switch from being reached by its PID, when
+	 * something does: LastError names the switch and the DRT entry
+	 */
+	if (pbr->route_cond != FMD_ROUTE_COND_NONE) {
+		const char *cond =
+			pbr->route_cond == FMD_ROUTE_COND_CONFLICT ?
+				"RouteConflict" :
+			pbr->route_cond == FMD_ROUTE_COND_CYCLE ?
+				"RouteDependencyCycle" : "RouteUnverified";
+
+		json_object_set_new(obj, "Conditions", json_pack("[s]", cond));
+	}
+
 	return json_pack("{s:{s:s, s:o}}", "Cxl",
 			 "@odata.type", "#Cxl.v1_0_0.Switch",
 			 "PBR", obj);
@@ -2179,7 +2193,8 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 	 * used"). "Management of a PBR device requires that a primary FM is
 	 * registered" (CXL r4.0 Section 7.7.12.2). Its own is Enabled, with
 	 * Warning when a command it failed keeps cxl-fmd from managing it
-	 * (Oem.Cxl.PBR.LastError).
+	 * (Oem.Cxl.PBR.LastError), or when it is not routed
+	 * (Oem.Cxl.PBR.Conditions).
 	 */
 	const char *state = "Enabled", *health = "OK";
 
@@ -2187,7 +2202,8 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 		state = "StandbyOffline";
 	else if (sw->pbr.owner == FMD_PBR_OTHER)
 		state = "UnavailableOffline";
-	if (sw->pbr.last_error.opcode)
+	if (sw->pbr.last_error.opcode ||
+	    sw->pbr.route_cond != FMD_ROUTE_COND_NONE)
 		health = "Warning";
 
 	/*

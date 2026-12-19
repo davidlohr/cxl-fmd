@@ -507,6 +507,11 @@ nothing: its switch is asked who its
 primary Fabric Manager is (Identify PBR Component), and the record ends on
 the answer.
 A claim is never sent again from its record.
+A Set DRT is recorded before it is sent as well, with the entries it writes
+and those they replace; for a record left open by a stop the entries are
+read (Get DRT), and the record ends on whether they are those it was to
+write.
+A Set DRT is never sent again from its record either.
 A DELETE of the task monitor ends a task taken up again whose outcome no
 read has shown, and frees what it holds; one whose switch or device is not
 found waits for it, or for that DELETE.
@@ -658,6 +663,16 @@ of a switch or of the primary or secondary Fabric Manager a switch names,
 one a vPPB is bound to, one a PID target of a switch has or a port received
 from the far end of its link, or one a claim assigned to a switch that has
 not been read since.
+Nor a PID that a DPID Routing Table of a switch
+.B cxl-fmd
+reads has a valid entry for: each such table is asked for the entry (Get
+DRT) before the claim.
+An entry for a PID that nothing known has is the route to something
+.B cxl-fmd
+does not see, behind a switch of another Fabric Manager for one, and is
+never written.
+If a table cannot be read, the switch is claimed later.
+The tables of the switch that is claimed cannot be read before the claim.
 Such a switch is claimed once every switch found by the same discovery or
 re-scan has said the PID it has, so that it is not given the PID of one
 found after it: one on an endpoint of its own once every endpoint has been
@@ -718,9 +733,32 @@ Nothing is sent through a switch that is another Fabric Manager's, or
 nobody's, so what is behind it is neither found nor claimed.
 A switch of this Fabric Manager's that has a PID is also asked for by that
 PID, and reached by it from then on if it answers, which takes routing
-tables that lead there and back:
+tables that lead there and back.
+Without
+.B \-\-pbr\-manage
 .B cxl-fmd
 writes none.
+With it, and with an operation journal, it writes the DPID Routing Table
+entries such a switch needs once it has read it (Set DRT, CXL r4.0 Table
+7-134), each the physical port toward the destination, in every DRT of the
+switch, and far side first: on the new switch the entries for the PID of
+.B \-\-fm\-pid
+and for the PID of the switch on the endpoint, then the PID of the new
+switch on each switch from the one in front of it back to the one on the
+endpoint.
+The switch is then asked by its PID, and reached by it if it answers as
+itself.
+Each entry is read first (Get DRT).
+One that is valid and is not what
+.B cxl-fmd
+would write is kept if its PID is that of no other component, it goes out a
+Fabric Port whose link both ends agree on, the routes with it have no loop
+and the switch answers by it; otherwise it is written over.
+An entry for a PID that another component has as well is never written, and
+the switch is then not routed.
+A switch that cannot be routed is still read out the port of the switch it
+is behind, is served with the reason (PBR switches in docs/Redfish-API.md),
+and is tried again at later re-scans.
 No command is sent through more than two layers of tunnelling (Section
 7.7.13.2), so a switch further away than that is found only once the one
 before it is reached by its PID.
