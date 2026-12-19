@@ -408,6 +408,23 @@ port PID that is there gets no Get DRT and no Set DRT (`test_drt_off`).
 PID and each edge port PID is carried from the first switch, and each
 Fabric Port PID from the far end of its link.
 
+An Inter-Switch Link that goes down is reported, and nothing is written
+(`test_isl_down`): on the ring above, with each of three links down in
+turn, told by a Physical Switch Event Record or found by a re-scan, the
+switches at its ends are served with `ISLDown`; a switch whose PID the
+DRTs lead out the link, or whose way back to the FM goes over it, is
+`Unreachable` with the Health `Critical` and no command reaches it (only
+an Identify along its PID, lost at the link, asks whether it is back); one
+that is two layers away out a port of another is found there and read; no
+Set DRT, Configure PID Assignment or claim is sent while the link is down,
+with `--pbr-manage`; and the link up again, every switch is reached by its
+PID with the routes it had. While an ISL between the Host ES and the
+Downstream ES is down, with another up that the computed routes go round
+it by, a bind is refused, and nothing is sent (`test_pid_bind_isl_down`); a
+vDSP bound over an ISL that goes down, and its Downstream ES VCS, are
+served with the Health Warning and a `PIDBindingISLDown` Condition, and a
+vPPB bound to a port is not (`test_pid_bind_isl_conditions`).
+
 PID bindings are read and resolved, and made with Configure PID Binding.
 The simulator's own test is `test_sim_bindings`: the VCSs in Identify Switch Device and Get
 Virtual CXL Switch Info, and Get PID Binding byte by byte against Table

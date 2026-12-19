@@ -3,7 +3,7 @@
     "Id": "CxlHealth.1.0.0",
     "Name": "cxl-fmd CXL Health Message Registry",
     "Language": "en",
-    "Description": "This registry defines the messages cxl-fmd puts in Status.Conditions for what a CXL memory device reports in Get Health Info (4200h, CXL r4.0 Table 8-315): each Health Status bit, each Media Status that is not Normal or Not Ready, and Additional Status Bit[4] and Bit[5].  The messages of Health Status and Media Status are the descriptions Table 8-315 gives; those of Additional Status are its \"The device's count of total corrected errors has risen to or above the user-programmable ... threshold\" with volatile or persistent added (cxl-fmd's wording), and MediaStatusReserved and the Resolutions are cxl-fmd's.",
+    "Description": "This registry defines the messages cxl-fmd puts in Status.Conditions for what a CXL memory device reports in Get Health Info (4200h, CXL r4.0 Table 8-315): each Health Status bit, each Media Status that is not Normal or Not Ready, and Additional Status Bit[4] and Bit[5]; and for a PID binding of a PBR fabric that is routed over an Inter-Switch Link that is down (CXL r4.0 Section 7.7.12.6.3).  The messages of Health Status and Media Status are the descriptions Table 8-315 gives; those of Additional Status are its \"The device's count of total corrected errors has risen to or above the user-programmable ... threshold\" with volatile or persistent added (cxl-fmd's wording), and MediaStatusReserved, PIDBindingISLDown and the Resolutions are cxl-fmd's.",
     "RegistryPrefix": "CxlHealth",
     "RegistryVersion": "1.0.0",
     "OwningEntity": "cxl-fmd",
@@ -136,6 +136,23 @@
             "MessageSeverity": "Warning",
             "NumberOfArgs": 0,
             "Resolution": "None."
+        },
+        "PIDBindingISLDown": {
+            "Description": "Indicates that a PID binding between a vDSP of a Host ES VCS and a Downstream ES VCS is routed over an Inter-Switch Link that is down (CXL r4.0 Section 7.7.12.6.3).",
+            "LongDescription": "This message shall indicate that the PIDs of the PID binding of the vPPB, or of the Downstream ES VCS, are routed, as the service last wrote the DPID Routing Tables of the fabric, out a Fabric Port that is one end of an Inter-Switch Link whose link this end or the far end was read as not up.",
+            "Message": "The PID binding is routed over an Inter-Switch Link that is down, out %1.",
+            "MessageSeverity": "Warning",
+            "NumberOfArgs": 1,
+            "ParamTypes": [
+                "string"
+            ],
+            "ArgDescriptions": [
+                "The end of the Inter-Switch Link the binding is routed out of."
+            ],
+            "ArgLongDescriptions": [
+                "This argument shall contain the port number and the switch of the end of the Inter-Switch Link, such as port 4 of the Id of the switch."
+            ],
+            "Resolution": "Bring the link up again, or unbind the PID binding."
         }
     }
 }

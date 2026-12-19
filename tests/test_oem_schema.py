@@ -283,6 +283,10 @@ PBR_SWITCHES = [
      "Incomplete": False, "Conditions": ["RouteConflict"],
      "LastError": {"Opcode": 0x5708, "ReturnCode": 0,
                    "Message": "DRT 0 of sw, entry 011h: not this FM's"}},
+    # as test_isl_down has it: an ISL of it is down, and it is out of reach
+    {"Ownership": "Self", "PID": 17, "PrimaryFM": {"PID": 1, "UUID": OUR_UUID},
+     "SecondaryFM": NO_FM, "FMPIDMismatch": False, "State": "Read",
+     "Incomplete": False, "Conditions": ["ISLDown", "Unreachable"]},
 ]
 
 
@@ -305,7 +309,8 @@ def test_pbr_switch_has_its_schema():
         "Random", "CongestionAvoidance", "AdvancedCongestionAvoidance",
         "VendorSpecific1", "VendorSpecific2"]
     assert members("Cxl.v1_0_0.PBRCondition") == [
-        "RouteConflict", "RouteUnverified", "RouteDependencyCycle"]
+        "RouteConflict", "RouteUnverified", "RouteDependencyCycle",
+        "ISLDown", "Unreachable"]
     # and the check does refuse what is not declared
     for bad in ({"Ownership": "Mine"}, {"PID": "020h"}, {"Ownership": None},
                 {"Reach": "Direct"}, {"PrimaryFM": {"Pid": 1}},

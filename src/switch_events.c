@@ -256,6 +256,13 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	 * for this one's (fmd_pbr_path_answers()).
 	 */
 	for (int i = 0; i < n; i++) {
+		/*
+		 * nor one an Inter-Switch Link that went down leaves out of
+		 * reach, which a log read before this one may have said
+		 * (fmd_pbr_isl_down())
+		 */
+		if (switches[i]->pbr.unreachable)
+			continue;
 		if (fmd_pbr_path_answers(ctx, switches[i]))
 			switch_events(ctx, switches[i]);
 	}

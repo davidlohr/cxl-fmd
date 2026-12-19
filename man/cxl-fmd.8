@@ -870,7 +870,16 @@ still be read as PBR switches, and a switch reached by its PID is first sent
 an Identify there, and reached out the port again if another component
 answers.
 A switch that is not there any more is left as it was last read and sent
-nothing, until a port receives its Link Partner ID again.
+nothing, until a port receives its Link Partner ID again; it is served as
+Unreachable, with the Health Critical.
+An Inter-Switch Link that goes down (Section 7.7.11.4.1), which a Physical
+Switch Event Record of either switch says or a re-scan reads, is reported
+and not resolved: the switches at its ends are served with it, each switch
+behind another is asked at once whether it is still there, as at a re-scan,
+and while it is down no route is written, so that none goes round it, and
+no PID binding is made; a vPPB and a Downstream ES VCS whose PID binding is
+on it are served with the Health Warning and a Condition that says so.
+Nothing that was bound over it is unbound.
 The event logs of a switch behind another are read, and cleared, along its
 path when the
 .B \-\-event\-poll

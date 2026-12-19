@@ -1805,7 +1805,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	char port_id[128];
 	struct fmd_port *port = NULL;
 	enum fmd_conn_dev_type was = FMD_CONN_NONE;
-	bool known;
+	bool known, isl_was_down = false;
 
 	/* Fh: Invalid Port_ID. There is no such port */
 	if (state == 0xf)
@@ -1826,6 +1826,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		was = port->conn_dev_type;
 		port->conn_dev_cxl_ver = 0;
 		port->conn_dev_type = FMD_CONN_NONE;
+		isl_was_down = fmd_port_isl_down(&ctx->topology, port);
 	}
 
 	/*
@@ -1905,6 +1906,20 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	if (!port->lp.valid) {
 		fmd_retry_reset(&port->lp_retry);
 		port->lp_far = false;
+	}
+	/* an Inter-Switch Link that went down, or is up again: said once */
+	if (known && fmd_port_isl_down(&ctx->topology, port) != isl_was_down) {
+		const struct fmd_port *peer = fmd_port_peer(&ctx->topology,
+							    port);
+
+		if (!isl_was_down)
+			fmd_warn(ctx, "%s: the Inter-Switch Link out port %d, "
+				 "to port %d of %s, is down", sw->base.id,
+				 port->port_number, peer->port_number,
+				 peer->base.parent ? peer->base.parent->id : "?");
+		else
+			fmd_info(ctx, "%s: the Inter-Switch Link out port %d "
+				 "is up again", sw->base.id, port->port_number);
 	}
 
 	fmd_dbg(ctx, "%s: port %d conn_type=%d link=%s width=%d",
@@ -2093,6 +2108,15 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 
 	rc = read_switch_ports(ctx, sw, port_ids, nports);
 	fmd_vcs_refresh(ctx, sw);
+
+	/* an Inter-Switch Link that is down: who is still reached */
+	for (int i = 0; i < nports; i++) {
+		if (fmd_port_isl_down(&ctx->topology,
+				      fmd_switch_find_port(sw, port_ids[i]))) {
+			fmd_pbr_isl_down(ctx, sw);
+			break;
+		}
+	}
 	return rc;
 }
 

@@ -1118,6 +1118,32 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port)
 	return peer && fmd_port_peer(topo, peer) == port;
 }
 
+bool fmd_port_isl_down(struct fmd_topology *topo, const struct fmd_port *port)
+{
+	const struct fmd_port *peer;
+
+	if (!port || port->state != FMD_PORT_FABRIC || !fmd_port_isl(topo, port))
+		return false;
+	/* the far end, if it was read since, may be the one that says so */
+	peer = fmd_port_peer(topo, port);
+	return port->link_status != FMD_LINK_UP ||
+	       peer->link_status != FMD_LINK_UP;
+}
+
+bool fmd_switch_isl_down(struct fmd_topology *topo,
+			 const struct fmd_switch *sw)
+{
+	struct fmd_component *child;
+
+	if (sw->pbr.owner == FMD_PBR_NOT)
+		return false;
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
+		if (fmd_port_isl_down(topo, fmd_to_port(child)))
+			return true;
+	}
+	return false;
+}
+
 void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr)
 {
 	free(pbr->targets);
@@ -2031,11 +2057,143 @@ static bool route_managed(struct fmd_ctx *ctx)
 	return false;
 }
 
+bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
+		      int *port)
+{
+	struct fmd_component *comp, *child;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *x = fmd_to_switch(comp);
+
+		if (x->pbr.owner != FMD_PBR_SELF)
+			continue;
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
+			const struct fmd_port *p = fmd_to_port(child);
+
+			if (!fmd_port_isl_down(&ctx->topology, p))
+				continue;
+			if (sw)
+				*sw = x;
+			if (port)
+				*port = p->port_number;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether the way @pid is routed in @set from @from to @to goes out a port
+ * that is one end of an ISL that is down, named in @where if so
+ */
+static bool path_isl_down(struct fmd_ctx *ctx, const struct fmd_route_set *set,
+			  const struct fmd_switch *from,
+			  const struct fmd_switch *to, uint16_t pid,
+			  char *where, size_t len)
+{
+	const struct fmd_switch *s = from;
+
+	for (unsigned int hops = 0; s != to && hops <= FMD_PID_MASK; hops++) {
+		const struct fmd_pid_route *r = fmd_route_find(set, s, pid);
+		struct fmd_port *out = r ? fmd_switch_find_port(
+				(struct fmd_switch *)s, r->port) : NULL;
+		struct fmd_port *far;
+
+		if (!out)
+			return false;
+		if (fmd_port_isl_down(&ctx->topology, out)) {
+			snprintf(where, len, "port %d of %s", out->port_number,
+				 s->base.id);
+			return true;
+		}
+		far = fmd_port_peer(&ctx->topology, out);
+		if (!far || !far->base.parent ||
+		    far->base.parent->type != FMD_COMPONENT_SWITCH)
+			return false;
+		s = fmd_to_switch(far->base.parent);
+	}
+	return false;
+}
+
+bool fmd_pbr_binding_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *hes,
+			      const struct fmd_vcs *vcs,
+			      const struct fmd_vppb *vppb, char *where,
+			      size_t len)
+{
+	struct fmd_route_set set = { 0 };
+	const struct fmd_switch *des = NULL;
+	const struct fmd_vcs *w;
+	bool down;
+
+	if (vppb->binding_status != FMD_VPPB_BOUND_PBR ||
+	    !fmd_pbr_isl_held(ctx, NULL, NULL))
+		return false;
+	w = fmd_pbr_resolve_binding(ctx, hes, vcs, vppb, &des);
+	if (!w || !des ||
+	    fmd_route_compute_written(&ctx->topology, ctx->config.fm_pid, &set))
+		return false;
+	/* the Host PID out of the Downstream ES, and the Downstream ES PID
+	 * out of the Host ES */
+	down = path_isl_down(ctx, &set, des, hes, w->pid_binding.pid, where,
+			     len) ||
+	       path_isl_down(ctx, &set, hes, des, vppb->bound_pbr_id, where,
+			     len);
+	fmd_route_set_free(&set);
+	return down;
+}
+
+bool fmd_pbr_vcs_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			  const struct fmd_vcs *vcs, char *where, size_t len)
+{
+	const struct fmd_switch *hes = NULL, *des;
+	const struct fmd_vcs *h;
+
+	if (!fmd_pbr_isl_held(ctx, NULL, NULL))
+		return false;
+	h = fmd_vcs_host_es(ctx, sw, vcs, &hes);
+	if (!h || !hes)
+		return false;
+	for (int i = 0; i < h->num_vppbs; i++) {
+		if (fmd_pbr_resolve_binding(ctx, hes, h, &h->vppbs[i], &des) ==
+		    vcs)
+			return fmd_pbr_binding_isl_down(ctx, hes, h,
+							&h->vppbs[i], where,
+							len);
+	}
+	return false;
+}
+
+/*
+ * Whether an Inter-Switch Link between switches of this FM is down
+ * (fmd_pbr_isl_held()). The routes of the fabric are then left as they
+ * are, which is said once: what is written while one is down is a route
+ * round it, and "The FM is responsible for resolving the ISL Down event
+ * for all involved VHs" (CXL r4.0 Section 7.7.11.4.1), of which the routes
+ * are one part, and unbinding the VHs that used the link another. cxl-fmd
+ * only reports it (cxl-fmd's choice), until the link is up again.
+ */
+static bool isl_hold(struct fmd_ctx *ctx)
+{
+	const struct fmd_switch *sw;
+	int port;
+
+	if (!fmd_pbr_isl_held(ctx, &sw, &port)) {
+		ctx->pbr.isl_hold_said = false;
+		return false;
+	}
+	if (!ctx->pbr.isl_hold_said)
+		fmd_warn(ctx, "PBR fabric: the Inter-Switch Link out port %d "
+			 "of %s is down: no route is written until it is up "
+			 "again", port, sw->base.id);
+	ctx->pbr.isl_hold_said = true;
+	return true;
+}
+
 /* Whether the routes of @x, which is behind another switch, are written */
 static bool route_due(struct fmd_ctx *ctx, const struct fmd_switch *x)
 {
 	return route_managed(ctx) && pbr_readable(x) && x->pbr.tables_valid &&
-	       x->pbr.state >= FMD_PBR_STATE_READ;
+	       x->pbr.state >= FMD_PBR_STATE_READ && !isl_hold(ctx);
 }
 
 /*
@@ -3341,7 +3499,7 @@ static void drt_sync_all(struct fmd_ctx *ctx)
 	struct sync_sw *list = NULL;
 	int n = 0, first = 0, k;
 
-	if (!route_managed(ctx) || !ctx->pbr.pass_left)
+	if (!route_managed(ctx) || !ctx->pbr.pass_left || isl_hold(ctx))
 		return;
 	pass = calloc(1, sizeof(*pass));
 	if (!pass)
@@ -3504,6 +3662,46 @@ unreachable:
 			 sw->pbr.parent, was, why);
 	sw->pbr.unreachable = true;
 	return false;
+}
+
+/* The switches the path of the other goes through first */
+static int isl_sw_cmp(const void *a, const void *b)
+{
+	const struct crawl_sw *x = a, *y = b;
+	int lx = fmd_path_len(&x->sw->path), ly = fmd_path_len(&y->sw->path);
+
+	if (x->depth != y->depth)
+		return x->depth < y->depth ? -1 : 1;
+	if (lx != ly)
+		return lx < ly ? -1 : 1;
+	return strcmp(x->sw->base.id, y->sw->base.id);
+}
+
+void fmd_pbr_isl_down(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	struct fmd_component *comp;
+	struct crawl_sw *list;
+	int n = 0;
+
+	fmd_dbg(ctx, "%s: an Inter-Switch Link is down: is each switch behind "
+		"another still where its path leads?", sw->base.id);
+	list = calloc(ctx->topology.root->switch_count ?
+		      ctx->topology.root->switch_count : 1, sizeof(*list));
+	if (!list)
+		return;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *x = fmd_to_switch(comp);
+
+		if (x->base.ep && fmd_path_len(&x->path) &&
+		    n < ctx->topology.root->switch_count) {
+			list[n].sw = x;
+			list[n++].depth = switch_depth(ctx, x);
+		}
+	}
+	qsort(list, (size_t)n, sizeof(*list), isl_sw_cmp);
+	for (int i = 0; i < n; i++)
+		fmd_pbr_path_check(ctx, list[i].sw);
+	free(list);
 }
 
 /*

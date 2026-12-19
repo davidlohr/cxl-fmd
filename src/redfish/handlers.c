@@ -2137,7 +2137,7 @@ static json_t *pbr_fm(uint16_t pid, const uint8_t uuid[16])
  * primary FM is this one, with how far cxl-fmd is with it. All from what
  * discovery read: nothing is sent.
  */
-static json_t *switch_pbr_oem(const struct fmd_switch *sw)
+static json_t *switch_pbr_oem(struct fmd_ctx *ctx, const struct fmd_switch *sw)
 {
 	static const struct {
 		uint8_t bit;
@@ -2228,17 +2228,26 @@ static json_t *switch_pbr_oem(const struct fmd_switch *sw)
 	/*
 	 * What keeps the switch from being reached by its PID, or its DRTs
 	 * from being brought to the routes of the fabric, when something
-	 * does: LastError names the switch and the DRT entry
+	 * does: LastError names the switch and the DRT entry. An
+	 * Inter-Switch Link of it that is down (CXL r4.0 Section
+	 * 7.7.11.4.1), as either end was read last; and whether it is out of
+	 * reach, which nothing is sent to (fmd_pbr_path_check()).
 	 */
-	if (pbr->route_cond != FMD_ROUTE_COND_NONE) {
-		const char *cond =
+	arr = json_array();
+	if (pbr->route_cond != FMD_ROUTE_COND_NONE)
+		json_array_append_new(arr, json_string(
 			pbr->route_cond == FMD_ROUTE_COND_CONFLICT ?
 				"RouteConflict" :
 			pbr->route_cond == FMD_ROUTE_COND_CYCLE ?
-				"RouteDependencyCycle" : "RouteUnverified";
-
-		json_object_set_new(obj, "Conditions", json_pack("[s]", cond));
-	}
+				"RouteDependencyCycle" : "RouteUnverified"));
+	if (fmd_switch_isl_down(&ctx->topology, sw))
+		json_array_append_new(arr, json_string("ISLDown"));
+	if (pbr->unreachable)
+		json_array_append_new(arr, json_string("Unreachable"));
+	if (json_array_size(arr))
+		json_object_set_new(obj, "Conditions", arr);
+	else
+		json_decref(arr);
 
 	return json_pack("{s:{s:s, s:o}}", "Cxl",
 			 "@odata.type", "#Cxl.v1_0_0.Switch",
@@ -2314,8 +2323,11 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 	 * used"). "Management of a PBR device requires that a primary FM is
 	 * registered" (CXL r4.0 Section 7.7.12.2). Its own is Enabled, with
 	 * Warning when a command it failed keeps cxl-fmd from managing it
-	 * (Oem.Cxl.PBR.LastError), or when it is not routed
-	 * (Oem.Cxl.PBR.Conditions).
+	 * (Oem.Cxl.PBR.LastError), when it is not routed, or when an
+	 * Inter-Switch Link of it is down (Oem.Cxl.PBR.Conditions). Of one
+	 * that is out of reach, which nothing can be sent to, and nothing
+	 * served of is what it is now, Critical: "A critical condition
+	 * requires immediate attention" (Resource_v1 Health).
 	 */
 	const char *state = "Enabled", *health = "OK";
 
@@ -2324,8 +2336,11 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 	else if (sw->pbr.owner == FMD_PBR_OTHER)
 		state = "UnavailableOffline";
 	if (sw->pbr.last_error.opcode ||
-	    sw->pbr.route_cond != FMD_ROUTE_COND_NONE)
+	    sw->pbr.route_cond != FMD_ROUTE_COND_NONE ||
+	    fmd_switch_isl_down(&ctx->topology, sw))
 		health = "Warning";
+	if (sw->pbr.unreachable)
+		health = "Critical";
 
 	/*
 	 * No Manufacturer: it "shall contain the name of the organization
@@ -2352,7 +2367,7 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 	);
 
 	if (sw->pbr.owner != FMD_PBR_NOT)
-		json_object_set_new(result, "Oem", switch_pbr_oem(sw));
+		json_object_set_new(result, "Oem", switch_pbr_oem(ctx, sw));
 
 	/*
 	 * DSP0288 Table 2: Identify Switch Device mappings
@@ -2977,6 +2992,24 @@ static json_t *hmat_base(uint64_t base)
 }
 
 /*
+ * Status of a vPPB, or of a Downstream ES VCS, whose PID binding is on an
+ * ISL that is down at @where (fmd_pbr_binding_isl_down()): Warning, with
+ * the Condition that says so, as DSP0288's Comment 3 has "why the Health
+ * property contains a value other than OK" shown. "The FM manages any
+ * required topology changes associated with an ISL Link Down event,
+ * including clearing the PID binding" (CXL r4.0 Section 7.7.12.6.3):
+ * nothing is unbound yet, so the bindings that would be are shown.
+ */
+static void isl_down_status(json_t *result, const char *where)
+{
+	json_t *st = json_object_get(result, "Status");
+
+	json_object_set_new(st, "Health", json_string("Warning"));
+	json_object_set_new(st, "Conditions", json_pack("[o]",
+		fmd_redfish_condition(FMD_COND_PID_BINDING_ISL_DOWN, where)));
+}
+
+/*
  * Oem.Cxl of VCS @vcs of PBR switch @sw (Cxl.v1_0_0.VirtualCXLSwitch).
  * Role is cxl-fmd's reading of a VCS within a single VH (Table 1-1): a
  * Host ES VCS is one on "the single Edge Switch connected to the RP", an
@@ -3077,6 +3110,11 @@ json_t *fmd_redfish_vcs(struct fmd_ctx *ctx, const char *fabric_id,
 		"HDMDecoders", vcs->hdm_decoders,
 		"VPPBs", "@odata.id", vppbs_uri
 	);
+	char where[128];
+
+	if (fmd_vcs_ds_es(sw, vcs) &&
+	    fmd_pbr_vcs_isl_down(ctx, sw, vcs, where, sizeof(where)))
+		isl_down_status(result, where);
 
 	/*
 	 * Links to the port the USP ID names: "Physical Port ID of the current
@@ -3265,6 +3303,10 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 		"VPPBId", vppb_id,
 		"BindingStatus", binding_status_str
 	);
+	char where[128];
+
+	if (fmd_pbr_binding_isl_down(ctx, sw, vcs, vppb, where, sizeof(where)))
+		isl_down_status(result, where);
 
 	/* Add bound port ID if applicable */
 	if (fmd_vppb_port_bound(vppb->binding_status)) {

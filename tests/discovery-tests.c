@@ -34394,6 +34394,453 @@ next:
 	       before);
 }
 
+/*
+ * Whether the Oem.Cxl.PBR.Conditions of @sw, as served, has @cond; its
+ * Status.Health in @health (up to @len bytes)
+ */
+static bool isl_served(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+		       const char *cond, char *health, size_t len)
+{
+	json_t *j = fmd_redfish_switch(ctx, "CXL", sw->base.id), *conds, *c;
+	bool has = false;
+	size_t i;
+
+	conds = json_object_get(json_object_get(json_object_get(
+			json_object_get(j, "Oem"), "Cxl"), "PBR"), "Conditions");
+	json_array_foreach(conds, i, c)
+		has |= !strcmp(json_string_value(c), cond);
+	snprintf(health, len, "%s", json_string_value(json_object_get(
+			json_object_get(j, "Status"), "Health")) ?: "none");
+	json_decref(j);
+	return has;
+}
+
+/*
+ * An Inter-Switch Link of a ring that goes down is reported (CXL r4.0
+ * Section 7.7.11.4.1), and nothing is done about it yet: the four switches
+ * of test_drt_ring(), claimed and routed by cxl-fmd under --pbr-manage,
+ * with the tree of the first, the second and the fourth behind it, and the
+ * third behind the second. One link goes down:
+ *
+ *  - mode 0: port 5 of the first to port 4 of the second, of the tree. The
+ *    first says so in a Physical Switch Event Record (Table 7-79, Event
+ *    Type 00h, Link State Change), read at the next event poll. The second
+ *    and the third are no longer reached by their PIDs: the DRTs lead
+ *    those out the link that is down, and lead the PID of the FM back
+ *    over it. Nothing is sent to them. At the re-scans after that, the
+ *    third is found out port 4 of the fourth, which is two layers away;
+ *    the second would be three, and stays not reached.
+ *  - mode 1: port 5 of the second to port 4 of the third, of the tree,
+ *    found by a re-scan: the third is not reached by its PID, and is
+ *    found out port 4 of the fourth in the same re-scan.
+ *  - mode 2: port 5 of the third to port 4 of the fourth, which is not of
+ *    the tree; the fourth says so. Every switch is still reached. An entry
+ *    the second lost before is not written again while the link is down
+ *    (the DRTs are not brought to the routes of the fabric), and is once
+ *    it is up.
+ *  - mode 3: port 4 of the first to port 5 of the fourth, of the tree; the
+ *    first says so. The fourth is not reached, and is found out port 5 of
+ *    the third at the next re-scan.
+ *  - mode 4: as mode 0, with the second and the third in each other's
+ *    places in the ring, so that the switch found behind another has the
+ *    lower ID: the third is asked whether it is still reached before the
+ *    second, which it is behind, so that the second is not taken to be
+ *    reached out a port of the third. The second is found out port 4 of
+ *    the fourth at the next re-scan; the third stays not reached.
+ *
+ * In each, the two switches at the ends of the link have the condition
+ * ISLDown, one that is not reached Unreachable, with the Health Critical,
+ * and nothing is written (no route goes round the link: that is resolving
+ * it). The link up again, everything is reached by its PID again, with
+ * the routes there were.
+ */
+static void test_isl_down(void)
+{
+	static const struct {
+		int sw, port, ev;	/* the link, and the log that says so */
+		bool cut[4];		/* not reached once it is told */
+		bool ends[4];		/* ISLDown */
+		int found, via, out;	/* found again out a port of another */
+		bool at_once;		/* in the re-scan that finds the link */
+		bool cross;		/* the second and third change places */
+	} t[5] = {
+		{ 0, 5, 0, { false, true, true, false },
+		  { true, true, false, false }, 2, 3, 4, false, false },
+		{ 1, 5, -1, { false, false, true, false },
+		  { false, true, true, false }, 2, 3, 4, true, false },
+		{ 3, 4, 3, { false, false, false, false },
+		  { false, false, true, true }, -1, 0, 0, false, false },
+		{ 0, 4, 0, { false, false, false, true },
+		  { true, false, false, true }, 3, 2, 5, false, false },
+		{ 0, 5, 0, { false, true, true, false },
+		  { true, false, true, false }, 1, 3, 4, false, true },
+	};
+	int before = failures;
+
+	for (int mode = 0; mode < 5; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[4];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		struct fmd_port *port;
+		struct fmd_path out = { 0 };
+		char dir[64], why[160], health[32];
+		unsigned int n0, w0, sent;
+		int passes, routes, n, f = t[mode].found;
+		uint16_t p[4];
+		bool ok = true;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_ring(ep);
+		if (t[mode].cross) {
+			sim_unlink(sim, 0, 5);
+			sim_unlink(sim, 1, 5);
+			sim_unlink(sim, 2, 5);
+			if (sim_link(sim, 0, 5, 2, 4) ||
+			    sim_link(sim, 2, 5, 1, 4) ||
+			    sim_link(sim, 1, 5, 3, 4)) {
+				printf("FAIL  cannot make a simulated ring\n");
+				exit(1);
+			}
+		}
+		for (int i = 0; i < 4; i++) {
+			sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+			p[i] = SIM_PID + i;
+		}
+		fmd_discover(ctx);
+		passes = sync_settle(ctx, sim, 12);
+		for (int i = 0; i < 4; i++) {
+			s[i] = crawl_switch(ctx, i);
+			ok &= s[i] && (i ? route_by_pid(s[i], p[i]) :
+					   !fmd_path_len(&s[i]->path)) &&
+			      !s[i]->pbr.unreachable;
+		}
+		/* mode 4: the second is behind the third, which is behind
+		 * the first */
+		CHECK(ok && passes >= 0 &&
+		      !sync_differs(ctx, sim, &routes, NULL, 0) &&
+		      (!t[mode].cross ||
+		       (!strcmp(s[1]->pbr.parent, s[2]->base.id) &&
+			!strcmp(s[2]->pbr.parent, s[0]->base.id))),
+		      "mode %d: the ring is not brought up: %d re-scan(s)",
+		      mode, passes);
+		if (!ok)
+			goto next;
+		if (f >= 0)
+			out = (struct fmd_path)FMD_PATH(
+				{ CXLMI_TUNNEL_HOP_PBR_PID, p[t[mode].via] },
+				{ CXLMI_TUNNEL_HOP_PBR_PORT, t[mode].out });
+
+		/*
+		 * mode 2: the second has lost its entry for the PID of the
+		 * Host Edge Port of the first, which is what the routes of
+		 * the fabric are brought to by a re-scan with nothing else to
+		 * do: it is not written while the link is down either
+		 */
+		if (mode == 2)
+			sim_drt_set(sim, 1, 0, sim_port(sim, 0, 0)->pid,
+				    SIM_DRT_INVALID, 0);
+
+		/* the link goes down, and is told of, or found */
+		n0 = sim->nlog;
+		w0 = sync_writes(sim);
+		sim_link_set(sim, t[mode].sw, t[mode].port, false);
+		if (t[mode].ev >= 0) {
+			sim_event(sim, t[mode].ev, 0, physical_switch_event,
+				  (uint8_t[2]){ t[mode].port, 0x00 }, 2);
+			fmd_switch_events_poll(ctx);
+		} else {
+			fmd_rescan(ctx);
+		}
+		port = fmd_switch_find_port(s[t[mode].sw], t[mode].port);
+		CHECK(port && port->link_status != FMD_LINK_UP &&
+		      (t[mode].ev < 0 || !sim_events(sim, t[mode].ev, 0)),
+		      "mode %d: the port is read as up, or the record is "
+		      "left", mode);
+
+		/* who is reached, who is not, and what is served of them */
+		for (int i = 0; i < 4; i++) {
+			bool cut = t[mode].cut[i] && !(i == f && t[mode].at_once);
+			bool unr = isl_served(ctx, s[i], "Unreachable", health,
+					      sizeof(health));
+			bool isl = isl_served(ctx, s[i], "ISLDown", health,
+					      sizeof(health));
+			const char *want = cut ? "Critical" :
+					   t[mode].ends[i] ? "Warning" : "OK";
+
+			CHECK(s[i]->pbr.unreachable == cut && unr == cut,
+			      "mode %d: switch %d: unreachable %d, served %d, "
+			      "not %d", mode, i, s[i]->pbr.unreachable, unr,
+			      cut);
+			/* the one found out a port in that re-scan is asked */
+			CHECK(!cut || !crawl_count(sim, n0, i, 0, NULL),
+			      "mode %d: %u request(s) reached switch %d, which "
+			      "is not reached", mode,
+			      crawl_count(sim, n0, i, 0, NULL), i);
+			CHECK(i != f || !t[mode].at_once ||
+			      fmd_path_equal(&s[i]->path, &out),
+			      "mode %d: switch %d is not found out port %d of "
+			      "switch %d", mode, i, t[mode].out, t[mode].via);
+			CHECK(isl == t[mode].ends[i] && !strcmp(health, want),
+			      "mode %d: switch %d: ISLDown %d, not %d; Health "
+			      "%s, not %s", mode, i, isl, t[mode].ends[i],
+			      health, want);
+		}
+		CHECK(sync_writes(sim) == w0 && !sync_written(sim, n0) &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+		      "mode %d: %u write(s) when the link went down", mode,
+		      sync_written(sim, n0));
+
+		/*
+		 * Re-scans: still nothing written; the switch two layers away
+		 * out a port of another is found there and read, and the one
+		 * that is not is still sent nothing
+		 */
+		for (int k = 0; k < 6; k++)
+			fmd_rescan(ctx);
+		sent = 0;
+		ok = true;
+		for (int i = 0; i < 4; i++) {
+			bool lost = t[mode].cut[i] && i != f;
+
+			if (lost)
+				sent += crawl_count(sim, n0, i, 0, NULL);
+			ok &= s[i]->pbr.unreachable == lost;
+		}
+		CHECK(sync_writes(sim) == w0 && !sync_written(sim, n0) && !sent,
+		      "mode %d: six re-scans: %u write(s), %u request(s) to "
+		      "a switch not reached", mode, sync_written(sim, n0),
+		      sent);
+		CHECK(ok && (f < 0 || (fmd_path_equal(&s[f]->path, &out) &&
+				       s[f]->pbr.state == FMD_PBR_STATE_READ)),
+		      "mode %d: six re-scans: unreachable %d %d %d %d; switch "
+		      "%d not read out port %d of switch %d", mode,
+		      s[0]->pbr.unreachable, s[1]->pbr.unreachable,
+		      s[2]->pbr.unreachable, s[3]->pbr.unreachable, f,
+		      t[mode].out, t[mode].via);
+
+		/*
+		 * up again: reached by their PIDs, once each is asked by it
+		 * again (with the backoff of the tries that failed), and
+		 * nothing to report
+		 */
+		sim_link_set(sim, t[mode].sw, t[mode].port, true);
+		for (passes = 1; passes <= 40; passes++) {
+			fmd_rescan(ctx);
+			ok = true;
+			for (int i = 1; i < 4; i++)
+				ok &= route_by_pid(s[i], p[i]);
+			if (ok)
+				break;
+		}
+		for (int i = 0; i < 4; i++)
+			ok &= !s[i]->pbr.unreachable &&
+			      !isl_served(ctx, s[i], "ISLDown", health,
+					  sizeof(health)) &&
+			      !strcmp(health, "OK");
+		sync_settle(ctx, sim, 12);
+		n = sync_differs(ctx, sim, &routes, why, sizeof(why));
+		CHECK(ok && !n,
+		      "mode %d: the link up again: %d re-scan(s), %d "
+		      "entries are not the routes (%s); paths %d %d %d",
+		      mode, passes, n, why, fmd_path_len(&s[1]->path),
+		      fmd_path_len(&s[2]->path), fmd_path_len(&s[3]->path));
+		/*
+		 * What does not hold: only the Identify that asks whether a
+		 * switch is still reached by its PID while it is not
+		 * (fmd_pbr_path_check()), which is lost on the way, at the
+		 * link that is down, and reaches no switch
+		 */
+		sent = 0;
+		ok = true;
+		for (unsigned int i = n0; i < sim->nlog && i < SIM_LOG_MAX;
+		     i++) {
+			const struct sim_log_entry *e = &sim->log[i];
+
+			if (e->reach != SIM_DROPPED &&
+			    e->reach != SIM_NO_ENTRY &&
+			    e->reach != SIM_NO_RETURN)
+				continue;
+			sent++;
+			ok &= e->opcode == 0x0001 && e->sw < 0 &&
+			      fmd_path_len(&e->path) == 1 &&
+			      e->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID;
+			for (int i = 0; i < 4; i++)
+				ok &= t[mode].cut[i] ||
+				      e->path.hop[0].id != p[i];
+		}
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(ok && n == (int)sent && (sent > 0) == (mode != 2) &&
+		      !sim->unmatched && !sim->gated,
+		      "mode %d: %d thing(s) that do not hold (%s), %u "
+		      "Identify lost on the way", mode, n, why, sent);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR ISL down: who is still reached, who is not, and nothing "
+	       "is written", before);
+}
+
+/*
+ * No PID binding is made while an ISL is down. Two ISLs between the Host
+ * ES and the Downstream ES, port 4 of the first to port 5 of the second,
+ * which the tree takes, and port 5 to port 4. The first down, the routes
+ * computed go round it, out port 4 of the second, which has the PID of the
+ * Fabric Port of the Downstream ES VCS, but no DRT entry is written while
+ * it is down, so the switches still route the PIDs over the dead link: a
+ * bind is refused with -EAGAIN, and nothing is sent. "The FM manages any
+ * required topology changes associated with an ISL Link Down event,
+ * including clearing the PID binding" (CXL r4.0 Section 7.7.12.6.3). The
+ * link up again, the bind is made.
+ */
+static void test_pid_bind_isl_down(void)
+{
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_port *p4;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256];
+	unsigned int n0;
+	int before = failures, rc;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	sim = sim_bound(new_device(ctx), &hv, &dv);
+	hv->vppb[1].status = 0x00;
+	hv->vppb[1].pid = 0;
+	dv->bound_pid = SIM_PID_NONE;
+	sim_link(sim, 0, 4, 1, 5);
+	sim_port_pid(sim, 1, 5, 0x142);
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	p4 = s0 ? fmd_switch_find_port(s0, 4) : NULL;
+	if (!s0 || !s1 || !p4) {
+		CHECK(0, "the fabric was not discovered");
+		goto out;
+	}
+	p4->link_status = FMD_LINK_DOWN;
+	CHECK(fmd_port_isl_down(&ctx->topology, p4),
+	      "port 4 of the first is not an ISL that is down");
+	n0 = sim->nlog;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == -EAGAIN && !task && strstr(why, "Inter-Switch Link"),
+	      "with the ISL down: %d, task %p: %s", rc, (void *)task, why);
+	CHECK(!crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+	      "with the ISL down: %u 5706h sent",
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL));
+	CHECK(dv->bound_pid == SIM_PID_NONE && hv->vppb[2].status == 0x00,
+	      "with the ISL down: the switches: %03xh, %02xh",
+	      dv->bound_pid, hv->vppb[2].status);
+
+	/* up again: the tree takes it, out port 5 of the second, which has
+	 * not the PID of the Fabric Port, and that is what refuses it */
+	p4->link_status = FMD_LINK_UP;
+	task = NULL;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == -EINVAL && !task && strstr(why, "which has not the PID"),
+	      "with the ISL up: %d: %s", rc, why);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PID binding: none is made while an ISL is down", before);
+}
+
+/* Health and the MessageIds of Status.Conditions of @j, into @ids */
+static const char *isl_status(json_t *j, char *ids, size_t len)
+{
+	json_t *st = json_object_get(j, "Status"), *c;
+	size_t i;
+
+	ids[0] = '\0';
+	json_array_foreach(json_object_get(st, "Conditions"), i, c) {
+		size_t n = strlen(ids);
+
+		snprintf(ids + n, len - n, "%s%s[%s]", n ? " " : "",
+			 json_string_value(json_object_get(c, "MessageId")),
+			 json_string_value(json_array_get(
+				json_object_get(c, "MessageArgs"), 0)) ?: "");
+	}
+	return json_string_value(json_object_get(st, "Health")) ?: "";
+}
+
+/*
+ * The PID bindings an ISL that is down is on are reported: the vDSP and the
+ * Downstream ES VCS of a binding whose PIDs the routes written take over
+ * it (the tree with the link, as nothing is written while it is down) have
+ * the Health Warning and a Condition naming the link; the link up again,
+ * neither has. "The FM manages any required topology changes associated
+ * with an ISL Link Down event, including clearing the PID binding between
+ * the Upstream ES and Downstream ES VCSs" (CXL r4.0 Section 7.7.12.6.3):
+ * nothing is unbound yet, so the bindings it would clear are shown.
+ */
+static void test_pid_bind_isl_conditions(void)
+{
+	static const char cond[] =
+		"CxlHealth.1.0.PIDBindingISLDown[port 4 of cxl_0000000000007f01]";
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_port *p5;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256], vcs_id[96], ids[512];
+	int before = failures, rc;
+
+	sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+	p5 = s0 ? fmd_switch_find_port(s0, 5) : NULL;
+	if (!s0 || !s1 || !p5) {
+		CHECK(0, "the fabric was not discovered");
+		goto out;
+	}
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && task &&
+	      task->state == FMD_TASK_COMPLETED, "bind: %d: %s", rc, why);
+	snprintf(vcs_id, sizeof(vcs_id), "%s_vcs0", s1->base.id);
+
+	for (int down = 1; down >= 0; down--) {
+		const char *want = down ? cond : "";
+		json_t *j;
+
+		p5->link_status = down ? FMD_LINK_DOWN : FMD_LINK_UP;
+		j = fmd_redfish_vppb(ctx, "CXL", s0->base.id, "0", "2");
+		CHECK(j && !strcmp(isl_status(j, ids, sizeof(ids)),
+				   down ? "Warning" : "OK") &&
+		      !strcmp(ids, want),
+		      "down %d: the vDSP: %s, %s", down,
+		      j ? isl_status(j, ids, sizeof(ids)) : "none", ids);
+		json_decref(j);
+		/* the vPPB bound to a port is not on it */
+		j = fmd_redfish_vppb(ctx, "CXL", s1->base.id, "0", "1");
+		CHECK(j && !strcmp(isl_status(j, ids, sizeof(ids)), "OK") &&
+		      !ids[0], "down %d: vPPB 1 of the Downstream ES VCS: %s",
+		      down, ids);
+		json_decref(j);
+		j = fmd_redfish_vcs(ctx, "CXL", s1->base.id, vcs_id);
+		CHECK(j && !strcmp(isl_status(j, ids, sizeof(ids)),
+				   down ? "Warning" : "OK") &&
+		      !strcmp(ids, want),
+		      "down %d: the Downstream ES VCS: %s, %s", down,
+		      j ? isl_status(j, ids, sizeof(ids)) : "none", ids);
+		json_decref(j);
+	}
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PID binding: one an ISL that is down is on is reported",
+	       before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -34475,6 +34922,9 @@ static void test_pbr_sim(void)
 	test_pid_bind_hmat();
 	test_pid_bind_journal();
 	test_pid_bind_rule();
+	test_isl_down();
+	test_pid_bind_isl_down();
+	test_pid_bind_isl_conditions();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

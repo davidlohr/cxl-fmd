@@ -334,6 +334,8 @@ static int pid_bind_rule(struct fmd_ctx *ctx, struct fmd_switch *hes,
 	struct fmd_route_set set = { 0 };
 	const struct fmd_pid_route *r;
 	const struct fmd_switch *h;
+	const struct fmd_switch *isl_sw;
+	int isl_port;
 	int ret = 0;
 
 	if (des == hes) {
@@ -387,6 +389,21 @@ static int pid_bind_rule(struct fmd_ctx *ctx, struct fmd_switch *hes,
 	if (pid_ambiguous(ctx, vcs, vppb->vppb_id, des, w, p->host_pid,
 			  p->ds_pid, why, len))
 		return -EINVAL;
+
+	/*
+	 * Not while an ISL is down: the routes computed go round it, and are
+	 * not written while it is (fmd_pbr_isl_held()), so the switches still
+	 * route the PIDs over the dead link. "The FM manages any required
+	 * topology changes associated with an ISL Link Down event, including
+	 * clearing the PID binding" (CXL r4.0 Section 7.7.12.6.3), not making
+	 * one.
+	 */
+	if (fmd_pbr_isl_held(ctx, &isl_sw, &isl_port)) {
+		snprintf(why, len, "the Inter-Switch Link out port %d of %s is "
+			 "down, and no route is written until it is up again",
+			 isl_port, isl_sw->base.id);
+		return -EAGAIN;
+	}
 
 	/* routed, through the one pair of Fabric Ports */
 	if (fmd_route_compute(&ctx->topology, ctx->config.fm_pid, &set))

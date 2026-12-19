@@ -251,7 +251,8 @@ const char fmd_redfish_error_fallback[] =
  * one for a Health Status bit or Media Status of Get Health Info (CXL
  * r4.0 Table 8-315), and for Additional Status ResourceEvent 1.5.0's
  * ResourceWarningThresholdExceeded takes the threshold's value, which
- * cxl-fmd does not read. The registry's name, CxlHealth, is "Cxl", the
+ * cxl-fmd does not read; nor for a PID binding on an Inter-Switch Link
+ * that is down (CXL r4.0 Section 7.7.12.6.3). The registry's name, CxlHealth, is "Cxl", the
  * identifier of cxl-fmd's Oem properties, with "Health" after it ("the
  * defining organization's unique OEM identifier ... should be prepended
  * to the registry name", DSP0266 1.25.0 Section 9.8.5). Copied from the
@@ -318,6 +319,10 @@ static const struct rf_registry_msg health_msgs[FMD_COND_COUNT] = {
 		"CorrectedPersistentErrorCount", 0, "Warning",
 		"The device's count of total corrected persistent errors has risen to or above the user-programmable warning threshold.",
 		"None." },
+	[FMD_COND_PID_BINDING_ISL_DOWN] = {
+		"PIDBindingISLDown", 1, "Warning",
+		"The PID binding is routed over an Inter-Switch Link that is down, out %1.",
+		"Bring the link up again, or unbind the PID binding." },
 };
 
 const char *fmd_redfish_condition_key(enum fmd_rf_cond id)

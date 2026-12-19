@@ -2363,6 +2363,8 @@ struct fmd_ctx {
 		/* said once: no route is written, and no port is assigned a
 		 * PID, without a journal */
 		bool no_journal_said;
+		/* said once while an ISL is down: no route is written */
+		bool isl_hold_said;
 	} pbr;
 };
 
@@ -3539,6 +3541,68 @@ struct fmd_port *fmd_port_peer(struct fmd_topology *topo,
 bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
 
 /*
+ * Whether @port is one end of an Inter-Switch Link (fmd_port_isl()) that
+ * is down: the link of the port, or of its peer, as each was read last
+ * (Get Physical Port State, 5101h), is not up. "An ISL going down may
+ * affect one or more VHs ... Once the link goes down the switch reports
+ * the event to its primary FM" (CXL r4.0 Section 7.7.11.4.1). That
+ * section names no record: cxl-fmd takes it to be the Physical Switch
+ * Event Record (Table 7-79) a switch has for a port, Event Type 00h,
+ * Link State Change, which has the port read again, as a re-scan does.
+ * The link partner the port received is kept (5702h is still read, and
+ * what the far end said before stays if it is refused), so the ISL stays
+ * known while it is down: that is the inventory the FM keeps of it
+ * (Section 7.7.11.4), the peer found as fmd_port_peer() finds it.
+ */
+bool fmd_port_isl_down(struct fmd_topology *topo, const struct fmd_port *port);
+
+/*
+ * Whether an ISL between switches this FM is the primary FM of is down
+ * (fmd_port_isl_down()), with a switch and a port of it at one end in @sw
+ * and @port, either may be NULL. While one is, no DRT entry is written
+ * (fmd_pbr_sync()), and no PID binding is made (fmd_pid_task_start()).
+ * The caller holds the topology lock.
+ */
+bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
+		      int *port);
+
+/*
+ * Whether the PID binding of vPPB @vppb of VCS @vcs of the Host ES @hes,
+ * resolved to a Downstream ES VCS (fmd_pbr_resolve_binding()), is on an
+ * ISL that is down: the Host PID it is bound to, routed from the
+ * Downstream ES, or the PID it is bound to, routed from @hes, goes out a
+ * port that is one end of one (fmd_port_isl_down()), as the switches were
+ * last routed (fmd_route_compute_written()). That end is named in @where,
+ * "port N of <switch>". "The FM manages any required topology changes
+ * associated with an ISL Link Down event, including clearing the PID
+ * binding between the Upstream ES and Downstream ES VCSs" (CXL r4.0
+ * Section 7.7.12.6.3). The caller holds the topology lock.
+ */
+bool fmd_pbr_binding_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *hes,
+			      const struct fmd_vcs *vcs,
+			      const struct fmd_vppb *vppb, char *where,
+			      size_t len);
+
+/* The same of Downstream ES VCS @vcs of @sw, through the vPPB bound to it */
+bool fmd_pbr_vcs_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			  const struct fmd_vcs *vcs, char *where, size_t len);
+
+/* Whether a port of @sw is one end of an ISL that is down */
+bool fmd_switch_isl_down(struct fmd_topology *topo,
+			 const struct fmd_switch *sw);
+
+/*
+ * An ISL went down (fmd_port_isl_down()), which the port of @sw that was
+ * read again says: whether each switch behind another is still where its
+ * path leads is asked at once (fmd_pbr_path_check()), the switches a
+ * path goes through first, so that one that is not is sent nothing from
+ * then on (pbr.unreachable) and not only from the next re-scan. Nothing
+ * is done about the ISL: no route is written round it while it is down
+ * (fmd_pbr_sync()). Called with fabric_lock held exclusively.
+ */
+void fmd_pbr_isl_down(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
  * Find the switches behind those of the topology that this FM is the
  * primary FM of and has read ("FM explores all switch ports", CXL r4.0
  * Section 7.7.12.2 step 2), and add them. Nothing is written: no claim, no
@@ -3874,6 +3938,15 @@ void fmd_route_set_free(struct fmd_route_set *set);
  */
 int fmd_route_compute(struct fmd_topology *topo, uint16_t fm_pid,
 		      struct fmd_route_set *set);
+
+/*
+ * The routes fmd_route_compute() gives with every link it takes as an ISL
+ * up, those that are down included: while one is down no DRT entry is
+ * written (fmd_pbr_isl_held()), so these are the routes the switches were
+ * last brought to, the ones that go over it.
+ */
+int fmd_route_compute_written(struct fmd_topology *topo, uint16_t fm_pid,
+			      struct fmd_route_set *set);
 
 /* What fmd_route_check() found wrong with a set of routes */
 enum fmd_route_fault {
@@ -5212,7 +5285,8 @@ extern const char fmd_redfish_error_fallback[];
 /*
  * Status.Conditions (src/redfish/messages.c): the messages of cxl-fmd's
  * registry CxlHealth.1.0.0.json, one for each thing Get Health Info
- * (CXL r4.0 Table 8-315) reports that DSP0288 asks a Condition for.
+ * (CXL r4.0 Table 8-315) reports that DSP0288 asks a Condition for, and
+ * one for a PID binding on an ISL that is down.
  */
 #define FMD_RF_HEALTH_REGISTRY "CxlHealth.1.0"
 
@@ -5235,6 +5309,8 @@ enum fmd_rf_cond {
 	/* Additional Status Bit[4] and Bit[5] */
 	FMD_COND_CORRECTED_VOLATILE,
 	FMD_COND_CORRECTED_PERSISTENT,
+	/* a PID binding on an ISL that is down; 1 arg: "port N of <switch>" */
+	FMD_COND_PID_BINDING_ISL_DOWN,
 	FMD_COND_COUNT
 };
 
