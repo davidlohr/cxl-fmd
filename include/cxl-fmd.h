@@ -135,6 +135,9 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
  */
 #define FMD_PID_MASK   0x0FFF
 #define FMD_PID_NONE   0x0FFF
+/* the PIDs cxl-fmd assigns when --pbr-pids does not say (its choice) */
+#define FMD_PBR_PID_FIRST 0x001
+#define FMD_PBR_PID_LAST  0xFFE
 
 /*
  * How many layers of tunnelling a request may have. Each hop of a path is
@@ -1822,7 +1825,31 @@ struct fmd_ctx {
 		unsigned int http_threads;	/* threads serving requests */
 		char *mock_topology_path;
 		char *state_dir;		/* --state-dir: the journal's */
+		/*
+		 * --pbr-manage: register as the primary FM of PBR switches
+		 * and write to them. Without it cxl-fmd only observes a PBR
+		 * fabric. Never set with --check.
+		 */
+		bool pbr_manage;
+		/* --fm-pid: this FM's own PID, FMD_PID_NONE if not given */
+		uint16_t fm_pid;
+		/* --pbr-pids: the PIDs cxl-fmd assigns are of first to last */
+		uint16_t pid_first, pid_last;
+		/* cleared by --no-pbr: no PBR command at all is sent */
+		bool pbr_probe;
 	} config;
+
+	/* What cxl-fmd is to a PBR fabric (src/pbr.c) */
+	struct fmd_pbr_ctx {
+		/*
+		 * The UUID this FM registers with (Claim Ownership, CXL r4.0
+		 * Table 8-304) and knows its own switches by (Identify PBR
+		 * Component, Table 8-303), in the order RFC 4122 writes it;
+		 * see fmd_fm_identity_load()
+		 */
+		uint8_t fm_uuid[16];
+		bool fm_uuid_valid;
+	} pbr;
 };
 
 static inline bool fmd_is_mock(struct fmd_ctx *ctx)
@@ -2430,6 +2457,32 @@ void fmd_journal_end(struct fmd_ctx *ctx, const char *id, const char *result);
 int fmd_journal_open_ops(struct fmd_ctx *ctx);
 /* what a record is synced with; tests replace it */
 extern int (*fmd_journal_sync)(int fd);
+
+/*
+ * The FM UUID (src/pbr.c): a PBR component names its primary FM by PID and
+ * UUID (CXL r4.0 Tables 8-303 and 8-305), and Table 8-304 has no operation
+ * that gives a registration up, so the UUID cxl-fmd registers with has to
+ * be the same in every run: it is kept in FMD_FM_UUID_FILE of the state
+ * directory, one line, as RFC 4122 writes a UUID. The file, its place and
+ * its format are cxl-fmd's.
+ *
+ * fmd_fm_identity_load() reads it from @dir into ctx->pbr. With no file:
+ * @create (--pbr-manage) draws a version 4 UUID and writes the file, mode
+ * 0600, synced with its directory before this returns; else there is no
+ * identity (fm_uuid_valid stays false) and nothing is written. A file that
+ * is there is never written, with @create or without: a new UUID would
+ * leave the switches registered with the old one to no FM.
+ *
+ * Returns 0, -EPROTO for a file that does not hold one UUID (or holds the
+ * nil UUID), or another negative errno when the file cannot be read, drawn
+ * or written and synced: then cxl-fmd does not start.
+ */
+#define FMD_FM_UUID_FILE "fm-uuid"
+/* a UUID as text: 36 characters and the NUL */
+#define FMD_UUID_STR_LEN 37
+int fmd_fm_identity_load(struct fmd_ctx *ctx, const char *dir, bool create);
+/* @uuid as RFC 4122 writes it, in lower case, into @buf (FMD_UUID_STR_LEN) */
+void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
 
 /*
  * Background Operation Status (0002h) of a switch, for an operation with

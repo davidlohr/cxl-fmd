@@ -19,6 +19,12 @@ cxl-fmd \- CXL Fabric Manager daemon with a Redfish API
 .IR path ]
 .RB [ \-\-state\-dir
 .IR dir ]
+.RB [ \-\-pbr\-manage ]
+.RB [ \-\-fm\-pid
+.IR pid ]
+.RB [ \-\-pbr\-pids
+.IR first \- last ]
+.RB [ \-\-no\-pbr ]
 .RB [ \-v ...]
 .br
 .B cxl-fmd
@@ -221,6 +227,66 @@ With
 there is no journal unless this option is given; with
 .B \-c
 there is none.
+.TP
+.B \-\-pbr\-manage
+Manage the PBR switches of the fabric: register with each as its primary
+Fabric Manager and write to it.
+Without this option
+.B cxl-fmd
+only reads a PBR fabric.
+It is not the default because registering cannot be undone: Claim Ownership
+(CXL r4.0 Table 8-304) registers a primary Fabric Manager, and has no
+operation by which one gives a switch up.
+A Fabric Manager registers by its PID, so
+.B \-\-fm\-pid
+must be given too, or
+.B cxl-fmd
+exits with status 1; with
+.B \-M
+it need not be.
+With
+.B \-c
+this option is ignored, with a warning: a check changes nothing.
+It cannot be given with
+.BR \-\-no\-pbr .
+See
+.B PBR FABRICS
+below.
+.TP
+.BI \-\-fm\-pid\  pid
+The PBR ID (PID) of this Fabric Manager: a number from 0 to 4094, in decimal
+or, after
+.BR 0x ,
+in hexadecimal (0x000 to 0xffe).
+PID 0xfff is reserved (CXL r4.0 Section 7.7.6.5), and a PBR component
+refuses a Fabric Manager that registers with that PID (Section 8.2.10.8.2).
+There is no default.
+It is not needed without
+.BR \-\-pbr\-manage :
+.B cxl-fmd
+knows the switches it registered with by its UUID, not by its PID.
+.TP
+.BI \-\-pbr\-pids\  first \- last
+Assign to the components of a PBR fabric only PIDs from
+.I first
+to
+.IR last ,
+each written as for
+.BR \-\-fm\-pid ,
+with
+.I first
+not above
+.IR last .
+The default is 0x001\-0xffe.
+A range given here must not hold the PID of
+.BR \-\-fm\-pid ,
+or
+.B cxl-fmd
+exits with status 1; the default range is taken as without it.
+.TP
+.B \-\-no\-pbr
+Send no PBR command at all, not even the one that tells whether a switch is
+a PBR switch.
 .TP
 .BR \-v ", " \-\-verbose
 Log debug messages too.
@@ -450,6 +516,48 @@ cannot share it.
 Each such command costs one sync of the state directory's file system,
 paid while the request holds the fabric: requests that change the fabric
 wait for it in turn.
+.SH PBR FABRICS
+A PBR switch names the Fabric Manager registered as its primary by a PID and
+a UUID (Identify PBR Component, CXL r4.0 Table 8-303).
+.B cxl-fmd
+registers, and writes to a PBR switch, only with
+.BR \-\-pbr\-manage .
+.PP
+Its UUID is drawn once, at random (RFC 4122 version 4), the first time it
+starts with
+.BR \-\-pbr\-manage ,
+and kept in
+.I fm\-uuid
+in the state directory
+.RB ( \-\-state\-dir ),
+one line, readable by its owner only, written and synced to the disk before
+it is used.
+Every later start reads it, with
+.B \-\-pbr\-manage
+or without, so that the switches registered by an earlier run are known as
+this Fabric Manager's.
+.B cxl-fmd
+never writes the file again.
+If it does not hold one UUID,
+.B cxl-fmd
+exits with status 1 and leaves it as it is, as a new UUID would leave the
+switches registered with the old one to no Fabric Manager: put the UUID
+back, or move the file away to start as another Fabric Manager.
+Keep the file with the fabric: a
+.B cxl-fmd
+started on another state directory is another Fabric Manager.
+With
+.B \-c
+no UUID is read or drawn, and with
+.B \-M
+only if
+.B \-\-state\-dir
+is given.
+.PP
+This version of
+.B cxl-fmd
+sends no PBR command yet: these options and the UUID are what the commands
+will use.
 .SH ONE FABRIC MANAGER
 Two Fabric Managers driving one switch would each act on what the other
 does: a connection is each vPPB found bound, whoever bound it, and deleting
@@ -502,7 +610,7 @@ was given.
 .B 1
 An option is invalid, the lock file is held by another process or could not
 be made, the state directory could not be made or locked or its journal
-could not be read, the topology file could not be read or is not a valid fabric,
+or its FM UUID could not be read, the topology file could not be read or is not a valid fabric,
 discovery failed, or the HTTP port could not be opened.
 .SH SECURITY
 .B cxl-fmd

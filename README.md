@@ -86,6 +86,10 @@ See [docs/mock-topology.md](docs/mock-topology.md) for available topologies and 
 | `--allow-mctp-restricted` | | Send Set Partition Info, Scan Media and the security commands as MCTP messages, tunnelled ones too. Without it they are refused (409): CXL r4.0 Table 8-308 note 4. Only when no host drives the devices (see [docs/Redfish-API.md](docs/Redfish-API.md#commands-restricted-on-mctp)) |
 | `--lock-file PATH` | | Exit if another cxl-fmd holds PATH, else hold it while running (default: `cxl-fmd.lock` in `$RUNTIME_DIRECTORY`, or in `/run/cxl-fmd`; none with `--mock` unless given). This fences one host only (see [docs/Redfish-API.md](docs/Redfish-API.md#known-gaps), item 15) |
 | `--state-dir DIR` | | Keep the operation journal in DIR, so that a bind, unbind, memory chunk change or Dynamic Capacity add or release under way when cxl-fmd stops is taken up again when it starts (default: `$STATE_DIRECTORY`, or `/var/lib/cxl-fmd`; none with `--mock` unless given). Each such command waits for one sync of the journal; if it cannot be written, the request is `503` and nothing is sent (see [docs/Redfish-API.md](docs/Redfish-API.md#operations-under-way-across-a-restart)) |
+| `--pbr-manage` | | Manage PBR switches: register as their primary Fabric Manager, which cannot be undone (CXL r4.0 Table 8-304 has no operation that gives a registration up), and write to them. Without it a PBR fabric is only read. Needs `--fm-pid`, except with `--mock`; ignored with `--check`. The UUID cxl-fmd registers with is drawn once and kept in `fm-uuid` in the state directory; it is read at every start, and a file that does not hold a UUID stops the start. No PBR command is sent yet |
+| `--fm-pid PID` | | The PID of this Fabric Manager, 0x000 to 0xffe (decimal, or hexadecimal after `0x`); 0xfff is reserved |
+| `--pbr-pids FIRST-LAST` | | Assign PIDs of FIRST to LAST only (default: 0x001-0xffe); a range given cannot hold the FM PID |
+| `--no-pbr` | | Send no PBR command at all, not even to see whether a switch is a PBR switch |
 | `--verbose` | `-v` | Log debug messages too |
 | `--help` | `-h` | Show help message |
 | `--version` | `-V` | Show version |

@@ -58,6 +58,10 @@ enum {
 	OPT_ALLOW_MCTP_RESTRICTED = 256,
 	OPT_LOCK_FILE,
 	OPT_STATE_DIR,
+	OPT_PBR_MANAGE,
+	OPT_FM_PID,
+	OPT_PBR_PIDS,
+	OPT_NO_PBR,
 };
 
 /* Where the lock file is when --lock-file does not say */
@@ -196,6 +200,20 @@ static void print_usage(const char *prog)
 	       "                        operations under way survive a restart\n"
 	       "                        (default: $STATE_DIRECTORY, or %s;\n"
 	       "                        none with --mock unless given)\n"
+	       "      --pbr-manage      Manage PBR switches: register as their primary\n"
+	       "                        FM, which cannot be undone (CXL r4.0 Table\n"
+	       "                        8-304), and write to them. Without it they are\n"
+	       "                        only read. Needs --fm-pid, but for --mock;\n"
+	       "                        ignored with --check. The UUID registered is\n"
+	       "                        drawn once and kept in fm-uuid of the state\n"
+	       "                        directory.\n"
+	       "      --fm-pid PID      The PID of this Fabric Manager, 0x000 to 0xffe\n"
+	       "                        (decimal, or hexadecimal after 0x)\n"
+	       "      --pbr-pids FIRST-LAST\n"
+	       "                        Assign PIDs of FIRST to LAST only (default:\n"
+	       "                        0x%03x-0x%03x); the range cannot hold the FM PID\n"
+	       "      --no-pbr          Send no PBR command at all, not even to see\n"
+	       "                        whether a switch is a PBR switch\n"
 	       "  -v, --verbose         Log debug messages too\n"
 	       "  -h, --help            Show this help\n"
 	       "  -V, --version         Show version\n"
@@ -208,7 +226,7 @@ static void print_usage(const char *prog)
 	       prog, FMD_DEFAULT_PORT, FMD_DEFAULT_EVENT_POLL_SEC,
 	       FMD_DEFAULT_RESCAN_SEC,
 	       FMD_MAX_HTTP_THREADS, FMD_DEFAULT_HTTP_THREADS, FMD_LOCK_DIR,
-	       FMD_STATE_DIR);
+	       FMD_STATE_DIR, FMD_PBR_PID_FIRST, FMD_PBR_PID_LAST);
 }
 
 static void print_version(void)
@@ -229,6 +247,10 @@ struct fmd_ctx *fmd_ctx_new(void)
 	ctx->config.port = FMD_DEFAULT_PORT;
 	ctx->config.scan_mctp = true;
 	ctx->config.scan_ioctl = false;
+	ctx->config.fm_pid = FMD_PID_NONE;
+	ctx->config.pid_first = FMD_PBR_PID_FIRST;
+	ctx->config.pid_last = FMD_PBR_PID_LAST;
+	ctx->config.pbr_probe = true;
 	ctx->log_level = FMD_LOG_INFO;
 	ctx->notify_sd[0] = ctx->notify_sd[1] = -1;
 	pthread_mutex_init(&ctx->dcd_lock, NULL);
@@ -301,6 +323,50 @@ static bool parse_long(const char *str, long min, long max, long *val)
 	return endptr != str && *endptr == '\0' && *val >= min && *val <= max;
 }
 
+/*
+ * Whether the @len characters at @str are a PID that can be assigned, into
+ * @pid: a whole number, decimal, or hexadecimal after "0x", of 12 bits and
+ * not FFFh, which is reserved (CXL r4.0 Section 7.7.6.5) and which a PBR
+ * component refuses to be assigned or to register an FM by ("Attempting to
+ * register or assign a PID of FFFh shall result in an Invalid Input failure
+ * return code", Section 8.2.10.8.2).
+ */
+static bool parse_pid(const char *str, size_t len, uint16_t *pid)
+{
+	bool hex = len > 2 && str[0] == '0' && (str[1] == 'x' || str[1] == 'X');
+	unsigned int val = 0;
+
+	if (!len)
+		return false;
+	for (size_t i = hex ? 2 : 0; i < len; i++) {
+		char c = str[i];
+		unsigned int d;
+
+		if (c >= '0' && c <= '9')
+			d = (unsigned int)(c - '0');
+		else if (hex && c >= 'a' && c <= 'f')
+			d = (unsigned int)(c - 'a') + 10;
+		else if (hex && c >= 'A' && c <= 'F')
+			d = (unsigned int)(c - 'A') + 10;
+		else
+			return false;
+		val = val * (hex ? 16 : 10) + d;
+		if (val >= FMD_PID_NONE)
+			return false;
+	}
+	*pid = (uint16_t)val;
+	return true;
+}
+
+/* Whether @str is FIRST-LAST, two such PIDs with FIRST not above LAST */
+static bool parse_pid_range(const char *str, uint16_t *first, uint16_t *last)
+{
+	const char *dash = strchr(str, '-');
+
+	return dash && parse_pid(str, (size_t)(dash - str), first) &&
+	       parse_pid(dash + 1, strlen(dash + 1), last) && *first <= *last;
+}
+
 int main(int argc, char *argv[])
 {
 	struct fmd_ctx *ctx = NULL;
@@ -319,6 +385,10 @@ int main(int argc, char *argv[])
 		{"allow-mctp-restricted", no_argument, NULL, OPT_ALLOW_MCTP_RESTRICTED},
 		{"lock-file", required_argument, NULL, OPT_LOCK_FILE},
 		{"state-dir", required_argument, NULL, OPT_STATE_DIR},
+		{"pbr-manage", no_argument,     NULL, OPT_PBR_MANAGE},
+		{"fm-pid",  required_argument, NULL, OPT_FM_PID},
+		{"pbr-pids", required_argument, NULL, OPT_PBR_PIDS},
+		{"no-pbr",  no_argument,       NULL, OPT_NO_PBR},
 		{"verbose", no_argument,       NULL, 'v'},
 		{"help",    no_argument,       NULL, 'h'},
 		{"version", no_argument,       NULL, 'V'},
@@ -340,6 +410,12 @@ int main(int argc, char *argv[])
 	char lock_default[PATH_MAX];
 	const char *state_dir = NULL;
 	char state_default[PATH_MAX];
+	bool pbr_manage = false;
+	bool pbr_probe = true;
+	uint16_t fm_pid = FMD_PID_NONE;
+	uint16_t pid_first = FMD_PBR_PID_FIRST;
+	uint16_t pid_last = FMD_PBR_PID_LAST;
+	const char *pbr_pids = NULL;
 	int lock_fd = -1;
 	int invalid;
 	long val;
@@ -406,6 +482,27 @@ int main(int argc, char *argv[])
 			}
 			state_dir = optarg;
 			break;
+		case OPT_PBR_MANAGE:
+			pbr_manage = true;
+			break;
+		case OPT_FM_PID:
+			if (!parse_pid(optarg, strlen(optarg), &fm_pid)) {
+				fprintf(stderr, "Invalid FM PID: %s (0x000 to 0xffe; "
+					"0xfff is reserved)\n", optarg);
+				return EXIT_FAILURE;
+			}
+			break;
+		case OPT_PBR_PIDS:
+			if (!parse_pid_range(optarg, &pid_first, &pid_last)) {
+				fprintf(stderr, "Invalid PID range: %s (FIRST-LAST, "
+					"each 0x000 to 0xffe)\n", optarg);
+				return EXIT_FAILURE;
+			}
+			pbr_pids = optarg;
+			break;
+		case OPT_NO_PBR:
+			pbr_probe = false;
+			break;
 		case 'v':
 			verbosity++;
 			break;
@@ -424,6 +521,31 @@ int main(int argc, char *argv[])
 	/* Default to MCTP if no transport specified */
 	if (!transport_specified)
 		use_mctp = true;
+
+	/*
+	 * The PBR options, before anything is done. The PIDs of --pbr-pids
+	 * are for cxl-fmd to assign to components, and the FM's own is not
+	 * one of them; of the default range it is only left out.
+	 */
+	if (pbr_manage && !pbr_probe) {
+		fprintf(stderr, "cxl-fmd: --pbr-manage and --no-pbr cannot both "
+			"be given\n");
+		return EXIT_FAILURE;
+	}
+	if (pbr_pids && fm_pid >= pid_first && fm_pid <= pid_last) {
+		fprintf(stderr, "cxl-fmd: --pbr-pids %s holds the FM PID 0x%03x\n",
+			pbr_pids, fm_pid);
+		return EXIT_FAILURE;
+	}
+	/*
+	 * A Fabric Manager registers by its PID (CXL r4.0 Table 8-304), so
+	 * it cannot manage without one. A mock topology says what its FM is
+	 * itself, and --check manages nothing (below).
+	 */
+	if (pbr_manage && !check_only && !mock_path && fm_pid == FMD_PID_NONE) {
+		fprintf(stderr, "cxl-fmd: --pbr-manage needs --fm-pid PID\n");
+		return EXIT_FAILURE;
+	}
 
 	/*
 	 * Before anything is sent to a device, discovery included (and so
@@ -456,6 +578,12 @@ int main(int argc, char *argv[])
 	ctx->config.http_threads = http_threads;
 	ctx->config.rescan_sec = rescan_sec;
 	ctx->config.mock_topology_path = mock_path ? strdup(mock_path) : NULL;
+	/* --check changes nothing, so it manages nothing */
+	ctx->config.pbr_manage = pbr_manage && !check_only;
+	ctx->config.pbr_probe = pbr_probe;
+	ctx->config.fm_pid = fm_pid;
+	ctx->config.pid_first = pid_first;
+	ctx->config.pid_last = pid_last;
 
 	if (verbosity >= 1)
 		ctx->log_level = FMD_LOG_DEBUG;
@@ -473,6 +601,13 @@ int main(int argc, char *argv[])
 			 "Media and the security commands are sent as MCTP "
 			 "messages; no host may be driving these devices "
 			 "(CXL r4.0 Table 8-308 note 4)");
+	if (pbr_manage && check_only)
+		fmd_warn(ctx, "--pbr-manage is ignored with --check: nothing "
+			 "is registered with or written to");
+	/* what the options come to */
+	fmd_dbg(ctx, "PBR switches: %s", !ctx->config.pbr_probe ?
+		"not looked for (--no-pbr)" : ctx->config.pbr_manage ?
+		"managed (--pbr-manage)" : "only observed");
 
 	/*
 	 * The journal, before anything is sent: it is locked, so that two
@@ -489,6 +624,18 @@ int main(int argc, char *argv[])
 		if (fmd_journal_open(ctx, state_dir) < 0) {
 			fmd_err(ctx, "Cannot use the operation journal in %s",
 				state_dir);
+			goto out;
+		}
+		/*
+		 * The FM UUID, in the same directory and under the journal's
+		 * lock: read if it is there, whatever the options, so that
+		 * switches registered by an earlier run are known as this
+		 * FM's; drawn only to manage. --check has no state directory,
+		 * and draws none.
+		 */
+		if (fmd_fm_identity_load(ctx, state_dir,
+					 ctx->config.pbr_manage) < 0) {
+			fmd_err(ctx, "Cannot use the FM UUID in %s", state_dir);
 			goto out;
 		}
 	}

@@ -17438,6 +17438,244 @@ static long journal_size(const char *dir, char *text, size_t len)
 	return n;
 }
 
+/* @text as the FM UUID file of @dir, or no such file if NULL */
+static void fm_uuid_write(const char *dir, const char *text)
+{
+	char path[512];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, FMD_FM_UUID_FILE);
+	unlink(path);
+	if (!text)
+		return;
+	f = fopen(path, "w");
+	if (f) {
+		fputs(text, f);
+		fclose(f);
+	}
+}
+
+/* the FM UUID file of @dir into @text; its size, -1 if there is none */
+static long fm_uuid_read(const char *dir, char *text, size_t len, mode_t *mode)
+{
+	char path[512];
+	struct stat st;
+	long n = -1;
+	FILE *f;
+
+	text[0] = '\0';
+	snprintf(path, sizeof(path), "%s/%s", dir, FMD_FM_UUID_FILE);
+	f = fopen(path, "r");
+	if (f) {
+		n = (long)fread(text, 1, len - 1, f);
+		text[n > 0 ? n : 0] = '\0';
+		fclose(f);
+		if (mode && !stat(path, &st))
+			*mode = st.st_mode & 07777;
+	}
+	return n;
+}
+
+static bool fm_uuid_tmp_left(const char *dir)
+{
+	char path[512];
+
+	snprintf(path, sizeof(path), "%s/%s.tmp", dir, FMD_FM_UUID_FILE);
+	return !access(path, F_OK);
+}
+
+static void fm_uuid_rmdir(const char *dir)
+{
+	char path[512];
+
+	fm_uuid_write(dir, NULL);
+	snprintf(path, sizeof(path), "%s/%s.tmp", dir, FMD_FM_UUID_FILE);
+	unlink(path);
+	journal_rmdir(dir);
+}
+
+static int j_sync_fails(int fd);
+
+/*
+ * The FM UUID (design section 2.2). A PBR component keeps the UUID of the
+ * FM registered as its primary (CXL r4.0 Table 8-303 Identify PBR
+ * Component: Primary FM UUID at 04h, 10h bytes; Table 8-304 Claim
+ * Ownership: UUID at 3h, 10h bytes), and Table 8-304 has Operations
+ * 00h-03h, none of which gives a registration up: so cxl-fmd draws one
+ * UUID, once, and keeps it in the state directory. The file and its format
+ * are cxl-fmd's; a UUID is "as defined in the IETF RFC 4122 Specification"
+ * (CXL r4.0 Terminology).
+ */
+static void test_fm_identity(void)
+{
+	static const uint8_t known[16] = {
+		0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+		0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+	};
+	static const uint8_t zero[16];
+	static const struct {
+		const char *what, *text;
+	} bad[] = {
+		{ "an empty file", "" },
+		{ "a line cut short", "00112233-4455-6677-8899-aabbccddeef\n" },
+		{ "a character too many", "00112233-4455-6677-8899-aabbccddeeff0\n" },
+		{ "no hyphens", "00112233445566778899aabbccddeeff\n" },
+		{ "a hyphen out of place", "0011223-34455-6677-8899-aabbccddeeff\n" },
+		{ "not hex", "00112233-4455-6677-8899-aabbccddeefg\n" },
+		{ "a sign for a digit", "+0112233-4455-6677-8899-aabbccddeeff\n" },
+		{ "braces", "{00112233-4455-6677-8899-aabbccddeeff}\n" },
+		{ "a leading space", " 00112233-4455-6677-8899-aabbccddeeff\n" },
+		{ "a second line", "00112233-4455-6677-8899-aabbccddeeff\n"
+				   "00112233-4455-6677-8899-aabbccddeeff\n" },
+		{ "an empty second line", "00112233-4455-6677-8899-aabbccddeeff\n\n" },
+		{ "the nil UUID", "00000000-0000-0000-0000-000000000000\n" },
+	};
+	char dir[64], text[128], again[128], str[FMD_UUID_STR_LEN];
+	uint8_t first[16];
+	struct fmd_ctx *ctx;
+	int before = failures, rc;
+	mode_t mode = 0;
+	long size;
+
+	/* the defaults: nothing is managed, and no PID is this FM's */
+	ctx = new_ctx();
+	CHECK(!ctx->config.pbr_manage && ctx->config.fm_pid == FMD_PID_NONE &&
+	      ctx->config.pid_first == 0x001 && ctx->config.pid_last == 0xffe &&
+	      ctx->config.pbr_probe && !ctx->pbr.fm_uuid_valid,
+	      "the defaults: manage %d, FM PID %03xh, PIDs %03xh-%03xh, probe %d",
+	      ctx->config.pbr_manage, ctx->config.fm_pid, ctx->config.pid_first,
+	      ctx->config.pid_last, ctx->config.pbr_probe);
+
+	/* no file, and none asked for: no identity, and nothing is written */
+	journal_tmpdir(dir, sizeof(dir));
+	rc = fmd_fm_identity_load(ctx, dir, false);
+	CHECK(rc == 0 && !ctx->pbr.fm_uuid_valid &&
+	      fm_uuid_read(dir, text, sizeof(text), NULL) < 0 && !fm_uuid_tmp_left(dir),
+	      "no file, not made: %d, valid %d", rc, ctx->pbr.fm_uuid_valid);
+
+	/* a directory that is not there */
+	rc = fmd_fm_identity_load(ctx, "/nonexistent/cxl-fmd", true);
+	CHECK(rc == -ENOENT && !ctx->pbr.fm_uuid_valid, "no directory: %d", rc);
+
+	/* the record that cannot be synced is no identity, and leaves no file */
+	fmd_journal_sync = j_sync_fails;
+	rc = fmd_fm_identity_load(ctx, dir, true);
+	fmd_journal_sync = fdatasync;
+	CHECK(rc == -EIO && !ctx->pbr.fm_uuid_valid &&
+	      fm_uuid_read(dir, text, sizeof(text), NULL) < 0 && !fm_uuid_tmp_left(dir),
+	      "a sync that fails: %d, valid %d, file \"%s\"", rc,
+	      ctx->pbr.fm_uuid_valid, text);
+
+	/*
+	 * Made: a version 4 UUID (RFC 4122 Section 4.4: the version in the
+	 * four most significant bits of octet 6, the variant 10b in the two
+	 * most significant of octet 8), one line of 36 characters, mode 0600
+	 */
+	rc = fmd_fm_identity_load(ctx, dir, true);
+	size = fm_uuid_read(dir, text, sizeof(text), &mode);
+	fmd_uuid_format(ctx->pbr.fm_uuid, str, sizeof(str));
+	CHECK(rc == 0 && ctx->pbr.fm_uuid_valid && size == 37 && text[36] == '\n' &&
+	      strlen(str) == 36 && !strncmp(text, str, 36) && mode == 0600 &&
+	      !fm_uuid_tmp_left(dir),
+	      "made: %d, valid %d, %ld bytes, mode %o, \"%s\" for %s", rc,
+	      ctx->pbr.fm_uuid_valid, size, (unsigned int)mode, text, str);
+	CHECK((ctx->pbr.fm_uuid[6] & 0xf0) == 0x40 &&
+	      (ctx->pbr.fm_uuid[8] & 0xc0) == 0x80 && text[14] == '4' &&
+	      strchr("89ab", text[19]) && text[8] == '-' && text[13] == '-' &&
+	      text[18] == '-' && text[23] == '-' &&
+	      memcmp(ctx->pbr.fm_uuid, zero, 16),
+	      "a version 4 UUID: %s", str);
+	memcpy(first, ctx->pbr.fm_uuid, sizeof(first));
+	fmd_ctx_free(ctx);
+
+	/* a restart reads it, whether it would have made one or not */
+	for (int create = 0; create < 2; create++) {
+		ctx = new_ctx();
+		rc = fmd_fm_identity_load(ctx, dir, create);
+		size = fm_uuid_read(dir, again, sizeof(again), NULL);
+		CHECK(rc == 0 && ctx->pbr.fm_uuid_valid &&
+		      !memcmp(ctx->pbr.fm_uuid, first, 16) && size == 37 &&
+		      !strcmp(again, text) && !fm_uuid_tmp_left(dir),
+		      "read again (create %d): %d, valid %d, \"%s\"", create, rc,
+		      ctx->pbr.fm_uuid_valid, again);
+		fmd_ctx_free(ctx);
+	}
+
+	/* two draws differ */
+	fm_uuid_write(dir, NULL);
+	ctx = new_ctx();
+	rc = fmd_fm_identity_load(ctx, dir, true);
+	CHECK(rc == 0 && ctx->pbr.fm_uuid_valid && memcmp(ctx->pbr.fm_uuid, first, 16),
+	      "another draw: %d", rc);
+	fmd_ctx_free(ctx);
+
+	/*
+	 * The octets are in the order of the text (RFC 4122 Section 4.1.2:
+	 * "each field encoded with the Most Significant Byte first"); either
+	 * case is read, and so is a file with no newline at its end
+	 */
+	for (int i = 0; i < 3; i++) {
+		static const char *const good[] = {
+			"00112233-4455-6677-8899-aabbccddeeff\n",
+			"00112233-4455-6677-8899-AABBCCDDEEFF\n",
+			"00112233-4455-6677-8899-aabbccddeeff",
+		};
+
+		fm_uuid_write(dir, good[i]);
+		ctx = new_ctx();
+		rc = fmd_fm_identity_load(ctx, dir, i == 1);
+		fmd_uuid_format(ctx->pbr.fm_uuid, str, sizeof(str));
+		fm_uuid_read(dir, again, sizeof(again), NULL);
+		CHECK(rc == 0 && ctx->pbr.fm_uuid_valid &&
+		      !memcmp(ctx->pbr.fm_uuid, known, 16) &&
+		      !strcmp(str, "00112233-4455-6677-8899-aabbccddeeff") &&
+		      !strcmp(again, good[i]),
+		      "a UUID written by hand (%d): %d, %s", i, rc, str);
+		fmd_ctx_free(ctx);
+	}
+
+	/*
+	 * A file that does not hold one UUID stops the start, and is left as
+	 * it is, with the option that would make one too: a new UUID in its
+	 * place would leave the switches of the old one to no FM
+	 */
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		for (int create = 0; create < 2; create++) {
+			fm_uuid_write(dir, bad[i].text);
+			ctx = new_ctx();
+			rc = fmd_fm_identity_load(ctx, dir, create);
+			fm_uuid_read(dir, again, sizeof(again), NULL);
+			CHECK(rc == -EPROTO && !ctx->pbr.fm_uuid_valid &&
+			      !memcmp(ctx->pbr.fm_uuid, zero, 16) &&
+			      !strcmp(again, bad[i].text) && !fm_uuid_tmp_left(dir),
+			      "%s (create %d): %d, valid %d, left as \"%s\"",
+			      bad[i].what, create, rc, ctx->pbr.fm_uuid_valid, again);
+			fmd_ctx_free(ctx);
+		}
+	}
+
+	/* a file that cannot be read is not taken for no file */
+	if (geteuid()) {
+		char path[512];
+
+		fm_uuid_write(dir, "00112233-4455-6677-8899-aabbccddeeff\n");
+		snprintf(path, sizeof(path), "%s/%s", dir, FMD_FM_UUID_FILE);
+		chmod(path, 0);
+		ctx = new_ctx();
+		rc = fmd_fm_identity_load(ctx, dir, true);
+		chmod(path, 0600);
+		fm_uuid_read(dir, again, sizeof(again), NULL);
+		CHECK(rc == -EACCES && !ctx->pbr.fm_uuid_valid &&
+		      !strcmp(again, "00112233-4455-6677-8899-aabbccddeeff\n"),
+		      "a file that cannot be read: %d, \"%s\"", rc, again);
+		fmd_ctx_free(ctx);
+	}
+
+	fm_uuid_rmdir(dir);
+	report("the FM UUID is drawn once, kept in the state directory, read at "
+	       "each start, and never replaced", before);
+}
+
 #define J_OP(id) "{\"t\":\"op\",\"id\":\"" id "\",\"kind\":\"ld_alloc\"," \
 	"\"dev\":{\"type\":\"mld\",\"serial\":\"0x0\",\"id\":\"none\"}," \
 	"\"scope\":{\"ld\":0}}\n"
@@ -18521,6 +18759,7 @@ static void test_path_helpers(void)
 int main(void)
 {
 	test_path_helpers();
+	test_fm_identity();
 	test_sld();
 	test_two_mlds();
 	test_mld_granularity();
