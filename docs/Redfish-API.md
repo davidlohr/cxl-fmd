@@ -1213,7 +1213,7 @@ Host systems that can access CXL memory.
 
 | Topology | Host Creation | System ID Format |
 |----------|---------------|------------------|
-| Switch-attached | One host per VCS (via USP) | `{switch_id}_host{N}` (e.g., `cxl_switch_0_host0`) |
+| Switch-attached | One host per VCS (via USP), none for a Downstream ES VCS | `{switch_id}_host{N}` (e.g., `cxl_switch_0_host0`) |
 | Direct-attached | Default "local" host | `local` |
 
 For switch-attached topologies, each Virtual CXL Switch (VCS) represents a host connection via its Upstream Switch Port (USP). The FM discovers hosts by enumerating active VCSes.
@@ -1224,6 +1224,21 @@ For switch-attached topologies, real discovery makes a host only for a VCS
 whose VCS State is Enabled: its USP ID is "Valid only when the VCS is
 enabled" (CXL r4.0 Table 7-34). The mock does the same. A host made while
 its VCS was enabled is not removed if the VCS is later read as disabled.
+
+A Downstream ES VCS of a PBR switch makes no host either, on hardware and
+in a mock topology. It is a VCS that is enabled and whose USP ID names a
+Fabric Port (Current Port Configuration State 5h, Table 7-20): the USP ID
+is the "Physical Port ID of the current VCS's Upstream Port, or the
+current VCS's fabric physical Port ID of a Downstream ES VCS" (Table
+7-34). No root port is above it on its switch: "the remote switch presents
+a VCS that is connected to one of the Host ES vPPBs" (Section 7.7.6.1), so
+its host is the host of the Host ES VCS it is bound to. Which one that is,
+Get PID Binding (5705h) says, and cxl-fmd does not read it yet: until it
+does, such a VCS has no initiator. Its `Zone` and its `Links.Endpoints`
+have the targets bound in it and no host, and a vPPB bound in it is served
+as a vPPB and is no Connection. A host made for a VCS before its USP ID
+was read as a Fabric Port is not removed, and is no longer the host of
+that VCS.
 
 **MemoryDomains from Connections:** A host's MemoryDomains are computed,
 when served, from its Connections (see "Memory Binding (Connections)"),
@@ -1901,6 +1916,9 @@ A vPPB gives a Connection when all of these hold (cxl-fmd's choice):
 
 - its VCS's VCS State is Enabled: the host is known only by the USP ID,
   "Valid only when the VCS is enabled" (Table 7-34);
+- its VCS is not a Downstream ES VCS, one whose USP ID names a Fabric
+  Port: the host of that VCS is on another switch, and is not known yet
+  (see "Systems Model");
 - it is not vPPB 0: "vPPBs within a VCS are ordered in the following
   sequence: the USP vPPB, then the DSP vPPBs" (Section 7.1.4);
 - its Binding Status is 02h (Bound Physical Port) or 03h (Bound LD), or a

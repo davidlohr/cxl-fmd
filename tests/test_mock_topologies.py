@@ -842,6 +842,11 @@ def usp_vppb_of_a_vcs_on_no_port_bound_to_a_pid(t):
     vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x100")
 
 
+def host_on_a_downstream_es_vcs(t):
+    t.setdefault("hosts", []).append({"id": "far_host", "switch": "pbr_sw2",
+                                      "vcs_id": 0, "usp_port_id": 4})
+
+
 BROKEN = [
     # (base topology, what to break, part of the message that names the rule)
     ("multi-host-vcs.json", port_bound_twice, "is bound to vPPB"),
@@ -1061,6 +1066,8 @@ BROKEN = [
      "PID 002h is used by switch pbr_sw0 and by the primary FM of pbr_sw1"),
     ("pbr-foreign.json", two_fms_with_one_pid,
      "PID 001h is used by the primary FM of pbr_sw0 and by the primary FM of pbr_sw1"),
+    ("pbr-fabric.json", host_on_a_downstream_es_vcs,
+     "host far_host is on VCS 0 of switch pbr_sw2, a Downstream ES VCS"),
     ("pbr-fabric.json", vppb_with_a_pid,
      "pbr_sw0 VCS 0 vPPB 1: a vPPB has no pid"),
     ("pbr-fabric.json", bound_to_a_pid_nothing_has,

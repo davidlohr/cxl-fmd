@@ -908,6 +908,8 @@ static void check_serials(struct validation *v)
  * hierarchy of one VCS, which "Includes entities within the physical switch
  * belonging to a single VH" (glossary, VCS), a VH being "Everything from the
  * CXL RP down" (glossary, VH). This checks that the model is consistent.
+ * A Downstream ES VCS has no host of its own: it is part of the hierarchy
+ * of the Host ES VCS it is bound to.
  */
 static void check_hosts(struct validation *v)
 {
@@ -929,6 +931,21 @@ static void check_hosts(struct validation *v)
 			vcs = fmd_switch_find_vcs(fmd_to_switch(sw_comp), host->vcs_id);
 			if (vcs && vcs->upstream_port_id == host->usp_port_id)
 				found = true;
+			/*
+			 * the root port of that hierarchy is on the Host ES:
+			 * "the remote switch presents a VCS that is connected
+			 * to one of the Host ES vPPBs"
+			 */
+			if (vcs && fmd_vcs_ds_es(fmd_to_switch(sw_comp), vcs)) {
+				invalid(v, "Virtual Hierarchies Spanning a Fabric, "
+					"Section 7.7.6.1, as cxl-fmd models a host",
+					"host %s is on VCS %d of switch %s, a "
+					"Downstream ES VCS: its USP ID, %d, is a "
+					"Fabric Port, and no host is on that",
+					host->base.id, host->vcs_id,
+					host->switch_id, vcs->upstream_port_id);
+				found = true;
+			}
 		}
 		if (!found)
 			invalid(v, "cxl-fmd consistency", "host %s is on "

@@ -2342,8 +2342,9 @@ int fmd_conn_id_parse(const char *id, struct fmd_bind_key *key);
 typedef int (*fmd_conn_cb)(const struct fmd_conn_view *v, void *arg);
 
 /*
- * Each Connection: for each enabled VCS of each switch, each vPPB but the
- * USP's (vPPB 0, "the USP vPPB, then the DSP vPPBs", Section 7.1.4) that
+ * Each Connection: for each enabled VCS of each switch that is no
+ * Downstream ES VCS (fmd_vcs_ds_es(): its host is not known), each vPPB but
+ * the USP's (vPPB 0, "the USP vPPB, then the DSP vPPBs", Section 7.1.4) that
  * is bound (02h or 03h) or that a bind under way names, to a port that is
  * a memory device's, or that has none. A vPPB bound to a PCIe device, a
  * Type 1 or Type 2 device or a switch, and one with a Bound PID (04h, made
@@ -3087,6 +3088,36 @@ void fmd_cci_read_unlock(void);
  */
 struct fmd_vcs *fmd_switch_find_vcs(struct fmd_switch *sw, uint8_t vcs_id);
 struct fmd_vppb *fmd_vcs_find_vppb(struct fmd_vcs *vcs, uint8_t vppb_id);
+
+/*
+ * Whether @vcs of @sw is a Downstream ES VCS: one that is enabled and
+ * whose USP ID names a Fabric Port of the switch. The USP ID is the
+ * "Physical Port ID of the current VCS's Upstream Port, or the current
+ * VCS's fabric physical Port ID of a Downstream ES VCS. Valid only when
+ * the VCS is enabled" (Table 7-34), and a Fabric Port is a port whose
+ * Current Port Configuration State is 5h (Table 7-20), which only a PBR
+ * switch has. It is derived each time from the VCS and the port as they
+ * were last read, and kept nowhere. No lock is taken.
+ *
+ * Such a VCS has no root port above it on its own switch: "the remote
+ * switch presents a VCS that is connected to one of the Host ES vPPBs",
+ * and the host finds "a single link between a virtualized DSP (vDSP) in
+ * the Host ES and a virtualized USP (vUSP) in the Downstream ES" (Section
+ * 7.7.6.1). So no host is made for it: its host is that of the Host ES
+ * VCS it is bound to with Configure PID Binding (Section 7.7.12.3).
+ */
+bool fmd_vcs_ds_es(const struct fmd_switch *sw, const struct fmd_vcs *vcs);
+
+/*
+ * The host of @vcs of @sw: the one that was made for that VCS of that
+ * switch, NULL if it has none. A Downstream ES VCS (fmd_vcs_ds_es()) has
+ * none here: the PID binding that says which Host ES VCS it is bound to
+ * (Get PID Binding, 5705h) is not read yet, so its host is not known. The
+ * caller holds the topology lock, or is the only one using the topology.
+ */
+const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
+				    const struct fmd_switch *sw,
+				    const struct fmd_vcs *vcs);
 
 /* Largest Message Payload to send to @comp or to ask of it: the minimum
  * every component supports unless discovery learnt better. */

@@ -1561,6 +1561,17 @@ struct fmd_vcs *fmd_switch_find_vcs(struct fmd_switch *sw, uint8_t vcs_id)
 	return NULL;
 }
 
+/* see the header: enabled, and its USP ID names a Fabric Port */
+bool fmd_vcs_ds_es(const struct fmd_switch *sw, const struct fmd_vcs *vcs)
+{
+	const struct fmd_port *port;
+
+	if (vcs->state != 0x01)		/* VCS State 01h: Enabled */
+		return false;
+	port = fmd_switch_find_port(sw, vcs->upstream_port_id);
+	return port && port->state == FMD_PORT_FABRIC;
+}
+
 struct fmd_vppb *fmd_vcs_find_vppb(struct fmd_vcs *vcs, uint8_t vppb_id)
 {
 	for (int i = 0; i < vcs->num_vppbs; i++) {
@@ -2132,7 +2143,9 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	 * Each VCS represents a host connection via its USP (Upstream Switch Port).
 	 * Per OCP CMS model, hosts are represented as Systems with Fabric Endpoints.
 	 * A VCS that is not enabled has none: its USP ID is "Valid only when
-	 * the VCS is enabled" (Table 7-34), as for a mock switch.
+	 * the VCS is enabled" (Table 7-34), as for a mock switch. Nor has a
+	 * Downstream ES VCS, whose USP ID is a Fabric Port: its host is on
+	 * the Host ES (Section 7.7.6.1).
 	 */
 	for (int vcs_idx = 0; vcs_idx < sw->num_vcs; vcs_idx++) {
 		struct fmd_vcs *vcs = &sw->vcs[vcs_idx];
@@ -2141,6 +2154,12 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 
 		if (vcs->state != 0x01)		/* VCS State 01h: Enabled */
 			continue;
+		if (fmd_vcs_ds_es(sw, vcs)) {
+			fmd_dbg(ctx, "%s: VCS %d is a Downstream ES VCS, on "
+				"Fabric Port %d: no host", sw->base.id,
+				vcs->vcs_id, vcs->upstream_port_id);
+			continue;
+		}
 
 		snprintf(host_id, sizeof(host_id), "%.50s_host%d", sw->base.id, vcs->vcs_id);
 

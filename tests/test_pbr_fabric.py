@@ -37,7 +37,8 @@ import json
 
 import pytest
 
-SWITCHES = "/redfish/v1/Fabrics/CXL/Switches"
+FABRIC = "/redfish/v1/Fabrics/CXL"
+SWITCHES = f"{FABRIC}/Switches"
 
 FM_UUID = "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31"
 OTHER_UUID = "d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e"
@@ -546,6 +547,57 @@ class TestFabric:
         assert fabric_target(4, 0x060) in targets
         vppb = get(api_client, f"{SWITCHES}/pbr_sw0/VCSs/0/VPPBs/2")
         assert vppb["BoundPBRId"] == 0x060
+
+    def test_downstream_es_vcs_makes_no_host(self, api_client):
+        """VCS 0 of pbr_sw2 is enabled and its USP ID is a Fabric Port: it
+        is a Downstream ES VCS (Table 7-34), with no root port above it on
+        its switch. The only host is that of the Host ES VCS."""
+        assert members(api_client, "/redfish/v1/Systems") == \
+            ["/redfish/v1/Systems/pbr_sw0_host0"]
+        no_host_of(api_client, "pbr_sw2")
+        endpoints = members(api_client, f"{FABRIC}/Endpoints")
+        assert f"{FABRIC}/Endpoints/pbr_sw0_host0" in endpoints
+        assert [uri for uri in endpoints if "host" in uri] == \
+            [f"{FABRIC}/Endpoints/pbr_sw0_host0"]
+        for uri in ("/redfish/v1/Systems/pbr_sw2_host0",
+                    f"{FABRIC}/Endpoints/pbr_sw2_host0"):
+            status, _ = api_client.get(uri)
+            assert status == 404, uri
+
+    def test_downstream_es_vcs_has_its_port_and_its_targets(self, api_client):
+        """Its Port is the Fabric Port its USP ID names, and its Endpoints
+        are what is bound in it, with no initiator among them."""
+        dev = {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw2_dev0"}
+        vcs = get(api_client, f"{SWITCHES}/pbr_sw2/VCSs/0")
+        assert vcs["Status"]["State"] == "Enabled"
+        port = get(api_client, vcs["Links"]["Port"]["@odata.id"])
+        assert port["PortId"] == "4"
+        assert fabric_target(4, 0x060) in \
+            switch(api_client, "pbr_sw2")["CXL"]["PIDTargetList"]
+        assert vcs["Links"]["Endpoints"] == [dev]
+        zones = members(api_client, f"{FABRIC}/Zones")
+        assert f"{FABRIC}/Zones/pbr_sw2_vcs0" in zones
+        zone = get(api_client, f"{FABRIC}/Zones/pbr_sw2_vcs0")
+        assert zone["Links"]["Endpoints"] == [dev]
+        get(api_client, dev["@odata.id"])
+        # the Host ES VCS has its host as before
+        zone = get(api_client, f"{FABRIC}/Zones/pbr_sw0_vcs0")
+        assert {"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"} in \
+            zone["Links"]["Endpoints"]
+
+    def test_binding_in_a_downstream_es_vcs_has_no_initiator(self, api_client):
+        """vPPB 1 of the Downstream ES VCS is bound to port 2. A Connection
+        has an initiator, and nothing read so far says which host that VCS
+        is bound to: the binding is served on the vPPB and is no
+        Connection."""
+        vppb = get(api_client, f"{SWITCHES}/pbr_sw2/VCSs/0/VPPBs/1")
+        assert vppb["BindingStatus"] == "BoundPhysicalPort"
+        assert members(api_client, f"{FABRIC}/Connections") == \
+            [f"{FABRIC}/Connections/pbr_sw0_vcs0_vppb1_p8"]
+        for uri in members(api_client, f"{FABRIC}/Connections"):
+            conn = get(api_client, uri)
+            assert conn["Links"]["InitiatorEndpoints"] == \
+                [{"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"}]
 
 
 def test_state_directory_uuid_is_not_the_mock_fm(cxl_fmd_executable, tmp_path):

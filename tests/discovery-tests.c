@@ -23369,6 +23369,276 @@ static void test_pbr_pid_map_read(void)
 	report("PID map: the PIDs of PID targets and of link partners", before);
 }
 
+struct ds_es_count {
+	const struct fmd_switch *sw;
+	int on_vcs[3];
+	const struct fmd_host *host[3];
+};
+
+static int count_ds_es_conn(const struct fmd_conn_view *v, void *arg)
+{
+	struct ds_es_count *c = arg;
+
+	if (v->sw == c->sw && v->key.vcs_id < 3) {
+		c->on_vcs[v->key.vcs_id]++;
+		c->host[v->key.vcs_id] = v->host;
+	}
+	return 0;
+}
+
+/* the hosts on a VCS of switch @id, and the last of them in @last */
+static int hosts_on_switch(struct fmd_ctx *ctx, const char *id,
+			   const struct fmd_host **last)
+{
+	struct fmd_component *comp;
+	int n = 0;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_HOST) {
+		const struct fmd_host *host = fmd_to_host(comp);
+
+		if (host->direct_attached || strcmp(host->switch_id, id))
+			continue;
+		n++;
+		if (last)
+			*last = host;
+	}
+	return n;
+}
+
+/*
+ * A Downstream ES VCS makes no host. The USP ID of a VCS is the "Physical
+ * Port ID of the current VCS's Upstream Port, or the current VCS's fabric
+ * physical Port ID of a Downstream ES VCS. Valid only when the VCS is
+ * enabled" (Table 7-34): a VCS that is enabled and whose USP ID names a
+ * Fabric Port (Current Port Configuration State 5h, Table 7-20) is one.
+ * No root port is above it on this switch: "the remote switch presents a
+ * VCS that is connected to one of the Host ES vPPBs" (Section 7.7.6.1).
+ *
+ *   port 0  USP of VCS 0             port 4  Fabric Port, the USP ID of
+ *   port 1  DSP, bound to VCS 0              VCS 1 and of VCS 2, which is
+ *   port 2  DSP, bound to VCS 1              not enabled
+ */
+static void test_pbr_ds_es_host(void)
+{
+	static const uint8_t ports[][3] = {
+		{ 0, 0x04, 0x00 },	/* USP */
+		{ 1, 0x03, 0x00 },	/* DSPs, nothing attached */
+		{ 2, 0x03, 0x00 },
+		{ 4, 0x05, 0x06 },	/* Fabric Port */
+	};
+	static const struct link_partner lp[] = {
+		{ 4, 6, 0x031, 0, 0x9002, 0x01, 0x00, pbr_our_uuid, NULL },
+	};
+	static const uint8_t port1[3] = { 0x02, 1, 0xff };
+	uint8_t id[0x49] = { 0 }, pl[4 + 4 * 16] = { 0 };
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_pbr_self(ctx, 0x7f60, 0x020, 0, 0);
+	const struct fmd_host *host = NULL;
+	struct ds_es_count conns = { 0 };
+	char sw_id[FMD_MAX_ID_LEN], host_id[FMD_MAX_ID_LEN + 16];
+	int before = failures, rc, n;
+	struct fmd_switch *sw;
+	struct fmd_port *port;
+
+	/* Identify Switch Device (5100h), Table 7-18 */
+	id[0x02] = 4;				/* Number of Physical Ports */
+	id[0x03] = 3;				/* Number of VCSs */
+	id[0x04] = 0x17;			/* Active Port Bitmask */
+	id[0x24] = 0x07;			/* Active VCS Bitmask */
+	put16(id + 0x44, 9);			/* Total Number of vPPBs */
+	put16(id + 0x46, 5);			/* Number of Bound vPPBs */
+	answer(ep, 0x5100, id, sizeof(id));
+	/* Get Physical Port State (5101h), Table 7-20 */
+	pl[0] = 4;				/* Number of Ports */
+	for (int i = 0; i < 4; i++)
+		port_block(pl + 4 + i * 16, ports[i][0], ports[i][1], 0,
+			   ports[i][2], 0x04, 0x0004);
+	answer(ep, 0x5101, pl, sizeof(pl));
+	answer_link_partners(ep, lp, 1);
+	answer_pid_targets(ep, 0, 0, 0);
+	answer_vcs(ep, 0, 0, port1, unbound);
+	answer_vcs(ep, 1, 4, port2, unbound);
+	answer_vcs_state(ep, 2, 0x00, 4, unbound, unbound);
+
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1, "fmd_discover: %d", rc);
+	device_id(sw_id, sizeof(sw_id), 0x7f60);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	CHECK(sw && sw->pbr.owner == FMD_PBR_SELF && !sw->pbr.incomplete &&
+	      sw->num_vcs == 3, "no switch, or not read: %d VCS(s)",
+	      sw ? sw->num_vcs : -1);
+	if (!sw || sw->num_vcs != 3)
+		goto out;
+	port = fmd_switch_find_port(sw, 4);
+	CHECK(port && port->state == FMD_PORT_FABRIC &&
+	      sw->vcs[1].upstream_port_id == 4 && sw->vcs[1].state == 0x01 &&
+	      sw->vcs[2].upstream_port_id == 4 && sw->vcs[2].state == 0x00,
+	      "port 4 is no Fabric Port, or it is not the USP ID of VCS 1 "
+	      "and of VCS 2");
+
+	/* which of them is a Downstream ES VCS */
+	CHECK(!fmd_vcs_ds_es(sw, &sw->vcs[0]),
+	      "VCS 0, whose USP ID is a USP, is a Downstream ES VCS");
+	CHECK(fmd_vcs_ds_es(sw, &sw->vcs[1]),
+	      "VCS 1, whose USP ID is a Fabric Port, is no Downstream ES VCS");
+	CHECK(!fmd_vcs_ds_es(sw, &sw->vcs[2]),
+	      "VCS 2, not enabled, is a Downstream ES VCS: its USP ID is "
+	      "not valid");
+
+	/* one host, that of VCS 0 */
+	n = hosts_on_switch(ctx, sw_id, &host);
+	CHECK(n == 1, "%d host(s) on the switch, not 1", n);
+	snprintf(host_id, sizeof(host_id), "%s_host0", sw_id);
+	CHECK(host && host->vcs_id == 0 && !strcmp(host->base.id, host_id),
+	      "the host is %s on VCS %d, not %s", host ? host->base.id : "none",
+	      host ? host->vcs_id : -1, host_id);
+	snprintf(host_id, sizeof(host_id), "%s_host1", sw_id);
+	CHECK(!fmd_topology_find_host(&ctx->topology, host_id),
+	      "the Downstream ES VCS has the host %s", host_id);
+	CHECK(!fmd_topology_find_host(&ctx->topology, "local"),
+	      "a local host, with a host on a VCS");
+	CHECK(fmd_vcs_host(ctx, sw, &sw->vcs[0]) == host && host,
+	      "fmd_vcs_host() of VCS 0 is not its host");
+	CHECK(!fmd_vcs_host(ctx, sw, &sw->vcs[1]),
+	      "fmd_vcs_host() gives the Downstream ES VCS a host");
+	CHECK(!fmd_vcs_host(ctx, sw, &sw->vcs[2]),
+	      "fmd_vcs_host() gives a VCS that is not enabled a host");
+
+	/* and so the vPPB bound in VCS 1 is no Connection: it has no initiator */
+	conns.sw = sw;
+	fmd_conn_for_each(ctx, count_ds_es_conn, &conns);
+	CHECK(conns.on_vcs[0] == 1 && conns.host[0] == host,
+	      "%d Connection(s) on VCS 0, not 1 of its host", conns.on_vcs[0]);
+	CHECK(conns.on_vcs[1] == 0, "%d Connection(s) on the Downstream ES VCS",
+	      conns.on_vcs[1]);
+out:
+	fmd_ctx_free(ctx);
+	report("PBR: a Downstream ES VCS makes no host", before);
+}
+
+/*
+ * The same of a mock topology: a VCS whose upstream_port_id is a Fabric
+ * Port makes no host, a host of "hosts" that is put on it is refused, and
+ * fmd_vcs_host() gives it none either way.
+ */
+static void test_mock_ds_es_host(void)
+{
+	static const char head[] =
+		"{\"fm\": {\"uuid\": \"6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31\","
+		" \"pid\": \"0x001\", \"switch\": \"sw_a\"},"
+		" \"switches\": ["
+		"{\"id\": \"sw_a\", \"vendor_id\": \"0x8086\","
+		" \"device_id\": \"0x0d93\", \"serial_number\": \"0x7f20\","
+		" \"pbr\": {\"owner\": \"self\", \"pid\": \"0x010\"}, \"ports\": ["
+		"{\"port_number\": 0, \"type\": \"upstream\", \"link_status\": \"up\"},"
+		"{\"port_number\": 2, \"type\": \"downstream\"},"
+		"{\"port_number\": 4, \"type\": \"fabric\", \"link_status\": \"up\"}],"
+		" \"vcs\": ["
+		"{\"vcs_id\": 0, \"upstream_port_id\": 0, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"bound_physical_port\","
+		" \"bound_port_id\": 0}]},"
+		"{\"vcs_id\": 1, \"upstream_port_id\": 4, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"unbound\"},"
+		"{\"vppb_id\": 1, \"binding_status\": \"bound_physical_port\","
+		" \"bound_port_id\": 2}]},"
+		"{\"vcs_id\": 2, \"state\": 0, \"upstream_port_id\": 4,"
+		" \"vppbs\": [{\"vppb_id\": 0, \"binding_status\": \"unbound\"}]}"
+		"]}]";
+	static const char listed[] =
+		", \"hosts\": [{\"id\": \"far_host\", \"switch\": \"sw_a\","
+		" \"vcs_id\": 1, \"usp_port_id\": 4}]";
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		char path[] = "/tmp/cxl-fmd-mock-XXXXXX", log[4096], text[2048];
+		struct fmd_ctx *ctx = new_ctx();
+		const struct fmd_host *host = NULL;
+		int invalid, fd = mkstemp(path), rc, n;
+		struct fmd_switch *sw;
+
+		n = snprintf(text, sizeof(text), "%s%s}", head, mode ? listed : "");
+		if (fd < 0 || write(fd, text, n) != n) {
+			printf("FAIL  cannot write a mock topology\n");
+			exit(1);
+		}
+		close(fd);
+		ctx->config.mock_topology_path = strdup(path);
+		rc = ctx->config.mock_topology_path ? fmd_mock_load(ctx, path) : -1;
+		unlink(path);
+		CHECK(rc == 0, "mode %d: the topology is not loaded: %d", mode, rc);
+		sw = fmd_topology_find_switch(&ctx->topology, "sw_a");
+		if (rc || !sw || sw->num_vcs != 3) {
+			CHECK(false, "mode %d: no switch with 3 VCSs", mode);
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		CHECK(!fmd_vcs_ds_es(sw, &sw->vcs[0]) &&
+		      fmd_vcs_ds_es(sw, &sw->vcs[1]) &&
+		      !fmd_vcs_ds_es(sw, &sw->vcs[2]),
+		      "mode %d: Downstream ES VCS: %d, %d and %d, not 0, 1, 0",
+		      mode, fmd_vcs_ds_es(sw, &sw->vcs[0]),
+		      fmd_vcs_ds_es(sw, &sw->vcs[1]),
+		      fmd_vcs_ds_es(sw, &sw->vcs[2]));
+		CHECK(!fmd_topology_find_host(&ctx->topology, "sw_a_host1") &&
+		      !fmd_topology_find_host(&ctx->topology, "sw_a_host2"),
+		      "mode %d: a host is made for a VCS that has none", mode);
+		n = hosts_on_switch(ctx, "sw_a", &host);
+		CHECK(n == 1 + mode, "mode %d: %d host(s) on the switch", mode, n);
+		host = fmd_topology_find_host(&ctx->topology, "sw_a_host0");
+		CHECK(host && fmd_vcs_host(ctx, sw, &sw->vcs[0]) == host,
+		      "mode %d: fmd_vcs_host() of VCS 0 is not sw_a_host0", mode);
+		CHECK(!fmd_vcs_host(ctx, sw, &sw->vcs[1]),
+		      "mode %d: fmd_vcs_host() gives the Downstream ES VCS "
+		      "a host", mode);
+
+		invalid = validate_logged(ctx, log, sizeof(log));
+		if (mode)
+			CHECK(invalid == 1 && strstr(log, "far_host") &&
+			      strstr(log, "Downstream ES VCS"),
+			      "a host on a Downstream ES VCS: %d violation(s): %s",
+			      invalid, log);
+		else
+			CHECK(invalid == 0, "%d violation(s): %s", invalid, log);
+
+		/*
+		 * Served, whether the checker is asked or not: the host
+		 * the file lists there is no Endpoint of the Downstream ES
+		 * VCS, nor of its Zone; the host of VCS 0 is one of its
+		 */
+		for (int v = 0; v < 2; v++) {
+			static const char *const ep[] = {
+				"/redfish/v1/Fabrics/CXL/Endpoints/sw_a_host0\"",
+				"/redfish/v1/Fabrics/CXL/Endpoints/far_host\"",
+			};
+			char id[32];
+			json_t *j[2];
+
+			snprintf(id, sizeof(id), "sw_a_vcs%d", v);
+			j[0] = fmd_redfish_vcs(ctx, "CXL", "sw_a", id);
+			j[1] = fmd_redfish_zone(ctx, "CXL", id);
+			for (int k = 0; k < 2; k++) {
+				json_t *l = json_object_get(json_object_get(j[k],
+							"Links"), "Endpoints");
+				/* a VCS with none has no Endpoints */
+				char *out = l ? json_dumps(l, 0) : strdup("[]");
+
+				CHECK(j[k] && out && !strstr(out, ep[1]) &&
+				      (v ? !strstr(out, ep[0]) :
+					   strstr(out, ep[0]) != NULL),
+				      "mode %d: Links.Endpoints of the %s of "
+				      "VCS %d: %s", mode, k ? "Zone" : "VCS", v,
+				      j[k] && out ? out : "not served");
+				free(out);
+				json_decref(j[k]);
+			}
+		}
+		fmd_ctx_free(ctx);
+	}
+
+	report("mock: a Downstream ES VCS makes no host, and is given none",
+	       before);
+}
+
 int main(void)
 {
 	unsigned int hbr;
@@ -23427,6 +23697,8 @@ int main(void)
 	test_mock_fabric_port();
 	test_mock_fm_identity();
 	test_mock_pbr_links();
+	test_pbr_ds_es_host();
+	test_mock_ds_es_host();
 	test_overcount_switch();
 	test_overcount_mld();
 	test_mld_ld_counts();

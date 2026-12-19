@@ -705,7 +705,7 @@ Hosts represent computing systems that can access CXL memory. For direct-attache
 ### Automatic Host Creation
 
 - **Direct-attached**: If no hosts are defined and devices exist, a default "local" host is created representing the system running cxl-fmd.
-- **Switch-attached**: A host, `{switch_id}_host{vcs_id}`, is created for each enabled VCS in the switch configuration, whether or not one is listed in `hosts`; a switch-attached host listed there is another host on that VCS, as `host1` is in the example above.
+- **Switch-attached**: A host, `{switch_id}_host{vcs_id}`, is created for each enabled VCS in the switch configuration, whether or not one is listed in `hosts`; a switch-attached host listed there is another host on that VCS, as `host1` is in the example above. A Downstream ES VCS of a PBR switch, an enabled VCS whose `upstream_port_id` is a Fabric Port (`"type": "fabric"`), is the exception: no host is created for it, and one listed on it is refused (see *PBR Switches*).
 
 ## Switch Configuration
 
@@ -1108,6 +1108,12 @@ ports is. `reached_through` and `links` are not checked against each other.
   7.7.5); a port that is an end of two links; a `pid` in an end on a switch
   of this FM's; and a link between two switches that are not this FM's,
   which no port it reads would have told it of.
+- A host of `hosts` on a Downstream ES VCS, an enabled VCS whose
+  `upstream_port_id` is a Fabric Port: "the remote switch presents a VCS
+  that is connected to one of the Host ES vPPBs" (Section 7.7.6.1), and the
+  host is on the Host ES. No host is created for such a VCS, and a vPPB
+  bound in it is no Connection, there being no PID binding in the language
+  yet to say which host's it is.
 
 Accepted with a warning:
 

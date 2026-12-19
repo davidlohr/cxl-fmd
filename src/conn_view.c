@@ -367,16 +367,24 @@ void fmd_binding_state_free(struct fmd_ctx *ctx)
 	}
 }
 
-/* The host of VCS @vcs_id of @sw: the one fmd_discover() made for it */
-static const struct fmd_host *vcs_host(const struct fmd_ctx *ctx,
-				       const struct fmd_switch *sw, uint8_t vcs_id)
+/*
+ * The host of VCS @vcs of @sw: the one fmd_discover() made for it. None
+ * is made for a Downstream ES VCS, and one a mock topology lists on it is
+ * not its host either (see the header).
+ */
+const struct fmd_host *fmd_vcs_host(const struct fmd_ctx *ctx,
+				    const struct fmd_switch *sw,
+				    const struct fmd_vcs *vcs)
 {
 	struct fmd_component *comp;
+
+	if (fmd_vcs_ds_es(sw, vcs))
+		return NULL;
 
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_HOST) {
 		const struct fmd_host *host = fmd_to_host(comp);
 
-		if (!host->direct_attached && host->vcs_id == vcs_id &&
+		if (!host->direct_attached && host->vcs_id == vcs->vcs_id &&
 		    !strcmp(host->switch_id, sw->base.id))
 			return host;
 	}
@@ -461,7 +469,7 @@ static int build_view(const struct fmd_ctx *ctx, const struct fmd_switch *sw,
 			v->state = FMD_CONN_ABSENT;
 	}
 
-	v->host = vcs_host(ctx, sw, vcs->vcs_id);
+	v->host = fmd_vcs_host(ctx, sw, vcs);
 	if (!v->host)
 		return -ENOENT;
 

@@ -622,6 +622,14 @@ What the ports received and the targets are served, in the Port and the
 Switch of the Redfish service (LinkPartnerReceived, the switch port at the
 far end, and PIDTargetList); the routing tables are not yet.
 .PP
+A VCS of a PBR switch that is enabled and whose USP ID names a Fabric Port
+is a Downstream ES VCS (CXL r4.0 Table 7-34): its host is not on that
+switch but on the Host ES, the switch with the VCS it is bound to (Section
+7.7.6.1).
+No host is made for it, on hardware and in a mock topology.
+Which host it is bound to is not read yet, so a vPPB bound in such a VCS is
+served as a vPPB and is not a Connection.
+.PP
 A PBR switch with no primary Fabric Manager, or with another one, is kept
 and only observed: it has no ports and no VCSs, its event logs are not
 read, and each re-scan asks it again who its primary is and nothing else.

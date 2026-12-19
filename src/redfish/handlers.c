@@ -1155,7 +1155,8 @@ static void append_endpoint_once(json_t *arr, const char *id)
 /*
  * The Endpoints of VCS @vcs of switch @sw: its host, the one on this VCS
  * of this switch, then each target Endpoint a vPPB of it is bound to,
- * each once. Takes the topology read lock.
+ * each once. A Downstream ES VCS has no host on its switch
+ * (fmd_vcs_ds_es()), so only the targets. Takes the topology read lock.
  */
 static json_t *vcs_endpoints(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 			     const struct fmd_vcs *vcs)
@@ -1164,7 +1165,7 @@ static json_t *vcs_endpoints(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 	struct fmd_component *child;
 
 	fmd_topology_rdlock(&ctx->topology);
-	if (ctx->topology.root) {
+	if (ctx->topology.root && !fmd_vcs_ds_es(sw, vcs)) {
 		fmd_for_each_child_type(&ctx->topology.root->base, child,
 					FMD_COMPONENT_HOST) {
 			struct fmd_host *host = fmd_to_host(child);
