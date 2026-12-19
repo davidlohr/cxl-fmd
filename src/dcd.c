@@ -1572,20 +1572,17 @@ static void apply_region_config(struct fmd_component *dev, uint8_t region_id,
  * Command, which "instructs a switch to tunnel the provided command to the
  * FM-owned LD of the MLD on the specified port" (Section 7.6.7.3.1). They are never tunnelled to an
  * LD: the command set is "used by the FM to manage memory assignment within
- * an LD-FAM DCD" (Section 7.6.7.6), and names the host by Host ID.
+ * an LD-FAM DCD" (Section 7.6.7.6), and names the host by Host ID. The
+ * tunnel is in *@ti, CXLMI_NO_TUNNEL or @buf, along the path to the MLD
+ * (fmd_mld_path()); returns false, with nothing to send, if it has none.
  */
-static struct cxlmi_tunnel_info *dcd_tunnel(struct fmd_component *dev,
-					    struct cxlmi_tunnel_info *buf)
+static bool dcd_tunnel(struct fmd_component *dev, struct cxlmi_tunnel_info *buf,
+		       struct cxlmi_tunnel_info **ti)
 {
-	if (dev->type == FMD_COMPONENT_MLD) {
-		struct fmd_mld *mld = fmd_to_mld(dev);
-		if (mld->switch_port >= 0) {
-			DEFINE_CXLMI_TUNNEL_SWITCH(t, mld->switch_port);
-			*buf = t;
-			return buf;
-		}
-	}
-	return CXLMI_NO_TUNNEL;
+	*ti = CXLMI_NO_TUNNEL;
+	if (dev->type == FMD_COMPONENT_MLD)
+		return fmd_mld_tunnel(fmd_to_mld(dev), buf, ti);
+	return true;
 }
 
 /*
@@ -1593,7 +1590,8 @@ static struct cxlmi_tunnel_info *dcd_tunnel(struct fmd_component *dev,
  * through it (dcd_tunnel()). A Multi-Headed device's go to its LD Pool CCI,
  * on the route to it (fmd_mhd_pool_route()): the CCI "for management of all
  * LDs within the device" (Section 2.5), where discovery read the pool.
- * NULL, with nothing to send, if no route to that CCI is known.
+ * NULL, with nothing to send, if no route to that CCI is known, or an MLD
+ * has no path.
  */
 static struct cxlmi_endpoint *dcd_ep(struct fmd_component *dev,
 				     struct cxlmi_tunnel_info **ti,
@@ -1604,8 +1602,7 @@ static struct cxlmi_endpoint *dcd_ep(struct fmd_component *dev,
 	if (dev->type == FMD_COMPONENT_MHD)
 		return fmd_mhd_pool_route(fmd_to_mhd(dev), &ep, ti, buf) ?
 		       NULL : ep;
-	*ti = dcd_tunnel(dev, buf);
-	return dev->ep;
+	return dcd_tunnel(dev, buf, ti) ? dev->ep : NULL;
 }
 
 /*

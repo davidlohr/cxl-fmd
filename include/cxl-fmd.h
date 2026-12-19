@@ -2667,28 +2667,119 @@ fmd_switch_tunnel(const struct fmd_switch *sw, struct cxlmi_tunnel_info *buf)
 }
 
 /*
- * Tunnel to LD @ld_id of @mld: straight to the LD if the MLD is attached
- * directly, through the switch port otherwise.
+ * The path to the device on @port of a switch, in @path: the path to the
+ * switch, then through the port, where the switch tunnels a command "to
+ * the FM-owned LD of the MLD on the specified port" (Tunnel Management
+ * Command, CXL r4.0 Section 7.6.7.3.1). Returns whether there is one: not
+ * if it has more layers of tunnelling than a request may have
+ * (fmd_path_ok()). Nothing is then sent to the device.
+ */
+static inline bool fmd_port_dev_path(const struct fmd_port *port,
+				     struct fmd_path *path)
+{
+	const struct fmd_component *sw = port->base.parent;
+
+	*path = FMD_PATH({ 0 });
+	if (sw && sw->type == FMD_COMPONENT_SWITCH)
+		*path = fmd_container_of(sw, const struct fmd_switch, base)->path;
+	return !fmd_path_append(path, CXLMI_TUNNEL_HOP_PORT, port->port_number) &&
+	       fmd_path_ok(path);
+}
+
+/*
+ * The path to @mld's own CCI, in @path: no hops if it is attached
+ * directly, fmd_port_dev_path() of the port it is on otherwise. It is
+ * derived each time, so it follows the path of the switch. Returns
+ * whether there is one, as fmd_port_dev_path().
+ */
+static inline bool fmd_mld_path(const struct fmd_mld *mld, struct fmd_path *path)
+{
+	const struct fmd_component *port = mld->base.parent;
+
+	*path = FMD_PATH({ 0 });
+	if (mld->switch_port < 0)
+		return true;
+	if (port && port->type == FMD_COMPONENT_PORT)
+		return fmd_port_dev_path(fmd_container_of(port, const struct fmd_port,
+							  base), path);
+	/* not under a port yet: on a switch with an endpoint of its own */
+	return !fmd_path_append(path, CXLMI_TUNNEL_HOP_PORT,
+				(uint16_t)mld->switch_port);
+}
+
+/*
+ * The libcxlmi tunnel to @mld's own CCI, along fmd_mld_path(), in *@ti:
+ * CXLMI_NO_TUNNEL, or @buf, as fmd_path_tunnel() writes it. Returns
+ * whether there is a path; *@ti is not to be used if not.
+ */
+static inline bool fmd_mld_tunnel(const struct fmd_mld *mld,
+				  struct cxlmi_tunnel_info *buf,
+				  struct cxlmi_tunnel_info **ti)
+{
+	struct fmd_path path;
+
+	*ti = CXLMI_NO_TUNNEL;
+	if (!fmd_mld_path(mld, &path))
+		return false;
+	*ti = fmd_path_tunnel(&path, buf);
+	return true;
+}
+
+/*
+ * The path to LD @ld_id of @mld, in @path: fmd_mld_path(), then to the LD,
+ * one layer of tunnelling more. Returns whether there is one, as
+ * fmd_port_dev_path(): an LD of an MLD on a switch that is reached through
+ * a PBR fabric has none, being a third layer where "Components shall
+ * terminate the processing of a request that includes more than two layers
+ * of tunneling" (Fabric Crawl Out, Section 7.7.13.2).
+ */
+static inline bool fmd_mld_ld_path(const struct fmd_mld *mld, int ld_id,
+				   struct fmd_path *path)
+{
+	return fmd_mld_path(mld, path) &&
+	       !fmd_path_append(path, CXLMI_TUNNEL_HOP_LD, (uint16_t)ld_id) &&
+	       fmd_path_ok(path);
+}
+
+/*
+ * Whether commands can be sent to @ld: not to an LD of an MLD that has no
+ * path (fmd_mld_ld_path()). Such an LD is known from what its MLD says of
+ * it, Get LD Allocations (5401h) and the QoS commands, and no more.
+ */
+static inline bool fmd_ld_reachable(const struct fmd_ld *ld)
+{
+	const struct fmd_component *dev = ld->base.parent;
+	struct fmd_path path;
+
+	if (!dev || dev->type != FMD_COMPONENT_MLD)
+		return true;
+	return fmd_mld_ld_path(fmd_container_of(dev, const struct fmd_mld, base),
+			       ld->ld_id, &path);
+}
+
+/*
+ * The libcxlmi tunnel to LD @ld_id of @mld, along fmd_mld_ld_path(), in
+ * *@ti: straight to the LD if the MLD is attached directly, through the
+ * path to its switch and the switch port otherwise. Returns whether the
+ * LD has a path. If not, nothing is to be sent: *@ti is then
+ * CXLMI_NO_TUNNEL, which would send a command to the endpoint itself.
  *
  * The tunnel info is written to @buf, which the caller provides and which
- * must stay alive for as long as the returned pointer is used. Do not keep
- * the pointer that CXLMI_TUNNEL_MLD() and friends evaluate to instead: it
- * points to a compound literal that is gone at the end of the enclosing
- * block.
+ * must stay alive for as long as *@ti is used. Do not keep the pointer
+ * that CXLMI_TUNNEL_MLD() and friends evaluate to instead: it points to a
+ * compound literal that is gone at the end of the enclosing block.
  */
-static inline struct cxlmi_tunnel_info *
-fmd_mld_ld_tunnel(const struct fmd_mld *mld, int ld_id,
-		  struct cxlmi_tunnel_info *buf)
+static inline bool fmd_mld_ld_tunnel(const struct fmd_mld *mld, int ld_id,
+				     struct cxlmi_tunnel_info *buf,
+				     struct cxlmi_tunnel_info **ti)
 {
-	if (mld->switch_port < 0) {
-		DEFINE_CXLMI_TUNNEL_MLD(ti, ld_id);
-		*buf = ti;
-	} else {
-		DEFINE_CXLMI_TUNNEL_SWITCH_MLD(ti, mld->switch_port, ld_id);
-		*buf = ti;
-	}
+	struct fmd_path path;
 
-	return buf;
+	*ti = CXLMI_NO_TUNNEL;
+	if (!fmd_mld_ld_path(mld, ld_id, &path))
+		return false;
+	*ti = fmd_path_tunnel(&path, buf);
+	return true;
 }
 
 
@@ -3810,10 +3901,12 @@ struct fmd_status_rollup {
 	uint8_t additional;		/* Additional Status Bits[5:4], OR-ed */
 	unsigned int known;		/* how many were read */
 	unsigned int unknown;		/* how many were not */
+	bool unreachable;		/* it is an LD no command can be sent to */
 };
 
 void fmd_rollup_add(struct fmd_status_rollup *r,
 		    const struct cxlmi_cmd_memdev_get_health_info_rsp *h, bool valid);
+void fmd_rollup_add_ld(struct fmd_status_rollup *r, const struct fmd_ld *ld);
 bool fmd_rollup_status(const struct fmd_status_rollup *r,
 		       enum rf_health *health, enum rf_state *state);
 

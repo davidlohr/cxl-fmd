@@ -688,6 +688,20 @@ Status to `Status`, Comment 3, and Media Status to nothing):
 - `State` is that of the worst Media Status (see "Media Status" in the
   README): only 03h, All Data Lost, is `UnavailableOffline`. The Health
   Status bits do not change it.
+- An LD of an MLD that no command can be sent to is `UnavailableOffline`
+  too, as its `CXLLogicalDevice`, its `Memory` and its `MemoryChunk`, with
+  no `Health`: Get Health Info was never read from it. That is an LD of an
+  MLD on a port of a switch which is itself reached through a PBR fabric
+  (Fabric Crawl Out, 5701h). The MLD is two layers of tunnelling from the
+  endpoint and is read; an LD of it would be a third, and "Components
+  shall terminate the processing of a request that includes more than two
+  layers of tunneling and provide an Unsupported return code" (CXL r4.0
+  Section 7.7.13.2). Such an LD is known from what the MLD says of it (Get
+  LD Allocations and the QoS commands), and its `Memory` writes and
+  actions fail with nothing sent. The `Status` of the MLD's `Chassis`,
+  `PCIeDevice` and `MemoryDomain` does not change for it: they add up the
+  Get Health Info that was read, and none was. No switch is reached that
+  way yet (cxl-fmd does not crawl a fabric), so no LD is in this state.
 - `Health` is the worse of the Health Status bits, OR-ed then mapped
   (Hardware Replacement Needed is `Critical`; Maintenance Needed,
   Performance Degraded and Memory Capacity Degraded are `Warning`), and of

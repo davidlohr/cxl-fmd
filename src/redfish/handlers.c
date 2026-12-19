@@ -3704,7 +3704,7 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 			return NULL;
 
 		mem_size_bytes = ld->memory_size;
-		fmd_rollup_add(&r, &ld->health, ld->health_valid);
+		fmd_rollup_add_ld(&r, ld);
 		qos_allocated = bw_percent(ld->qos_allocated_bw);
 		qos_limit = bw_percent(ld->qos_limit_bw);
 		has_qos = true;
@@ -3730,7 +3730,7 @@ json_t *fmd_redfish_cxl_logical_device(struct fmd_ctx *ctx,
 			return NULL;
 
 		mem_size_bytes = ld->memory_size;
-		fmd_rollup_add(&r, &ld->health, ld->health_valid);
+		fmd_rollup_add_ld(&r, ld);
 		qos_allocated = bw_percent(ld->qos_allocated_bw);
 		qos_limit = bw_percent(ld->qos_limit_bw);
 		has_qos = true;
@@ -4078,7 +4078,7 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 			return NULL;
 
 		capacity_mib = target_ld->memory_size / (1024ULL * 1024);
-		fmd_rollup_add(&r, &target_ld->health, target_ld->health_valid);
+		fmd_rollup_add_ld(&r, target_ld);
 		snprintf(name, sizeof(name), "CXL Logical Device %d", ld_id);
 
 		/* Get Partition Info (4100h) - values in 256MB CXL units */
@@ -4102,7 +4102,7 @@ json_t *fmd_redfish_memory(struct fmd_ctx *ctx,
 			return NULL;
 
 		capacity_mib = target_ld->memory_size / (1024ULL * 1024);
-		fmd_rollup_add(&r, &target_ld->health, target_ld->health_valid);
+		fmd_rollup_add_ld(&r, target_ld);
 		snprintf(name, sizeof(name), "CXL Logical Device %d", ld_id);
 
 		/* Get Partition Info (4100h) - values in 256MB CXL units */
@@ -4597,7 +4597,7 @@ json_t *fmd_redfish_memory_chunk(struct fmd_ctx *ctx,
 
 			if (ld) {
 				size_mib = ld->memory_size / (1024ULL * 1024);
-				fmd_rollup_add(&r, &ld->health, ld->health_valid);
+				fmd_rollup_add_ld(&r, ld);
 				range_type = json_string_or_null(
 					fmd_range_type(&ld->memdev, &ld->partition));
 
@@ -4651,7 +4651,7 @@ json_t *fmd_redfish_memory_chunk(struct fmd_ctx *ctx,
 			const struct fmd_ld *cl = fmd_chunk_ld(chassis, chunk);
 
 			if (cl)
-				fmd_rollup_add(&r, &cl->health, cl->health_valid);
+				fmd_rollup_add_ld(&r, cl);
 		}
 		fmd_topology_rdunlock(&ctx->topology);
 
@@ -4819,18 +4819,32 @@ static int cover_add(struct cover_port *p, int n, struct fmd_switch *sw,
 }
 
 /*
- * The switch whose endpoint @ep is, NULL if none: not one reached along a
- * path from it, whose ports a path through @ep does not start at.
+ * The switch port that the route @r of a Multi-Headed device ends at,
+ * NULL if none: the route is the path of a switch reached through the
+ * route's endpoint and then one of its ports, as the route of a head found
+ * on a switch port is recorded. A route of one PORT hop ends at a port of
+ * the switch whose endpoint that is, not of one reached along a path from
+ * it, whose ports a path through the endpoint does not start at.
  */
-static struct fmd_switch *switch_on_ep(struct fmd_ctx *ctx,
-				       const struct cxlmi_endpoint *ep)
+static struct fmd_port *route_switch_port(struct fmd_ctx *ctx,
+					  const struct fmd_route *r)
 {
+	int len = fmd_path_len(&r->path);
 	struct fmd_component *comp;
 
+	if (!r->ep || !len ||
+	    r->path.hop[len - 1].type != CXLMI_TUNNEL_HOP_PORT)
+		return NULL;
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
-		if (ep && comp->ep == ep &&
-		    !fmd_path_len(&fmd_to_switch(comp)->path))
-			return fmd_to_switch(comp);
+		struct fmd_path path = fmd_to_switch(comp)->path;
+
+		if (comp->ep != r->ep ||
+		    fmd_path_append(&path, CXLMI_TUNNEL_HOP_PORT,
+				    r->path.hop[len - 1].id) ||
+		    !fmd_path_equal(&path, &r->path))
+			continue;
+		return fmd_topology_find_port(&ctx->topology, comp->id,
+					      r->path.hop[len - 1].id);
 	}
 	return NULL;
 }
@@ -4891,19 +4905,13 @@ static int cover_ports(struct fmd_ctx *ctx, const struct fmd_component *dev,
 	/* a switch port the device was found through, no head there */
 	for (int i = 0; i < mhd->nroutes; i++) {
 		const struct fmd_route *r = &mhd->routes[i];
-		struct fmd_switch *sw;
-		struct fmd_port *port;
+		/* through a switch port, the last hop of its path */
+		struct fmd_port *port = route_switch_port(ctx, r);
 
-		/* through a switch port, the first hop of its path */
-		if (r->path.hop[0].type != CXLMI_TUNNEL_HOP_PORT)
-			continue;
-		sw = switch_on_ep(ctx, r->ep);
-		port = sw ? fmd_topology_find_port(&ctx->topology,
-						   sw->base.id,
-						   r->path.hop[0].id) : NULL;
 		if (!port || port->head)
 			continue;
-		n = cover_add(p, n, sw, r->path.hop[0].id, FMD_LD_NONE, true);
+		n = cover_add(p, n, fmd_to_switch(port->base.parent),
+			      port->port_number, FMD_LD_NONE, true);
 	}
 	return n;
 }
@@ -6576,7 +6584,9 @@ static int memory_endpoint_setup(struct fmd_ctx *ctx,
 			return -1;
 		*ep_out = mld->base.ep;
 
-		*ti_out = fmd_mld_ld_tunnel(mld, ld_id, ti_buf);
+		/* an LD with no path is sent nothing */
+		if (!fmd_mld_ld_tunnel(mld, ld_id, ti_buf, ti_out))
+			return -1;
 	} else {
 		return -1;
 	}
@@ -6790,8 +6800,11 @@ static int sec_send(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx,
 		*msg = "The device cannot be reached";
 		return -EOPNOTSUPP;
 	}
-	if (dev->type == FMD_COMPONENT_MLD)
-		ti = fmd_mld_ld_tunnel(fmd_to_mld(dev), ld_idx, &ti_buf);
+	if (dev->type == FMD_COMPONENT_MLD &&
+	    !fmd_mld_ld_tunnel(fmd_to_mld(dev), ld_idx, &ti_buf, &ti)) {
+		*msg = "The device cannot be reached";
+		return -EOPNOTSUPP;
+	}
 
 	switch (req->op) {
 	case SEC_SET_PASSPHRASE: {

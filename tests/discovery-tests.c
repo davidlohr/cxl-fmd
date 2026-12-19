@@ -10010,6 +10010,319 @@ static void test_switch_path(void)
 	report("switch_path: every command to a switch goes along its path", before);
 }
 
+/*
+ * An MLD on a port of a switch that is reached along a path: the switch
+ * tunnels a command "to the FM-owned LD of the MLD on the specified port"
+ * (Tunnel Management Command, 5300h, CXL r4.0 Section 7.6.7.3.1), so the
+ * MLD's own CCI is one layer past the switch, and each of its LDs is one
+ * more. A request through a PBR fabric has at most two: "Components shall
+ * terminate the processing of a request that includes more than two layers
+ * of tunneling and provide an Unsupported return code" (Fabric Crawl Out,
+ * 5701h, Section 7.7.13.2). So the MLD is read, the LDs it lists are known
+ * with the sizes it gives them (Get LD Allocations, 5401h), and no command
+ * is sent to an LD, which has Status State UnavailableOffline.
+ *
+ * The switch has two ports and no VCS: port 0 a USP, port 1 a DSP with a
+ * Type 3 MLD (05h, Table 7-21). With no VCS to read, the last command of a
+ * discovery is the last one for the device on port 1.
+ */
+static void answer_remote_mld_switch(struct cxlmi_endpoint *ep)
+{
+	uint8_t id[0x49] = { 0 }, ports[4 + 2 * 16] = { 0 };
+
+	/* Identify Switch Device (5100h), Table 7-18 */
+	id[0x02] = 2;				/* Number of Physical Ports */
+	id[0x03] = 0;				/* Number of VCSs */
+	id[0x04] = 0x03;			/* Active Port Bitmask */
+	put16(id + 0x44, 0);			/* Total Number of vPPBs */
+	answer(ep, 0x5100, id, sizeof(id));
+
+	/* Get Physical Port State (5101h), Table 7-20 */
+	ports[0] = 2;				/* Number of Ports */
+	port_block(ports + 4 + 0 * 16, 0, 0x04, 0, 0x00, 0x04, 0x0004);
+	port_block(ports + 4 + 1 * 16, 1, 0x03, 0x02, 0x05, 0x04, 0x0004);
+	ports[4 + 1 * 16 + 0xf] = 1;		/* Supported LD Count: 1 more */
+	answer(ep, 0x5101, ports, sizeof(ports));
+}
+
+static char *ld_status(struct fmd_ctx *ctx, const char *dev, int ld, bool memory)
+{
+	char mem[FMD_MAX_ID_LEN + 16], num[8];
+	json_t *j;
+	char *text;
+
+	snprintf(mem, sizeof(mem), "%s_ld%d", dev, ld);
+	snprintf(num, sizeof(num), "%d", ld);
+	j = memory ? fmd_redfish_memory(ctx, dev, mem) :
+		     fmd_redfish_cxl_logical_device(ctx, dev, dev, num);
+	text = status_text(j);
+	json_decref(j);
+	return text;
+}
+
+static void test_mld_on_remote_switch(void)
+{
+	DEFINE_CXLMI_TUNNEL(to_mld, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+			    { CXLMI_TUNNEL_HOP_PORT, 1 });
+	const char *offline = "{\"State\":\"UnavailableOffline\"}";
+	const char *scan = "{\"PhysicalAddress\": \"0x0\", \"Length\": 64}";
+	const char *msg = NULL;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_switch *sw = fmd_switch_create("sw_remote");
+	char id[FMD_MAX_ID_LEN], mem[FMD_MAX_ID_LEN + 16], *text;
+	uint8_t alloc[4 + 16] = { 0 };
+	struct fmd_path path;
+	int before = failures, rc;
+	struct fmd_component *mld;
+	struct fmd_ld *ld0, *ld1;
+	struct fmd_port *port;
+	unsigned int sent;
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	ctx->config.allow_mctp_restricted = true;
+	sw->base.ep = ep;
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	device_id(id, sizeof(id), 0x3120);
+
+	/*
+	 * A switch two hops into the fabric is as far as a request goes:
+	 * the device on its port would be a third layer, so it is not asked
+	 * to identify itself, and the port has no device.
+	 */
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 2 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 3 });
+	answer_remote_mld_switch(ep);
+	answer_identify(ep, 0x3120, 0x03);
+	rc = fmd_switch_rediscover(ctx, sw);
+	port = fmd_topology_find_port(&ctx->topology, "sw_remote", 1);
+	CHECK(rc == 0 && commands_sent(ep) == 2 && last_opcode(ep) == 0x5101,
+	      "a switch along two hops: %d, %u command(s), not 5100h and "
+	      "5101h, the last %04xh", rc, commands_sent(ep), last_opcode(ep));
+	CHECK(port && port->conn_dev_type == FMD_CONN_MLD &&
+	      !port->base.first_child && !fmd_topology_find(&ctx->topology, id),
+	      "an MLD three layers into a PBR fabric is discovered");
+	cxlmi_mock_clear_responses(ep);
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+
+	/* Identify (0001h) of the device on the port: not for the moment */
+	answer_remote_mld_switch(ep);
+	answer_rc(ep, 0x0001, CXLMI_RET_RETRY);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0, "the switch is not discovered: %d", rc);
+	CHECK(last_opcode(ep) == 0x0001, "last command %04xh, not 0001h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &to_mld), "0001h of the device on port 1 not "
+	      "sent along the switch's path and through the port");
+	CHECK(!fmd_topology_find(&ctx->topology, id), "an MLD that did not "
+	      "answer Identify is there");
+
+	/* Get LD Info (5400h), the first command of the MLD's own */
+	cxlmi_mock_clear_responses(ep);
+	answer_remote_mld_switch(ep);
+	answer_identify(ep, 0x3120, 0x03);
+	answer_rc(ep, 0x5400, CXLMI_RET_RETRY);
+	fmd_retry_reset(&fmd_topology_find_port(&ctx->topology, "sw_remote",
+						1)->dev_retry);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0 && last_opcode(ep) == 0x5400, "discovered: %d, last "
+	      "command %04xh, not 5400h", rc, last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &to_mld), "5400h not sent along the switch's "
+	      "path and through the port");
+
+	/*
+	 * The MLD and its two LDs of 1 GiB. Each LD would be asked to
+	 * identify itself and for its health: the answers are there, and
+	 * are for nobody.
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_remote_mld_switch(ep);
+	answer_identify(ep, 0x3120, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	for (int i = 0; i < 2; i++) {
+		answer_memdev_identify(ep, 4, 4, 0);
+		answer_health(ep, 0, 0);
+	}
+	fmd_retry_reset(&fmd_topology_find_port(&ctx->topology, "sw_remote",
+						1)->dev_retry);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0, "the switch is not discovered: %d", rc);
+	mld = fmd_topology_find(&ctx->topology, id);
+	ld0 = fmd_topology_find_ld(&ctx->topology, id, 0);
+	ld1 = fmd_topology_find_ld(&ctx->topology, id, 1);
+	CHECK(mld && mld->type == FMD_COMPONENT_MLD && ld0 && ld1,
+	      "no MLD %s with two LDs on port 1", id);
+	if (!mld || mld->type != FMD_COMPONENT_MLD || !ld0 || !ld1)
+		goto out;
+	CHECK(mld->ep == ep && fmd_to_mld(mld)->switch_port == 1,
+	      "the MLD is on port %d", fmd_to_mld(mld)->switch_port);
+	CHECK(last_tunnel_is(ep, &to_mld), "the last command of the "
+	      "discovery, %04xh, was not for the MLD", last_opcode(ep));
+	CHECK(last_opcode(ep) != 0x4200 && last_opcode(ep) != 0x4000,
+	      "the last command of the discovery, %04xh, is one for an LD",
+	      last_opcode(ep));
+
+	/* the paths: to the MLD two layers, to an LD of it one too many */
+	CHECK(fmd_mld_path(fmd_to_mld(mld), &path) &&
+	      fmd_path_equal(&path, &FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+					      { CXLMI_TUNNEL_HOP_PORT, 1 })),
+	      "the path to the MLD is not the switch's and its port");
+	CHECK(!fmd_mld_ld_path(fmd_to_mld(mld), 0, &path) &&
+	      !fmd_ld_reachable(ld0) && !fmd_ld_reachable(ld1),
+	      "an LD three layers into a PBR fabric has a path");
+
+	/* what Get LD Allocations said of each LD is known; no more is */
+	CHECK(ld0->memory_size == 4ULL << 28 && ld1->memory_size == 4ULL << 28,
+	      "LD sizes %" PRIu64 " and %" PRIu64, ld0->memory_size,
+	      ld1->memory_size);
+	CHECK(!ld0->health_valid && !ld1->health_valid &&
+	      !ld0->memdev.total_capacity && !ld1->memdev.total_capacity,
+	      "an LD was read: health %d %d, capacity %" PRIu64 " %" PRIu64,
+	      ld0->health_valid, ld1->health_valid,
+	      (uint64_t)ld0->memdev.total_capacity,
+	      (uint64_t)ld1->memdev.total_capacity);
+
+	/* nothing is sent to an LD after discovery either */
+	sent = commands_sent(ep);
+	rc = fmd_refresh_health(ctx, mld);
+	CHECK(rc == 0 && !ld0->health_valid && !ld1->health_valid,
+	      "health of the LDs read again: %d", rc);
+	rc = fmd_refresh_health(ctx, &ld1->base);
+	CHECK(rc == 0 && !ld1->health_valid, "health of LD 1 read again: %d", rc);
+	answer(ep, 0x4500, (uint8_t[4]){ 0x01 }, 4);
+	CHECK(fmd_get_security_state(mld, 0) == 0, "a security state of LD 0");
+	snprintf(mem, sizeof(mem), "%s_ld1", id);
+	rc = fmd_redfish_action_scan_media(ctx, id, mem, scan, strlen(scan));
+	CHECK(rc != 0, "Scan Media of LD 1: %d", rc);
+	rc = fmd_redfish_action_freeze_security_state(ctx, id, mem, &msg);
+	CHECK(rc != 0, "Freeze Security State of LD 1: %d", rc);
+	/*
+	 * The same with a CEL that lists the command, which no LD here was
+	 * asked for: it is then the path alone that keeps it from being sent
+	 */
+	ld1->supported_cmds |= security_cmds();
+	answer_rc(ep, 0x4504, CXLMI_RET_SUCCESS);
+	msg = NULL;
+	rc = fmd_redfish_action_freeze_security_state(ctx, id, mem, &msg);
+	CHECK(rc == -EOPNOTSUPP && msg, "Freeze Security State of LD 1, which "
+	      "its CEL lists: %d", rc);
+	ld1->supported_cmds &= ~security_cmds();
+	CHECK(commands_sent(ep) == sent, "%u command(s) for an LD beyond the "
+	      "two layers, the last %04xh", commands_sent(ep) - sent,
+	      last_opcode(ep));
+
+	/* each LD is UnavailableOffline, as a Memory and as a CXLLogicalDevice */
+	for (int i = 0; i < 4; i++) {
+		text = ld_status(ctx, id, i / 2, i % 2);
+		CHECK(!strcmp(text, offline), "LD %d %s Status %s", i / 2,
+		      i % 2 ? "Memory" : "CXLLogicalDevice", text);
+		free(text);
+	}
+
+	/* the MLD's own CCI is still asked: its timestamp, its logs */
+	cxlmi_mock_clear_responses(ep);
+	answer(ep, 0x0300, (uint8_t[8]){ 1 }, 8);
+	CHECK(fmd_get_device_timestamp(mld) == 1, "no MLD timestamp");
+	CHECK(last_opcode(ep) == 0x0300 && last_tunnel_is(ep, &to_mld),
+	      "Get Timestamp: %04xh, not along the path to the MLD",
+	      last_opcode(ep));
+	answer_rc(ep, 0x0301, CXLMI_RET_SUCCESS);
+	rc = fmd_set_device_timestamp(mld, 2);
+	CHECK(rc == 0 && last_opcode(ep) == 0x0301 && last_tunnel_is(ep, &to_mld),
+	      "Set Timestamp: %d, %04xh, not along the path to the MLD", rc,
+	      last_opcode(ep));
+
+	/*
+	 * and its LD allocations: Get LD Allocations (5401h, Table 7-48) of
+	 * LD 1, then Set LD Allocations (5402h), which it refuses
+	 */
+	alloc[0] = 2;				/* Number of LDs */
+	alloc[2] = 1;				/* Start LD ID */
+	alloc[3] = 1;				/* LD Allocation List Length */
+	put64(alloc + 4, 4);			/* Range 1 Allocation Multiplier */
+	answer(ep, 0x5401, alloc, sizeof(alloc));
+	rc = fmd_ld_alloc_refresh_ld(ctx, mld, ld1);
+	CHECK(rc == 0 && last_opcode(ep) == 0x5401 && last_tunnel_is(ep, &to_mld),
+	      "Get LD Allocations: %d, %04xh, not along the path to the MLD",
+	      rc, last_opcode(ep));
+	answer_rc(ep, 0x5402, CXLMI_RET_INPUT);
+	rc = fmd_ld_alloc_set(ctx, mld, ld1, 8ULL << 28);
+	CHECK(rc == -EIO && last_opcode(ep) == 0x5402 &&
+	      last_tunnel_is(ep, &to_mld) && ld1->memory_size == 4ULL << 28,
+	      "Set LD Allocations: %d, %04xh, not along the path to the MLD",
+	      rc, last_opcode(ep));
+
+	/*
+	 * The switch is now a hop further: the MLD is past the limit, and
+	 * nothing is sent to it, where a command with no tunnel would go to
+	 * the endpoint itself.
+	 */
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 2 },
+			    { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	answer(ep, 0x0300, (uint8_t[8]){ 1 }, 8);
+	answer_rc(ep, 0x0301, CXLMI_RET_SUCCESS);
+	answer(ep, 0x5401, alloc, sizeof(alloc));
+	answer_rc(ep, 0x5402, CXLMI_RET_INPUT);
+	sent = commands_sent(ep);
+	CHECK(!fmd_mld_path(fmd_to_mld(mld), &path), "an MLD three layers "
+	      "into a PBR fabric has a path");
+	CHECK(fmd_get_device_timestamp(mld) == 0, "a timestamp of an MLD "
+	      "with no path");
+	rc = fmd_set_device_timestamp(mld, 2);
+	CHECK(rc == -EOPNOTSUPP, "Set Timestamp of an MLD with no path: %d", rc);
+	rc = fmd_ld_alloc_refresh_ld(ctx, mld, ld1);
+	CHECK(rc == -EOPNOTSUPP, "Get LD Allocations of an MLD with no path: "
+	      "%d", rc);
+	rc = fmd_ld_alloc_set(ctx, mld, ld1, 8ULL << 28);
+	CHECK(rc == -EOPNOTSUPP, "Set LD Allocations of an MLD with no path: "
+	      "%d", rc);
+	CHECK(commands_sent(ep) == sent, "%u command(s) for an MLD beyond the "
+	      "two layers, the last %04xh", commands_sent(ep) - sent,
+	      last_opcode(ep));
+	cxlmi_mock_clear_responses(ep);
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	for (int log = 0; log < 8; log++)
+		answer_no_events(ep, false);
+	sent = commands_sent(ep);
+	fmd_switch_events_poll(ctx);
+	CHECK(commands_sent(ep) == sent + 8, "%u commands, not 0100h of four "
+	      "logs of the switch and four of the MLD", commands_sent(ep) - sent);
+	CHECK(last_opcode(ep) == 0x0100 && last_tunnel_is(ep, &to_mld),
+	      "the MLD's log: %04xh, not along the path to the MLD",
+	      last_opcode(ep));
+
+	/*
+	 * The same MLD on a switch with an endpoint of its own: through the
+	 * port alone, and its LDs through the port and to the LD.
+	 */
+	sw->path = FMD_PATH({ 0 });
+	answer(ep, 0x0300, (uint8_t[8]){ 1 }, 8);
+	CHECK(fmd_get_device_timestamp(mld) == 1 &&
+	      last_tunnel_is(ep, CXLMI_TUNNEL_SWITCH(1)),
+	      "Get Timestamp of an MLD on a switch with no path: not through "
+	      "its port alone");
+	CHECK(fmd_ld_reachable(ld0) && fmd_ld_reachable(ld1),
+	      "an LD two layers from the endpoint has no path");
+	answer_health(ep, 0, 0);
+	rc = fmd_refresh_health(ctx, &ld1->base);
+	CHECK(rc == 0 && ld1->health_valid && last_opcode(ep) == 0x4200 &&
+	      last_tunnel_is(ep, CXLMI_TUNNEL_SWITCH_MLD(1, 1)),
+	      "health of LD 1: %d, valid %d, last command %04xh", rc,
+	      ld1->health_valid, last_opcode(ep));
+	text = ld_status(ctx, id, 1, true);
+	CHECK(!strcmp(text, "{\"Health\":\"OK\",\"State\":\"Enabled\"}"),
+	      "LD 1 Memory Status %s", text);
+	free(text);
+out:
+	fmd_ctx_free(ctx);
+	report("mld_on_remote_switch: an MLD along a path, its LDs a layer too far",
+	       before);
+}
+
 /* fmd_topology_validate(), with what it logs at warning level and above in @buf */
 static int validate_logged(struct fmd_ctx *ctx, char *buf, size_t len)
 {
@@ -13188,6 +13501,143 @@ out:
 }
 
 /*
+ * The same head on port 1 of a switch that is reached along a path
+ * (answer_remote_mld_switch()): the route kept for it is the path to the
+ * switch and then the port, as the command that found it went, not the
+ * port alone, which from the endpoint is a port of another switch.
+ *
+ * @mode: 0, the Multi-Headed device is known when the switch is read; 1,
+ * the switch is read first and has the device as an MLD, which becomes the
+ * Multi-Headed device when its LD Pool CCI is found, with the way the MLD
+ * was reached as a route; 2, as 1, and the switch is a hop further by
+ * then, so the MLD has no path: it was not reached, and no route is kept.
+ *
+ * When the port then reports no device, the head is on no port and that
+ * route is dropped.
+ */
+static void test_mhd_head_on_remote_switch(int mode)
+{
+	static const char *const names[] = {
+		"an MHD's head found on a port of a switch along a path",
+		"an MLD on a switch along a path found to be an MHD's head",
+		"an MLD with no path found to be an MHD's head: no route",
+	};
+	DEFINE_CXLMI_TUNNEL(to_port, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+			    { CXLMI_TUNNEL_HOP_PORT, 1 });
+	const struct fmd_path want = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+					      { CXLMI_TUNNEL_HOP_PORT, 1 });
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *pool, *ep;
+	struct fmd_switch *sw = fmd_switch_create("sw_remote");
+	int before = failures, rc;
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_head *head0;
+	struct fmd_port *port;
+	struct fmd_route *rs;
+	struct fmd_mhd *mhd;
+	uint8_t ports[4 + 16];
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	device_id(id, sizeof(id), 0x3121);
+	if (mode == 0) {
+		pool = new_device(ctx);
+		answer_mhd(pool, 0x3121);
+		fmd_discover(ctx);
+	}
+
+	ep = new_device(ctx);
+	sw->base.ep = ep;
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	answer_remote_mld_switch(ep);
+	answer_identify(ep, 0x3121, 0x03);	/* tunnelled to port 1 */
+	if (mode) {
+		answer_ld_info(ep, 2ULL * 4 << 28, 2);
+		answer_ld_allocations(ep, 2, 0, 4);
+	}
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0, "the switch is not discovered: %d", rc);
+	if (mode == 0)
+		CHECK(last_opcode(ep) == 0x0001 && last_tunnel_is(ep, &to_port),
+		      "Identify of the device on port 1: last command %04xh, "
+		      "not along the switch's path and through the port",
+		      last_opcode(ep));
+
+	if (mode) {
+		struct fmd_component *mld = fmd_topology_find(&ctx->topology, id);
+
+		CHECK(mld && mld->type == FMD_COMPONENT_MLD, "no MLD %s on "
+		      "port 1", id);
+		if (mode == 2)
+			sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 2 },
+					    { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+		/*
+		 * The LD Pool CCI appears. The endpoint the switch is
+		 * reached through is asked to identify itself too, being
+		 * the endpoint of nothing here, and does not.
+		 */
+		cxlmi_mock_clear_responses(ep);
+		answer_rc(ep, 0x0001, CXLMI_RET_RETRY);
+		pool = new_device(ctx);
+		answer_mhd(pool, 0x3121);
+		fmd_discover(ctx);
+	}
+
+	mhd = fmd_topology_find_mhd(&ctx->topology, id);
+	port = fmd_topology_find_port(&ctx->topology, "sw_remote", 1);
+	CHECK(mhd && port, "no MHD %s, or no port 1", id);
+	if (!mhd || !port)
+		goto out;
+	head0 = fmd_topology_find_head(&ctx->topology, id, 0);
+	rs = mhd_route_on(mhd, ep);
+	if (mode == 2) {
+		CHECK(mhd->nroutes == 1 && mhd_route_on(mhd, pool) && !rs &&
+		      !port->head && head0 && !head0->port,
+		      "%d route(s), one of them through the switch %d, head 0 "
+		      "%s", mhd->nroutes, rs != NULL,
+		      head0 && head0->port ? "placed" : "not placed");
+		goto out;
+	}
+	CHECK(mhd->nroutes == 2 && mhd_route_on(mhd, pool) && rs &&
+	      rs->role == FMD_CCI_HEAD_FMLD && rs->head == 0 &&
+	      fmd_path_equal(&rs->path, &want),
+	      "%d routes; through the switch: role %d, along the switch's "
+	      "path and through port 1 %d, head %d", mhd->nroutes,
+	      rs ? (int)rs->role : -1, rs ? fmd_path_equal(&rs->path, &want) : -1,
+	      rs ? rs->head : -2);
+	CHECK(head0 && port->head == head0 && head0->port == port &&
+	      !port->base.first_child,
+	      "head 0 is not on port 1, or the port has a device of its own");
+	if (!head0)
+		goto out;
+
+	/*
+	 * Port 1 reports no device: the head has left it, and the route
+	 * through it, the switch's path and then the port, is dropped, as
+	 * the route through a port of a switch with an endpoint of its own
+	 * is (test_mhd_head_on_switch()).
+	 */
+	memset(ports, 0, sizeof(ports));
+	ports[0] = 1;
+	port_block(ports + 4, 1, 0x03, 0, 0x00, 0x00, 0x0000);
+	answer(ep, 0x5101, ports, sizeof(ports));
+	fmd_switch_refresh_ports(ctx, sw, (uint8_t[]){ 1 }, 1);
+	CHECK(!port->head && !head0->port && !mhd_route_on(mhd, ep) &&
+	      mhd->nroutes == 1 && mhd_route_on(mhd, pool),
+	      "port 1 reports no device: head %s, port %s, %d route(s), one "
+	      "of them through the switch %d",
+	      head0->port ? "placed" : "not placed",
+	      port->head ? "has it" : "does not", mhd->nroutes,
+	      mhd_route_on(mhd, ep) != NULL);
+out:
+	fmd_ctx_free(ctx);
+	report(names[mode], before);
+}
+
+/*
  * A chunk DELETE of a Multi-Headed device gives back its allocation (review
  * F03). It had no branch for an MHD: on hardware the chunk went and its
  * size was counted free with nothing sent, so a later POST of 1 GiB on
@@ -16220,6 +16670,154 @@ out:
 	report(what[mode], before);
 }
 
+/*
+ * The chunk guard (cover_ports()) with the switch along a path: two heads
+ * that both present an MLD, as in test_m7_fmld_head() mode 0, so the
+ * FM-owned LD found on port 1 of a switch reached along a path places
+ * neither, and the route kept is the switch's path and then the port. A
+ * chunk of a pool LD is not changed while a vPPB of that switch, read
+ * along its path, is bound to the port. Another switch, whose own the
+ * endpoint is, has a port 1 too and no VCS: the route does not end at a
+ * port of it, and taken for the route's switch it would let the chunk be
+ * changed.
+ */
+static void test_cover_remote_switch(void)
+{
+	static const uint8_t port1_ld0[3] = { 0x03, 1, 0 };
+	DEFINE_CXLMI_TUNNEL(to_sw, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	const struct fmd_path want = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+					      { CXLMI_TUNNEL_HOP_PORT, 1 });
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *pool = new_device(ctx), *ep;
+	struct fmd_switch *sw = fmd_switch_create("sw_remote");
+	struct fmd_switch *own = fmd_switch_create("sw_own");
+	struct fmd_port *own_port = fmd_port_create("sw_own_dsp1", 1);
+	uint8_t probe[8 + 1] = { 0 }, info[8 + 66] = { 0 };
+	uint8_t heads[4 + 2 * 9] = { 0 };
+	uint8_t swid[0x49] = { 0 }, ports[4 + 2 * 16] = { 0 };
+	char id[FMD_MAX_ID_LEN], dom[FMD_MAX_ID_LEN + 16];
+	char chunk[FMD_MAX_ID_LEN + 16], body[512];
+	int before = failures, rc;
+	unsigned int sent_pool;
+	struct fmd_port *port;
+	struct fmd_route *rs;
+	struct fmd_mhd *mhd;
+	json_t *resp = NULL;
+
+	if (!sw || !own || !own_port) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+
+	/* 66 LDs, LDs 0 and 1 on head 0, LDs 63 to 65 on head 1 */
+	answer_identify(pool, 0x3122, 0x03);
+	probe[0] = 66;
+	probe[1] = 2;
+	probe[5] = 1;
+	answer(pool, 0x5500, probe, sizeof(probe));
+	info[0] = 66;
+	info[1] = 2;
+	info[5] = 66;
+	memset(info + 8, 0xff, 66);
+	info[8 + 0] = 1;
+	info[8 + 1] = 1;
+	info[8 + 63] = 2;
+	info[8 + 64] = 2;
+	info[8 + 65] = 2;
+	answer(pool, 0x5500, info, sizeof(info));
+	for (int i = 0; i < 64; i++)
+		answer_memdev_identify(pool, 4, 4, 0);
+	heads[0] = 2;
+	heads[4] = 1;
+	heads[4 + 6] = 4;
+	heads[4 + 9] = 2;
+	heads[4 + 9 + 6] = 4;
+	answer(pool, 0x5501, heads, sizeof(heads));
+	fmd_discover(ctx);
+
+	/*
+	 * The switch along the path: port 0 a USP, port 1 a DSP with an
+	 * MLD, and VCS 0, whose vPPB 1 is bound to port 1, LD 0
+	 */
+	ep = new_device(ctx);
+	sw->base.ep = ep;
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	/* Identify Switch Device (5100h), Table 7-18 */
+	swid[0x02] = 2;				/* Number of Physical Ports */
+	swid[0x03] = 1;				/* Number of VCSs */
+	swid[0x04] = 0x03;			/* Active Port Bitmask */
+	swid[0x24] = 0x01;			/* Active VCS Bitmask: 0 */
+	put16(swid + 0x44, 3);			/* Total Number of vPPBs */
+	put16(swid + 0x46, 2);			/* Number of Bound vPPBs */
+	answer(ep, 0x5100, swid, sizeof(swid));
+	/* Get Physical Port State (5101h), Table 7-20 */
+	ports[0] = 2;				/* Number of Ports */
+	port_block(ports + 4 + 0 * 16, 0, 0x04, 0, 0x00, 0x04, 0x0004);
+	port_block(ports + 4 + 1 * 16, 1, 0x03, 0x02, 0x05, 0x04, 0x0004);
+	ports[4 + 1 * 16 + 0xf] = 1;		/* Supported LD Count: 1 more */
+	answer(ep, 0x5101, ports, sizeof(ports));
+	answer_vcs(ep, 0, 0, port1_ld0, unbound);
+	answer_identify(ep, 0x3122, 0x03);	/* tunnelled to port 1 */
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0, "the switch is not discovered: %d", rc);
+
+	/* the endpoint's own switch: a port 1, and no VCS */
+	own->base.ep = ep;
+	fmd_topology_add(&ctx->topology, &own->base, NULL);
+	own_port->base.ep = ep;
+	fmd_topology_add(&ctx->topology, &own_port->base, &own->base);
+
+	device_id(id, sizeof(id), 0x3122);
+	mhd = fmd_topology_find_mhd(&ctx->topology, id);
+	port = fmd_topology_find_port(&ctx->topology, "sw_remote", 1);
+	CHECK(mhd && port, "no MHD %s, or no port 1", id);
+	if (!mhd || !port)
+		goto out;
+	rs = mhd_route_on(mhd, ep);
+	CHECK(!port->head && rs && fmd_path_equal(&rs->path, &want) &&
+	      sw->num_vcs == 1,
+	      "head %d placed on port 1, or no route along the switch's path "
+	      "and through the port (%d), or %d VCS(s)",
+	      port->head ? port->head->head_id : -1,
+	      rs ? fmd_path_equal(&rs->path, &want) : -1, sw->num_vcs);
+
+	snprintf(dom, sizeof(dom), "%s_domain0", id);
+	snprintf(chunk, sizeof(chunk), "%s_ld0_chunk", id);
+	CHECK(fmd_topology_find_chunk(&ctx->topology, chunk), "no chunk %s",
+	      chunk);
+	sent_pool = commands_sent(pool);
+
+	/* vPPB 1 still bound to port 1, LD 0, as the switch reads now */
+	answer_vcs(ep, 0, 0, port1_ld0, unbound);
+	rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, chunk);
+	CHECK(rc == -10 && last_opcode(ep) == 0x5200 &&
+	      last_tunnel_is(ep, &to_sw) &&
+	      fmd_topology_find_chunk(&ctx->topology, chunk),
+	      "chunk DELETE with port 1 of the switch along a path bound: %d, "
+	      "last %04xh, along the switch's path %d", rc, last_opcode(ep),
+	      last_tunnel_is(ep, &to_sw));
+
+	snprintf(body, sizeof(body),
+		 "{\"MemoryChunkSizeMiB\": 256, \"InterleaveSets\": [{\"Memory\": "
+		 "{\"@odata.id\": \"/redfish/v1/Chassis/%s/Memory/%s_ld0\"}}]}",
+		 id, id);
+	answer_vcs(ep, 0, 0, port1_ld0, unbound);
+	rc = fmd_redfish_post_memory_chunk(ctx, id, dom, body, strlen(body),
+					   &resp);
+	CHECK(rc == -18 && !resp && last_opcode(ep) == 0x5200 &&
+	      last_tunnel_is(ep, &to_sw),
+	      "chunk POST with port 1 of the switch along a path bound: %d, "
+	      "last %04xh", rc, last_opcode(ep));
+	json_decref(resp);
+	CHECK(commands_sent(pool) == sent_pool, "%u command(s) to the device",
+	      commands_sent(pool) - sent_pool);
+out:
+	fmd_ctx_free(ctx);
+	report("no chunk of an MHD is changed while a switch along a path "
+	       "binds a port it was found through", before);
+}
+
 /* the build renames main() so that the daemon's own can be linked in */
 #undef main
 
@@ -18022,10 +18620,12 @@ int main(void)
 		test_m7_head_presentation(mode);
 	for (int mode = 0; mode < 3; mode++)
 		test_m7_fmld_head(mode);
+	test_cover_remote_switch();
 	test_not_ready();
 	test_validate_usp_id();
 	test_vcs_link_fabric_usp();
 	test_switch_path();
+	test_mld_on_remote_switch();
 	test_bound_ld_sentinel();
 	test_bound_pid_decode();
 	test_disabled_vcs_has_no_host();
@@ -18048,6 +18648,8 @@ int main(void)
 	test_mhd_head_on_switch(0);
 	test_mhd_head_on_switch(1);
 	test_mhd_head_on_switch(2);
+	for (int mode = 0; mode < 3; mode++)
+		test_mhd_head_on_remote_switch(mode);
 	test_mhd_chunk_delete();
 	test_mld_chunk_delete_partial();
 	test_pool_capacity();

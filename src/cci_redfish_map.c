@@ -157,9 +157,23 @@ void fmd_rollup_add(struct fmd_status_rollup *r,
 }
 
 /*
+ * Add LD @ld to @r, for the Status of that LD alone: its Get Health Info,
+ * and whether commands can be sent to it at all (fmd_ld_reachable()). One
+ * they cannot be sent to had none read.
+ */
+void fmd_rollup_add_ld(struct fmd_status_rollup *r, const struct fmd_ld *ld)
+{
+	fmd_rollup_add(r, &ld->health, ld->health_valid);
+	if (!fmd_ld_reachable(ld))
+		r->unreachable = true;
+}
+
+/*
  * The Status of what @r adds up. *@state is the State of the worst Media
  * Status read (fmd_map_media_status(): only 03h is UnavailableOffline),
- * Enabled if none was. *@health is the worse of what the Health Status
+ * Enabled if none was; UnavailableOffline, "present but cannot be used"
+ * (Resource_v1), for an LD that no command can be sent to
+ * (fmd_rollup_add_ld()), cxl-fmd's choice of state. *@health is the worse of what the Health Status
  * bits read map to (fmd_map_health_status()) and what the Media Status
  * adds (media_health()). Returns whether *@health holds: not if a Get
  * Health Info was not read and the ones that were are all OK, as the one
@@ -179,6 +193,8 @@ bool fmd_rollup_status(const struct fmd_status_rollup *r,
 		if (m > h)
 			h = m;
 	}
+	if (r->unreachable)
+		*state = STATE_UNAVAILABLE_OFFLINE;
 	*health = h;
 	return !r->unknown || h != HEALTH_OK;
 }

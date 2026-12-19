@@ -397,13 +397,17 @@ static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld)
 /*
  * Discover per-LD info using tunneled commands
  *
- * LDs always need tunneling:
+ * LDs always need tunneling (fmd_mld_ld_tunnel()):
  * - Direct-attached MLD: CXLMI_TUNNEL_MLD(ld)
- * - Switch-attached MLD: CXLMI_TUNNEL_SWITCH_MLD(port, ld)
+ * - Switch-attached MLD: CXLMI_TUNNEL_SWITCH_MLD(port, ld), after the
+ *   path to the switch
  *
  * Commands: Identify (0001h), Get Supported Logs (0400h), Get Log/CEL (0401h),
  *           Memdev Identify (4000h), Get Partition Info (4100h),
  *           Get Health Info (4200h)
+ *
+ * None is sent to an LD that has no path (fmd_ld_reachable()): it is known
+ * as far as its MLD told of it.
  */
 static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 			struct fmd_mld *mld)
@@ -417,7 +421,11 @@ static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 		return;
 
 	/* Select tunnel based on MLD topology */
-	ti = fmd_mld_ld_tunnel(mld, ld->ld_id, &ti_buf);
+	if (!fmd_mld_ld_tunnel(mld, ld->ld_id, &ti_buf, &ti)) {
+		fmd_info(ctx, "%s: LD%d is beyond the layers of tunnelling a "
+			 "request may have: not read", mld->base.id, ld->ld_id);
+		return;
+	}
 
 	/* Identify (0001h) */
 	rc = cxlmi_cmd_identify(ep, ti, &ld->identify);
@@ -473,29 +481,6 @@ static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
 }
 
 /*
- * The path to @mld's own CCI: no hops if it is attached directly, through
- * its switch port otherwise
- */
-static struct fmd_path mld_path(const struct fmd_mld *mld)
-{
-	if (mld->switch_port < 0)
-		return FMD_PATH();
-	return FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, (uint16_t)mld->switch_port });
-}
-
-/*
- * The tunnel to @mld's own CCI, along mld_path(): CXLMI_NO_TUNNEL, or
- * @buf, as fmd_path_tunnel() writes it
- */
-static struct cxlmi_tunnel_info *mld_tunnel(const struct fmd_mld *mld,
-					    struct cxlmi_tunnel_info *buf)
-{
-	struct fmd_path path = mld_path(mld);
-
-	return fmd_path_tunnel(&path, buf);
-}
-
-/*
  * Discover MLD - Complex memory device with multiple LDs
  *
  * Commands: Get LD Info (5400h), Get LD Allocations (5401h),
@@ -540,8 +525,21 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 		return -1;
 	}
 
-	/* MLD component commands: tunnel through switch if behind one */
-	ti = mld_tunnel(mld, &ti_buf);
+	/*
+	 * MLD component commands: tunnel through switch if behind one. It is
+	 * not under its port yet, so the path is the port's.
+	 */
+	if (parent) {
+		struct fmd_path path;
+
+		if (!fmd_port_dev_path(fmd_to_port(parent), &path)) {
+			fmd_component_free(&mld->base);
+			return -1;
+		}
+		ti = fmd_path_tunnel(&path, &ti_buf);
+	} else {
+		ti = CXLMI_NO_TUNNEL;
+	}
 
 	/* Get LD Info (5400h) */
 	errno = 0;	/* see fmd_probe_result() */
@@ -1236,14 +1234,21 @@ static void head_left_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	port->head = NULL;
 	if (dev && dev->type == FMD_COMPONENT_MHD) {
 		struct fmd_mhd *mhd = fmd_to_mhd(dev);
+		struct fmd_path path = sw->path;
+		/*
+		 * The route is the switch's path and then the port, as it
+		 * was recorded: the port alone only if the switch has an
+		 * endpoint of its own. A path with no room for the port's
+		 * hop is the route of nothing.
+		 */
+		bool routed = !fmd_path_append(&path, CXLMI_TUNNEL_HOP_PORT,
+					       port->port_number);
 
-		for (int i = 0; i < mhd->nroutes; i++) {
+		for (int i = 0; routed && i < mhd->nroutes; i++) {
 			const struct fmd_route *r = &mhd->routes[i];
 
 			if (r->ep == port->base.ep &&
-			    fmd_path_len(&r->path) == 1 &&
-			    r->path.hop[0].type == CXLMI_TUNNEL_HOP_PORT &&
-			    r->path.hop[0].id == port->port_number)
+			    fmd_path_equal(&r->path, &path))
 				mhd->routes[i--] = mhd->routes[--mhd->nroutes];
 		}
 	}
@@ -1303,7 +1308,23 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 
 	case FMD_CONN_MLD: {
 		struct cxlmi_cmd_identify_rsp identify = { 0 };
+		struct cxlmi_tunnel_info tbuf;
+		struct fmd_path path;
 		struct fmd_mld *mld;
+
+		/*
+		 * The switch is itself reached along a path, and one more
+		 * layer of tunnelling is more than a request may have
+		 * (fmd_path_ok()): all that is known of the device is that
+		 * the port has one.
+		 */
+		if (!fmd_port_dev_path(port, &path)) {
+			fmd_info(ctx, "%s: MLD on port %d is beyond the layers "
+				 "of tunnelling a request may have: not "
+				 "discovered", port->base.parent->id,
+				 port->port_number);
+			break;
+		}
 
 		/*
 		 * A command tunnelled to an MLD port goes to the FM-owned LD:
@@ -1315,8 +1336,7 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 		 */
 		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_identify(port->base.ep,
-					CXLMI_TUNNEL_SWITCH(port->port_number),
-					&identify);
+					fmd_path_tunnel(&path, &tbuf), &identify);
 		if (rc && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 			fmd_warn(ctx, "%s: MLD on port %d: identify failed for "
 				 "now (%d): discovered later",
@@ -1335,10 +1355,6 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 			 * is its FM-owned LD.
 			 */
 			if (known && known->type == FMD_COMPONENT_MHD) {
-				struct fmd_path path = FMD_PATH(
-					{ CXLMI_TUNNEL_HOP_PORT,
-					  (uint16_t)port->port_number });
-
 				mhd_route_found(ctx, fmd_to_mhd(known), port->base.ep,
 						&path,
 						FMD_CCI_HEAD_FMLD,
@@ -2237,7 +2253,9 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 			struct fmd_mld *mld = fmd_to_mld(known);
 
 			was.role = FMD_CCI_HEAD_FMLD;
-			was.path = mld_path(mld);
+			/* with no path, it was not reached: no route to keep */
+			if (!fmd_mld_path(mld, &was.path))
+				was.ep = NULL;
 		}
 		if (known->parent && known->parent->type == FMD_COMPONENT_PORT)
 			port = fmd_to_port(known->parent);
@@ -2865,7 +2883,9 @@ static int refresh_ld_health(struct fmd_ctx *ctx, struct fmd_ld *ld)
 	if (!dev || !dev->ep)
 		return 0;
 	if (dev->type == FMD_COMPONENT_MLD) {
-		ti = fmd_mld_ld_tunnel(fmd_to_mld(dev), ld->ld_id, &tbuf);
+		/* an LD with no path is not asked: its health stays not known */
+		if (!fmd_mld_ld_tunnel(fmd_to_mld(dev), ld->ld_id, &tbuf, &ti))
+			return 0;
 	} else if (dev->type == FMD_COMPONENT_MHD) {
 		/* the pool LD, through the LD Pool CCI, as discover_mhd() */
 		DEFINE_CXLMI_TUNNEL_MLD(t, ld->ld_id);
@@ -3773,14 +3793,18 @@ void fmd_cci_read_unlock(void)
  * one of the "switch MLD Ports" that are valid targets of the Tunnel
  * Management Command (Section 7.6.7.3.1), as in discover_port_device(). An
  * SLD on a switch port is not one, and is not asked at all
- * (fmd_sld_behind_switch()).
+ * (fmd_sld_behind_switch()). The tunnel is in *@ti, CXLMI_NO_TUNNEL or
+ * @buf; returns false, with nothing to send, for an MLD that has no path
+ * (fmd_mld_path()).
  */
-static struct cxlmi_tunnel_info *timestamp_tunnel(struct fmd_component *comp,
-						  struct cxlmi_tunnel_info *ti)
+static bool timestamp_tunnel(struct fmd_component *comp,
+			     struct cxlmi_tunnel_info *buf,
+			     struct cxlmi_tunnel_info **ti)
 {
+	*ti = CXLMI_NO_TUNNEL;
 	if (comp->type == FMD_COMPONENT_MLD)
-		return mld_tunnel(fmd_to_mld(comp), ti);
-	return CXLMI_NO_TUNNEL;
+		return fmd_mld_tunnel(fmd_to_mld(comp), buf, ti);
+	return true;
 }
 
 /*
@@ -3802,16 +3826,16 @@ uint64_t fmd_get_device_timestamp(struct fmd_component *comp)
 	/* Real hardware: call CCI command */
 	if (likely(comp->ep)) {
 		struct cxlmi_cmd_get_timestamp_rsp rsp = {0};
-		struct cxlmi_tunnel_info ti;
+		struct cxlmi_tunnel_info tbuf, *ti;
 		int rc;
 
-		if (fmd_sld_behind_switch(comp))
+		if (fmd_sld_behind_switch(comp) ||
+		    !timestamp_tunnel(comp, &tbuf, &ti))
 			return 0;
 
 		/* sent by a reader: see fmd_cci_read_lock() */
 		fmd_cci_read_lock();
-		rc = cxlmi_cmd_get_timestamp(comp->ep, timestamp_tunnel(comp, &ti),
-					     &rsp);
+		rc = cxlmi_cmd_get_timestamp(comp->ep, ti, &rsp);
 		fmd_cci_read_unlock();
 
 		return rc == 0 ? rsp.timestamp : 0;
@@ -3843,13 +3867,13 @@ int fmd_set_device_timestamp(struct fmd_component *comp, uint64_t timestamp_ns)
 			.timestamp = timestamp_ns
 		};
 
-		struct cxlmi_tunnel_info ti;
+		struct cxlmi_tunnel_info tbuf, *ti;
 
-		if (fmd_sld_behind_switch(comp))
+		if (fmd_sld_behind_switch(comp) ||
+		    !timestamp_tunnel(comp, &tbuf, &ti))
 			return -EOPNOTSUPP;
 
-		return cxlmi_cmd_set_timestamp(comp->ep,
-					       timestamp_tunnel(comp, &ti), &req);
+		return cxlmi_cmd_set_timestamp(comp->ep, ti, &req);
 	}
 
 	/* Mock mode: accept silently (no persistence needed) */
@@ -3879,8 +3903,9 @@ uint32_t fmd_get_security_state(struct fmd_component *comp, int ld_id)
 	if (!comp || unlikely(!comp->ep) || fmd_sld_behind_switch(comp))
 		return 0;
 
-	if (comp->type == FMD_COMPONENT_MLD)
-		ti = fmd_mld_ld_tunnel(fmd_to_mld(comp), ld_id, &ti_buf);
+	if (comp->type == FMD_COMPONENT_MLD &&
+	    !fmd_mld_ld_tunnel(fmd_to_mld(comp), ld_id, &ti_buf, &ti))
+		return 0;
 
 	int rc;
 
@@ -3897,10 +3922,11 @@ uint32_t fmd_get_security_state(struct fmd_component *comp, int ld_id)
 
 /*
  * The route Get and Set LD Allocations of MLD or Multi-Headed device @dev
- * go on: *@ep through *@ti. An MLD's own CCI, through its switch port if it
- * is on one; a Multi-Headed device's LD Pool CCI (fmd_mhd_pool_route()).
- * Returns 0, -ENODEV for a mock, whose LDs are changed with nothing sent,
- * or -EOPNOTSUPP if no LD Pool CCI of the Multi-Headed device is known.
+ * go on: *@ep through *@ti. An MLD's own CCI, along its path if it is on a
+ * switch port (fmd_mld_path()); a Multi-Headed device's LD Pool CCI
+ * (fmd_mhd_pool_route()). Returns 0, -ENODEV for a mock, whose LDs are
+ * changed with nothing sent, or -EOPNOTSUPP if the MLD has no path or no
+ * LD Pool CCI of the Multi-Headed device is known.
  */
 static int ld_alloc_route(struct fmd_ctx *ctx, struct fmd_component *dev,
 			  struct cxlmi_endpoint **ep, struct cxlmi_tunnel_info **ti,
@@ -3912,8 +3938,7 @@ static int ld_alloc_route(struct fmd_ctx *ctx, struct fmd_component *dev,
 		if (!mld->base.ep)
 			return -ENODEV;
 		*ep = mld->base.ep;
-		*ti = mld_tunnel(mld, buf);
-		return 0;
+		return fmd_mld_tunnel(mld, buf, ti) ? 0 : -EOPNOTSUPP;
 	}
 	if (unlikely(fmd_is_mock(ctx)))
 		return -ENODEV;

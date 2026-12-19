@@ -417,8 +417,8 @@ discovery (cxl-fmd's policy: see "Devices that are not ready" in
 Capacity resources, and once it does it is read as at discovery and its
 Dynamic Capacity Event Log notification is asked for. Like every
 56xxh command, it is sent on the device's own FM-API endpoint, or, for an
-MLD on a switch port, through that port with
-`DEFINE_CXLMI_TUNNEL_SWITCH` (see `dcd_tunnel()` in `src/dcd.c` and
+MLD on a switch port, through that port, after the path to the switch if
+it has one (`fmd_mld_tunnel()`; see `dcd_tunnel()` in `src/dcd.c` and
 [Host ID Resolution](#host-id-resolution)). The FM-owned LD itself is no
 tunnel target: "The FM-owned LD (LD=FFFFh) is an invalid target in MLDs."
 (Section 7.6.7.3.1). For a Multi-Headed device, the specification names
@@ -1175,10 +1175,11 @@ tunnel: it is "used by the FM to manage memory assignment within an LD-FAM
 DCD" (Section 7.6.7.6). A switch-attached MLD gets it through the Tunnel
 Management Command, which "instructs a switch to tunnel the provided command
 to the FM-owned LD of the MLD on the specified port" (Section 7.6.7.3.1). For switch-attached devices
-the command is tunnelled with `DEFINE_CXLMI_TUNNEL_SWITCH(ti, port)` exactly
+the command is tunnelled through the port (`fmd_mld_tunnel()`, one hop to
+the port after the path to the switch, if it has one) exactly
 as the existing 54xxh MLD commands are (see `dcd_tunnel()` in `src/dcd.c`).
-cxl-fmd does not send them through the two-level
-`DEFINE_CXLMI_TUNNEL_SWITCH_MLD(ti, port, ld)` tunnel, which reaches an
+cxl-fmd does not send them through the tunnel of one hop more
+(`fmd_mld_ld_tunnel()`, to the port and then to the LD), which reaches an
 individual LD: that is cxl-fmd's choice, as the specification does not say
 whether an LD answers them.
 

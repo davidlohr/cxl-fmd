@@ -487,11 +487,10 @@ static void device_logs(struct fmd_ctx *ctx, struct fmd_component *dev)
 	struct cxlmi_tunnel_info tbuf, *ti = CXLMI_NO_TUNNEL;
 	bool health = false, any = false;
 
-	if (dev->type == FMD_COMPONENT_MLD && fmd_to_mld(dev)->switch_port >= 0) {
-		DEFINE_CXLMI_TUNNEL_SWITCH(t, fmd_to_mld(dev)->switch_port);
-		tbuf = t;
-		ti = &tbuf;
-	}
+	/* along the path to an MLD on a switch port; no logs read without one */
+	if (dev->type == FMD_COMPONENT_MLD &&
+	    !fmd_mld_tunnel(fmd_to_mld(dev), &tbuf, &ti))
+		return;
 
 	/* Informational, Warning, Failure, Fatal */
 	for (int which = 0; which <= 3; which++) {
