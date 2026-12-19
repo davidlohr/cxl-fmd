@@ -20138,7 +20138,8 @@ static void answer_claim(struct cxlmi_endpoint *ep, uint16_t primary_pid,
  * Bits[11:0] of 13h (CXL r4.0 Table 8-304), 15h bytes, sent along the
  * switch's path after its record is written. The PID assigned is the one
  * the switch has: one that was initialized statically keeps it, and what
- * routes to it. And each thing without which nothing is sent: the option,
+ * routes to it (a switch that has none: test_pbr_claim_pid()). And each
+ * thing without which nothing is sent: the option,
  * an FM UUID, an FM PID, a PID to assign that is not the FM's ("Attempting
  * to register or assign a PID of FFFh shall result in an Invalid Input
  * failure", Section 8.2.10.8.2), no primary FM registered ("shall fail
@@ -20220,7 +20221,8 @@ static void test_pbr_claim_request(void)
 	for (int what = 0; what < 7; what++) {
 		static const char *const name[] = {
 			"without --pbr-manage", "with no FM UUID",
-			"with no FM PID", "to a switch with no PID",
+			"with no FM PID",
+			"to a switch with no PID, and none to assign",
 			"to a switch with the FM's PID",
 			"to a switch with a primary FM",
 			"with a record not synced",
@@ -20230,7 +20232,11 @@ static void test_pbr_claim_request(void)
 		case 0: ctx->config.pbr_manage = false; break;
 		case 1: ctx->pbr.fm_uuid_valid = false; break;
 		case 2: ctx->config.fm_pid = FMD_PID_NONE; break;
-		case 3: sw->pbr.id.pid = FMD_PID_NONE; break;
+		case 3:
+			/* 001h, the FM's, is all of --pbr-pids */
+			sw->pbr.id.pid = FMD_PID_NONE;
+			ctx->config.pid_last = 0x001;
+			break;
 		case 4: sw->pbr.id.pid = 0x001; break;
 		case 5: sw->pbr.id.primary_fm_pid = 0x003; break;
 		case 6: fmd_journal_sync = j_sync_fails; break;
@@ -20249,6 +20255,7 @@ static void test_pbr_claim_request(void)
 		ctx->config.pbr_manage = true;
 		ctx->pbr.fm_uuid_valid = true;
 		ctx->config.fm_pid = 0x001;
+		ctx->config.pid_last = FMD_PBR_PID_LAST;
 		sw->pbr.id.pid = 0x020;
 		sw->pbr.id.primary_fm_pid = FMD_PID_NONE;
 	}
@@ -20295,7 +20302,7 @@ enum claim_flow {
 	FLOW_REPLY_LOST,	/* no Success, and its primary FM is this one */
 	FLOW_OFF,		/* without --pbr-manage */
 	FLOW_NO_JOURNAL,
-	FLOW_NO_PID,		/* the switch has no PID to adopt */
+	FLOW_NO_PID,		/* the switch has no PID to adopt: it is assigned one */
 	FLOW_COUNT,
 };
 
@@ -20308,9 +20315,10 @@ enum claim_flow {
  * same). Another FM ("Operation 0 ... shall fail with Invalid Input if a
  * device already has a primary FM registered", Section 8.2.10.8.2): only
  * observed. The record of the claim is on the disk before 0701h is sent,
- * and ends on that answer. Without the option, without a journal, or for a
- * switch with no PID, no 0701h is sent. @hbr is how many commands a switch
- * that is not a PBR switch is sent.
+ * and ends on that answer. Without the option or without a journal, no
+ * 0701h is sent. A switch with no PID is claimed with the lowest PID of
+ * --pbr-pids that is free, 002h beside an FM with 001h. @hbr is how many
+ * commands a switch that is not a PBR switch is sent.
  */
 static void test_pbr_claim(unsigned int hbr)
 {
@@ -20319,7 +20327,10 @@ static void test_pbr_claim(unsigned int hbr)
 	for (int flow = 0; flow < FLOW_COUNT; flow++) {
 		char dir[64], id[FMD_MAX_ID_LEN], text[8192];
 		bool journal = flow != FLOW_NO_JOURNAL;
-		bool sent = flow <= FLOW_REPLY_LOST;
+		bool sent = flow <= FLOW_REPLY_LOST || flow == FLOW_NO_PID;
+		/* the PID of the claim, and how many commands before it */
+		uint16_t pid = flow == FLOW_NO_PID ? 0x002 : 0x020;
+		unsigned int first = flow == FLOW_NO_PID ? 3 : 2;
 		struct cxlmi_endpoint *ep;
 		const char *op, *end;
 		struct fmd_switch *sw;
@@ -20352,7 +20363,7 @@ static void test_pbr_claim(unsigned int hbr)
 			answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid,
 					    0xfff, NULL);
 		} else if (sent) {
-			answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid,
+			answer_pbr_identify(ep, pid, 0x001, pbr_our_uuid,
 					    0xfff, NULL);
 			answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
 			answer_pbr_switch(ep, 0, 2, 1, 0x01);
@@ -20379,12 +20390,18 @@ static void test_pbr_claim(unsigned int hbr)
 		op = strstr(text, "\"kind\":\"pbr_claim\"");
 		end = strstr(text, "\"t\":\"end\"");
 		if (sent) {
-			/* 0001h and 0700h, the record, then 0701h */
-			CHECK(j_sync_calls == 1 && claim_sync_sent == 2,
+			/*
+			 * 0001h and 0700h (and 5100h, which tells a switch
+			 * with no PID to be a PBR switch), the record, then
+			 * 0701h
+			 */
+			CHECK(j_sync_calls == 1 && claim_sync_sent == first,
 			      "flow %d: %d record(s) synced, after %u command(s)",
 			      flow, j_sync_calls, claim_sync_sent);
 			CHECK(op && end && op < end &&
-			      strstr(text, "\"assigned_pid\":32}") &&
+			      strstr(text, flow == FLOW_NO_PID ?
+				     "\"assigned_pid\":2},\"baseline\":{\"pid\":4095}" :
+				     "\"assigned_pid\":32},\"baseline\":{\"pid\":32}") &&
 			      strstr(end, flow == FLOW_OTHER ?
 				     "\"result\":\"lost\"" : "\"result\":\"done\"") &&
 			      !fmd_journal_open_ops(ctx),
@@ -20399,10 +20416,11 @@ static void test_pbr_claim(unsigned int hbr)
 		switch (flow) {
 		case FLOW_TAKEN:
 		case FLOW_REPLY_LOST:
+		case FLOW_NO_PID:
 			CHECK(sw->pbr.owner == FMD_PBR_SELF &&
 			      sw->pbr.state == FMD_PBR_STATE_OWNED &&
 			      !fmd_pbr_observe_only(sw) &&
-			      sw->pbr.id.pid == 0x020 &&
+			      sw->pbr.id.pid == pid &&
 			      sw->pbr.id.primary_fm_pid == 0x001 &&
 			      !sw->pbr.fm_pid_mismatch && !sw->pbr.last_error.opcode,
 			      "flow %d: owner %d, state %d, PID %03xh, primary "
@@ -20417,11 +20435,12 @@ static void test_pbr_claim(unsigned int hbr)
 			      sw->num_usps, sw->num_dsps, sw->num_vcs);
 			/*
 			 * 0701h and the second 0700h more than a switch
-			 * that was found its own
+			 * that was found its own, and the 5100h it refused
+			 * while it had no PID
 			 */
-			CHECK(commands_sent(ep) == hbr + 3 + 2,
+			CHECK(commands_sent(ep) == hbr + 3 + first,
 			      "flow %d: %u commands, not %u", flow,
-			      commands_sent(ep), hbr + 5);
+			      commands_sent(ep), hbr + 3 + first);
 			break;
 		case FLOW_OTHER:
 			CHECK(sw->pbr.owner == FMD_PBR_OTHER &&
@@ -20449,9 +20468,7 @@ static void test_pbr_claim(unsigned int hbr)
 			/* said once why: not at every re-scan */
 			CHECK(sw->pbr.no_claim == (flow != FLOW_OFF),
 			      "flow %d: no claim %d", flow, sw->pbr.no_claim);
-			CHECK(commands_sent(ep) == (flow == FLOW_NO_PID ? 3 : 2) &&
-			      last_opcode(ep) == (flow == FLOW_NO_PID ? 0x5100 :
-						  0x0700),
+			CHECK(commands_sent(ep) == 2 && last_opcode(ep) == 0x0700,
 			      "flow %d: %u commands, the last %04xh: a claim "
 			      "was sent", flow, commands_sent(ep),
 			      last_opcode(ep));
@@ -20981,6 +20998,746 @@ bound:
 	       before);
 }
 
+/*
+ * The set of PIDs in use and what assigns one from it: a PID is 12 bits,
+ * the lowest PID of the range that is free is given, and then is not
+ * free; nothing outside the range is; and FFFh never is, whatever the
+ * range ("Attempting to register or assign a PID of FFFh shall result in
+ * an Invalid Input failure return code", CXL r4.0 Section 8.2.10.8.2).
+ */
+static void test_pid_map(void)
+{
+	struct fmd_pid_map map;
+	int before = failures, wrong = 0;
+	uint16_t a, b, c;
+
+	memset(&map, 0, sizeof(map));
+	CHECK(sizeof(map.used) * 8 == 4096, "a map of %zu PIDs",
+	      sizeof(map.used) * 8);
+	CHECK(!fmd_pid_used(&map, 0x000) && !fmd_pid_used(&map, 0xffe) &&
+	      !fmd_pid_used(&map, 0xfff), "a map of nothing has a PID");
+	fmd_pid_use(&map, 0x000);
+	fmd_pid_use(&map, 0x040);
+	fmd_pid_use(&map, 0xfff);
+	CHECK(fmd_pid_used(&map, 0x000) && fmd_pid_used(&map, 0x040) &&
+	      fmd_pid_used(&map, 0xfff) && !fmd_pid_used(&map, 0x001) &&
+	      !fmd_pid_used(&map, 0x03f) && !fmd_pid_used(&map, 0x041) &&
+	      !fmd_pid_used(&map, 0xffe),
+	      "000h, 040h and FFFh in use, and no other");
+	/* Bits[15:12] of a PID field are reserved */
+	fmd_pid_use(&map, 0xf123);
+	CHECK(fmd_pid_used(&map, 0x123) && fmd_pid_used(&map, 0xa123),
+	      "a PID is not its 12 bits");
+
+	/* the lowest that is free, which is then in use; and then none */
+	memset(&map, 0, sizeof(map));
+	fmd_pid_use(&map, 0x010);
+	fmd_pid_use(&map, 0x011);
+	fmd_pid_use(&map, 0x013);
+	a = fmd_pid_alloc(&map, 0x010, 0x014);
+	b = fmd_pid_alloc(&map, 0x010, 0x014);
+	c = fmd_pid_alloc(&map, 0x010, 0x014);
+	CHECK(a == 0x012 && b == 0x014 && c == FMD_PID_NONE &&
+	      fmd_pid_used(&map, 0x012) && fmd_pid_used(&map, 0x014) &&
+	      !fmd_pid_used(&map, 0x00f) && !fmd_pid_used(&map, 0x015),
+	      "of 010h-014h with 010h, 011h and 013h in use: %03xh, %03xh, "
+	      "%03xh", a, b, c);
+
+	/* of the range alone, though lower and higher PIDs are free */
+	memset(&map, 0, sizeof(map));
+	a = fmd_pid_alloc(&map, 0x005, 0x006);
+	b = fmd_pid_alloc(&map, 0x005, 0x006);
+	c = fmd_pid_alloc(&map, 0x005, 0x006);
+	CHECK(a == 0x005 && b == 0x006 && c == FMD_PID_NONE &&
+	      !fmd_pid_used(&map, 0x004) && !fmd_pid_used(&map, 0x007),
+	      "of 005h-006h: %03xh, %03xh, %03xh", a, b, c);
+	a = fmd_pid_alloc(&map, 0x020, 0x020);
+	b = fmd_pid_alloc(&map, 0x020, 0x020);
+	c = fmd_pid_alloc(&map, 0x009, 0x008);
+	CHECK(a == 0x020 && b == FMD_PID_NONE && c == FMD_PID_NONE,
+	      "of 020h alone: %03xh, %03xh; of 009h-008h: %03xh", a, b, c);
+
+	/* never FFFh, in a map that does not have it either */
+	memset(&map, 0, sizeof(map));
+	a = fmd_pid_alloc(&map, 0xffe, 0xfff);
+	b = fmd_pid_alloc(&map, 0xffe, 0xfff);
+	c = fmd_pid_alloc(&map, 0xfff, 0xfff);
+	CHECK(a == 0xffe && b == FMD_PID_NONE && c == FMD_PID_NONE &&
+	      !fmd_pid_used(&map, 0xfff),
+	      "of FFEh-FFFh: %03xh, %03xh; of FFFh alone: %03xh", a, b, c);
+	a = fmd_pid_alloc(&map, 0xffd, 0xffff);
+	CHECK(a == 0xffd, "of FFDh-FFFFh: %03xh", a);
+
+	/* every PID of the range cxl-fmd assigns from, in order, and no more */
+	memset(&map, 0, sizeof(map));
+	for (unsigned int pid = FMD_PBR_PID_FIRST; pid <= FMD_PBR_PID_LAST; pid++) {
+		if (fmd_pid_alloc(&map, FMD_PBR_PID_FIRST, FMD_PBR_PID_LAST) != pid)
+			wrong++;
+	}
+	a = fmd_pid_alloc(&map, FMD_PBR_PID_FIRST, FMD_PBR_PID_LAST);
+	CHECK(!wrong && a == FMD_PID_NONE && !fmd_pid_used(&map, 0x000) &&
+	      !fmd_pid_used(&map, 0xfff),
+	      "the 4094 PIDs of 001h-FFEh: %d out of order, then %03xh", wrong,
+	      a);
+
+	report("PID map: the lowest free PID of a range, and never FFFh",
+	       before);
+}
+
+/* a switch of @ctx's topology that says of itself what 0700h would */
+static struct fmd_switch *pid_switch(struct fmd_ctx *ctx, const char *id,
+				     enum fmd_pbr_owner owner, uint16_t pid,
+				     uint16_t primary, uint16_t secondary)
+{
+	struct fmd_switch *sw = fmd_switch_create(id);
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	sw->pbr.owner = owner;
+	if (owner != FMD_PBR_NOT) {
+		sw->pbr.state = FMD_PBR_STATE_IDENTIFIED;
+		sw->pbr.id.pid = pid;
+		sw->pbr.id.primary_fm_pid = primary;
+		sw->pbr.id.secondary_fm_pid = secondary;
+	}
+	if (ctx)
+		fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	return sw;
+}
+
+static int pid_map_count(const struct fmd_pid_map *map)
+{
+	int n = 0;
+
+	for (unsigned int pid = 0; pid <= FMD_PID_MASK; pid++)
+		n += fmd_pid_used(map, (uint16_t)pid);
+	return n;
+}
+
+/*
+ * Where the PIDs in use are taken from, each of them: FFFh; this FM's
+ * ("FMs connected to a PBR switch via an MCTP-based CCI also consume a
+ * PID", CXL r4.0 Section 7.7.6.5); of every PBR switch its PID and the
+ * PIDs of its primary and secondary FM (Table 8-303); the PID a claim
+ * assigned while it is not known what came of it, of a switch of the
+ * topology and of one that is not in it yet; and the Bound PID of a vPPB
+ * that is bound to one. A switch that is not a PBR switch has no PID: not
+ * 000h. And the PIDs in use elsewhere than as the PID of one switch.
+ */
+static void test_pbr_pid_map(void)
+{
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct fmd_switch *own, *other, *claimed, *hbr, *away, *found;
+	struct fmd_pid_map map;
+	int before = failures;
+	uint16_t a, b, c;
+
+	own = pid_switch(ctx, "sw_own", FMD_PBR_SELF, 0x020, 0x001, 0x005);
+	other = pid_switch(ctx, "sw_other", FMD_PBR_OTHER, 0x021, 0x003, 0xfff);
+	claimed = pid_switch(ctx, "sw_claimed", FMD_PBR_UNOWNED, 0xfff, 0xfff,
+			     0xfff);
+	snprintf(claimed->pbr.claim_id, sizeof(claimed->pbr.claim_id), "op-1");
+	claimed->pbr.claim_pid = 0x030;
+	/* a claim that ended: the PID it assigned is the switch's, or none */
+	other->pbr.claim_pid = 0x031;
+	hbr = pid_switch(ctx, "sw_hbr", FMD_PBR_NOT, 0, 0, 0);
+	hbr->num_vcs = 1;
+	hbr->vcs[0].num_vppbs = 2;
+	hbr->vcs[0].vppbs[0].binding_status = FMD_VPPB_BOUND_PBR;
+	hbr->vcs[0].vppbs[0].bound_pbr_id = 0x040;
+	hbr->vcs[0].vppbs[1].binding_status = FMD_VPPB_UNBOUND;
+	hbr->vcs[0].vppbs[1].bound_pbr_id = 0x041;
+	/* one that was being discovered when its claim was not read back */
+	away = pid_switch(NULL, "sw_away", FMD_PBR_UNOWNED, 0xfff, 0xfff, 0xfff);
+	away->identify.serial_num = 0x7e00;
+	snprintf(away->pbr.claim_id, sizeof(away->pbr.claim_id), "op-2");
+	away->pbr.claim_pid = 0x050;
+	CHECK(!fmd_pbr_claim_keep(ctx, away) && ctx->pbr.npending == 1,
+	      "a claim kept: %d", ctx->pbr.npending);
+	fmd_component_free(&away->base);
+
+	memset(&map, 0xff, sizeof(map));
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(fmd_pid_used(&map, 0xfff), "FFFh is free");
+	CHECK(fmd_pid_used(&map, 0x001), "the PID of this FM is free");
+	CHECK(fmd_pid_used(&map, 0x020) && fmd_pid_used(&map, 0x021),
+	      "the PID of a switch is free");
+	CHECK(fmd_pid_used(&map, 0x003), "the PID of a primary FM is free");
+	CHECK(fmd_pid_used(&map, 0x005), "the PID of a secondary FM is free");
+	CHECK(fmd_pid_used(&map, 0x030),
+	      "the PID of a claim that was not read back is free");
+	CHECK(fmd_pid_used(&map, 0x050),
+	      "the PID of a claim of a switch not found again yet is free");
+	CHECK(fmd_pid_used(&map, 0x040), "the Bound PID of a vPPB is free");
+	CHECK(!fmd_pid_used(&map, 0x041),
+	      "the PID a vPPB is no longer bound to is in use");
+	CHECK(!fmd_pid_used(&map, 0x031),
+	      "the PID of a claim that ended is in use");
+	CHECK(!fmd_pid_used(&map, 0x000),
+	      "000h is in use, of a switch that is not a PBR switch");
+	CHECK(pid_map_count(&map) == 9, "%d PIDs in use, not 9",
+	      pid_map_count(&map));
+
+	/* the three lowest that are left of --pbr-pids, 001h-FFEh */
+	a = fmd_pid_alloc(&map, ctx->config.pid_first, ctx->config.pid_last);
+	b = fmd_pid_alloc(&map, ctx->config.pid_first, ctx->config.pid_last);
+	c = fmd_pid_alloc(&map, ctx->config.pid_first, ctx->config.pid_last);
+	CHECK(a == 0x002 && b == 0x004 && c == 0x006,
+	      "assigned %03xh, %03xh and %03xh, not 002h, 004h and 006h", a, b,
+	      c);
+
+	/* elsewhere than as the PID of one switch */
+	fmd_pbr_pid_map(ctx, &map, own);
+	CHECK(!fmd_pid_used(&map, 0x020) && fmd_pid_used(&map, 0x001) &&
+	      fmd_pid_used(&map, 0x005) && pid_map_count(&map) == 8,
+	      "but a switch: its PID %d, its FMs' %d and %d, %d in use",
+	      fmd_pid_used(&map, 0x020), fmd_pid_used(&map, 0x001),
+	      fmd_pid_used(&map, 0x005), pid_map_count(&map));
+	fmd_pbr_pid_map(ctx, &map, claimed);
+	CHECK(!fmd_pid_used(&map, 0x030) && pid_map_count(&map) == 8,
+	      "but a switch with a claim: its PID %d, %d in use",
+	      fmd_pid_used(&map, 0x030), pid_map_count(&map));
+	/* the same PID, of another switch too */
+	other->pbr.id.pid = 0x020;
+	fmd_pbr_pid_map(ctx, &map, own);
+	CHECK(fmd_pid_used(&map, 0x020), "the PID of two switches, but one");
+	other->pbr.id.pid = 0x021;
+	/* a switch that is not in the topology yet, and the FMs it names */
+	away = pid_switch(NULL, "sw_new", FMD_PBR_UNOWNED, 0x061, 0xfff, 0x060);
+	fmd_pbr_pid_map(ctx, &map, away);
+	CHECK(fmd_pid_used(&map, 0x060) && !fmd_pid_used(&map, 0x061) &&
+	      pid_map_count(&map) == 10,
+	      "but a switch being discovered: its PID %d, its FM's %d, %d in "
+	      "use", fmd_pid_used(&map, 0x061), fmd_pid_used(&map, 0x060),
+	      pid_map_count(&map));
+	fmd_component_free(&away->base);
+
+	/* --fm-pid, which no switch need name; and none given */
+	ctx->config.fm_pid = 0x007;
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(fmd_pid_used(&map, 0x007) && pid_map_count(&map) == 10,
+	      "--fm-pid 007h: %d, %d in use", fmd_pid_used(&map, 0x007),
+	      pid_map_count(&map));
+	ctx->config.fm_pid = FMD_PID_NONE;
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(!fmd_pid_used(&map, 0x007) && pid_map_count(&map) == 9,
+	      "no --fm-pid: %d in use", pid_map_count(&map));
+
+	/* the claim goes back to the switch found again, with its PID */
+	found = pid_switch(NULL, "sw_found", FMD_PBR_UNOWNED, 0xfff, 0xfff,
+			   0xfff);
+	found->identify.serial_num = 0x7e00;
+	fmd_pbr_claim_take(ctx, found);
+	CHECK(!ctx->pbr.npending && !strcmp(found->pbr.claim_id, "op-2") &&
+	      found->pbr.claim_pid == 0x050,
+	      "the claim taken back: \"%s\", PID %03xh, %d kept",
+	      found->pbr.claim_id, found->pbr.claim_pid, ctx->pbr.npending);
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	CHECK(!fmd_pid_used(&map, 0x050), "a claim nobody keeps: its PID in use");
+	fmd_component_free(&found->base);
+
+	fmd_ctx_free(ctx);
+	report("PID map: every PID cxl-fmd has seen in use is in it", before);
+}
+
+/*
+ * A switch with no PID is claimed with one: the lowest PID of --pbr-pids
+ * that is not in use, as the Assigned PID of Claim Ownership (Bits[11:0]
+ * at 13h, CXL r4.0 Table 8-304), never this FM's and never FFFh. A PID the
+ * switch has is adopted, unless it is in use elsewhere: then nothing is
+ * sent, as nothing is when no PID of the range is free. Two switches
+ * found together get two PIDs, and a claim that was not read back holds
+ * the PID it assigned.
+ */
+static void test_pbr_claim_pid(void)
+{
+	char dir[64], id[FMD_TASK_ID_LEN], text[8192], sw_id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep, *ep2;
+	struct fmd_switch *sw, *peer, *sw2;
+	uint8_t pl[64];
+	struct fmd_ctx *ctx;
+	int before = failures, rc, cmd_rc;
+	unsigned int s0;
+	uint16_t opcode;
+	size_t n;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	sw = pbr_unowned_switch(ctx, &ep, 0x7e10);
+	if (!sw) {
+		CHECK(0, "no switch");
+		goto out;
+	}
+	ctx->config.pbr_manage = true;
+	peer = pid_switch(ctx, "sw_peer", FMD_PBR_OTHER, 0x002, 0x003, 0xfff);
+
+	for (int what = 0; what < 6; what++) {
+		static const struct {
+			const char *name;
+			uint16_t pid;		/* of the switch */
+			uint16_t first, last;	/* --pbr-pids */
+			uint16_t peer;		/* the PID of another switch */
+			uint16_t assigned;	/* FMD_PID_NONE: nothing sent */
+		} c[] = {
+			/* 001h is the FM's, 002h a switch's, 003h an FM's */
+			{ "no PID", 0xfff, 0x001, 0xffe, 0x002, 0x004 },
+			{ "no PID, of 100h-101h", 0xfff, 0x100, 0x101, 0x100,
+			  0x101 },
+			{ "no PID, and none free", 0xfff, 0x001, 0x003, 0x002,
+			  FMD_PID_NONE },
+			{ "a PID of its own", 0x020, 0x100, 0x101, 0x002, 0x020 },
+			{ "the PID of another switch", 0x020, 0x001, 0xffe,
+			  0x020, FMD_PID_NONE },
+			{ "the PID of another switch's FM", 0x003, 0x001, 0xffe,
+			  0x002, FMD_PID_NONE },
+		};
+
+		sw->pbr.id.pid = c[what].pid;
+		sw->pbr.claim_pid = 0;
+		peer->pbr.id.pid = c[what].peer;
+		ctx->config.pid_first = c[what].first;
+		ctx->config.pid_last = c[what].last;
+		s0 = commands_sent(ep);
+		answer_claim(ep, 0x001, pbr_our_uuid);
+		id[0] = '\0';
+		rc = fmd_pbr_claim(ctx, sw, id, sizeof(id), &cmd_rc);
+		memset(pl, 0xa5, sizeof(pl));
+		n = last_payload(ep, &opcode, pl, sizeof(pl));
+		cxlmi_mock_clear_responses(ep);
+		if (c[what].assigned == FMD_PID_NONE) {
+			CHECK(rc == 1 && commands_sent(ep) == s0 &&
+			      !fmd_journal_open_ops(ctx),
+			      "a claim of a switch with %s: %d, %u command(s), "
+			      "%d record(s)", c[what].name, rc,
+			      commands_sent(ep) - s0, fmd_journal_open_ops(ctx));
+			continue;
+		}
+		CHECK(rc == 0 && commands_sent(ep) == s0 + 1 &&
+		      opcode == 0x0701 && n == 0x15 && pl[0x00] == 0x00 &&
+		      (pl[0x13] | pl[0x14] << 8) == c[what].assigned,
+		      "a claim of a switch with %s: %d, %u command(s), the "
+		      "last %04xh, Assigned PID %02x%02xh, not %03xh",
+		      c[what].name, rc, commands_sent(ep) - s0, opcode,
+		      pl[0x14], pl[0x13], c[what].assigned);
+		CHECK(sw->pbr.claim_pid == c[what].assigned,
+		      "%s: the PID of the claim %03xh", c[what].name,
+		      sw->pbr.claim_pid);
+		journal_size(dir, text, sizeof(text));
+		snprintf(sw_id, sizeof(sw_id),
+			 "\"assigned_pid\":%u},\"baseline\":{\"pid\":%u}",
+			 c[what].assigned, c[what].pid);
+		CHECK(strstr(text, id) && strstr(text, sw_id),
+		      "%s: the record has no %s: %s", c[what].name, sw_id, text);
+		fmd_journal_end(ctx, id, FMD_CLAIM_FAILED);
+	}
+out:
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+
+	/*
+	 * Two switches with no PID, found together: 002h and 003h, once
+	 * both are found. The second 0700h of each says what it was
+	 * assigned; the endpoint opened last is discovered first.
+	 */
+	for (int unread = 0; unread < 2; unread++) {
+		journal_tmpdir(dir, sizeof(dir));
+		ctx = pbr_journal_ctx(dir);
+		ctx->config.pbr_manage = true;
+		ep = new_device(ctx);
+		ep2 = new_device(ctx);
+		for (int i = 0; i < 2; i++) {
+			struct cxlmi_endpoint *e = i ? ep2 : ep;
+
+			answer_identify(e, 0x7e20 + i, 0x00);
+			answer_pbr_identify(e, 0xfff, 0xfff, NULL, 0xfff, NULL);
+			answer_rc(e, 0x5100, CXLMI_RET_UNSUPPORTED);
+			answer_claim(e, 0x001, pbr_our_uuid);
+			if (unread && i) {
+				/* it does not say what came of the claim */
+				answer_rc(e, 0x0700, CXLMI_RET_RETRY);
+				continue;
+			}
+			answer_pbr_identify(e, 0x003 - i, 0x001, pbr_our_uuid,
+					    0xfff, NULL);
+			answer_cel(e, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+			answer_pbr_switch(e, 0, 2, 1, 0x01);
+			answer_remote_switch(e, true);
+			answer_vcs(e, 0, 0, unbound, unbound);
+		}
+		rc = fmd_discover(ctx);
+		device_id(sw_id, sizeof(sw_id), 0x7e20);
+		sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+		device_id(sw_id, sizeof(sw_id), 0x7e21);
+		sw2 = fmd_topology_find_switch(&ctx->topology, sw_id);
+		journal_size(dir, text, sizeof(text));
+		if (!unread) {
+			CHECK(rc == 2 && sw && sw2 &&
+			      sw->pbr.owner == FMD_PBR_SELF &&
+			      sw2->pbr.owner == FMD_PBR_SELF &&
+			      sw->pbr.id.pid == 0x003 && sw2->pbr.id.pid == 0x002,
+			      "two switches with no PID: fmd_discover %d, PIDs "
+			      "%03xh and %03xh", rc,
+			      sw ? sw->pbr.id.pid : 0xfff,
+			      sw2 ? sw2->pbr.id.pid : 0xfff);
+			CHECK(journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
+			      journal_count(dir, "\"assigned_pid\":2}") == 1 &&
+			      journal_count(dir, "\"assigned_pid\":3}") == 1 &&
+			      journal_count(dir, "\"result\":\"done\"") == 2,
+			      "the records of two claims: %s", text);
+		} else {
+			/*
+			 * the switch was added before it was claimed, once
+			 * both had said that they have no PID: the claim is
+			 * kept on it
+			 */
+			CHECK(rc == 2 && sw && sw2 && !ctx->pbr.npending &&
+			      sw2->pbr.owner == FMD_PBR_UNOWNED &&
+			      sw2->pbr.claim_id[0] &&
+			      sw2->pbr.claim_pid == 0x002 &&
+			      sw->pbr.owner == FMD_PBR_SELF &&
+			      sw->pbr.id.pid == 0x003,
+			      "a claim not read back, and a second switch: "
+			      "fmd_discover %d, %d kept, the PID of the claim "
+			      "%03xh, the second %03xh", rc, ctx->pbr.npending,
+			      sw2 ? sw2->pbr.claim_pid : 0xfff,
+			      sw ? sw->pbr.id.pid : 0xfff);
+			CHECK(journal_count(dir, "\"assigned_pid\":2}") == 1 &&
+			      journal_count(dir, "\"assigned_pid\":3}") == 1,
+			      "the records of a claim not read back and of "
+			      "another: %s", text);
+		}
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+
+	/*
+	 * Two switches with no PID, and the one claimed first cannot be
+	 * read for the moment after its claim was read back: the PID it
+	 * was assigned is its own, and is not assigned to the other
+	 */
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	ctx->config.pbr_manage = true;
+	ep = new_device(ctx);
+	ep2 = new_device(ctx);
+	for (int i = 0; i < 2; i++) {
+		struct cxlmi_endpoint *e = i ? ep2 : ep;
+
+		answer_identify(e, 0x7e50 + i, 0x00);
+		answer_pbr_identify(e, 0xfff, 0xfff, NULL, 0xfff, NULL);
+		answer_rc(e, 0x5100, CXLMI_RET_UNSUPPORTED);
+		answer_claim(e, 0x001, pbr_our_uuid);
+		answer_pbr_identify(e, 0x003 - i, 0x001, pbr_our_uuid, 0xfff,
+				    NULL);
+		answer_cel(e, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+		if (i) {
+			answer_rc(e, 0x5700, CXLMI_RET_RETRY);
+			continue;
+		}
+		answer_pbr_switch(e, 0, 2, 1, 0x01);
+		answer_remote_switch(e, true);
+		answer_vcs(e, 0, 0, unbound, unbound);
+	}
+	fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x7e50);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	journal_size(dir, text, sizeof(text));
+	CHECK(sw && sw->pbr.owner == FMD_PBR_SELF && sw->pbr.id.pid == 0x003 &&
+	      last_opcode(ep2) == 0x5700 &&
+	      journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
+	      journal_count(dir, "\"assigned_pid\":2}") == 1 &&
+	      journal_count(dir, "\"assigned_pid\":3}") == 1 &&
+	      journal_count(dir, "\"result\":\"done\"") == 2,
+	      "a switch that is not read after its claim, and a second: the "
+	      "second %03xh, the last of the first %04xh: %s",
+	      sw ? sw->pbr.id.pid : 0xfff, last_opcode(ep2), text);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+
+	/*
+	 * A switch that has the PID 020h, which it keeps, and cannot be
+	 * read for the moment after its claim was read back: it is not
+	 * added, and its PID is not assigned to one that has none. Found
+	 * again, it is this FM's, and is sent no claim.
+	 */
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	ctx->config.pbr_manage = true;
+	ctx->config.pid_first = 0x020;
+	ctx->config.pid_last = 0x021;
+	ep = new_device(ctx);
+	ep2 = new_device(ctx);
+	answer_identify(ep, 0x7e70, 0x00);
+	answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+	answer_rc(ep, 0x5100, CXLMI_RET_UNSUPPORTED);
+	answer_claim(ep, 0x001, pbr_our_uuid);
+	answer_pbr_identify(ep, 0x021, 0x001, pbr_our_uuid, 0xfff, NULL);
+	answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+	answer_pbr_switch(ep, 0, 2, 1, 0x01);
+	answer_remote_switch(ep, true);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_identify(ep2, 0x7e71, 0x00);
+	answer_pbr_identify(ep2, 0x020, 0xfff, NULL, 0xfff, NULL);
+	answer_claim(ep2, 0x001, pbr_our_uuid);
+	answer_pbr_identify(ep2, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+	answer_cel(ep2, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+	answer_rc(ep2, 0x5700, CXLMI_RET_RETRY);
+	rc = fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x7e70);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	device_id(sw_id, sizeof(sw_id), 0x7e71);
+	sw2 = fmd_topology_find_switch(&ctx->topology, sw_id);
+	journal_size(dir, text, sizeof(text));
+	CHECK(rc == 1 && sw && !sw2 && ctx->pbr.npending == 1 &&
+	      ctx->pbr.pending[0].pid == 0x020 && !ctx->pbr.pending[0].id[0] &&
+	      !fmd_journal_open_ops(ctx) && sw->pbr.owner == FMD_PBR_SELF,
+	      "a switch that keeps its PID and is not read after its claim: "
+	      "fmd_discover %d, %d kept, %d open", rc, ctx->pbr.npending,
+	      fmd_journal_open_ops(ctx));
+	CHECK(journal_count(dir, "\"assigned_pid\":32}") == 1 &&
+	      journal_count(dir, "\"assigned_pid\":33}") == 1 &&
+	      journal_count(dir, "\"result\":\"done\"") == 2,
+	      "its PID is not assigned to a switch that has none: %s", text);
+	cxlmi_mock_clear_responses(ep2);
+	s0 = commands_sent(ep2);
+	answer_identify(ep2, 0x7e71, 0x00);
+	answer_pbr_identify(ep2, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+	answer_claim(ep2, 0x001, pbr_our_uuid);
+	answer_cel(ep2, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+	answer_pbr_switch(ep2, 0, 2, 1, 0x01);
+	answer_remote_switch(ep2, true);
+	answer_vcs(ep2, 0, 0, unbound, unbound);
+	fmd_rescan(ctx);
+	sw2 = fmd_topology_find_switch(&ctx->topology, sw_id);
+	CHECK(sw2 && sw2->pbr.owner == FMD_PBR_SELF && !ctx->pbr.npending &&
+	      !sw2->pbr.claim_made && commands_sent(ep2) > s0 + 2 &&
+	      journal_count(dir, "\"kind\":\"pbr_claim\"") == 2,
+	      "found again: %s, %d kept, %u command(s), %d claim(s)",
+	      sw2 ? "added" : "not added", ctx->pbr.npending,
+	      commands_sent(ep2) - s0,
+	      journal_count(dir, "\"kind\":\"pbr_claim\""));
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+
+	/*
+	 * A switch with no PID, and one found after it that has the PID
+	 * 002h and another FM, of the PID 003h: no PID is assigned before
+	 * every switch that is found has said the PID it has
+	 */
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	ctx->config.pbr_manage = true;
+	ep = new_device(ctx);
+	ep2 = new_device(ctx);
+	answer_identify(ep, 0x7e60, 0x00);
+	answer_pbr_identify(ep, 0x002, 0x003, pbr_other_uuid, 0xfff, NULL);
+	answer_identify(ep2, 0x7e61, 0x00);
+	answer_pbr_identify(ep2, 0xfff, 0xfff, NULL, 0xfff, NULL);
+	answer_rc(ep2, 0x5100, CXLMI_RET_UNSUPPORTED);
+	answer_claim(ep2, 0x001, pbr_our_uuid);
+	answer_pbr_identify(ep2, 0x004, 0x001, pbr_our_uuid, 0xfff, NULL);
+	answer_cel(ep2, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+	answer_pbr_switch(ep2, 0, 2, 1, 0x01);
+	answer_remote_switch(ep2, true);
+	answer_vcs(ep2, 0, 0, unbound, unbound);
+	rc = fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x7e60);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	device_id(sw_id, sizeof(sw_id), 0x7e61);
+	sw2 = fmd_topology_find_switch(&ctx->topology, sw_id);
+	journal_size(dir, text, sizeof(text));
+	CHECK(rc == 2 && sw && sw2 && sw->pbr.owner == FMD_PBR_OTHER &&
+	      sw2->pbr.owner == FMD_PBR_SELF && sw2->pbr.id.pid == 0x004 &&
+	      !sw->pbr.pid_conflict && !sw2->pbr.pid_conflict &&
+	      !fmd_pbr_observe_only(sw2) && commands_sent(ep) == 2,
+	      "a switch with no PID found before one of another FM: "
+	      "fmd_discover %d, owners %d and %d, conflict %d and %d",
+	      rc, sw ? (int)sw->pbr.owner : -1, sw2 ? (int)sw2->pbr.owner : -1,
+	      sw ? sw->pbr.pid_conflict : -1, sw2 ? sw2->pbr.pid_conflict : -1);
+	CHECK(journal_count(dir, "\"kind\":\"pbr_claim\"") == 1 &&
+	      journal_count(dir, "\"assigned_pid\":4}") == 1 &&
+	      journal_count(dir, "\"result\":\"done\"") == 1,
+	      "the PID it is assigned is not one of a switch found after "
+	      "it: %s", text);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+
+	/*
+	 * A switch with no PID whose claim left it with no primary FM is
+	 * claimed again at a re-scan, after what the re-scan finds: 0700h
+	 * once, and no Identify Switch Device, before the claim
+	 */
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	ctx->config.pbr_manage = true;
+	ep = new_device(ctx);
+	answer_identify(ep, 0x7e80, 0x00);
+	answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+	answer_rc(ep, 0x5100, CXLMI_RET_UNSUPPORTED);
+	answer_rc(ep, 0x0701, CXLMI_RET_BUSY);
+	answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+	rc = fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x7e80);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	CHECK(sw && sw->pbr.owner == FMD_PBR_UNOWNED &&
+	      commands_sent(ep) == 5 && last_opcode(ep) == 0x0700 &&
+	      sw->pbr.claim_retry.failures == 1 && !sw->pbr.claim_made &&
+	      journal_count(dir, "\"result\":\"failed\"") == 1,
+	      "a claim of a switch with no PID that failed: %u command(s), "
+	      "%d failure(s)", commands_sent(ep),
+	      sw ? sw->pbr.claim_retry.failures : -1);
+	if (sw) {
+		cxlmi_mock_clear_responses(ep);
+		s0 = commands_sent(ep);
+		answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+		answer_claim(ep, 0x001, pbr_our_uuid);
+		fmd_rescan(ctx);
+		n = last_payload(ep, &opcode, pl, sizeof(pl));
+		CHECK(commands_sent(ep) == s0 + 3 && opcode == 0x0700 &&
+		      journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
+		      journal_count(dir, "\"assigned_pid\":2}") == 2,
+		      "claimed again at a re-scan: %u command(s), the last "
+		      "%04xh (%zu bytes), %d claim(s)", commands_sent(ep) - s0,
+		      opcode, n, journal_count(dir, "\"kind\":\"pbr_claim\""));
+	}
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+
+	report("PBR claim: a switch with no PID is assigned one that is free, "
+	       "and a PID in use elsewhere is not adopted", before);
+}
+
+/*
+ * Two components with one PID, as a fabric that was initialized statically
+ * (CXL r4.0 Section 7.7.12.1.1), or by FMs that do not know of each other,
+ * can have: each switch whose PID is in use elsewhere is marked, and said
+ * once; nothing is sent. FFFh is no PID, and two switches without one
+ * share nothing; a switch that is not a PBR switch has none either.
+ */
+static void test_pbr_pid_conflict(void)
+{
+	struct fmd_switch *a, *b, *c, *d, *e, *f, *hbr, *zero;
+	char id[FMD_MAX_ID_LEN], log[4096];
+	struct cxlmi_endpoint *ep, *ep2;
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	int before = failures, n;
+	unsigned int s0, s1;
+
+	a = pid_switch(ctx, "sw_a", FMD_PBR_SELF, 0x020, 0x001, 0xfff);
+	b = pid_switch(ctx, "sw_b", FMD_PBR_OTHER, 0x020, 0x003, 0x004);
+	c = pid_switch(ctx, "sw_c", FMD_PBR_UNOWNED, 0x003, 0xfff, 0xfff);
+	d = pid_switch(ctx, "sw_d", FMD_PBR_SELF, 0x022, 0x001, 0xfff);
+	e = pid_switch(ctx, "sw_e", FMD_PBR_UNOWNED, 0xfff, 0xfff, 0xfff);
+	f = pid_switch(ctx, "sw_f", FMD_PBR_UNOWNED, 0xfff, 0xfff, 0xfff);
+	hbr = pid_switch(ctx, "sw_hbr", FMD_PBR_NOT, 0, 0, 0);
+	zero = pid_switch(ctx, "sw_zero", FMD_PBR_SELF, 0x000, 0x001, 0xfff);
+
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 3 && a->pbr.pid_conflict && b->pbr.pid_conflict,
+	      "two switches with the PID 020h: %d marked, %d and %d", n,
+	      a->pbr.pid_conflict, b->pbr.pid_conflict);
+	CHECK(c->pbr.pid_conflict, "a switch with the PID of another's FM");
+	CHECK(!d->pbr.pid_conflict && !e->pbr.pid_conflict &&
+	      !f->pbr.pid_conflict && !hbr->pbr.pid_conflict &&
+	      !zero->pbr.pid_conflict,
+	      "marked for no shared PID: %d, no PID: %d %d, no PBR switch: %d, "
+	      "the PID 000h: %d", d->pbr.pid_conflict, e->pbr.pid_conflict,
+	      f->pbr.pid_conflict, hbr->pbr.pid_conflict,
+	      zero->pbr.pid_conflict);
+
+	/* over, once one of the two has another PID */
+	b->pbr.id.pid = 0x023;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && !a->pbr.pid_conflict && !b->pbr.pid_conflict &&
+	      c->pbr.pid_conflict,
+	      "a conflict that is over: %d marked, %d and %d", n,
+	      a->pbr.pid_conflict, b->pbr.pid_conflict);
+
+	/* the PID of a secondary FM, of this FM, and one a vPPB is bound to */
+	c->pbr.id.pid = 0x004;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && c->pbr.pid_conflict,
+	      "a switch with the PID of a secondary FM: %d marked", n);
+	c->pbr.id.pid = 0x024;
+	ctx->config.fm_pid = 0x022;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && d->pbr.pid_conflict && !c->pbr.pid_conflict,
+	      "a switch with the PID of --fm-pid: %d marked", n);
+	ctx->config.fm_pid = 0x001;
+	hbr->num_vcs = 1;
+	hbr->vcs[0].num_vppbs = 1;
+	hbr->vcs[0].vppbs[0].binding_status = FMD_VPPB_BOUND_PBR;
+	hbr->vcs[0].vppbs[0].bound_pbr_id = 0x023;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && b->pbr.pid_conflict && !d->pbr.pid_conflict,
+	      "a switch with the PID a vPPB is bound to: %d marked", n);
+	/* its own primary FM's */
+	hbr->num_vcs = 0;
+	zero->pbr.id.pid = 0x001;
+	n = fmd_pbr_pid_conflicts(ctx);
+	CHECK(n == 1 && zero->pbr.pid_conflict && !b->pbr.pid_conflict,
+	      "a switch with the PID of its own primary FM: %d marked", n);
+	fmd_ctx_free(ctx);
+
+	/*
+	 * As switches are found: two that have nothing in common, then one
+	 * that says it has the PID of the other, and then no more. Said
+	 * when it is found so, not at every re-scan.
+	 */
+	ctx = new_pbr_ctx();
+	ep = new_device(ctx);
+	ep2 = new_device(ctx);
+	answer_identify(ep, 0x7e30, 0x00);
+	answer_pbr_identify(ep, 0x020, 0xfff, NULL, 0xfff, NULL);
+	answer_identify(ep2, 0x7e31, 0x00);
+	answer_pbr_identify(ep2, 0x020, 0x003, pbr_other_uuid, 0xfff, NULL);
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0x7e30);
+	a = fmd_topology_find_switch(&ctx->topology, id);
+	device_id(id, sizeof(id), 0x7e31);
+	b = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(a && b && a->pbr.pid_conflict && b->pbr.pid_conflict,
+	      "two switches discovered with one PID: %d and %d",
+	      a ? a->pbr.pid_conflict : -1, b ? b->pbr.pid_conflict : -1);
+	if (!a || !b)
+		goto out;
+
+	s0 = commands_sent(ep);
+	s1 = commands_sent(ep2);
+	answer_pbr_identify(ep, 0x020, 0xfff, NULL, 0xfff, NULL);
+	answer_pbr_identify(ep2, 0x020, 0x003, pbr_other_uuid, 0xfff, NULL);
+	rescan_logged(ctx, log, sizeof(log));
+	CHECK(a->pbr.pid_conflict && b->pbr.pid_conflict &&
+	      !strstr(log, "020h") && commands_sent(ep) == s0 + 1 &&
+	      commands_sent(ep2) == s1 + 1,
+	      "a re-scan that finds the same: %d and %d, %u and %u "
+	      "command(s), and it logs %s", a->pbr.pid_conflict,
+	      b->pbr.pid_conflict, commands_sent(ep) - s0,
+	      commands_sent(ep2) - s1, log);
+
+	answer_pbr_identify(ep, 0x020, 0xfff, NULL, 0xfff, NULL);
+	answer_pbr_identify(ep2, 0x021, 0x003, pbr_other_uuid, 0xfff, NULL);
+	rescan_logged(ctx, log, sizeof(log));
+	CHECK(!a->pbr.pid_conflict && !b->pbr.pid_conflict,
+	      "a re-scan that finds two PIDs: %d and %d", a->pbr.pid_conflict,
+	      b->pbr.pid_conflict);
+
+	answer_pbr_identify(ep, 0x021, 0xfff, NULL, 0xfff, NULL);
+	answer_pbr_identify(ep2, 0x021, 0x003, pbr_other_uuid, 0xfff, NULL);
+	rescan_logged(ctx, log, sizeof(log));
+	CHECK(a->pbr.pid_conflict && b->pbr.pid_conflict &&
+	      strstr(log, a->base.id) && strstr(log, b->base.id) &&
+	      strstr(log, "021h"),
+	      "a re-scan that finds one PID again: %d and %d, and it logs %s",
+	      a->pbr.pid_conflict, b->pbr.pid_conflict, log);
+out:
+	fmd_ctx_free(ctx);
+	report("PID conflict: each switch whose PID is in use elsewhere is "
+	       "marked", before);
+}
+
 int main(void)
 {
 	unsigned int hbr;
@@ -21166,6 +21923,10 @@ int main(void)
 	test_pbr_claim(hbr);
 	test_pbr_claim_failed();
 	test_pbr_claim_unfound();
+	test_pid_map();
+	test_pbr_pid_map();
+	test_pbr_claim_pid();
+	test_pbr_pid_conflict();
 	test_ioctl_memdev_no_identify();
 	test_ioctl_memdev_payload_max();
 	test_ioctl_memdev_serial_zero();

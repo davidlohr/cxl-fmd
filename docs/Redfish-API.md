@@ -2736,6 +2736,18 @@ In summary:
     Operation "00h = Register Primary FM and assign PID" (Table 8-304)
     with the PID of `--fm-pid`, the UUID of `fm-uuid`, and as Assigned
     PID the PID the switch has, so that what routes to it still does.
+    A switch with no PID is assigned the lowest PID of `--pbr-pids` that
+    cxl-fmd has not seen in use ("Attempting to register or assign a PID
+    of FFFh shall result in an Invalid Input failure return code"): not
+    the PID of `--fm-pid` ("FMs connected to a PBR switch via an
+    MCTP-based CCI also consume a PID", Section 7.7.6.5), of a switch or
+    of the primary or secondary FM a switch names (0700h), one a vPPB is
+    bound to, or one a claim assigned to a switch that has not been read
+    since. Such a switch is claimed once every switch found by the same
+    discovery or re-scan has said the PID it has, so that it is not
+    given the PID of one found after it.
+    PIDs in use behind a switch cxl-fmd does not read are not known to
+    it.
     The claim is recorded in the operation journal first, and is not
     sent without one. Whatever it returns, the switch is asked again who
     its primary FM is, as a response that is lost can be of a
@@ -2747,10 +2759,13 @@ In summary:
     in all). A switch that does not answer that question is sent no
     other claim until a re-scan at which it does, and that answer is what
     came of the claim. A claim cannot be taken back: Table 8-304 has no operation
-    for it. Not claimed: a switch with no PID, as cxl-fmd assigns none
-    yet ("Attempting to register or assign a PID of FFFh shall result in
-    an Invalid Input failure return code"); one whose PID is that of
-    `--fm-pid`; and anything in a mock topology. Its `Oem.Cxl.PBR` and
+    for it. Not claimed, until its PID is another or cxl-fmd is
+    restarted: a switch whose PID is that of `--fm-pid`, or is in use
+    elsewhere in the fabric as well; and one with no PID when no PID of
+    `--pbr-pids` is free. Nothing in a mock topology is claimed. A PBR
+    switch whose PID is found in use elsewhere, at discovery or at a
+    re-scan, is named in a warning of the log, whoever its primary FM
+    is; it is not in `Oem.Cxl.PBR`, and cxl-fmd does not change the PID. Its `Oem.Cxl.PBR` and
     its `Status` say whose it is (see "PBR switches"). A switch that answers
     0700h Unsupported is not a PBR switch; neither is one that answers
     it with no PID in any field and then answers Identify Switch Device

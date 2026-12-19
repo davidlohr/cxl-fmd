@@ -283,6 +283,10 @@ A range given here must not hold the PID of
 or
 .B cxl-fmd
 exits with status 1; the default range is taken as without it.
+A PID is assigned to a switch that has none when it is claimed (see PBR
+FABRICS): the lowest of the range that
+.B cxl-fmd
+has not seen in use.
 .TP
 .B \-\-no\-pbr
 Send no PBR command at all, not even the one that tells whether a switch is
@@ -603,7 +607,7 @@ primary (Section 7.7.12.2).
 Without
 .B \-\-pbr\-manage
 no Claim Ownership is sent.
-With it, a PBR switch on an endpoint of its own that has a PID and no
+With it, a PBR switch on an endpoint of its own that has no
 primary Fabric Manager is claimed, when it is found and at a re-scan that
 finds it so: Claim Ownership (0701h) with the operation Register Primary FM
 and assign PID, the PID of
@@ -611,6 +615,19 @@ and assign PID, the PID of
 the UUID of
 .I fm\-uuid
 and, as the PID assigned, the PID the switch has.
+A switch that has none is assigned the lowest PID of
+.B \-\-pbr\-pids
+that is not in use: not the PID of
+.BR \-\-fm\-pid ,
+of a switch or of the primary or secondary Fabric Manager a switch names,
+one a vPPB is bound to, or one a claim assigned to a switch that has not
+been read since.
+Such a switch is claimed once every switch found by the same discovery or
+re-scan has said the PID it has, so that it is not given the PID of one
+found after it.
+PIDs in use behind a switch that
+.B cxl-fmd
+does not read are not known to it.
 The claim is recorded in the operation journal before it is sent, and is not
 sent without one.
 Whatever the command returns, the switch is then asked again who its
@@ -620,10 +637,17 @@ again at later re-scans, with backoff, up to 8 times.
 A switch that does not answer then is sent no other claim until a re-scan
 at which it does, and that answer is what came of the claim.
 A claim cannot be taken back.
-A switch with no PID is not claimed, as this version of
+Not claimed, with a warning: a switch whose PID is that of
+.BR \-\-fm\-pid ,
+or is in use elsewhere in the fabric as well; and a switch with no PID when
+no PID of
+.B \-\-pbr\-pids
+is free.
+It is then not claimed until its PID is another, or
 .B cxl-fmd
-assigns none; neither is one whose PID is that of
-.BR \-\-fm\-pid .
+is restarted.
+Any PBR switch whose PID is found in use elsewhere, at discovery or at a
+re-scan, is named in a warning; its PID is not changed.
 With
 .B \-\-no\-pbr
 none of this is done, and every switch is discovered as one that is not a

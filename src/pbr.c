@@ -4,7 +4,9 @@
  *
  * What cxl-fmd is to a PBR fabric: the FM UUID, whether a switch is a PBR
  * switch and whose (fmd_pbr_probe()), and the registration as the primary
- * FM of one that has none (fmd_pbr_claim()).
+ * FM of one that has none (fmd_pbr_claim()), with the PIDs in use in the
+ * fabric (fmd_pbr_pid_map()) and one that is not, for a switch that has
+ * none (fmd_pid_alloc()).
  *
  * A PBR component names the FM registered as its primary by a PID and a
  * UUID (CXL r4.0 Table 8-303, Identify PBR Component), which the FM gives
@@ -356,6 +358,112 @@ static int probe_own(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	return 1;
 }
 
+uint16_t fmd_pid_alloc(struct fmd_pid_map *map, uint16_t first, uint16_t last)
+{
+	/* FFFh is no PID to assign, in whatever range */
+	if (last >= FMD_PID_NONE)
+		last = FMD_PID_NONE - 1;
+	for (unsigned int pid = first; pid <= last; pid++) {
+		if (fmd_pid_used(map, (uint16_t)pid))
+			continue;
+		fmd_pid_use(map, (uint16_t)pid);
+		return (uint16_t)pid;
+	}
+	return FMD_PID_NONE;
+}
+
+/*
+ * Whether @sw was sent a claim that it has not been read since: one whose
+ * outcome is not known, or one after which the switch could not be read
+ */
+static bool claim_held(const struct fmd_switch *sw)
+{
+	return sw->pbr.claim_id[0] || sw->pbr.claim_made;
+}
+
+/*
+ * The PIDs @sw has in use, into @map; its own, and that of a claim of it,
+ * only with @own
+ */
+static void pid_map_switch(struct fmd_pid_map *map, const struct fmd_switch *sw,
+			   bool own)
+{
+	/* what is no PBR switch was not asked: its 0700h fields are zeros */
+	if (sw->pbr.owner != FMD_PBR_NOT) {
+		/* FFFh, for none, is in the map from the start */
+		if (own)
+			fmd_pid_use(map, sw->pbr.id.pid);
+		fmd_pid_use(map, sw->pbr.id.primary_fm_pid);
+		fmd_pid_use(map, sw->pbr.id.secondary_fm_pid);
+		/*
+		 * A claim that may have been taken, or was: the switch may
+		 * have the PID it assigned, and says another, or none,
+		 * until it is read again
+		 */
+		if (own && claim_held(sw))
+			fmd_pid_use(map, sw->pbr.claim_pid);
+	}
+	for (int v = 0; v < sw->num_vcs; v++) {
+		const struct fmd_vcs *vcs = &sw->vcs[v];
+
+		for (int i = 0; i < vcs->num_vppbs; i++) {
+			if (vcs->vppbs[i].binding_status == FMD_VPPB_BOUND_PBR)
+				fmd_pid_use(map, vcs->vppbs[i].bound_pbr_id);
+		}
+	}
+}
+
+void fmd_pbr_pid_map(struct fmd_ctx *ctx, struct fmd_pid_map *map,
+		     const struct fmd_switch *but)
+{
+	struct fmd_component *comp;
+
+	memset(map, 0, sizeof(*map));
+	fmd_pid_use(map, FMD_PID_NONE);
+	/* FMD_PID_NONE, which is in it, without --fm-pid */
+	fmd_pid_use(map, ctx->config.fm_pid);
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(comp);
+
+		pid_map_switch(map, sw, sw != but);
+	}
+	/* a switch that is being discovered is not of the topology yet */
+	if (but)
+		pid_map_switch(map, but, false);
+	for (int i = 0; i < ctx->pbr.npending; i++)
+		fmd_pid_use(map, ctx->pbr.pending[i].pid);
+}
+
+int fmd_pbr_pid_conflicts(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp;
+	struct fmd_pid_map map;
+	int n = 0;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+		uint16_t pid = sw->pbr.id.pid;
+		bool conflict = false;
+
+		if (sw->pbr.owner != FMD_PBR_NOT && pid != FMD_PID_NONE) {
+			fmd_pbr_pid_map(ctx, &map, sw);
+			conflict = fmd_pid_used(&map, pid);
+		}
+		if (conflict && !sw->pbr.pid_conflict)
+			fmd_warn(ctx, "%s: its PID %03xh is in use elsewhere "
+				 "in the fabric as well: the PID of another "
+				 "switch or of an FM, or one a vPPB is bound "
+				 "to", sw->base.id, pid);
+		else if (!conflict && sw->pbr.pid_conflict)
+			fmd_info(ctx, "%s: its PID is no longer in use "
+				 "elsewhere in the fabric", sw->base.id);
+		sw->pbr.pid_conflict = conflict;
+		n += conflict;
+	}
+	return n;
+}
+
 int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 		  size_t len, int *cmd_rc)
 {
@@ -363,6 +471,7 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 	struct cxlmi_cmd_claim_ownership_rsp rsp;
 	uint16_t pid = sw->pbr.id.pid;
 	struct cxlmi_tunnel_info tbuf;
+	struct fmd_pid_map map;
 
 	if (!ctx->config.pbr_manage || !sw->base.ep ||
 	    sw->pbr.id.primary_fm_pid != FMD_PID_NONE)
@@ -380,15 +489,6 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 		return 1;
 	}
 	/*
-	 * "Attempting to register or assign a PID of FFFh shall result in
-	 * an Invalid Input failure return code" (Section 8.2.10.8.2)
-	 */
-	if (pid == FMD_PID_NONE) {
-		fmd_warn(ctx, "%s: not claimed: it has no PID, and cxl-fmd "
-			 "assigns none yet", sw->base.id);
-		return 1;
-	}
-	/*
 	 * "FMs connected to a PBR switch via an MCTP-based CCI also consume
 	 * a PID" (Section 7.7.6.5): not the switch's
 	 */
@@ -396,6 +496,33 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 		fmd_warn(ctx, "%s: not claimed: its PID %03xh is the PID of "
 			 "--fm-pid", sw->base.id, pid);
 		return 1;
+	}
+	/*
+	 * The PID it has is kept, if it is its alone: the registration
+	 * cannot be given up, and would be of a switch that routes do not
+	 * tell from another component. One that has none is assigned one,
+	 * never FFFh: "Attempting to register or assign a PID of FFFh shall
+	 * result in an Invalid Input failure return code" (Section
+	 * 8.2.10.8.2).
+	 */
+	fmd_pbr_pid_map(ctx, &map, sw);
+	if (pid != FMD_PID_NONE) {
+		if (fmd_pid_used(&map, pid)) {
+			fmd_warn(ctx, "%s: not claimed: its PID %03xh is in "
+				 "use elsewhere in the fabric as well",
+				 sw->base.id, pid);
+			return 1;
+		}
+	} else {
+		pid = fmd_pid_alloc(&map, ctx->config.pid_first,
+				    ctx->config.pid_last);
+		if (pid == FMD_PID_NONE) {
+			fmd_warn(ctx, "%s: not claimed: it has no PID, and "
+				 "none of %03xh to %03xh (--pbr-pids) is free",
+				 sw->base.id, ctx->config.pid_first,
+				 ctx->config.pid_last);
+			return 1;
+		}
 	}
 
 	fmd_op_id(ctx, id, len);
@@ -407,9 +534,12 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 	req.fm_pid = ctx->config.fm_pid;
 	memcpy(req.uuid, ctx->pbr.fm_uuid, sizeof(req.uuid));
 	req.assigned_pid = pid;
+	sw->pbr.claim_pid = pid;
+	sw->pbr.claim_made = true;
 	fmd_info(ctx, "%s: Claim Ownership: registering as its primary FM "
-		 "(PID %03xh), its PID %03xh kept (%s)", sw->base.id,
-		 ctx->config.fm_pid, pid, id);
+		 "(PID %03xh), %s %03xh (%s)", sw->base.id, ctx->config.fm_pid,
+		 sw->pbr.id.pid != FMD_PID_NONE ? "its PID kept," :
+		 "and assigning it the PID", pid, id);
 	*cmd_rc = cxlmi_cmd_claim_ownership(sw->base.ep,
 					    fmd_switch_tunnel(sw, &tbuf), &req,
 					    &rsp);
@@ -442,15 +572,16 @@ int fmd_pbr_claim_keep(struct fmd_ctx *ctx, const struct fmd_switch *sw)
 {
 	struct fmd_pbr_pending *tmp;
 
-	if (!sw->pbr.claim_id[0])
+	if (!claim_held(sw))
 		return 0;
 	tmp = realloc(ctx->pbr.pending,
 		      (ctx->pbr.npending + 1) * sizeof(*tmp));
 	if (!tmp) {
-		fmd_err(ctx, "%s: out of memory: what came of Claim Ownership "
-			"(%s) is left for the next start to tell, and the "
-			"switch is not discovered again before",
-			sw->base.id, sw->pbr.claim_id);
+		fmd_err(ctx, "%s: out of memory: its Claim Ownership%s%s is "
+			"not kept, and the switch is not discovered again "
+			"before the next start", sw->base.id,
+			sw->pbr.claim_id[0] ? ", which the next start ends, " :
+			"", sw->pbr.claim_id);
 		return -ENOMEM;
 	}
 	ctx->pbr.pending = tmp;
@@ -460,6 +591,7 @@ int fmd_pbr_claim_keep(struct fmd_ctx *ctx, const struct fmd_switch *sw)
 	tmp->serial = sw->identify.serial_num;
 	snprintf(tmp->id, sizeof(tmp->id), "%s", sw->pbr.claim_id);
 	tmp->rc = sw->pbr.claim_rc;
+	tmp->pid = sw->pbr.claim_pid;
 	return 0;
 }
 
@@ -474,6 +606,8 @@ void fmd_pbr_claim_take(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		snprintf(sw->pbr.claim_id, sizeof(sw->pbr.claim_id), "%s",
 			 p->id);
 		sw->pbr.claim_rc = p->rc;
+		sw->pbr.claim_pid = p->pid;
+		sw->pbr.claim_made = true;
 		*p = ctx->pbr.pending[--ctx->pbr.npending];
 		return;
 	}
@@ -527,11 +661,20 @@ static void claim_end(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 	}
 }
 
-int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
+/*
+ * fmd_pbr_probe(), or with @assign fmd_pbr_assign(): no Identify PBR
+ * Component before the claim then, of a switch that said in this pass
+ * that it has no PID and no primary FM
+ */
+static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 {
 	struct cxlmi_cmd_fmapi_identify_sw_device_rsp swid = sw->sw_identify;
 	bool known = sw->pbr.owner != FMD_PBR_NOT;
-	struct fmd_pbr_switch pbr = { .claim_retry = sw->pbr.claim_retry };
+	/* what is not of this answer: said once (fmd_pbr_pid_conflicts()) */
+	struct fmd_pbr_switch pbr = {
+		.claim_retry = sw->pbr.claim_retry,
+		.pid_conflict = sw->pbr.pid_conflict,
+	};
 	char claim[FMD_TASK_ID_LEN] = "";
 	struct cxlmi_tunnel_info tbuf;
 	char uuid[FMD_UUID_STR_LEN];
@@ -541,6 +684,11 @@ int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (sw->pbr.claim_id[0]) {
 		snprintf(claim, sizeof(claim), "%s", sw->pbr.claim_id);
 		claim_rc = sw->pbr.claim_rc;
+	}
+	if (assign) {
+		pbr.id = sw->pbr.id;
+		pbr.owner = FMD_PBR_UNOWNED;
+		goto claim;
 	}
 
 again:
@@ -626,6 +774,7 @@ again:
 	 */
 	if (pbr.owner != FMD_PBR_UNOWNED)
 		fmd_retry_reset(&pbr.claim_retry);
+claim:
 	if (claim[0]) {
 		claim_end(ctx, sw, &pbr, claim, claim_rc);
 		/* ended: not again if the rest of this call fails */
@@ -636,7 +785,17 @@ again:
 		/* the claim that failed stands as its last error until the next */
 		if (pbr.claim_retry.failures)
 			pbr.last_error = sw->pbr.last_error;
-		if (!pbr.no_claim && fmd_retry_due(&pbr.claim_retry)) {
+		if (pbr.no_claim) {
+			/* said why, when it was not claimed */
+		} else if (pbr.id.pid == FMD_PID_NONE && !assign) {
+			/*
+			 * A PID is assigned once every switch that is found
+			 * in this pass has said the PID it has: one that is
+			 * found after this one may have the PID that is free
+			 * now. See fmd_pbr_assign().
+			 */
+			pbr.assign_due = ++ctx->pbr.assign_seq;
+		} else if (fmd_retry_due(&pbr.claim_retry)) {
 			/* the claim, and its record, are of the switch as read */
 			sw->pbr = pbr;
 			if (!fmd_pbr_claim(ctx, sw, claim, sizeof(claim),
@@ -667,7 +826,8 @@ again:
 		break;
 	default:
 		pbr.state = FMD_PBR_STATE_IDENTIFIED;
-		if (!known)
+		/* one that is about to be assigned a PID is not said to be */
+		if (!known && !pbr.assign_due)
 			fmd_warn(ctx, "%s: PBR switch with no primary FM: only "
 				 "observed", sw->base.id);
 		break;
@@ -676,4 +836,16 @@ again:
 	sw->sw_identify = swid;
 	sw->pbr = pbr;
 	return ret;
+}
+
+int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	return pbr_probe(ctx, sw, false);
+}
+
+int fmd_pbr_assign(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	if (!sw->pbr.assign_due)
+		return 1;
+	return pbr_probe(ctx, sw, true);
 }

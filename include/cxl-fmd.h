@@ -140,6 +140,37 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
 #define FMD_PBR_PID_LAST  0xFFE
 
 /*
+ * The PIDs that are in use, one bit for each of the 4096: see
+ * fmd_pbr_pid_map() for where they are taken from. Nothing of it is kept:
+ * the components hold their PIDs, and the map is made of what they say
+ * each time one is to be assigned.
+ */
+struct fmd_pid_map {
+	uint64_t used[(FMD_PID_MASK + 1) / 64];
+};
+
+static inline void fmd_pid_use(struct fmd_pid_map *map, uint16_t pid)
+{
+	pid &= FMD_PID_MASK;
+	map->used[pid / 64] |= 1ULL << (pid % 64);
+}
+
+static inline bool fmd_pid_used(const struct fmd_pid_map *map, uint16_t pid)
+{
+	pid &= FMD_PID_MASK;
+	return map->used[pid / 64] & (1ULL << (pid % 64));
+}
+
+/*
+ * The lowest PID of @first to @last that @map does not have, which then
+ * has it: the same PIDs for the same fabric, whenever it is asked.
+ * FMD_PID_NONE if there is none; never FFFh otherwise, whatever @last is
+ * ("Attempting to register or assign a PID of FFFh shall result in an
+ * Invalid Input failure return code", CXL r4.0 Section 8.2.10.8.2).
+ */
+uint16_t fmd_pid_alloc(struct fmd_pid_map *map, uint16_t first, uint16_t last);
+
+/*
  * How many layers of tunnelling a request may have. Each hop of a path is
  * one layer. "Components shall terminate the processing of a request that
  * includes more than two layers of tunneling" (Fabric Crawl Out, Section
@@ -700,7 +731,9 @@ struct fmd_switch {
 		struct fmd_retry claim_retry;
 		/*
 		 * fmd_pbr_claim() sent nothing, and said why: it is not
-		 * called again while the switch has the PID it had
+		 * called again while the switch has the PID it had. That
+		 * holds for a PID in use elsewhere, and for none free, as
+		 * well: what else has changed since is not looked at.
 		 */
 		bool no_claim;
 		/*
@@ -712,6 +745,28 @@ struct fmd_switch {
 		 */
 		char claim_id[FMD_TASK_ID_LEN];
 		int claim_rc;
+		/*
+		 * The PID that claim assigned, which the switch may have
+		 * now: it is in use (fmd_pbr_pid_map()) while claim_id is
+		 * set, and while claim_made is: a claim was sent, and
+		 * nothing the switch has said since is kept here, as when
+		 * the claim was read back and the switch could not be read
+		 * after it.
+		 */
+		uint16_t claim_pid;
+		bool claim_made;
+		/*
+		 * It said that it has no PID and no primary FM, and is to
+		 * be claimed: by fmd_pbr_assign(), once every switch that
+		 * is found in this pass has said the PID it has. Not 0
+		 * then, and higher for a switch that said so later.
+		 */
+		unsigned int assign_due;
+		/*
+		 * Its PID is in use elsewhere in the fabric as well: see
+		 * fmd_pbr_pid_conflicts()
+		 */
+		bool pid_conflict;
 	} pbr;
 
 	/* Port counts */
@@ -1940,7 +1995,11 @@ struct fmd_ctx {
 		bool pbr_manage;
 		/* --fm-pid: this FM's own PID, FMD_PID_NONE if not given */
 		uint16_t fm_pid;
-		/* --pbr-pids: the PIDs cxl-fmd assigns are of first to last */
+		/*
+		 * --pbr-pids: the PIDs cxl-fmd assigns are of first to last
+		 * (fmd_pid_alloc()). Only a range that was given is checked
+		 * not to hold fm_pid: fmd_pbr_pid_map() has it in use.
+		 */
 		uint16_t pid_first, pid_last;
 		/* cleared by --no-pbr: no PBR command at all is sent */
 		bool pbr_probe;
@@ -1957,19 +2016,24 @@ struct fmd_ctx {
 		uint8_t fm_uuid[16];
 		bool fm_uuid_valid;
 		/*
-		 * The claims whose outcome was not read (claim_id of struct
-		 * fmd_pbr_switch) of switches that were being discovered,
-		 * and so were not kept: each by the endpoint and the Device
-		 * Serial Number of Identify, with the Id of its record and
-		 * what Claim Ownership returned. See fmd_pbr_claim_keep().
+		 * The claims (claim_id, claim_made of struct fmd_pbr_switch) of
+		 * switches that were being discovered and could not be
+		 * for the moment, and so were not kept: each by the
+		 * endpoint and the Device Serial Number of Identify, with
+		 * the PID it assigned and, of one whose outcome was not
+		 * read, the Id of its record ("" otherwise) and what Claim
+		 * Ownership returned. See fmd_pbr_claim_keep().
 		 */
 		struct fmd_pbr_pending {
 			struct cxlmi_endpoint *ep;
 			uint64_t serial;
 			char id[FMD_TASK_ID_LEN];
 			int rc;
+			uint16_t pid;
 		} *pending;
 		int npending;
+		/* the last assign_due of struct fmd_pbr_switch */
+		unsigned int assign_seq;
 	} pbr;
 };
 
@@ -2642,7 +2706,7 @@ void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
  *    which lists the five commands alone to any other FM, and Identify
  *    PBR Switch (5700h) sent; see incomplete and refused.
  *  - A primary FM with another UUID: FMD_PBR_OTHER.
- *  - With --pbr-manage, an FMD_PBR_UNOWNED switch is claimed
+ *  - With --pbr-manage, an FMD_PBR_UNOWNED switch that has a PID is claimed
  *    (fmd_pbr_claim()), and 0700h sent again whatever the claim returned:
  *    the switch is what that answer says, by the rules above, and the
  *    record of the claim ends on it. Still FMD_PBR_UNOWNED, the claim is
@@ -2654,21 +2718,39 @@ void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
  *    keeps the claim for it (fmd_pbr_claim_keep(), fmd_pbr_claim_take()).
  *    A record cxl-fmd stops with is left for the next start to end
  *    (fmd_journal_recover()).
+ *  - With --pbr-manage, an FMD_PBR_UNOWNED switch that has no PID is not
+ *    claimed here, and is only observed: the PID it is assigned is to be
+ *    one that no switch has, and the switches found after it in the same
+ *    pass have not said theirs yet. It is marked (assign_due) for
+ *    fmd_pbr_assign().
  *
  * Returns 0 if the switch is to be read (it is not a PBR switch, or it is
  * this FM's own and not refused), 1 if it is only to be observed
  * (fmd_pbr_observe_only()), and -EAGAIN if a command failed for the moment
- * (enum fmd_probe): then @sw is as it was, and is to be asked again.
+ * (enum fmd_probe): then @sw is as it was, but for a claim that was sent
+ * (claim_made, claim_id), and is to be asked again.
  */
 int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * Claim @sw, a switch of the topology that fmd_pbr_probe() left to be
+ * assigned a PID (assign_due), once every endpoint of the pass has been
+ * discovered, and in the order the switches were found: the claim and what follows it in fmd_pbr_probe(), from the
+ * answer the switch gave in this pass, which is not asked for again.
+ * Returns what fmd_pbr_probe() does, and 1 for a switch that is not so
+ * marked.
+ */
+int fmd_pbr_assign(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
 /*
  * A claim whose outcome fmd_pbr_probe() could not read (sw->pbr.claim_id)
  * is lost with a switch that is freed because it could not be discovered
  * for the moment, and the switch as it is found again would be claimed a
- * second time, with the record of the first still open. So the claim
- * outlives the switch, in ctx->pbr.pending, by the endpoint the switch is
- * on and its serial number:
+ * second time, with the record of the first still open. So is the PID of
+ * a claim that was read back, of a switch that could not be read after it
+ * (sw->pbr.claim_made): no switch of the topology has it then, and it is
+ * not free. So the claim outlives the switch, in ctx->pbr.pending, by the
+ * endpoint the switch is on and its serial number:
  *
  *  - fmd_pbr_claim_keep() before @sw is freed. Returns 0, also if @sw has
  *    no such claim, and -ENOMEM if the claim could not be kept: then the
@@ -2688,14 +2770,16 @@ void fmd_pbr_cleanup(struct fmd_ctx *ctx);
  * PBR Component as last read (sw->pbr.id) shows none: Claim Ownership
  * (0701h), Operation "00h = Register Primary FM and assign PID" (CXL r4.0
  * Table 8-304), with the FM PID of --fm-pid, the FM UUID, and as Assigned
- * PID the PID the switch has, which it keeps. It is sent along the
- * switch's path, after its record (fmd_journal_pbr_claim()) is synced.
+ * PID the PID the switch has, which it keeps; for a switch that has none,
+ * the lowest PID of --pbr-pids that is not in use (fmd_pbr_pid_map(),
+ * fmd_pid_alloc()). It is sent along the switch's path, after its record
+ * (fmd_journal_pbr_claim()) is synced.
  *
  * Nothing is sent, and nothing recorded: without --pbr-manage; to a
  * switch with a primary FM, or reached through no endpoint (a mock's);
- * with no FM UUID, no FM PID or no journal; to a switch with no PID, as
- * cxl-fmd assigns none yet; to one whose PID is the FM's; and if the
- * record cannot be synced.
+ * with no FM UUID, no FM PID or no journal; to a switch whose PID is the
+ * FM's, or is in use elsewhere in the fabric; to one with no PID when no
+ * PID of --pbr-pids is free; and if the record cannot be synced.
  *
  * Returns 0 if the claim was sent: @id (of @len bytes, FMD_TASK_ID_LEN)
  * is then its record and *@cmd_rc what libcxlmi returned. That is not
@@ -2708,6 +2792,41 @@ void fmd_pbr_cleanup(struct fmd_ctx *ctx);
  */
 int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 		  size_t len, int *cmd_rc);
+
+/*
+ * The PIDs in use in the fabric, as far as cxl-fmd has seen, into @map:
+ *  - FFFh, which is no PID, and the PID of --fm-pid: "FMs connected to a
+ *    PBR switch via an MCTP-based CCI also consume a PID" (CXL r4.0
+ *    Section 7.7.6.5);
+ *  - of every PBR switch of the topology, what Identify PBR Component
+ *    (0700h, Table 8-303) gave last: its PID and the PIDs of its primary
+ *    and secondary FM;
+ *  - the PID a claim assigned, of each switch that has not been read
+ *    since: a claim whose outcome is not known, or a switch that could
+ *    not be read after it (claim_id, claim_made and claim_pid of struct
+ *    fmd_pbr_switch, and ctx->pbr.pending);
+ *  - the Bound PID of every vPPB that is bound to one (5201h).
+ * With @but, a switch that need not be in the topology, the PIDs in use
+ * elsewhere than as the PID of @but: not its own PID nor that of a claim
+ * of it, and the PIDs of the FMs it names.
+ *
+ * The PIDs of what cxl-fmd does not read are not in it: those behind a
+ * switch that is not this FM's, or that is not reached.
+ */
+void fmd_pbr_pid_map(struct fmd_ctx *ctx, struct fmd_pid_map *map,
+		     const struct fmd_switch *but);
+
+/*
+ * Mark each PBR switch of the topology whose PID is in use elsewhere as
+ * well (fmd_pbr_pid_map() but the switch): the PID of another switch, as
+ * fabrics that were initialized statically, or by different FMs, can
+ * have; of an FM; or one a vPPB is bound to. Each such switch is marked
+ * (pbr.pid_conflict), with a warning when that is new, and nothing is
+ * sent: which of them is to have another PID is not cxl-fmd's to tell
+ * here. Called when the topology was discovered, and at every re-scan.
+ * Returns how many switches are marked.
+ */
+int fmd_pbr_pid_conflicts(struct fmd_ctx *ctx);
 
 /*
  * A switch cxl-fmd only observes: a PBR switch whose primary FM it is not,

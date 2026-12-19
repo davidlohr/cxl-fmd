@@ -2805,6 +2805,54 @@ static void endpoint_retry_drop(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	}
 }
 
+/* The switch that said first that it has no PID, first */
+static int assign_due_cmp(const void *a, const void *b)
+{
+	const struct fmd_switch *x = *(struct fmd_switch *const *)a;
+	const struct fmd_switch *y = *(struct fmd_switch *const *)b;
+
+	return x->pbr.assign_due < y->pbr.assign_due ? -1 :
+	       x->pbr.assign_due > y->pbr.assign_due;
+}
+
+/*
+ * Claim the switches that have no PID and no primary FM, which assigns
+ * each a PID (fmd_pbr_assign()): once every endpoint has been discovered,
+ * and every switch that is found has said the PID it has, so that none of
+ * them is given the PID of another; in the order they were found. So is
+ * one of an earlier pass that is claimed again, as one whose claim failed.
+ */
+static void assign_pids(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp;
+	struct fmd_switch **due;
+	int n = 0;
+
+	/* reading a switch adds to the topology */
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH)
+		n += fmd_to_switch(comp)->pbr.assign_due != 0;
+	if (!n)
+		return;
+	due = calloc(n, sizeof(*due));
+	if (!due) {
+		fmd_err(ctx, "out of memory: the switches with no PID are not "
+			"claimed before the next re-scan");
+		return;
+	}
+	n = 0;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (fmd_to_switch(comp)->pbr.assign_due)
+			due[n++] = fmd_to_switch(comp);
+	}
+	/* as they were found: which is assigned which PID is not left to chance */
+	qsort(due, n, sizeof(*due), assign_due_cmp);
+	for (int i = 0; i < n; i++) {
+		if (!fmd_pbr_assign(ctx, due[i]))
+			switch_set_up(ctx, due[i]);
+	}
+	free(due);
+}
+
 /*
  * Discover the endpoints that have not been. An endpoint whose Identify
  * fails stays unknown and is asked again the next time: "Retry Required"
@@ -2932,6 +2980,7 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 	}
 	free(found);
 
+	assign_pids(ctx);
 	return count;
 }
 
@@ -3169,6 +3218,9 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SLD)
 		fmd_sld_partition_refresh(ctx, fmd_to_sld(comp));
 
+	/* PIDs as the switches say them now, and those found now */
+	fmd_pbr_pid_conflicts(ctx);
+
 	added = ctx->topology.added - added;
 	removed = ctx->topology.removed - removed;
 	if (added || removed)
@@ -3195,6 +3247,9 @@ int fmd_discover(struct fmd_ctx *ctx)
 	count = discover_new_endpoints(ctx);
 	if (count < 0)
 		return -1;
+
+	/* a PID that two of what was found have */
+	fmd_pbr_pid_conflicts(ctx);
 
 	/*
 	 * If no hosts were discovered (no switches with VCS), create a default
