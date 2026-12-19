@@ -1,0 +1,321 @@
+/* SPDX-License-Identifier: LGPL-2.1 */
+/*
+ * A PBR fabric for the tests: several PBR switches behind one libcxlmi
+ * mock endpoint, which is the CCI of the first of them (the root).
+ *
+ * The endpoint's request handler (cxlmi_mock_set_handler()) gives every
+ * command to the simulator, which finds the switch the command's tunnel
+ * leads to, as a fabric would carry it there, and answers as that switch.
+ * A response is written byte by byte from the payload tables of the CXL
+ * specification (r4.0 table numbers are given in pbr-sim.c), not with
+ * libcxlmi's structures.
+ *
+ * What it models:
+ *
+ * - Ownership, and what a component answers an FM that is not its primary
+ *   FM (Section 7.7.12.2 step 1): Identify, Get Supported Logs, Get Log,
+ *   Identify PBR Component and Claim Ownership, and Unsupported for
+ *   everything else, Fabric Crawl Out included, so that nothing is reached
+ *   through such a switch. The FM that sends is known by a UUID
+ *   (sim_set_fm()): there is one FM under test.
+ * - Claim Ownership (0701h) and its Invalid Input rules (Section
+ *   8.2.10.8.2).
+ * - PIDs: of a switch (0700h) and of its ports (5703h).
+ * - Fabric Ports and the links between them, and what each end received
+ *   from the other in its latest Link Partner Info VDM (5702h).
+ * - DRTs (5707h for their descriptors). A hop by PID is walked through
+ *   them switch by switch, and so is the way back of the reply.
+ * - The limit of two layers of tunnelling (Section 7.7.13.2).
+ * - Faults: the Nth request of an opcode to a switch is dropped, or its
+ *   reply is, or it is answered a return code.
+ *
+ * What it does not: RGTs (a switch has none), Configure PID Assignment,
+ * Get/Set DRT and PID bindings (the commits that send those commands add
+ * them), the non-PBR commands of a switch, GFDs, and hops made with the
+ * Tunnel Management Command (5300h). A Fabric Crawl Out (5701h) sent as a
+ * command of its own, not as a hop of a tunnel, is not unwrapped either.
+ *
+ * The tunnel of a request is never read. The simulator makes the tunnels
+ * of the paths a request could have come along, with fmd_path_tunnel(),
+ * and compares each whole with the request's (memcmp()): see sim_handle().
+ */
+#ifndef FMD_TESTS_PBR_SIM_H
+#define FMD_TESTS_PBR_SIM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <libcxlmi.h>
+#include <cxlmi/test.h>
+
+#include "cxl-fmd.h"
+
+#define SIM_MAX_SWITCHES 8
+#define SIM_MAX_PORTS    16	/* of one switch */
+#define SIM_MAX_DRTS     4	/* of one switch */
+#define SIM_DRT_ENTRIES  4096	/* "A DRT has 4096 entries", Section 7.7.6.3 */
+#define SIM_MAX_FAULTS   8
+#define SIM_LOG_MAX      512
+#define SIM_LOG_PAYLOAD  32
+
+#define SIM_PID_NONE     0x0FFF
+#define SIM_ANY          (-1)
+
+/*
+ * "Components shall terminate the processing of a request that includes
+ * more than two layers of tunneling and provide an Unsupported return
+ * code" (Section 7.7.13.2).
+ */
+#define SIM_MAX_LAYERS   2
+
+/* What a port is: the Target Type of its PID target (Table 7-122) */
+enum sim_port_type {
+	SIM_PORT_FABRIC = 0,
+	SIM_PORT_HOST_EDGE = 1,
+	SIM_PORT_DS_EDGE = 2,
+};
+
+/* Entry Type of a DRT entry (Table 7-133) */
+enum sim_drt_type {
+	SIM_DRT_INVALID = 0,
+	SIM_DRT_PORT = 1,
+	SIM_DRT_RGT = 2,
+};
+
+struct sim_drt_entry {
+	uint8_t type;		/* enum sim_drt_type */
+	uint8_t target;		/* the physical port number, for SIM_DRT_PORT */
+};
+
+/* What a port received in the latest Link Partner Info VDM (7.7.11.5.1) */
+struct sim_link_partner {
+	bool valid;		/* one was received */
+	uint8_t far_port;
+	uint16_t pid;		/* of the port that sent it */
+	uint8_t id[16];		/* first 16 bytes of the sender's Identify */
+	uint8_t primary[16];	/* all 0s if no primary FM is registered */
+	uint8_t secondary[16];
+};
+
+struct sim_port {
+	uint8_t num;
+	uint8_t type;		/* enum sim_port_type */
+	uint8_t vcs;		/* VCS ID of a Host Edge Port */
+	uint8_t drt;		/* the DRT the port uses for what comes in */
+	uint16_t pid;		/* SIM_PID_NONE if unassigned */
+	int peer_sw;		/* the switch on the far end, -1 if none */
+	uint8_t peer_port;
+	bool up;		/* the link is up */
+	struct sim_link_partner lp;
+};
+
+struct sim_switch {
+	/* Identify (0001h) */
+	uint16_t vendor, device, subsys_vendor, subsys;
+	uint64_t serial;
+	uint8_t msg_size;	/* Maximum Supported Message Size, as 2^n */
+
+	/* Identify PBR Component (0700h) */
+	uint16_t pid;
+	uint16_t primary_pid;	/* SIM_PID_NONE if no primary FM */
+	uint8_t primary_uuid[16];
+	uint16_t secondary_pid;
+	uint8_t secondary_uuid[16];
+
+	/* Identify PBR Switch (5700h) */
+	uint64_t gae_map;
+	uint8_t ndrts;		/* 1 to SIM_MAX_DRTS */
+	uint8_t modes;
+
+	int nports;
+	struct sim_port port[SIM_MAX_PORTS];
+	struct sim_drt_entry drt[SIM_MAX_DRTS][SIM_DRT_ENTRIES];
+
+	unsigned int requests;	/* commands that reached it and passed the gate
+				 * and the faults */
+	unsigned int refused;	/* commands it answered Unsupported as it is not
+				 * the sender's */
+};
+
+/* What sim_fault() does to a request */
+enum sim_fault_action {
+	SIM_FAULT_DROP,		/* lost before the switch has it: nothing is
+				 * done, and there is no reply */
+	SIM_FAULT_DROP_REPLY,	/* carried out, and the reply is lost */
+	SIM_FAULT_RC,		/* not carried out: answered a return code */
+};
+
+struct sim_fault {
+	bool set;
+	int sw;			/* a switch, or SIM_ANY */
+	uint16_t opcode;
+	unsigned int nth;	/* from 1 */
+	unsigned int seen;
+	int action;		/* enum sim_fault_action */
+	uint16_t rc;
+};
+
+/* Where a request sent along a path ends */
+enum sim_reach {
+	SIM_REACHED,		/* at a switch, and its reply comes back */
+	SIM_OVER_LIMIT,		/* more than SIM_MAX_LAYERS hops: Unsupported */
+	SIM_GATED,		/* a hop is through a switch that is not the
+				 * sender's: Unsupported */
+	SIM_NO_PORT,		/* a hop out a port that is no PBR link:
+				 * Invalid Input */
+	SIM_NO_ENTRY,		/* a hop to a PID with no valid entry in the
+				 * DRT: Invalid Input */
+	SIM_DROPPED,		/* a hop to a PID that a later switch does not
+				 * route: no reply */
+	SIM_NO_RETURN,		/* at a switch, but its reply, or a refusal on
+				 * the way, is not routed back: no reply */
+	SIM_HOP_UNKNOWN,	/* a hop of a kind that is not modelled */
+};
+
+/* A request, as the simulator saw it */
+struct sim_log_entry {
+	unsigned int seq;	/* the command's number at the endpoint */
+	uint16_t opcode;
+	bool matched;		/* its tunnel is one of a path looked for */
+	struct fmd_path path;	/* that path */
+	int reach;		/* enum sim_reach */
+	int sw;			/* the switch it reached, -1 if none */
+	bool replied;		/* false: no reply */
+	uint16_t rc;		/* the reply's return code */
+	size_t payload_size;
+	uint8_t payload[SIM_LOG_PAYLOAD]; /* the start of the request's */
+};
+
+struct sim_fabric {
+	struct cxlmi_endpoint *ep;
+	uint8_t fm_uuid[16];	/* the FM that sends the requests */
+
+	int nsw;
+	struct sim_switch sw[SIM_MAX_SWITCHES];	/* sw[0] is the endpoint's */
+
+	struct sim_fault fault[SIM_MAX_FAULTS];
+
+	/* counters of requests */
+	unsigned int handled;
+	unsigned int unmatched;	/* a tunnel of no path looked for: Unsupported */
+	unsigned int over_limit;
+	unsigned int gated;	/* refused on the way, by a switch not ours */
+	unsigned int invalid;	/* SIM_NO_PORT and SIM_NO_ENTRY */
+	unsigned int lost;	/* no reply, for a route or for a fault */
+	unsigned int unmodelled; /* an opcode the simulator has not: Unsupported */
+	unsigned int faults;	/* faults that fired */
+
+	/* the first SIM_LOG_MAX requests; nlog counts on past that */
+	unsigned int nlog;
+	struct sim_log_entry log[SIM_LOG_MAX];
+
+	uint64_t routed[SIM_DRT_ENTRIES / 64]; /* DPIDs a DRT entry was set for */
+	uint8_t rsp[0x4000];	/* the reply's payload */
+};
+
+/*
+ * A fabric of no switches behind @ep, whose requests it answers from then
+ * on, sent by the FM with @fm_uuid. NULL if there is no memory.
+ */
+struct sim_fabric *sim_new(struct cxlmi_endpoint *ep,
+			   const uint8_t fm_uuid[16]);
+
+/* @ep answers from its queued responses again; frees the fabric */
+void sim_free(struct sim_fabric *sim);
+
+/* The requests are from the FM with @fm_uuid from now on */
+void sim_set_fm(struct sim_fabric *sim, const uint8_t fm_uuid[16]);
+
+/*
+ * Add a switch with @serial: no PID, no FM, no ports, one DRT with no
+ * valid entry. The first one added is the endpoint's. Returns its index,
+ * -1 if there is no room.
+ */
+int sim_add_switch(struct sim_fabric *sim, uint64_t serial);
+
+/*
+ * Add port @num of @type to switch @sw: no PID, no link, on DRT 0.
+ * Returns the port, NULL if there is no room, no such switch, or the
+ * switch has the port. A switch has the ports it is given, in that order,
+ * as its PID targets (5703h): Target ID n is the nth port.
+ */
+struct sim_port *sim_add_port(struct sim_fabric *sim, int sw, uint8_t num,
+			      enum sim_port_type type);
+
+/* Port @num of switch @sw, NULL if it has none */
+struct sim_port *sim_port(struct sim_fabric *sim, int sw, uint8_t num);
+
+/*
+ * A link, which is up, between Fabric Port @pa of switch @a and Fabric
+ * Port @pb of switch @b. Returns 0, -1 if either is not a Fabric Port with
+ * no link.
+ */
+int sim_link(struct sim_fabric *sim, int a, uint8_t pa, int b, uint8_t pb);
+
+/*
+ * The link of port @num of switch @sw goes down or comes up, at both
+ * ends. A port keeps what it received over a link that is down: 5702h
+ * reads "the latest" VDM (Section 7.7.13.3).
+ */
+void sim_link_set(struct sim_fabric *sim, int sw, uint8_t num, bool up);
+
+/*
+ * Give switch @sw the PID @pid and the primary FM @fm_pid, @fm_uuid, as a
+ * Claim Ownership would have; @fm_pid SIM_PID_NONE for no primary FM
+ * (@fm_uuid may then be NULL). The secondary FM is as it was.
+ */
+void sim_own(struct sim_fabric *sim, int sw, uint16_t pid, uint16_t fm_pid,
+	     const uint8_t *fm_uuid);
+
+/* The PID of port @num of switch @sw becomes @pid */
+void sim_port_pid(struct sim_fabric *sim, int sw, uint8_t num, uint16_t pid);
+
+/*
+ * Give switch @sw @ndrts DRTs (1 to SIM_MAX_DRTS). Returns 0, -1 if it
+ * cannot have that many, or a port uses one it would lose.
+ */
+int sim_set_drts(struct sim_fabric *sim, int sw, int ndrts);
+
+/* Port @num of switch @sw uses DRT @drt. Returns 0 or -1. */
+int sim_port_drt(struct sim_fabric *sim, int sw, uint8_t num, int drt);
+
+/*
+ * Entry @dpid of DRT @drt of switch @sw: of @type (enum sim_drt_type), to
+ * @target. Returns 0, -1 if there is no such entry.
+ */
+int sim_drt_set(struct sim_fabric *sim, int sw, int drt, uint16_t dpid,
+		uint8_t type, uint8_t target);
+
+/*
+ * The next @nth-th request (from 1) with @opcode that reaches switch @sw
+ * (SIM_ANY for whichever) is treated as @action says; @rc is the return
+ * code for SIM_FAULT_RC. It counts the requests that would have been
+ * carried out: not those refused by the gate. A fault fires once. Returns
+ * 0, -1 if there is no room for one more.
+ */
+int sim_fault(struct sim_fabric *sim, int sw, uint16_t opcode,
+	      unsigned int nth, enum sim_fault_action action, uint16_t rc);
+
+/*
+ * Where a request the FM sends along @path ends, with the fabric as it
+ * is. The switch it reaches is in @sw if that is not NULL, for SIM_REACHED
+ * and for SIM_NO_RETURN when the request itself got there; -1 otherwise.
+ * Nothing is counted or logged.
+ */
+enum sim_reach sim_route(const struct sim_fabric *sim,
+			 const struct fmd_path *path, int *sw);
+
+/*
+ * The switch a message from the CCI of switch @from to the PID @dpid ends
+ * at, as the DRTs route it: DRT 0 where it starts, and at each switch
+ * after that the DRT of the port it came in. -1 if the first switch has no
+ * valid entry for it, -2 if it is dropped further on (no valid entry, a
+ * port that is no link, or a loop).
+ */
+int sim_walk(const struct sim_fabric *sim, int from, uint16_t dpid);
+
+/* The log entry of the last request, NULL if none is kept */
+const struct sim_log_entry *sim_last(const struct sim_fabric *sim);
+
+#endif /* FMD_TESTS_PBR_SIM_H */

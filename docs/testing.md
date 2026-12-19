@@ -98,7 +98,7 @@ meson test -C build --list
 | `redfish` | redfish-endpoints | Basic endpoint accessibility | pytest |
 | `api` | topology-inventory, pbr-fabric, orchestration, tasks, hot-removal, event-logs, concurrency, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
 | `security` | fuzzing, adversarial | Input fuzzing and security tests | pytest, requests |
-| `unit` | discovery, mock-topologies, manpage, lock-file, journal, pbr-options, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), the checks of the mock topologies, the man page against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
+| `unit` | discovery, pbr-sim, mock-topologies, manpage, lock-file, journal, pbr-options, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), its PBR fabric simulator (`discovery-tests pbr-sim`, skipped with a libcxlmi whose mock has no request handler), the checks of the mock topologies, the man page against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
 | `validator` | redfish-validator-sld, redfish-validator-mld, redfish-validator-event-logs, redfish-validator-hot-removal, redfish-validator-dcd, redfish-validator-dcd-perhost, redfish-validator-degraded, redfish-validator-all, redfish-protocol-validator | The DMTF Redfish Service Validator over `single-sld.json`, `mld-device.json`, `event-logs.json` (a switch, its VCSs, connections, tasks and log services), `hot-removal.json` after a device with a connection has been pulled out, `dcd-device.json`, `dcd-shared-perhost.json`, `degraded-device.json` (`Status.Conditions` and the `CxlHealth` registry), and (`redfish-validator-all`) every other topology in `mock/` and `mock/unit/`. Oem extensions are checked (no `--nooemcheck`), against cxl-fmd's Oem schema `Cxl_v1.xml`, which the validator fetches from `/redfish/v1/Schemas` through `$metadata` (the copy it saves in `schema/dmtf/csdl` is removed after each run). A run fails on any `FAIL`, and on any `WARN` but the deprecated `TemporaryThroughputReductionSupported` cxl-fmd still serves: the validator reports a bad Oem extension only as a `WARN`. `redfish-protocol-validator` runs the DMTF Redfish-Protocol-Validator over every topology in `mock/` and `mock/unit/` (see "DMTF Redfish-Protocol-Validator") | pytest, `.venv-validator` |
 
 ### Test Timeouts
@@ -155,6 +155,71 @@ Limits, from the libcxlmi mock endpoint:
 - A queued response is used once. A command the code sends twice needs two
   responses; one that has none gets "Unsupported".
 - It keeps only the last command it received.
+
+### The PBR fabric simulator
+
+A fabric of several PBR switches cannot be answered from a queue: what a
+switch answers depends on who owns it, and whether a command reaches it at
+all depends on the tunnel it is sent through and on the routes the fabric
+manager has written so far. `tests/pbr-sim.c` is such a fabric behind one
+mock endpoint, as the endpoint's request handler
+(`cxlmi_mock_set_handler()`, in libcxlmi's `cxlmi/test.h`). Its tests are in
+`tests/discovery-tests.c` too, and run with an argument:
+
+```bash
+meson test -C build pbr-sim
+./build/tests/discovery-tests pbr-sim
+```
+
+They need a libcxlmi whose mock endpoint has a request handler. With one that
+has not, `meson setup` prints a warning, `tests/pbr-sim.c` is left out of the
+build, and the test is reported as skipped (exit status 77), not as passed.
+`meson setup` looks for the declaration in the header of the libcxlmi
+subproject, which is not built yet when it asks.
+
+What the simulator models, each from the CXL r4.0 text it names:
+
+- **Ownership** (Section 7.7.12.2): a switch whose primary FM is not the one
+  that sends answers Identify, Get Supported Logs, Get Log (a Command Effects
+  Log of those five commands), Identify PBR Component and Claim Ownership,
+  and Unsupported for everything else. Nor does it carry a command
+  further: Fabric Crawl Out is not one of the five.
+- **Claim Ownership** (0701h, Section 8.2.10.8.2): the four operations and
+  each Invalid Input condition.
+- **PIDs**, of a switch (0700h) and of its ports (5703h), and the DRT
+  descriptors (5707h) with the ports that use each DRT.
+- **Fabric Ports and links**: what each end received in the latest Link
+  Partner Info VDM (5702h), sent again when something in it changes and not
+  over a link that is down.
+- **Where a request ends.** The tunnel of a request is never read: the
+  simulator makes the libcxlmi tunnel of each path a request could have come
+  along (`fmd_path_tunnel()`) and compares it whole with the request's. A
+  hop out a port (Fabric Crawl Out, Target Type 0) ends at the switch on the
+  far end of the link; a hop to a PID (Target Type 1) is walked through the
+  DRTs, DRT 0 at the switch that sends and the DRT of the ingress port at
+  each switch after it. A request of more than two hops is answered
+  Unsupported (Section 7.7.13.2).
+- **Faults**: the Nth request of an opcode to a switch is dropped, or carried
+  out with its reply dropped, or answered a return code.
+
+Where the specification leaves something open the simulator takes a choice of
+its own, listed at the top of `tests/pbr-sim.c`. The ones a test of cxl-fmd
+can depend on: a hop out a port that is not a PBR link fails with Invalid
+Input, as one out a port that does not exist; a hop to a PID with no valid
+entry in the DRT of the switch that is asked fails with Invalid Input, and a
+message a later switch cannot route is dropped, so the command times out; and
+the reply to a hop by PID is routed back to the PID of the switch that sent
+it, so a route that leads there and not back gives a command that is carried
+out and never answered.
+
+Not modelled yet: RGTs, Configure PID Assignment (5704h), Get and Set DRT
+(5708h, 5709h; a test sets DRT entries with `sim_drt_set()`), PID bindings
+(5705h, 5706h), the non-PBR commands of a switch, GFDs, and hops made with
+the Tunnel Management Command (5300h). A command the simulator does not have
+is answered Unsupported and counted, and so is a request whose tunnel is no
+path it looks for. The tests so far are the simulator's own, which send
+commands with libcxlmi: no test runs cxl-fmd's discovery on a simulated
+fabric yet.
 
 ## Mock Topologies
 

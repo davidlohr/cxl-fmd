@@ -14,6 +14,10 @@
  * Limits of the mock endpoint: it matches on the opcode alone, and it only
  * keeps the last command it received, so the tunnel a command is sent
  * through can be checked for that last command only.
+ *
+ * Run with the argument "pbr-sim", the tests are instead those on a PBR
+ * fabric of several switches that the simulator of pbr-sim.c answers for:
+ * see main().
  */
 #define _GNU_SOURCE	/* nftw() */
 #include <inttypes.h>
@@ -45,6 +49,9 @@
 
 #include "cxl-fmd.h"
 #include "mock.h"
+#ifdef FMD_HAVE_MOCK_HANDLER
+#include "pbr-sim.h"
+#endif
 
 static int failures, checks;
 
@@ -23639,9 +23646,1154 @@ static void test_mock_ds_es_host(void)
 	       before);
 }
 
-int main(void)
+#ifdef FMD_HAVE_MOCK_HANDLER
+/*
+ * The PBR fabric simulator (tests/pbr-sim.c), tested on its own: commands
+ * are sent with libcxlmi, as cxl-fmd sends them, to a mock endpoint the
+ * simulator answers for. These tests, and those of cxl-fmd on a simulated
+ * fabric, need a libcxlmi whose mock has a request handler.
+ */
+
+#define SIM_SERIAL 0x7f00ULL	/* of switch 0; switch n has SIM_SERIAL + n */
+#define SIM_PID    0x010	/* of switch 0 where it has one; so on */
+#define SIM_FM_PID 0x001
+
+/*
+ * @n switches in a line: Fabric Port 5 of each is linked to Fabric Port 4
+ * of the next. Each has a Host Edge Port 0 and a Downstream Edge Port 8
+ * too, and the Fabric Port 4 of the first has no link. None has a PID or
+ * an FM.
+ */
+static struct sim_fabric *sim_line(struct cxlmi_endpoint *ep, int n)
+{
+	struct sim_fabric *sim = sim_new(ep, pbr_our_uuid);
+
+	if (!sim) {
+		printf("FAIL  cannot make a simulated fabric\n");
+		exit(1);
+	}
+	for (int i = 0; i < n; i++) {
+		int sw = sim_add_switch(sim, SIM_SERIAL + i);
+
+		if (sw != i ||
+		    !sim_add_port(sim, sw, 0, SIM_PORT_HOST_EDGE) ||
+		    !sim_add_port(sim, sw, 4, SIM_PORT_FABRIC) ||
+		    !sim_add_port(sim, sw, 5, SIM_PORT_FABRIC) ||
+		    !sim_add_port(sim, sw, 8, SIM_PORT_DS_EDGE) ||
+		    (i && sim_link(sim, i - 1, 5, i, 4))) {
+			printf("FAIL  cannot make a simulated switch\n");
+			exit(1);
+		}
+	}
+	return sim;
+}
+
+/* every switch of @sim is the test FM's, with the PID SIM_PID + its index */
+static void sim_own_all(struct sim_fabric *sim)
+{
+	for (int i = 0; i < sim->nsw; i++)
+		sim_own(sim, i, SIM_PID + i, SIM_FM_PID, pbr_our_uuid);
+}
+
+/* Identify (0001h) along @ti: what it returns, and the serial number */
+static int sim_serial(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
+		      uint64_t *serial)
+{
+	struct cxlmi_cmd_identify_rsp id;
+	int rc = cxlmi_cmd_identify(ep, ti, &id);
+
+	*serial = rc ? 0 : id.serial_num;
+	return rc;
+}
+
+/* whether Identify along @ti is answered by switch @sw of the fabric */
+static bool sim_reaches(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
+			int sw)
+{
+	uint64_t serial;
+
+	return !sim_serial(ep, ti, &serial) && serial == SIM_SERIAL + sw;
+}
+
+/* a command with no reply: what a timeout is to libcxlmi */
+static bool sim_no_reply(int rc)
+{
+	return rc == -1 && errno == ETIMEDOUT;
+}
+
+/* the opcodes of the CEL of the component along @ti; returns how many, -1 */
+static int sim_cel(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
+		   uint16_t *opcodes, int max)
+{
+	static const uint8_t cel_uuid[16] = {
+		0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
+		0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
+	};
+	uint8_t buf[8 + CXLMI_MAX_SUPPORTED_LOGS * 0x14];
+	struct cxlmi_cmd_get_supported_logs_rsp *logs = (void *)buf;
+	struct cxlmi_cmd_get_log_cel_rsp cel[64];
+	struct cxlmi_cmd_get_log_req req = { 0 };
+	int n;
+
+	if (cxlmi_cmd_get_supported_logs(ep, ti, logs) ||
+	    logs->num_supported_log_entries != 1 ||
+	    memcmp(logs->entries[0].uuid, cel_uuid, 16) ||
+	    logs->entries[0].log_size % 4 ||
+	    logs->entries[0].log_size > sizeof(cel))
+		return -1;
+	n = logs->entries[0].log_size / 4;
+	if (n > max)
+		return -1;
+	memcpy(req.uuid, cel_uuid, 16);
+	req.length = logs->entries[0].log_size;
+	if (cxlmi_cmd_get_log_cel(ep, ti, &req, cel))
+		return -1;
+	for (int i = 0; i < n; i++)
+		opcodes[i] = cel[i].opcode;
+	return n;
+}
+
+static bool sim_cel_has(const uint16_t *opcodes, int n, uint16_t opcode)
+{
+	for (int i = 0; i < n; i++)
+		if (opcodes[i] == opcode)
+			return true;
+	return false;
+}
+
+/* Claim Ownership (0701h) along @ti */
+static int sim_claim(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
+		     uint8_t op, uint16_t fm_pid, const uint8_t *uuid,
+		     uint16_t pid, struct cxlmi_cmd_claim_ownership_rsp *rsp)
+{
+	struct cxlmi_cmd_claim_ownership_req req = {
+		.operation = op,
+		.fm_pid = fm_pid,
+		.assigned_pid = pid,
+	};
+	struct cxlmi_cmd_claim_ownership_rsp ignored;
+
+	if (uuid)
+		memcpy(req.uuid, uuid, sizeof(req.uuid));
+	return cxlmi_cmd_claim_ownership(ep, ti, &req, rsp ? rsp : &ignored);
+}
+
+/*
+ * What a component answers an FM that is not its primary FM (CXL r4.0
+ * Section 7.7.12.2 step 1), and what it answers once it is.
+ */
+static void test_sim_gate(void)
+{
+	static const uint16_t five[] = {
+		0x0001, 0x0400, 0x0401, 0x0700, 0x0701
+	};
+	uint8_t tbuf[4 + 4 * 0x27], lbuf[4 + 0x36], lreq[2] = { 1, 5 };
+	struct cxlmi_cmd_fmapi_get_pid_target_list_req treq = { 0, 4 };
+	struct cxlmi_cmd_fmapi_get_table_descriptors_req dreq = { 0, 4 };
+	struct cxlmi_cmd_identify_pbr_component_rsp pc;
+	struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ps;
+	struct cxlmi_cmd_identify_rsp id;
+	int before = failures, n, rc[4];
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint16_t cel[64];
+
+	for (int mode = 0; mode < 2; mode++) {
+		/* mode 0: no primary FM; mode 1: another FM's */
+		ctx = new_ctx();
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		if (mode)
+			sim_own(sim, 0, 0x020, 0x003, pbr_other_uuid);
+
+		/* Identify, Table 8-216 */
+		memset(&id, 0xa5, sizeof(id));
+		n = cxlmi_cmd_identify(ep, CXLMI_NO_TUNNEL, &id);
+		CHECK(!n && id.vendor_id == sim->sw[0].vendor &&
+		      id.device_id == sim->sw[0].device &&
+		      id.serial_num == SIM_SERIAL && id.component_type == 0 &&
+		      id.max_msg_size >= 8 && id.max_msg_size <= 10,
+		      "mode %d: Identify %d: serial %llx, type %u, size 2^%u",
+		      mode, n, (unsigned long long)id.serial_num,
+		      id.component_type, id.max_msg_size);
+
+		/* Identify PBR Component, Table 8-303 */
+		memset(&pc, 0xa5, sizeof(pc));
+		n = cxlmi_cmd_identify_pbr_component(ep, CXLMI_NO_TUNNEL, &pc);
+		if (mode)
+			CHECK(!n && pc.pid == 0x020 &&
+			      pc.primary_fm_pid == 0x003 &&
+			      !memcmp(pc.primary_fm_uuid, pbr_other_uuid, 16) &&
+			      pc.secondary_fm_pid == 0xfff,
+			      "mode 1: 0700h %d: PID %03xh, primary %03xh, secondary %03xh",
+			      n, pc.pid, pc.primary_fm_pid,
+			      pc.secondary_fm_pid);
+		else
+			CHECK(!n && pc.pid == 0xfff &&
+			      pc.primary_fm_pid == 0xfff &&
+			      pc.secondary_fm_pid == 0xfff,
+			      "mode 0: 0700h %d: PID %03xh, primary %03xh, secondary %03xh",
+			      n, pc.pid, pc.primary_fm_pid,
+			      pc.secondary_fm_pid);
+
+		/* "the CEL shall only advertise the commands in the above list" */
+		n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+		CHECK(n == 5, "mode %d: a CEL of %d commands, not 5", mode, n);
+		for (int i = 0; i < 5 && n == 5; i++)
+			CHECK(sim_cel_has(cel, n, five[i]),
+			      "mode %d: the CEL has no %04xh", mode, five[i]);
+
+		/* "All other commands shall fail with Unsupported" */
+		rc[0] = cxlmi_cmd_fmapi_identify_pbr_switch(ep, CXLMI_NO_TUNNEL,
+							    &ps);
+		rc[1] = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep,
+				CXLMI_NO_TUNNEL, (void *)lreq, (void *)lbuf);
+		rc[2] = cxlmi_cmd_fmapi_get_pid_target_list(ep, CXLMI_NO_TUNNEL,
+							    &treq, (void *)tbuf);
+		rc[3] = cxlmi_cmd_fmapi_get_table_descriptors(ep,
+				CXLMI_NO_TUNNEL, &dreq, (void *)tbuf);
+		for (int i = 0; i < 4; i++)
+			CHECK(rc[i] == CXLMI_RET_UNSUPPORTED,
+			      "mode %d: command %d of the PBR Switch set: %d, not Unsupported",
+			      mode, i, rc[i]);
+		CHECK(sim->sw[0].refused == 4 && sim->sw[0].requests == 4 &&
+		      !sim->unmatched && !sim->unmodelled,
+		      "mode %d: %u refused, %u carried out, %u unmatched, %u unmodelled",
+		      mode, sim->sw[0].refused, sim->sw[0].requests,
+		      sim->unmatched, sim->unmodelled);
+
+		/* nor is a command carried through it: Fabric Crawl Out is one */
+		{
+			DEFINE_CXLMI_TUNNEL(out, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+			uint64_t serial;
+
+			n = sim_serial(ep, &out, &serial);
+			CHECK(n == CXLMI_RET_UNSUPPORTED && sim->gated == 1 &&
+			      !sim->sw[1].requests && !sim->sw[1].refused,
+			      "mode %d: Identify out port 5: %d, %u gated, %u at the far switch",
+			      mode, n, sim->gated, sim->sw[1].requests);
+		}
+
+		if (mode) {
+			/* a claim of what is another's: Invalid Input, and no more */
+			n = sim_claim(ep, CXLMI_NO_TUNNEL, 0, SIM_FM_PID,
+				      pbr_our_uuid, SIM_PID, NULL);
+			rc[0] = cxlmi_cmd_fmapi_identify_pbr_switch(ep,
+					CXLMI_NO_TUNNEL, &ps);
+			CHECK(n == CXLMI_RET_INPUT &&
+			      rc[0] == CXLMI_RET_UNSUPPORTED &&
+			      sim->sw[0].pid == 0x020,
+			      "mode 1: a claim %d, then 5700h %d, PID %03xh",
+			      n, rc[0], sim->sw[0].pid);
+		} else {
+			DEFINE_CXLMI_TUNNEL(out, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+
+			/* its primary FM is answered the rest */
+			n = sim_claim(ep, CXLMI_NO_TUNNEL, 0, SIM_FM_PID,
+				      pbr_our_uuid, SIM_PID, NULL);
+			memset(&ps, 0xa5, sizeof(ps));
+			rc[0] = cxlmi_cmd_fmapi_identify_pbr_switch(ep,
+					CXLMI_NO_TUNNEL, &ps);
+			CHECK(!n && !rc[0] && ps.num_drts == 1 && !ps.num_rgts,
+			      "mode 0: a claim %d, then 5700h %d: %u DRT(s), %u RGT(s)",
+			      n, rc[0], ps.num_drts, ps.num_rgts);
+			n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+			CHECK(n > 5 && sim_cel_has(cel, n, 0x5700) &&
+			      sim_cel_has(cel, n, 0x5701) &&
+			      sim_cel_has(cel, n, 0x5702) &&
+			      sim_cel_has(cel, n, 0x5703) &&
+			      sim_cel_has(cel, n, 0x5707) &&
+			      sim_cel_has(cel, n, 0x0701),
+			      "mode 0: the CEL its primary FM reads: %d commands",
+			      n);
+			/* and the next switch, which is nobody's, the five */
+			CHECK(sim_reaches(ep, &out, 1),
+			      "mode 0: Identify out port 5 does not reach the next switch");
+			rc[0] = cxlmi_cmd_fmapi_identify_pbr_switch(ep, &out, &ps);
+			n = sim_cel(ep, &out, cel, 64);
+			CHECK(rc[0] == CXLMI_RET_UNSUPPORTED && n == 5 &&
+			      sim->sw[1].refused == 1,
+			      "mode 0: the next switch: 5700h %d, a CEL of %d, %u refused",
+			      rc[0], n, sim->sw[1].refused);
+		}
+		CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+		      "mode %d: %u unmatched, %u unmodelled, %u lost", mode,
+		      sim->unmatched, sim->unmodelled, sim->lost);
+
+		sim_free(sim);
+		/* the endpoint answers from its queue again: nothing is queued */
+		n = cxlmi_cmd_identify(ep, CXLMI_NO_TUNNEL, &id);
+		CHECK(n == CXLMI_RET_UNSUPPORTED,
+		      "mode %d: Identify with the fabric gone: %d", mode, n);
+		fmd_ctx_free(ctx);
+	}
+	report("the simulator: what a switch answers an FM that is not its primary FM", before);
+}
+
+/* Claim Ownership (0701h): Tables 8-304 and 8-305, and the Invalid Input rules */
+static void test_sim_claim(void)
+{
+	struct cxlmi_cmd_identify_pbr_component_rsp pc;
+	struct cxlmi_cmd_claim_ownership_rsp rsp;
+	struct sim_switch *sw;
+	int before = failures, n;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint8_t pl[0x15];
+	uint16_t op;
+	size_t size;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 1);
+	sw = &sim->sw[0];
+
+	/* "Attempting to register or assign a PID of FFFh" */
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 0, 0xfff, pbr_our_uuid, SIM_PID, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->primary_pid == 0xfff,
+	      "Operation 0 with the FM PID FFFh: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 0, SIM_FM_PID, pbr_our_uuid, 0xfff,
+		      NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->primary_pid == 0xfff &&
+	      sw->pid == 0xfff, "Operation 0 with the Assigned PID FFFh: %d", n);
+	/* only its primary FM updates the PID, or registers a secondary FM */
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 2, 0, NULL, SIM_PID, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->pid == 0xfff,
+	      "Operation 2 with no primary FM: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 1, 0x002, pbr_other_uuid, 0, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->secondary_pid == 0xfff,
+	      "Operation 1 with no primary FM: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 3, 0, NULL, 0, NULL);
+	CHECK(n == CXLMI_RET_INPUT, "Operation 3 with no secondary FM: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 4, SIM_FM_PID, pbr_our_uuid, SIM_PID,
+		      NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->primary_pid == 0xfff,
+	      "the reserved Operation 4: %d", n);
+
+	/* Operation 0: the primary FM, and the PID */
+	memset(&rsp, 0xa5, sizeof(rsp));
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 0, SIM_FM_PID, pbr_our_uuid, SIM_PID,
+		      &rsp);
+	CHECK(!n && rsp.primary_fm_pid == SIM_FM_PID &&
+	      !memcmp(rsp.primary_fm_uuid, pbr_our_uuid, 16) &&
+	      rsp.secondary_fm_pid == 0xfff,
+	      "Operation 0: %d, primary %03xh, secondary %03xh", n,
+	      rsp.primary_fm_pid, rsp.secondary_fm_pid);
+	/* the request as the simulator had it: Table 8-304 */
+	size = last_payload(ep, &op, pl, sizeof(pl));
+	CHECK(op == 0x0701 && size == 0x15 && pl[0x0] == 0 &&
+	      pl[0x1] == SIM_FM_PID && pl[0x2] == 0 &&
+	      !memcmp(pl + 0x3, pbr_our_uuid, 16) &&
+	      pl[0x13] == SIM_PID && pl[0x14] == 0,
+	      "the request: %04xh, %zu bytes", op, size);
+	memset(&pc, 0xa5, sizeof(pc));
+	n = cxlmi_cmd_identify_pbr_component(ep, CXLMI_NO_TUNNEL, &pc);
+	CHECK(!n && pc.pid == SIM_PID && pc.primary_fm_pid == SIM_FM_PID &&
+	      !memcmp(pc.primary_fm_uuid, pbr_our_uuid, 16) &&
+	      pc.secondary_fm_pid == 0xfff,
+	      "0700h after it: %d, PID %03xh, primary %03xh, secondary %03xh",
+	      n, pc.pid, pc.primary_fm_pid, pc.secondary_fm_pid);
+
+	/* "shall fail with Invalid Input if a device already has a primary FM" */
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 0, 0x002, pbr_other_uuid, 0x030,
+		      NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->pid == SIM_PID &&
+	      sw->primary_pid == SIM_FM_PID,
+	      "Operation 0 again: %d, PID %03xh, primary %03xh", n, sw->pid,
+	      sw->primary_pid);
+
+	/* Operation 2: the PID alone */
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 2, 0x00f, pbr_other_uuid, 0xfff,
+		      NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->pid == SIM_PID,
+	      "Operation 2 to the PID FFFh: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 2, 0x00f, pbr_other_uuid, 0x031,
+		      NULL);
+	CHECK(!n && sw->pid == 0x031 && sw->primary_pid == SIM_FM_PID &&
+	      !memcmp(sw->primary_uuid, pbr_our_uuid, 16),
+	      "Operation 2: %d, PID %03xh, primary %03xh", n, sw->pid,
+	      sw->primary_pid);
+
+	/* Operation 3 is the secondary FM's: there is none yet */
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 3, 0, NULL, 0, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->primary_pid == SIM_FM_PID,
+	      "Operation 3 from the primary FM: %d", n);
+
+	/* Operation 1: the secondary FM, and no PID */
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 1, 0xfff, pbr_other_uuid, 0x040,
+		      NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->secondary_pid == 0xfff,
+	      "Operation 1 with the FM PID FFFh: %d", n);
+	memset(&rsp, 0xa5, sizeof(rsp));
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 1, 0x002, pbr_other_uuid, 0x040,
+		      &rsp);
+	CHECK(!n && rsp.primary_fm_pid == SIM_FM_PID &&
+	      rsp.secondary_fm_pid == 0x002 &&
+	      !memcmp(rsp.secondary_fm_uuid, pbr_other_uuid, 16) &&
+	      sw->pid == 0x031,
+	      "Operation 1: %d, primary %03xh, secondary %03xh, PID %03xh", n,
+	      rsp.primary_fm_pid, rsp.secondary_fm_pid, sw->pid);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 1, 0x003, pbr_other_uuid, 0, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->secondary_pid == 0x002,
+	      "Operation 1 again: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 3, 0, NULL, 0, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->primary_pid == SIM_FM_PID,
+	      "Operation 3 from the primary FM, with a secondary FM: %d", n);
+
+	/* the secondary FM sends from here on */
+	sim_set_fm(sim, pbr_other_uuid);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 2, 0, NULL, 0x050, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->pid == 0x031,
+	      "Operation 2 from the secondary FM: %d", n);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 1, 0x004, pbr_other_uuid, 0, NULL);
+	CHECK(n == CXLMI_RET_INPUT && sw->secondary_pid == 0x002,
+	      "Operation 1 from the secondary FM: %d", n);
+	/* "leaves the secondary FM position unregistered" */
+	memset(&rsp, 0xa5, sizeof(rsp));
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 3, 0, NULL, 0, &rsp);
+	CHECK(!n && rsp.primary_fm_pid == 0x002 &&
+	      !memcmp(rsp.primary_fm_uuid, pbr_other_uuid, 16) &&
+	      rsp.secondary_fm_pid == 0xfff && sw->pid == 0x031,
+	      "Operation 3: %d, primary %03xh, secondary %03xh, PID %03xh", n,
+	      rsp.primary_fm_pid, rsp.secondary_fm_pid, sw->pid);
+	n = sim_claim(ep, CXLMI_NO_TUNNEL, 2, 0, NULL, 0x050, NULL);
+	CHECK(!n && sw->pid == 0x050, "Operation 2 from the new primary FM: %d",
+	      n);
+
+	/* and the first FM is no longer answered the rest */
+	sim_set_fm(sim, pbr_our_uuid);
+	{
+		struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ps;
+
+		n = cxlmi_cmd_fmapi_identify_pbr_switch(ep, CXLMI_NO_TUNNEL,
+							&ps);
+		CHECK(n == CXLMI_RET_UNSUPPORTED,
+		      "5700h from the FM that was the primary: %d", n);
+	}
+	CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+	      "%u unmatched, %u unmodelled, %u lost", sim->unmatched,
+	      sim->unmodelled, sim->lost);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: Claim Ownership and its rules", before);
+}
+
+/*
+ * A request is carried along the hops of its tunnel: out a port to the
+ * switch on its far end (Fabric Crawl Out, Target Type 0), and what is no
+ * path of the fabric.
+ */
+static void test_sim_paths(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	DEFINE_CXLMI_TUNNEL(to2, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	DEFINE_CXLMI_TUNNEL(none, { CXLMI_TUNNEL_HOP_NONE, 0 });
+	DEFINE_CXLMI_TUNNEL(no_port, { CXLMI_TUNNEL_HOP_PBR_PORT, 9 });
+	DEFINE_CXLMI_TUNNEL(no_port2, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 200 });
+	DEFINE_CXLMI_TUNNEL(edge, { CXLMI_TUNNEL_HOP_PBR_PORT, 8 });
+	DEFINE_CXLMI_TUNNEL(unlinked, { CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	DEFINE_CXLMI_TUNNEL(hbr, { CXLMI_TUNNEL_HOP_PORT, 8 });
+	DEFINE_CXLMI_TUNNEL(hbr2, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PORT, 8 });
+	struct fmd_path path;
+	const struct sim_log_entry *e;
+	int before = failures, n, sw;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint64_t serial;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 3);
+	sim_own_all(sim);
+
+	CHECK(sim_reaches(ep, CXLMI_NO_TUNNEL, 0) && sim_reaches(ep, &none, 0),
+	      "no tunnel, and a tunnel of no hops, do not reach the first switch");
+	CHECK(sim_reaches(ep, &to1, 1), "out port 5: not the second switch");
+	e = sim_last(sim);
+	path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	CHECK(e && e->opcode == 0x0001 && e->matched && e->sw == 1 &&
+	      e->reach == SIM_REACHED && e->replied && !e->rc &&
+	      fmd_path_equal(&e->path, &path) && e->seq == commands_sent(ep),
+	      "the log of it: %s", e ? "wrong" : "none");
+	CHECK(sim_reaches(ep, &to2, 2),
+	      "out port 5 and out port 5: not the third switch");
+	CHECK(sim->sw[0].requests == 2 && sim->sw[1].requests == 1 &&
+	      sim->sw[2].requests == 1,
+	      "%u, %u and %u requests at the switches", sim->sw[0].requests,
+	      sim->sw[1].requests, sim->sw[2].requests);
+
+	/* "Invalid Input if the target specifies a nonexistent switch port" */
+	n = sim_serial(ep, &no_port, &serial);
+	CHECK(n == CXLMI_RET_INPUT, "out a port there is not: %d", n);
+	n = sim_serial(ep, &no_port2, &serial);
+	CHECK(n == CXLMI_RET_INPUT, "out a port the second switch has not: %d",
+	      n);
+	/* the simulator's own: a port that is no PBR link is as none */
+	n = sim_serial(ep, &edge, &serial);
+	CHECK(n == CXLMI_RET_INPUT, "out a Downstream Edge Port: %d", n);
+	n = sim_serial(ep, &unlinked, &serial);
+	CHECK(n == CXLMI_RET_INPUT, "out a Fabric Port with no link: %d", n);
+	CHECK(sim->invalid == 4 && !sim->unmatched && !sim->lost,
+	      "%u Invalid Input, %u unmatched, %u lost", sim->invalid,
+	      sim->unmatched, sim->lost);
+	e = sim_last(sim);
+	CHECK(e && e->reach == SIM_NO_PORT && e->sw == -1 && e->replied &&
+	      e->rc == CXLMI_RET_INPUT, "the log of the last: %s",
+	      e ? "wrong" : "none");
+
+	/* a link that is down, and up again */
+	sim_link_set(sim, 2, 4, false);
+	n = sim_serial(ep, &to2, &serial);
+	CHECK(n == CXLMI_RET_INPUT && sim_reaches(ep, &to1, 1),
+	      "out a port whose link is down: %d", n);
+	sim_link_set(sim, 1, 5, true);
+	CHECK(sim_reaches(ep, &to2, 2), "the link up again: not the third switch");
+
+	/* sim_route() says the same, and sends nothing */
+	n = commands_sent(ep);
+	path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			{ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	CHECK(sim_route(sim, &path, &sw) == SIM_REACHED && sw == 2,
+	      "sim_route() out port 5 twice: switch %d", sw);
+	path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			{ CXLMI_TUNNEL_HOP_PBR_PORT, 7 });
+	CHECK(sim_route(sim, &path, &sw) == SIM_NO_PORT && sw == -1,
+	      "sim_route() out a port there is not: switch %d", sw);
+	path = FMD_PATH({ 0 });
+	CHECK(sim_route(sim, &path, &sw) == SIM_REACHED && sw == 0 &&
+	      (int)commands_sent(ep) == n, "sim_route() along no hops: switch %d",
+	      sw);
+
+	/* a switch that is not the FM's passes nothing on */
+	sim_own(sim, 1, SIM_PID + 1, 0x003, pbr_other_uuid);
+	n = sim_serial(ep, &to2, &serial);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->gated == 1 &&
+	      sim->sw[2].requests == 2 && sim_reaches(ep, &to1, 1),
+	      "through a switch of another FM: %d, %u gated", n, sim->gated);
+	e = sim_last(sim);
+	sim_own(sim, 1, SIM_PID + 1, SIM_FM_PID, pbr_our_uuid);
+
+	/* hops that are not modelled are no path of the fabric */
+	CHECK(!sim->unmatched, "%u unmatched before any", sim->unmatched);
+	n = sim_serial(ep, &hbr, &serial);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->unmatched == 1,
+	      "a Tunnel Management Command hop: %d, %u unmatched", n,
+	      sim->unmatched);
+	e = sim_last(sim);
+	CHECK(e && !e->matched && e->sw == -1 && e->replied &&
+	      e->rc == CXLMI_RET_UNSUPPORTED, "the log of it: %s",
+	      e ? "wrong" : "none");
+	n = sim_serial(ep, &hbr2, &serial);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->unmatched == 2,
+	      "one after a Fabric Crawl Out hop: %d, %u unmatched", n,
+	      sim->unmatched);
+	CHECK(sim->handled == commands_sent(ep) && sim->nlog == sim->handled,
+	      "%u handled and %u logged of %u commands", sim->handled,
+	      sim->nlog, commands_sent(ep));
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: a request goes where its tunnel leads", before);
+}
+
+/* "more than two layers of tunneling", CXL r4.0 Section 7.7.13.2 */
+static void test_sim_layer_limit(void)
+{
+	DEFINE_CXLMI_TUNNEL(two, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	DEFINE_CXLMI_TUNNEL(three, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	DEFINE_CXLMI_TUNNEL(by_pid, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	DEFINE_CXLMI_TUNNEL(pid_port, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct fmd_path path;
+	const struct sim_log_entry *e;
+	int before = failures, n, sw;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint64_t serial;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 4);
+	sim_own_all(sim);
+	/* the second and third switches by PID, and their replies back */
+	sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+
+	CHECK(sim_reaches(ep, &two, 2), "two hops: not the third switch");
+	CHECK(sim_reaches(ep, &pid_port, 3),
+	      "a hop by PID and one out a port: not the fourth switch");
+	CHECK(sim->sw[3].requests == 1, "%u requests at the fourth switch",
+	      sim->sw[3].requests);
+
+	n = sim_serial(ep, &three, &serial);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->over_limit == 1 &&
+	      sim->sw[3].requests == 1 && !sim->unmatched,
+	      "three hops: %d, %u over the limit, %u at the fourth switch, %u unmatched",
+	      n, sim->over_limit, sim->sw[3].requests, sim->unmatched);
+	e = sim_last(sim);
+	CHECK(e && e->matched && e->reach == SIM_OVER_LIMIT && e->sw == -1 &&
+	      fmd_path_len(&e->path) == 3, "the log of it: %s",
+	      e ? "wrong" : "none");
+	n = sim_serial(ep, &by_pid, &serial);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->over_limit == 2 &&
+	      sim->sw[3].requests == 1 && !sim->unmatched,
+	      "three hops, the first by PID: %d, %u over the limit", n,
+	      sim->over_limit);
+
+	path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			{ CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			{ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	CHECK(sim_route(sim, &path, &sw) == SIM_OVER_LIMIT && sw == -1,
+	      "sim_route() along three hops: switch %d", sw);
+	/* the limit of cxl-fmd's own paths is the same */
+	CHECK(SIM_MAX_LAYERS == FMD_PBR_MAX_LAYERS && !fmd_path_ok(&path),
+	      "cxl-fmd takes a path of three hops through a PBR fabric");
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: no more than two layers of tunnelling", before);
+}
+
+/*
+ * A hop by PID (Fabric Crawl Out, Target Type 1) goes where the DRTs of
+ * the switches lead it, and its reply comes back the same way.
+ */
+static void test_sim_drt_walk(void)
+{
+	DEFINE_CXLMI_TUNNEL(pid1, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 });
+	DEFINE_CXLMI_TUNNEL(pid2, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
+	DEFINE_CXLMI_TUNNEL(pid0, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID });
+	DEFINE_CXLMI_TUNNEL(pid1_port, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 },
+			    { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	DEFINE_CXLMI_TUNNEL(pid1_pid2, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 },
+			    { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
+	DEFINE_CXLMI_TUNNEL(port_pid2, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+			    { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 });
+	DEFINE_CXLMI_TUNNEL(nobody, { CXLMI_TUNNEL_HOP_PBR_PID, 0x123 });
+	DEFINE_CXLMI_TUNNEL(port_pid, { CXLMI_TUNNEL_HOP_PBR_PID, 0x100 });
+	struct fmd_path path;
+	const struct sim_log_entry *e;
+	int before = failures, n, sw;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint64_t serial;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 3);
+	sim_own_all(sim);
+
+	/* "Invalid Input if the target specifies ... a PID with no valid entry" */
+	n = sim_serial(ep, &pid1, &serial);
+	CHECK(n == CXLMI_RET_INPUT && sim->invalid == 1 && !sim->sw[1].requests,
+	      "a PID with no entry in the DRT: %d", n);
+	e = sim_last(sim);
+	CHECK(e && e->reach == SIM_NO_ENTRY && e->sw == -1,
+	      "the log of it: %s", e ? "wrong" : "none");
+	n = sim_serial(ep, &nobody, &serial);
+	CHECK(n == CXLMI_RET_INPUT && !sim->unmatched,
+	      "a PID nothing in the fabric has: %d, %u unmatched", n,
+	      sim->unmatched);
+	/* its own PID is no entry of its DRT either */
+	n = sim_serial(ep, &pid0, &serial);
+	CHECK(n == CXLMI_RET_INPUT, "the PID of the first switch itself: %d", n);
+	CHECK(sim_walk(sim, 0, SIM_PID + 1) == -1,
+	      "sim_walk() with no entry: %d", sim_walk(sim, 0, SIM_PID + 1));
+
+	/* there, but the reply has no way back: the command is carried out */
+	sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+	CHECK(sim_walk(sim, 0, SIM_PID + 1) == 1 &&
+	      sim_walk(sim, 1, SIM_PID) == -1, "sim_walk() there %d, back %d",
+	      sim_walk(sim, 0, SIM_PID + 1), sim_walk(sim, 1, SIM_PID));
+	n = sim_claim(ep, &pid1, 2, 0, NULL, 0x021, NULL);
+	CHECK(sim_no_reply(n) && sim->lost == 1 && sim->sw[1].pid == 0x021 &&
+	      sim->sw[1].requests == 1,
+	      "no way back: %d (errno %d), %u lost, PID %03xh", n, errno,
+	      sim->lost, sim->sw[1].pid);
+	e = sim_last(sim);
+	CHECK(e && e->reach == SIM_NO_RETURN && e->sw == 1 && !e->replied,
+	      "the log of it: %s", e ? "wrong" : "none");
+	sim_own(sim, 1, SIM_PID + 1, SIM_FM_PID, pbr_our_uuid);
+	path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 1 });
+	CHECK(sim_route(sim, &path, &sw) == SIM_NO_RETURN && sw == 1,
+	      "sim_route() with no way back: switch %d", sw);
+
+	sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+	CHECK(sim_reaches(ep, &pid1, 1),
+	      "a PID routed there and back: not the second switch");
+	CHECK(sim_route(sim, &path, &sw) == SIM_REACHED && sw == 1,
+	      "sim_route() there and back: switch %d", sw);
+
+	/* two switches away: the second one has no entry, and drops it */
+	sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n) && sim->lost == 2 && !sim->sw[2].requests,
+	      "dropped by the second switch: %d (errno %d), %u lost", n, errno,
+	      sim->lost);
+	e = sim_last(sim);
+	CHECK(e && e->reach == SIM_DROPPED && e->sw == -1 && !e->replied,
+	      "the log of it: %s", e ? "wrong" : "none");
+	CHECK(sim_walk(sim, 0, SIM_PID + 2) == -2,
+	      "sim_walk() dropped: %d", sim_walk(sim, 0, SIM_PID + 2));
+
+	/*
+	 * "routed ... as determined by the ingress port's DPID Routing Table"
+	 * (Section 7.7.6.3): port 4 of the second switch uses its DRT 1
+	 */
+	CHECK(!sim_set_drts(sim, 1, 2) && !sim_port_drt(sim, 1, 4, 1) &&
+	      sim_port_drt(sim, 1, 4, 2) && sim_set_drts(sim, 1, 1),
+	      "the second switch does not take two DRTs");
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n) && !sim->sw[2].requests,
+	      "an entry in another DRT than the ingress port's: %d", n);
+	sim_drt_set(sim, 1, 1, SIM_PID + 2, SIM_DRT_PORT, 5);
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n) && sim->sw[2].requests == 1,
+	      "there, with no way back from the third switch: %d, %u requests",
+	      n, sim->sw[2].requests);
+	/* back: DRT 0 at the third switch, the DRT of port 5 at the second */
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+	CHECK(sim_reaches(ep, &pid2, 2) && sim_walk(sim, 2, SIM_PID) == 0,
+	      "a PID two switches away: not the third switch");
+	/*
+	 * What the second switch's own CCI sends uses its DRT 0, and the
+	 * reply to it is one to the PID of the second switch
+	 */
+	n = sim_serial(ep, &pid1_pid2, &serial);
+	CHECK(sim_no_reply(n) && sim->sw[2].requests == 3,
+	      "a second hop by PID with no way back to the second switch: %d, %u requests",
+	      n, sim->sw[2].requests);
+	sim_drt_set(sim, 2, 0, SIM_PID + 1, SIM_DRT_PORT, 4);
+	CHECK(sim_reaches(ep, &pid1_pid2, 2) && sim_reaches(ep, &port_pid2, 2) &&
+	      sim_reaches(ep, &pid1_port, 2),
+	      "two hops, one or both by PID: not the third switch");
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_INVALID, 0);
+	n = sim_serial(ep, &pid1_pid2, &serial);
+	CHECK(n == CXLMI_RET_INPUT && sim_reaches(ep, &pid2, 2),
+	      "a second hop by a PID with no entry in DRT 0 there: %d", n);
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+
+	/* an entry that is an RGT index routes nothing: there is no RGT */
+	sim_drt_set(sim, 1, 1, SIM_PID + 2, SIM_DRT_RGT, 0);
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n), "through an RGT entry: %d", n);
+	sim_drt_set(sim, 1, 1, SIM_PID + 2, SIM_DRT_PORT, 5);
+
+	/* a loop is left */
+	sim_drt_set(sim, 0, 0, 0x123, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 1, 0x123, SIM_DRT_PORT, 4);
+	n = sim_serial(ep, &nobody, &serial);
+	CHECK(sim_no_reply(n) && sim_walk(sim, 0, 0x123) == -2,
+	      "a PID routed in a loop: %d", n);
+
+	/* the PID of a port is not a component's: nothing answers there */
+	sim_port_pid(sim, 1, 8, 0x100);
+	sim_drt_set(sim, 0, 0, 0x100, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 1, 0x100, SIM_DRT_PORT, 8);
+	n = sim_serial(ep, &port_pid, &serial);
+	CHECK(sim_no_reply(n), "the PID of a Downstream Edge Port: %d", n);
+
+	/* a link on the way goes down */
+	sim_link_set(sim, 1, 5, false);
+	n = sim_serial(ep, &pid2, &serial);
+	CHECK(sim_no_reply(n) && sim_reaches(ep, &pid1, 1),
+	      "over a link that is down: %d", n);
+	sim_link_set(sim, 1, 5, true);
+	CHECK(sim_reaches(ep, &pid2, 2), "the link up again: not the third switch");
+
+	/* a refusal on the way comes back as far as it is routed */
+	sim_own(sim, 2, SIM_PID + 2, 0x003, pbr_other_uuid);
+	{
+		DEFINE_CXLMI_TUNNEL(past, { CXLMI_TUNNEL_HOP_PBR_PID, SIM_PID + 2 },
+				    { CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+
+		n = sim_serial(ep, &past, &serial);
+		CHECK(n == CXLMI_RET_UNSUPPORTED,
+		      "through a switch of another FM, reached by PID: %d", n);
+		sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_INVALID, 0);
+		n = sim_serial(ep, &past, &serial);
+		CHECK(sim_no_reply(n), "its refusal with no way back: %d", n);
+	}
+	CHECK(!sim->unmatched && !sim->unmodelled,
+	      "%u unmatched, %u unmodelled", sim->unmatched, sim->unmodelled);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: a PID is routed by the DRTs, there and back", before);
+}
+
+/* 5700h, 5702h, 5703h and 5707h: what the FM reads of a switch of its own */
+static void test_sim_reads(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	uint8_t lbuf[4 + 2 * 0x36], tbuf[4 + 8 * 8], dbuf[4 + 4 * 0x27];
+	struct cxlmi_cmd_fmapi_get_pbr_link_partner_info_rsp *lp = (void *)lbuf;
+	struct cxlmi_cmd_fmapi_get_pid_target_list_rsp *tl = (void *)tbuf;
+	struct cxlmi_cmd_fmapi_get_table_descriptors_rsp *td = (void *)dbuf;
+	struct cxlmi_cmd_fmapi_get_pid_target_list_req treq;
+	struct cxlmi_cmd_fmapi_get_table_descriptors_req dreq;
+	struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ps;
+	struct cxlmi_cmd_fmapi_link_partner_info_block *b;
+	uint8_t lreq[3], id[16] = { 0 }, zero[16] = { 0 };
+	int before = failures, n;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+	sim->sw[0].gae_map = 0x5;
+	sim->sw[0].modes = 0x83;
+	sim_set_drts(sim, 0, 3);
+	sim_port_drt(sim, 0, 5, 2);
+	sim_port_drt(sim, 0, 8, 1);
+	sim_port_pid(sim, 0, 0, 0x100);
+	sim_port_pid(sim, 0, 5, 0x020);
+	sim_port(sim, 0, 0)->vcs = 3;
+	sim_port_pid(sim, 1, 4, 0x040);
+
+	/* Identify PBR Switch, Table 7-114 */
+	memset(&ps, 0xa5, sizeof(ps));
+	n = cxlmi_cmd_fmapi_identify_pbr_switch(ep, CXLMI_NO_TUNNEL, &ps);
+	CHECK(!n && ps.gae_support_map == 0x5 && ps.num_drts == 3 &&
+	      !ps.num_rgts && ps.routing_modes_supported == 0x83,
+	      "5700h %d: map %llx, %u DRTs, %u RGTs, modes %02xh", n,
+	      (unsigned long long)ps.gae_support_map, ps.num_drts, ps.num_rgts,
+	      ps.routing_modes_supported);
+
+	/* Get PBR Link Partner Info, Tables 7-118 and 7-119 */
+	put16(id + 0, sim->sw[1].vendor);
+	put16(id + 2, sim->sw[1].device);
+	put64(id + 8, SIM_SERIAL + 1);
+	lreq[0] = 1;
+	lreq[1] = 5;
+	memset(lbuf, 0xa5, sizeof(lbuf));
+	n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, CXLMI_NO_TUNNEL,
+						      (void *)lreq, lp);
+	b = &lp->link_partner_info_list[0];
+	CHECK(!n && lp->num_ports == 1 && b->port_id == 5 &&
+	      b->far_end_port_id == 4 && b->pid_device_type == 0x040 &&
+	      !memcmp(b->link_partner_id, id, 16) &&
+	      !memcmp(b->primary_fm_uuid, zero, 16) &&
+	      !memcmp(b->secondary_fm_uuid, zero, 16),
+	      "5702h %d: %u block(s), port %u, far port %u, PID and type %04xh",
+	      n, lp->num_ports, b->port_id, b->far_end_port_id,
+	      b->pid_device_type);
+	/* the far switch is claimed, and its port sends what has changed */
+	n = sim_claim(ep, &to1, 0, SIM_FM_PID, pbr_our_uuid, SIM_PID + 1, NULL);
+	memset(lbuf, 0xa5, sizeof(lbuf));
+	n |= cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, CXLMI_NO_TUNNEL,
+						       (void *)lreq, lp);
+	CHECK(!n && b->pid_device_type == 0x040 &&
+	      !memcmp(b->primary_fm_uuid, pbr_our_uuid, 16) &&
+	      !memcmp(b->secondary_fm_uuid, zero, 16),
+	      "5702h %d after a claim of the far switch: PID and type %04xh, "
+	      "the primary FM UUID %s", n, b->pid_device_type,
+	      memcmp(b->primary_fm_uuid, pbr_our_uuid, 16) ? "not the FM's" :
+	      "the FM's");
+	/* so does a PID of the port that changes */
+	sim_port_pid(sim, 1, 4, 0x041);
+	memset(lbuf, 0xa5, sizeof(lbuf));
+	n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, CXLMI_NO_TUNNEL,
+						      (void *)lreq, lp);
+	CHECK(!n && b->pid_device_type == 0x041 &&
+	      !memcmp(b->primary_fm_uuid, pbr_our_uuid, 16) &&
+	      !memcmp(b->secondary_fm_uuid, zero, 16),
+	      "5702h %d after the PID of the far port changed: PID and type "
+	      "%04xh", n, b->pid_device_type);
+	/* and the far switch read the same of this one */
+	put16(id + 0, sim->sw[0].vendor);
+	put16(id + 2, sim->sw[0].device);
+	put64(id + 8, SIM_SERIAL);
+	lreq[1] = 4;
+	memset(lbuf, 0xa5, sizeof(lbuf));
+	n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, &to1, (void *)lreq,
+						      lp);
+	CHECK(!n && lp->num_ports == 1 && b->port_id == 4 &&
+	      b->far_end_port_id == 5 && b->pid_device_type == 0x020 &&
+	      !memcmp(b->link_partner_id, id, 16) &&
+	      !memcmp(b->primary_fm_uuid, pbr_our_uuid, 16),
+	      "5702h of the far switch %d: port %u, far port %u, PID and type %04xh",
+	      n, b->port_id, b->far_end_port_id, b->pid_device_type);
+	/* "the latest" VDM: none comes over a link that is down */
+	sim_link_set(sim, 0, 5, false);
+	sim_port_pid(sim, 1, 4, 0x042);
+	lreq[1] = 5;
+	n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, CXLMI_NO_TUNNEL,
+						      (void *)lreq, lp);
+	CHECK(!n && b->pid_device_type == 0x041,
+	      "5702h %d with the link down: PID and type %04xh", n,
+	      b->pid_device_type);
+	sim_link_set(sim, 0, 5, true);
+	n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep, CXLMI_NO_TUNNEL,
+						      (void *)lreq, lp);
+	CHECK(!n && b->pid_device_type == 0x042,
+	      "5702h %d with the link up again: PID and type %04xh", n,
+	      b->pid_device_type);
+	/* ports with nothing to read: not there, no PBR link, no VDM yet */
+	for (int i = 0; i < 3; i++) {
+		static const uint8_t port[] = { 9, 8, 4 };
+
+		lreq[0] = 2;
+		lreq[1] = 5;
+		lreq[2] = port[i];
+		n = cxlmi_cmd_fmapi_get_pbr_link_partner_info(ep,
+				CXLMI_NO_TUNNEL, (void *)lreq, lp);
+		CHECK(n == CXLMI_RET_INPUT, "5702h of ports 5 and %u: %d",
+		      port[i], n);
+	}
+
+	/* Get PID Target List, Tables 7-121 and 7-122 */
+	treq.start_index = 0;
+	treq.num_targets = 8;
+	memset(tbuf, 0xa5, sizeof(tbuf));
+	n = cxlmi_cmd_fmapi_get_pid_target_list(ep, CXLMI_NO_TUNNEL, &treq, tl);
+	CHECK(!n && tl->total_num_targets == 4 && tl->num_targets == 4,
+	      "5703h %d: %u of %u targets", n, tl->num_targets,
+	      tl->total_num_targets);
+	if (!n && tl->num_targets == 4) {
+		static const struct {
+			uint8_t type, vcs, port;
+			uint16_t pid;
+		} want[4] = {
+			{ 1, 3, 0, 0x100 }, { 0, 0, 4, 0xfff },
+			{ 0, 0, 5, 0x020 }, { 2, 0, 8, 0xfff },
+		};
+
+		for (int i = 0; i < 4; i++) {
+			struct cxlmi_cmd_fmapi_pid_target *t = &tl->target_list[i];
+
+			CHECK(t->target_id == i && t->target_type == want[i].type &&
+			      !t->instance_id &&
+			      (want[i].type != 1 || t->vcs_id == want[i].vcs) &&
+			      t->phys_port_id == want[i].port &&
+			      t->pid == want[i].pid,
+			      "target %d: ID %u, type %u, port %u, PID %03xh", i,
+			      t->target_id, t->target_type, t->phys_port_id,
+			      t->pid);
+		}
+	}
+	treq.start_index = 2;
+	treq.num_targets = 1;
+	memset(tbuf, 0xa5, sizeof(tbuf));
+	n = cxlmi_cmd_fmapi_get_pid_target_list(ep, CXLMI_NO_TUNNEL, &treq, tl);
+	CHECK(!n && tl->total_num_targets == 4 && tl->num_targets == 1 &&
+	      tl->target_list[0].target_id == 2 &&
+	      tl->target_list[0].phys_port_id == 5,
+	      "5703h %d from target 2, one: %u of %u, ID %u", n,
+	      tl->num_targets, tl->total_num_targets,
+	      tl->target_list[0].target_id);
+	treq.start_index = 4;
+	treq.num_targets = 8;
+	n = cxlmi_cmd_fmapi_get_pid_target_list(ep, CXLMI_NO_TUNNEL, &treq, tl);
+	CHECK(!n && tl->total_num_targets == 4 && !tl->num_targets,
+	      "5703h %d from past the last target: %u of %u", n,
+	      tl->num_targets, tl->total_num_targets);
+
+	/* Get Table Descriptors, Tables 7-129 and 7-130 */
+	dreq.start_index = 0;
+	dreq.num_descriptors = 4;
+	memset(dbuf, 0xa5, sizeof(dbuf));
+	n = cxlmi_cmd_fmapi_get_table_descriptors(ep, CXLMI_NO_TUNNEL, &dreq,
+						  td);
+	CHECK(!n && !td->start_index && td->num_descriptors == 3,
+	      "5707h %d: %u descriptors from %u", n, td->num_descriptors,
+	      td->start_index);
+	if (!n && td->num_descriptors == 3) {
+		/* ports 0 and 4 on DRT 0, port 8 on DRT 1, port 5 on DRT 2 */
+		static const uint8_t mask[3][2] = {
+			{ 0x11, 0x00 }, { 0x00, 0x01 }, { 0x20, 0x00 }
+		};
+
+		for (int i = 0; i < 3; i++) {
+			struct cxlmi_cmd_fmapi_table_descriptor *d =
+				&td->table_descriptors_list[i];
+
+			CHECK(!d->table_type && d->table_index == i &&
+			      d->active_port_mask[0] == mask[i][0] &&
+			      d->active_port_mask[1] == mask[i][1] &&
+			      !memcmp(d->active_port_mask + 2, zero, 16) &&
+			      !memcmp(d->active_port_mask + 18, zero, 14),
+			      "descriptor %d: type %u, index %u, ports %02x %02x",
+			      i, d->table_type, d->table_index,
+			      d->active_port_mask[0], d->active_port_mask[1]);
+		}
+	}
+	dreq.start_index = 2;
+	dreq.num_descriptors = 4;
+	n = cxlmi_cmd_fmapi_get_table_descriptors(ep, CXLMI_NO_TUNNEL, &dreq,
+						  td);
+	CHECK(!n && td->start_index == 2 && td->num_descriptors == 1 &&
+	      td->table_descriptors_list[0].table_index == 2,
+	      "5707h %d from descriptor 2: %u from %u", n, td->num_descriptors,
+	      td->start_index);
+	dreq.start_index = 3;
+	n = cxlmi_cmd_fmapi_get_table_descriptors(ep, CXLMI_NO_TUNNEL, &dreq,
+						  td);
+	CHECK(!n && !td->num_descriptors,
+	      "5707h %d from past the last descriptor: %u", n,
+	      td->num_descriptors);
+
+	/* a command the simulator has not is Unsupported, and counted */
+	{
+		struct cxlmi_cmd_get_response_msg_limit_rsp limit;
+
+		n = cxlmi_cmd_get_response_msg_limit(ep, CXLMI_NO_TUNNEL,
+						     &limit);
+		CHECK(n == CXLMI_RET_UNSUPPORTED && sim->unmodelled == 1,
+		      "a command that is not modelled: %d, %u counted", n,
+		      sim->unmodelled);
+	}
+	CHECK(!sim->unmatched && !sim->lost, "%u unmatched, %u lost",
+	      sim->unmatched, sim->lost);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: what is read of a switch", before);
+}
+
+/* the Nth request of an opcode to a switch is lost, or fails */
+static void test_sim_faults(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct cxlmi_cmd_identify_pbr_component_rsp pc;
+	const struct sim_log_entry *e;
+	int before = failures, n[4];
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+
+	/* the second 0700h to whichever switch is dropped */
+	CHECK(!sim_fault(sim, SIM_ANY, 0x0700, 2, SIM_FAULT_DROP, 0),
+	      "a fault is not taken");
+	for (int i = 0; i < 3; i++)
+		n[i] = cxlmi_cmd_identify_pbr_component(ep,
+				i == 1 ? &to1 : CXLMI_NO_TUNNEL, &pc);
+	CHECK(!n[0] && sim_no_reply(n[1]) && !n[2] && sim->faults == 1 &&
+	      sim->lost == 1 && !sim->sw[1].requests,
+	      "the second 0700h dropped: %d, %d and %d, %u fault(s)", n[0],
+	      n[1], n[2], sim->faults);
+
+	/* the first 0701h to the second switch fails, and is not carried out */
+	sim_fault(sim, 1, 0x0701, 1, SIM_FAULT_RC, CXLMI_RET_BUSY);
+	n[0] = sim_claim(ep, CXLMI_NO_TUNNEL, 2, 0, NULL, 0x011, NULL);
+	n[1] = sim_claim(ep, &to1, 0, SIM_FM_PID, pbr_our_uuid, SIM_PID + 1,
+			 NULL);
+	e = sim_last(sim);
+	CHECK(!n[0] && n[1] == CXLMI_RET_BUSY && sim->faults == 2 &&
+	      sim->sw[0].pid == 0x011 && sim->sw[1].primary_pid == 0xfff &&
+	      sim->sw[1].pid == 0xfff && e && e->sw == 1 && e->replied &&
+	      e->rc == CXLMI_RET_BUSY,
+	      "a 0701h answered Busy: %d and %d, %u fault(s), primary %03xh",
+	      n[0], n[1], sim->faults, sim->sw[1].primary_pid);
+	/* it fired once */
+	n[1] = sim_claim(ep, &to1, 0, SIM_FM_PID, pbr_our_uuid, SIM_PID + 1,
+			 NULL);
+	CHECK(!n[1] && sim->sw[1].pid == SIM_PID + 1 && sim->faults == 2,
+	      "the next 0701h: %d, PID %03xh", n[1], sim->sw[1].pid);
+
+	/* a reply that is lost: the command was carried out */
+	sim_fault(sim, 1, 0x0701, 1, SIM_FAULT_DROP_REPLY, 0);
+	n[0] = sim_claim(ep, &to1, 2, 0, NULL, 0x022, NULL);
+	e = sim_last(sim);
+	n[1] = cxlmi_cmd_identify_pbr_component(ep, &to1, &pc);
+	CHECK(sim_no_reply(n[0]) && !n[1] && pc.pid == 0x022 &&
+	      sim->faults == 3 && sim->lost == 2 && e && e->sw == 1 &&
+	      !e->replied,
+	      "a 0701h whose reply is lost: %d, then 0700h %d with PID %03xh",
+	      n[0], n[1], pc.pid);
+
+	/* a request the gate refuses is not one of the N */
+	sim_own(sim, 1, 0x022, 0x003, pbr_other_uuid);
+	sim_fault(sim, 1, 0x5700, 1, SIM_FAULT_RC, CXLMI_RET_INTERNAL);
+	{
+		struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ps;
+
+		n[0] = cxlmi_cmd_fmapi_identify_pbr_switch(ep, &to1, &ps);
+		sim_own(sim, 1, 0x022, SIM_FM_PID, pbr_our_uuid);
+		n[1] = cxlmi_cmd_fmapi_identify_pbr_switch(ep, &to1, &ps);
+		n[2] = cxlmi_cmd_fmapi_identify_pbr_switch(ep, &to1, &ps);
+		CHECK(n[0] == CXLMI_RET_UNSUPPORTED &&
+		      n[1] == CXLMI_RET_INTERNAL && !n[2] && sim->faults == 4,
+		      "a fault behind the gate: %d, %d and %d, %u fault(s)",
+		      n[0], n[1], n[2], sim->faults);
+	}
+
+	/* no more of them than there is room for */
+	for (int i = 0; i < SIM_MAX_FAULTS; i++)
+		n[0] = sim_fault(sim, 0, 0x5703, 1, SIM_FAULT_DROP, 0);
+	CHECK(!n[0] && sim_fault(sim, 0, 0x5703, 1, SIM_FAULT_DROP, 0) == -1,
+	      "more faults taken than there is room for");
+	CHECK(!sim->unmatched && !sim->unmodelled,
+	      "%u unmatched, %u unmodelled", sim->unmatched, sim->unmodelled);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: faults", before);
+}
+
+static void test_pbr_sim(void)
+{
+	test_sim_gate();
+	test_sim_claim();
+	test_sim_paths();
+	test_sim_layer_limit();
+	test_sim_drt_walk();
+	test_sim_reads();
+	test_sim_faults();
+}
+#endif /* FMD_HAVE_MOCK_HANDLER */
+
+/*
+ * With no argument, the tests of discovery against the mock's queued
+ * responses. With "pbr-sim", those that need a simulated PBR fabric, and so
+ * a libcxlmi whose mock endpoint has a request handler: skipped (exit
+ * status 77, which meson reports as SKIP) when cxl-fmd was built with one
+ * that has not.
+ */
+int main(int argc, char **argv)
 {
 	unsigned int hbr;
+
+	if (argc > 1) {
+		if (argc != 2 || strcmp(argv[1], "pbr-sim")) {
+			fprintf(stderr, "usage: %s [pbr-sim]\n", argv[0]);
+			return 2;
+		}
+#ifdef FMD_HAVE_MOCK_HANDLER
+		test_pbr_sim();
+		printf("%d checks, %d failed\n", checks, failures);
+		return failures ? 1 : 0;
+#else
+		printf("SKIP  libcxlmi has no cxlmi_mock_set_handler()\n");
+		return 77;
+#endif
+	}
 
 	test_path_helpers();
 	test_fm_identity();

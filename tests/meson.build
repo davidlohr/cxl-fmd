@@ -3,11 +3,37 @@
 
 # Discovery against libcxlmi mock endpoints. This is the daemon's own code,
 # main() included (renamed), with the test's main() in its place.
+#
+# The tests of cxl-fmd on a PBR fabric of several switches need a fabric
+# that answers by what it was sent, not from a queue: the simulator in
+# pbr-sim.c, which is the request handler of a mock endpoint. A libcxlmi
+# that has no cxlmi_mock_set_handler() cannot run them. They are then left
+# out of the build and the 'pbr-sim' test is skipped, not passed.
+#
+# libcxlmi is a subproject, which is not built when this is read, so the
+# compiler cannot be asked whether the function links (cc.has_function()
+# takes no dependency of a subproject): it is asked whether the header of
+# that subproject declares it.
+cc = meson.get_compiler('c')
+mock_handler = cc.has_header_symbol(
+    'cxlmi/test.h',
+    'cxlmi_mock_set_handler',
+    args: ['-I' + (meson.project_source_root() / 'subprojects' / 'libcxlmi' / 'src')],
+)
+discovery_src = [src, files('discovery-tests.c')]
+discovery_args = ['-Dmain=fmd_daemon_main']
+if mock_handler
+    discovery_src += files('pbr-sim.c')
+    discovery_args += '-DFMD_HAVE_MOCK_HANDLER'
+else
+    warning('libcxlmi has no cxlmi_mock_set_handler(): the tests on a simulated PBR fabric (pbr-sim) are skipped')
+endif
+
 discovery_tests = executable(
     'discovery-tests',
-    [src, files('discovery-tests.c')],
+    discovery_src,
     include_directories: inc,
-    c_args: ['-Dmain=fmd_daemon_main'],
+    c_args: discovery_args,
     dependencies: [
         libcxlmi_dep,
         microhttpd_dep,
@@ -17,6 +43,10 @@ discovery_tests = executable(
 )
 
 test('discovery', discovery_tests, suite: 'unit')
+
+# The PBR fabric simulator's own tests, and those of cxl-fmd on a simulated
+# fabric: exit status 77, a skip, from a build with no simulator
+test('pbr-sim', discovery_tests, args: ['pbr-sim'], suite: 'unit')
 
 # Find Python
 python = find_program('python3', required: true)
@@ -698,6 +728,7 @@ endif
 summary({
     'pytest': pytest_available,
     'requests': requests_available,
+    'libcxlmi mock handler (pbr-sim)': mock_handler,
     'redfish_service_validator': run_validator,
     'redfish_protocol_validator': run_protocol_validator,
 }, section: 'Test Dependencies')
