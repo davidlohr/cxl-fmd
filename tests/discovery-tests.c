@@ -24957,10 +24957,11 @@ static int crawl_ports(const struct fmd_switch *sw)
 
 /*
  * S0, this FM's, and S1 behind its port 5, which is not: nobody's with no
- * PID (mode 0), nobody's with a PID (1), another FM's (2), and nobody's
- * with a PID under --pbr-manage and with a journal (3). S1 is found by
- * the Link Partner ID port 5 received, asked who it is and whose, and
- * only observed: nothing is written to it.
+ * PID (mode 0), nobody's with a PID (1), another FM's (2), and another
+ * FM's under --pbr-manage and with a journal (3). S1 is found by the Link
+ * Partner ID port 5 received, asked who it is and whose, and only
+ * observed: nothing is written to it. (One that is nobody's is claimed
+ * under --pbr-manage: test_crawl_claim().)
  */
 static void test_crawl_observe(void)
 {
@@ -24986,9 +24987,9 @@ static void test_crawl_observe(void)
 		ep = new_device(ctx);
 		sim = sim_line(ep, 2);
 		sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
-		if (mode == 1 || mode == 3)
+		if (mode == 1)
 			sim_own(sim, 1, SIM_PID + 1, SIM_PID_NONE, NULL);
-		else if (mode == 2)
+		else if (mode >= 2)
 			sim_own(sim, 1, SIM_PID + 1, 0x003, pbr_other_uuid);
 
 		rc = fmd_discover(ctx);
@@ -25007,7 +25008,7 @@ static void test_crawl_observe(void)
 		      crawl_ports(s0) == 4,
 		      "mode %d: the first switch: owner %d, state %d, %d port(s)",
 		      mode, s0->pbr.owner, s0->pbr.state, crawl_ports(s0));
-		CHECK(s1->pbr.owner == (mode == 2 ? FMD_PBR_OTHER :
+		CHECK(s1->pbr.owner == (mode >= 2 ? FMD_PBR_OTHER :
 						   FMD_PBR_UNOWNED) &&
 		      s1->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
 		      fmd_pbr_observe_only(s1) && !crawl_ports(s1) &&
@@ -26065,6 +26066,888 @@ next:
 	       "of its own", before);
 }
 
+/*
+ * cxl-fmd with --pbr-manage on a simulated fabric: a switch behind its own
+ * that has no primary FM is claimed along the path it was found on, out a
+ * port of the switch in front of it (Fabric Crawl Out, Section 7.7.13.2):
+ * "The FM claims ownership and assigns a PID to each" (Section 7.7.12.2
+ * step 3).
+ */
+
+/* a context that claims: --pbr-manage, with a journal in @dir */
+static struct fmd_ctx *claim_ctx(char *dir, size_t len)
+{
+	struct fmd_ctx *ctx;
+
+	journal_tmpdir(dir, len);
+	ctx = pbr_journal_ctx(dir);
+	ctx->config.pbr_manage = true;
+	return ctx;
+}
+
+/*
+ * The @nth (from 1) of the requests from the @from-th on that reached
+ * switch @sw with @opcode, NULL if there are not as many
+ */
+static const struct sim_log_entry *claim_entry(const struct sim_fabric *sim,
+					       unsigned int from, int sw,
+					       uint16_t opcode, unsigned int nth)
+{
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		if (sim->log[i].sw == sw && sim->log[i].opcode == opcode &&
+		    !--nth)
+			return &sim->log[i];
+	}
+	return NULL;
+}
+
+/*
+ * Whether @e is a Claim Ownership along @path that registers the test FM
+ * as the primary FM and assigns @pid: the 15h bytes of Table 8-304, with
+ * the Operation 00h at 0h, the FM PID at 1h, the UUID at 3h and the
+ * Assigned PID at 13h
+ */
+static bool claim_is(const struct sim_log_entry *e, const struct fmd_path *path,
+		     uint16_t pid)
+{
+	return e && e->opcode == 0x0701 && fmd_path_equal(&e->path, path) &&
+	       e->payload_size == 0x15 && e->payload[0] == 0x00 &&
+	       e->payload[1] == (SIM_FM_PID & 0xff) &&
+	       e->payload[2] == SIM_FM_PID >> 8 &&
+	       !memcmp(e->payload + 3, pbr_our_uuid, 16) &&
+	       e->payload[0x13] == (pid & 0xff) && e->payload[0x14] == pid >> 8;
+}
+
+/* whether switch @sw of @sim has the test FM as its primary FM, and @pid */
+static bool claim_took(const struct sim_fabric *sim, int sw, uint16_t pid)
+{
+	return sim->sw[sw].primary_pid == SIM_FM_PID &&
+	       !memcmp(sim->sw[sw].primary_uuid, pbr_our_uuid, 16) &&
+	       sim->sw[sw].pid == pid;
+}
+
+/* S0, this FM's, and S1: Fabric Port 4 of S0 is linked to Fabric Port 5 of S1 */
+static struct sim_fabric *sim_pair(struct cxlmi_endpoint *ep)
+{
+	struct sim_fabric *sim = sim_new(ep, pbr_our_uuid);
+	bool ok = sim != NULL;
+
+	for (int i = 0; ok && i < 2; i++)
+		ok = sim_add_switch(sim, SIM_SERIAL + i) == i &&
+		     sim_add_port(sim, i, 0, SIM_PORT_HOST_EDGE) &&
+		     sim_add_port(sim, i, 4, SIM_PORT_FABRIC) &&
+		     sim_add_port(sim, i, 5, SIM_PORT_FABRIC) &&
+		     sim_add_port(sim, i, 8, SIM_PORT_DS_EDGE);
+	if (!ok || sim_link(sim, 0, 4, 1, 5)) {
+		printf("FAIL  cannot make a simulated fabric\n");
+		exit(1);
+	}
+	sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+	return sim;
+}
+
+/*
+ * S1, behind port 4 of S0, has no primary FM: it is claimed along
+ * [PBR_PORT 4], with the PID it has (mode 0) or one that nothing has, once
+ * the pass has found what it finds (1). The claim is the one of a switch
+ * on an endpoint: recorded before it is sent, and ended on what Identify
+ * PBR Component says after it, whatever Claim Ownership returned (2: its
+ * reply is lost). Then S1 is read, as this FM's.
+ */
+static void test_crawl_claim(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	static const uint16_t reads[] = { 0x5100, 0x5101, 0x5702, 0x5703,
+					  0x5707 };
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		/* 002h is the first that nothing has: the FM has 001h */
+		uint16_t pid = mode == 1 ? 0x002 : SIM_PID + 1;
+		const struct sim_log_entry *e;
+		struct fmd_switch *s0, *s1;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		static char text[65536];
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		bool ok = true;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_pair(ep);
+		if (mode != 1)
+			sim_own(sim, 1, pid, SIM_PID_NONE, NULL);
+		if (mode == 2)
+			sim_fault(sim, 1, 0x0701, 1, SIM_FAULT_DROP_REPLY, 0);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s0 && s1 &&
+		      ctx->topology.root->switch_count == 2,
+		      "mode %d: fmd_discover %d: %d switch(es), the second %s",
+		      mode, rc, ctx->topology.root->switch_count,
+		      s1 ? "found" : "not found");
+		if (!s0 || !s1)
+			goto next;
+		/* one claim, along the path out port 4, as Table 8-304 has it */
+		e = claim_entry(sim, 0, 1, 0x0701, 1);
+		CHECK(crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) == 1 &&
+		      claim_is(e, &out4, pid),
+		      "mode %d: %u Claim Ownership, %s, of %zu byte(s), "
+		      "assigning %02x%02xh", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+		      e && fmd_path_equal(&e->path, &out4) ?
+		      "along [PBR_PORT 4]" : "not along [PBR_PORT 4]",
+		      e ? e->payload_size : 0, e ? e->payload[0x14] : 0,
+		      e ? e->payload[0x13] : 0);
+		CHECK(claim_took(sim, 1, pid),
+		      "mode %d: the second switch has the primary FM %03xh and "
+		      "the PID %03xh", mode, sim->sw[1].primary_pid,
+		      sim->sw[1].pid);
+		/* who it is and whose, before the claim; whose, after it */
+		CHECK(e && claim_entry(sim, 0, 1, 0x0001, 1) &&
+		      claim_entry(sim, 0, 1, 0x0001, 1)->seq <
+		      claim_entry(sim, 0, 1, 0x0700, 1)->seq &&
+		      claim_entry(sim, 0, 1, 0x0700, 1)->seq < e->seq &&
+		      claim_entry(sim, 0, 1, 0x0700, 2) &&
+		      claim_entry(sim, 0, 1, 0x0700, 2)->seq > e->seq &&
+		      crawl_count(sim, 0, 1, 0x0700, &out4) == 2,
+		      "mode %d: not 0001h, 0700h, 0701h and 0700h, in that "
+		      "order (%u 0700h)", mode,
+		      crawl_count(sim, 0, 1, 0x0700, &out4));
+		/* this FM's, and read along the path it was claimed along */
+		CHECK(s1->pbr.owner == FMD_PBR_SELF &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      s1->pbr.id.pid == pid && !fmd_pbr_observe_only(s1) &&
+		      s1->pbr.ident_valid && s1->pbr.targets_valid &&
+		      s1->pbr.ntargets == 4 && crawl_ports(s1) == 4 &&
+		      crawl_behind(s1, s0, 4, &out4),
+		      "mode %d: the second: owner %d, state %d, PID %03xh, %d "
+		      "port(s), behind %s port %u", mode, s1->pbr.owner,
+		      s1->pbr.state, s1->pbr.id.pid, crawl_ports(s1),
+		      s1->pbr.parent, s1->pbr.parent_port);
+		for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+			ok &= crawl_count(sim, 0, 1, reads[i], &out4) >= 1 &&
+			      claim_entry(sim, 0, 1, reads[i], 1)->seq >
+			      (e ? e->seq : 0);
+		CHECK(ok && !sim->sw[1].refused,
+		      "mode %d: the second was not read after the claim alone "
+		      "(%u command(s) refused)", mode, sim->sw[1].refused);
+		/* the record: where, what it had and what it is given; ended */
+		journal_size(dir, text, sizeof(text));
+		CHECK(journal_count(dir, "\"kind\":\"pbr_claim\"") == 1 &&
+		      journal_count(dir, "\"result\":\"done\"") == 1 &&
+		      !fmd_journal_open_ops(ctx) &&
+		      strstr(text, "\"path\":\"PBR_PORT 4\"") &&
+		      strstr(text, mode == 1 ? "\"assigned_pid\":2" :
+			     "\"assigned_pid\":17") &&
+		      strstr(text, mode == 1 ? "\"pid\":4095" : "\"pid\":17"),
+		      "mode %d: the journal: %d record(s), %d done, %d open: %s",
+		      mode, journal_count(dir, "\"kind\":\"pbr_claim\""),
+		      journal_count(dir, "\"result\":\"done\""),
+		      fmd_journal_open_ops(ctx), text);
+		/* the lost reply, and the PID nothing routes, are all that fails */
+		CHECK(sim->lost == (mode == 2) && !sim->unmatched &&
+		      !sim->over_limit && !sim->gated,
+		      "mode %d: %u lost, %u unmatched, %u over the limit, %u "
+		      "gated", mode, sim->lost, sim->unmatched, sim->over_limit,
+		      sim->gated);
+
+		/* its own from then on: a re-scan reads it, and claims nothing */
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		CHECK(rc == 0 && crawl_switch(ctx, 1) == s1 &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x0701, NULL) &&
+		      crawl_count(sim, n0, 1, 0x5703, &out4) >= 1 &&
+		      s1->pbr.owner == FMD_PBR_SELF &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      journal_count(dir, "\"kind\":\"pbr_claim\"") == 1,
+		      "mode %d: a re-scan: %d, %u claim(s), owner %d, state %d",
+		      mode, rc, crawl_count(sim, n0, SIM_ANY, 0x0701, NULL),
+		      s1->pbr.owner, s1->pbr.state);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR crawl: a switch behind its own with no primary FM is "
+	       "claimed out the port, and read", before);
+}
+
+/*
+ * The claims that do not settle at once, of S1 behind port 4 of S0. One
+ * that the switch refuses (mode 0) leaves it with no primary FM: the
+ * record ends failed, and it is claimed again at the next re-scan. One
+ * after which Identify PBR Component gets no reply (1) is of a switch that
+ * is not added: the claim is kept, the switch found again is sent no
+ * second claim, and the record ends on what it says then.
+ */
+static void test_crawl_claim_retry(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_switch *s0, *s1;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_pair(ep);
+		sim_own(sim, 1, SIM_PID + 1, SIM_PID_NONE, NULL);
+		if (mode == 0)
+			sim_fault(sim, 1, 0x0701, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INTERNAL);
+		else
+			sim_fault(sim, 1, 0x0700, 2, SIM_FAULT_DROP, 0);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		if (mode == 0) {
+			CHECK(rc == 1 && s0 && s1 &&
+			      s1->pbr.owner == FMD_PBR_UNOWNED &&
+			      s1->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
+			      fmd_pbr_observe_only(s1) && !crawl_ports(s1) &&
+			      s1->pbr.claim_retry.failures == 1 &&
+			      s1->pbr.last_error.opcode == 0x0701 &&
+			      s1->pbr.last_error.rc == CXLMI_RET_INTERNAL,
+			      "refused: fmd_discover %d, the second %s, owner "
+			      "%d, %d failure(s), last error %04xh", rc,
+			      s1 ? "found" : "not found",
+			      s1 ? (int)s1->pbr.owner : -1,
+			      s1 ? (int)s1->pbr.claim_retry.failures : -1,
+			      s1 ? s1->pbr.last_error.opcode : 0);
+			CHECK(crawl_count(sim, 0, 1, 0x0701, &out4) == 1 &&
+			      crawl_count(sim, 0, 1, 0, NULL) == 4 &&
+			      journal_count(dir, "\"kind\":\"pbr_claim\"") == 1 &&
+			      journal_count(dir, "\"result\":\"failed\"") == 1 &&
+			      !fmd_journal_open_ops(ctx),
+			      "refused: %u claim(s), %u command(s) to the "
+			      "second, %d record(s), %d failed",
+			      crawl_count(sim, 0, 1, 0x0701, &out4),
+			      crawl_count(sim, 0, 1, 0, NULL),
+			      journal_count(dir, "\"kind\":\"pbr_claim\""),
+			      journal_count(dir, "\"result\":\"failed\""));
+		} else {
+			CHECK(rc == 1 && s0 && !s1 && ctx->pbr.npending == 1 &&
+			      ctx->pbr.pending[0].pid == SIM_PID + 1 &&
+			      ctx->pbr.pending[0].id[0] &&
+			      fmd_journal_open_ops(ctx) == 1 &&
+			      crawl_count(sim, 0, 1, 0x0701, &out4) == 1 &&
+			      claim_took(sim, 1, SIM_PID + 1),
+			      "unread: fmd_discover %d, the second %s, %d "
+			      "claim(s) kept, %d open, %u claim(s)", rc,
+			      s1 ? "found" : "not found", ctx->pbr.npending,
+			      fmd_journal_open_ops(ctx),
+			      crawl_count(sim, 0, 1, 0x0701, &out4));
+		}
+
+		/* the next re-scan: claimed again, or found as this FM's */
+		rc = fmd_rescan(ctx);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(s1 && s1->pbr.owner == FMD_PBR_SELF &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      crawl_ports(s1) == 4 && crawl_behind(s1, s0, 4, &out4) &&
+		      !s1->pbr.claim_id[0] && !ctx->pbr.npending &&
+		      !s1->pbr.last_error.opcode &&
+		      !s1->pbr.claim_retry.failures,
+		      "mode %d: a re-scan: %d, the second %s, owner %d, state "
+		      "%d, %d port(s), %d claim(s) kept", mode, rc,
+		      s1 ? "found" : "not found", s1 ? (int)s1->pbr.owner : -1,
+		      s1 ? (int)s1->pbr.state : -1, s1 ? crawl_ports(s1) : 0,
+		      ctx->pbr.npending);
+		CHECK(crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) ==
+		      (mode == 0 ? 2 : 1) && claim_took(sim, 1, SIM_PID + 1) &&
+		      journal_count(dir, "\"kind\":\"pbr_claim\"") ==
+		      (mode == 0 ? 2 : 1) &&
+		      journal_count(dir, "\"result\":\"done\"") == 1 &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: a re-scan: %u claim(s) in all, %d record(s), %d "
+		      "done, %d open", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+		      journal_count(dir, "\"kind\":\"pbr_claim\""),
+		      journal_count(dir, "\"result\":\"done\""),
+		      fmd_journal_open_ops(ctx));
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated,
+		      "mode %d: %u unmatched, %u over the limit, %u gated",
+		      mode, sim->unmatched, sim->over_limit, sim->gated);
+
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR crawl: a claim out a port that failed is made again, and "
+	       "one that was not read is not", before);
+}
+
+/*
+ * A line of three, S0 this FM's. S1 is another FM's (mode 0): it is not
+ * claimed, and nothing is sent through it, so S2, which has no primary
+ * FM, is neither found nor claimed. S1 and S2 have no primary FM and each
+ * a PID (1): both are claimed in the pass that finds them, S2 through S1,
+ * which is this FM's by then. They have no PID (2): S1 is assigned one at
+ * the end of the pass, and S2 is found, and assigned one, at the next.
+ * Without --pbr-manage (3) nothing is claimed.
+ */
+static void test_crawl_claim_through(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path out55 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+					       { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	int before = failures;
+
+	for (int mode = 0; mode < 4; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[3];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		if (mode == 3)
+			ctx->config.pbr_manage = false;
+		ep = new_device(ctx);
+		sim = sim_line(ep, 3);
+		sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+		if (mode == 0)
+			sim_own(sim, 1, SIM_PID + 1, 0x003, pbr_other_uuid);
+		else if (mode != 2)
+			sim_own(sim, 1, SIM_PID + 1, SIM_PID_NONE, NULL);
+		if (mode != 2)
+			sim_own(sim, 2, SIM_PID + 2, SIM_PID_NONE, NULL);
+
+		rc = fmd_discover(ctx);
+		for (int pass = 0; pass < 2; pass++) {
+			for (int i = 0; i < 3; i++)
+				s[i] = crawl_switch(ctx, i);
+			if (!s[0] || !s[1]) {
+				CHECK(false, "mode %d: pass %d: %d switch(es)",
+				      mode, pass,
+				      ctx->topology.root->switch_count);
+				break;
+			}
+			switch (mode) {
+			case 0:
+			case 3:
+				/* 0001h and 0700h, then 0700h at each re-scan */
+				CHECK(!s[2] && !sim->sw[2].requests &&
+				      !sim->sw[2].refused && !sim->gated &&
+				      !crawl_count(sim, 0, SIM_ANY, 0, &out55) &&
+				      !crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) &&
+				      s[1]->pbr.owner == (mode ? FMD_PBR_UNOWNED :
+							  FMD_PBR_OTHER) &&
+				      s[1]->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
+				      !crawl_ports(s[1]) &&
+				      sim->sw[1].requests == 2 + (unsigned)pass &&
+				      !sim->sw[1].refused &&
+				      sim->sw[1].primary_pid ==
+				      (mode ? SIM_PID_NONE : 0x003) &&
+				      sim->sw[2].primary_pid == SIM_PID_NONE &&
+				      !journal_count(dir, "pbr_claim"),
+				      "mode %d: pass %d: %u claim(s), the second "
+				      "owner %d and sent %u command(s), the "
+				      "third %s and sent %u, %u gated", mode,
+				      pass,
+				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+				      s[1]->pbr.owner, sim->sw[1].requests,
+				      s[2] ? "found" : "not found",
+				      sim->sw[2].requests, sim->gated);
+				break;
+			case 1:
+				CHECK(s[2] && rc == (pass ? 0 : 1) &&
+				      claim_is(claim_entry(sim, 0, 1, 0x0701, 1),
+					       &out5, SIM_PID + 1) &&
+				      claim_is(claim_entry(sim, 0, 2, 0x0701, 1),
+					       &out55, SIM_PID + 2) &&
+				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL)
+				      == 2 && claim_took(sim, 1, SIM_PID + 1) &&
+				      claim_took(sim, 2, SIM_PID + 2) &&
+				      s[1]->pbr.state == FMD_PBR_STATE_READ &&
+				      s[2]->pbr.owner == FMD_PBR_SELF &&
+				      s[2]->pbr.state == FMD_PBR_STATE_READ &&
+				      crawl_behind(s[2], s[1], 5, &out55) &&
+				      crawl_ports(s[2]) == 4 &&
+				      journal_count(dir, "\"result\":\"done\"")
+				      == 2 && !fmd_journal_open_ops(ctx),
+				      "mode 1: pass %d: %d, %u claim(s), the "
+				      "third %s, %d done", pass, rc,
+				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+				      s[2] ? "found" : "not found",
+				      journal_count(dir, "\"result\":\"done\""));
+				break;
+			case 2:
+				CHECK(claim_is(claim_entry(sim, 0, 1, 0x0701, 1),
+					       &out5, 0x002) &&
+				      claim_took(sim, 1, 0x002) &&
+				      s[1]->pbr.owner == FMD_PBR_SELF &&
+				      s[1]->pbr.state == FMD_PBR_STATE_READ &&
+				      crawl_behind(s[1], s[0], 5, &out5),
+				      "mode 2: pass %d: the second: owner %d, "
+				      "state %d, PID %03xh", pass,
+				      s[1]->pbr.owner, s[1]->pbr.state,
+				      sim->sw[1].pid);
+				if (!pass) {
+					CHECK(!s[2] && !sim->sw[2].requests &&
+					      crawl_count(sim, 0, SIM_ANY,
+							  0x0701, NULL) == 1,
+					      "mode 2: pass 0: the third %s, "
+					      "sent %u command(s)", s[2] ?
+					      "found" : "not found",
+					      sim->sw[2].requests);
+					break;
+				}
+				CHECK(s[2] && rc > 0 &&
+				      claim_is(claim_entry(sim, 0, 2, 0x0701, 1),
+					       &out55, 0x003) &&
+				      claim_took(sim, 2, 0x003) &&
+				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL)
+				      == 2 && s[2]->pbr.owner == FMD_PBR_SELF &&
+				      s[2]->pbr.state == FMD_PBR_STATE_READ &&
+				      crawl_behind(s[2], s[1], 5, &out55) &&
+				      journal_count(dir, "\"result\":\"done\"")
+				      == 2 && !fmd_journal_open_ops(ctx),
+				      "mode 2: pass 1: %d, the third %s, PID "
+				      "%03xh, %u claim(s)", rc,
+				      s[2] ? "found" : "not found",
+				      sim->sw[2].pid,
+				      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL));
+				break;
+			}
+			if (!pass)
+				rc = fmd_rescan(ctx);
+		}
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated &&
+		      !sim->lost,
+		      "mode %d: %u unmatched, %u over the limit, %u gated, %u "
+		      "lost", mode, sim->unmatched, sim->over_limit, sim->gated,
+		      sim->lost);
+
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR crawl: no claim of, or through, a switch that is another "
+	       "FM's; through one that was just claimed", before);
+}
+
+/*
+ * A star, S0 this FM's: S1 behind port 4 has no PID and no primary FM; S2
+ * behind port 5 is another FM's, 003h, and has the PID 002h, the first
+ * that is free when S1 is found; S3 behind port 6 has the PID 004h and no
+ * primary FM. S1 is assigned its PID once all three have said theirs:
+ * 005h, which none of them has. S3 keeps 004h, and S2 is not written to.
+ */
+static void test_crawl_claim_pid(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	const struct fmd_path out6 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 6 });
+	struct cxlmi_endpoint *ep;
+	const struct sim_log_entry *c1, *c3;
+	int before = failures, rc;
+	struct fmd_switch *s[4];
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64];
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ep = new_device(ctx);
+	sim = sim_star(ep);
+	sim_own(sim, 1, SIM_PID_NONE, SIM_PID_NONE, NULL);
+	sim_own(sim, 2, 0x002, 0x003, pbr_other_uuid);
+	sim_own(sim, 3, 0x004, SIM_PID_NONE, NULL);
+
+	rc = fmd_discover(ctx);
+	for (int i = 0; i < 4; i++)
+		s[i] = crawl_switch(ctx, i);
+	CHECK(rc == 1 && s[0] && s[1] && s[2] && s[3],
+	      "fmd_discover %d: %d switch(es)", rc,
+	      ctx->topology.root->switch_count);
+	if (!s[0] || !s[1] || !s[2] || !s[3])
+		goto out;
+	c1 = claim_entry(sim, 0, 1, 0x0701, 1);
+	c3 = claim_entry(sim, 0, 3, 0x0701, 1);
+	CHECK(claim_is(c1, &out4, 0x005) && claim_took(sim, 1, 0x005) &&
+	      s[1]->pbr.owner == FMD_PBR_SELF && s[1]->pbr.id.pid == 0x005 &&
+	      s[1]->pbr.state == FMD_PBR_STATE_READ && !s[1]->pbr.pid_conflict,
+	      "the switch with no PID: assigned %03xh, owner %d, state %d",
+	      sim->sw[1].pid, s[1]->pbr.owner, s[1]->pbr.state);
+	CHECK(claim_is(c3, &out6, 0x004) && claim_took(sim, 3, 0x004) &&
+	      s[3]->pbr.owner == FMD_PBR_SELF &&
+	      s[3]->pbr.state == FMD_PBR_STATE_READ && !s[3]->pbr.pid_conflict,
+	      "the switch with the PID 004h: it has %03xh, owner %d, state %d",
+	      sim->sw[3].pid, s[3]->pbr.owner, s[3]->pbr.state);
+	/* the one that keeps its PID first, the one that is assigned one last */
+	CHECK(c1 && c3 && c3->seq < c1->seq &&
+	      claim_entry(sim, 0, 3, 0x0700, 1)->seq < c1->seq &&
+	      claim_entry(sim, 0, 2, 0x0700, 1)->seq < c1->seq,
+	      "the PID was assigned before every switch had said its own");
+	CHECK(s[2]->pbr.owner == FMD_PBR_OTHER && sim->sw[2].requests == 2 &&
+	      sim->sw[2].pid == 0x002 && sim->sw[2].primary_pid == 0x003 &&
+	      !s[2]->pbr.pid_conflict &&
+	      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) == 2 &&
+	      journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
+	      journal_count(dir, "\"result\":\"done\"") == 2 &&
+	      !fmd_journal_open_ops(ctx),
+	      "the other FM's: sent %u command(s); %u claim(s), %d record(s)",
+	      sim->sw[2].requests, crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+	      journal_count(dir, "\"kind\":\"pbr_claim\""));
+	CHECK(!sim->unmatched && !sim->over_limit && !sim->gated && !sim->lost,
+	      "%u unmatched, %u over the limit, %u gated, %u lost",
+	      sim->unmatched, sim->over_limit, sim->gated, sim->lost);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR crawl: a switch behind its own is assigned a PID that no "
+	       "switch found in the pass has", before);
+}
+
+/*
+ * The star of test_crawl_claim_pid(), with a pass that may spend less than
+ * it takes to find all three: enough for one switch that is read (mode 0),
+ * or to begin one step (1). S1, which has no PID, is found first, and the
+ * pass is charged its claim and read then: it stops there. S1 is not
+ * assigned a PID by a pass that has not looked at every port, as S2, found
+ * by a later one, has the PID that is free until then: it is claimed by
+ * the pass that ends, with 005h.
+ */
+static void test_crawl_claim_pid_budget(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		/* the pass that finds S2 and S3, and ends */
+		int last = mode ? 2 : 1, rc;
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[4];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64];
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_star(ep);
+		sim_own(sim, 1, SIM_PID_NONE, SIM_PID_NONE, NULL);
+		sim_own(sim, 2, 0x002, 0x003, pbr_other_uuid);
+		sim_own(sim, 3, 0x004, SIM_PID_NONE, NULL);
+		ctx->pbr.budget = mode ? 1 : 10;
+
+		rc = fmd_discover(ctx);
+		for (int pass = 0; pass < last; pass++) {
+			for (int i = 0; i < 4; i++)
+				s[i] = crawl_switch(ctx, i);
+			/* S1, and S2 after the first pass with a budget of 1 */
+			CHECK(rc >= 0 && s[0] && s[1] && !s[2] == !pass &&
+			      !s[3] && !strcmp(ctx->pbr.cursor.sw,
+					       s[0] ? s[0]->base.id : "-") &&
+			      ctx->pbr.cursor.port == 4 + pass,
+			      "mode %d, pass %d: %d switch(es), stopped at %s "
+			      "port %d", mode, pass,
+			      ctx->topology.root->switch_count,
+			      ctx->pbr.cursor.sw, ctx->pbr.cursor.port);
+			CHECK(!crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) &&
+			      s[1] && s[1]->pbr.owner == FMD_PBR_UNOWNED &&
+			      s[1]->pbr.assign_due &&
+			      sim->sw[1].pid == SIM_PID_NONE &&
+			      !journal_count(dir, "pbr_claim"),
+			      "mode %d, pass %d: %u claim(s) before every port "
+			      "was looked at, the switch with no PID has %03xh",
+			      mode, pass,
+			      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+			      sim->sw[1].pid);
+			rc = fmd_rescan(ctx);
+		}
+		for (int i = 0; i < 4; i++)
+			s[i] = crawl_switch(ctx, i);
+		CHECK(s[0] && s[1] && s[2] && s[3] && !ctx->pbr.cursor.sw[0],
+		      "mode %d: the pass that ends: %d switch(es), stopped at "
+		      "%s port %d", mode, ctx->topology.root->switch_count,
+		      ctx->pbr.cursor.sw, ctx->pbr.cursor.port);
+		if (!s[0] || !s[1] || !s[2] || !s[3])
+			goto next;
+		CHECK(claim_is(claim_entry(sim, 0, 1, 0x0701, 1), &out4, 0x005) &&
+		      claim_took(sim, 1, 0x005) &&
+		      s[1]->pbr.owner == FMD_PBR_SELF &&
+		      s[1]->pbr.id.pid == 0x005 &&
+		      s[1]->pbr.state == FMD_PBR_STATE_READ &&
+		      !s[1]->pbr.pid_conflict && !s[1]->pbr.assign_due,
+		      "mode %d: the switch with no PID: assigned %03xh, owner "
+		      "%d, state %d", mode, sim->sw[1].pid, s[1]->pbr.owner,
+		      s[1]->pbr.state);
+		CHECK(claim_took(sim, 3, 0x004) && sim->sw[2].pid == 0x002 &&
+		      sim->sw[2].primary_pid == 0x003 &&
+		      s[2]->pbr.owner == FMD_PBR_OTHER &&
+		      !s[2]->pbr.pid_conflict && !s[3]->pbr.pid_conflict &&
+		      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) == 2 &&
+		      claim_entry(sim, 0, 2, 0x0700, 1) &&
+		      claim_entry(sim, 0, 1, 0x0701, 1) &&
+		      claim_entry(sim, 0, 2, 0x0700, 1)->seq <
+		      claim_entry(sim, 0, 1, 0x0701, 1)->seq &&
+		      journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
+		      journal_count(dir, "\"result\":\"done\"") == 2 &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: %u claim(s), %d record(s), the other FM's "
+		      "switch has %03xh", mode,
+		      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+		      journal_count(dir, "\"kind\":\"pbr_claim\""),
+		      sim->sw[2].pid);
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated &&
+		      !sim->lost,
+		      "mode %d: %u unmatched, %u over the limit, %u gated, %u "
+		      "lost", mode, sim->unmatched, sim->over_limit, sim->gated,
+		      sim->lost);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR crawl: no PID is assigned before a pass has looked at "
+	       "every port, and the pass is charged the read that follows",
+	       before);
+}
+
+/*
+ * A claim is not sent along a path that no longer leads to the switch, or
+ * through a switch that is no longer read.
+ *
+ * Mode 0: S1, behind port 4 of S0, has the PID 011h and refuses the first
+ * claim, so it is to be claimed again. Port 4 is then linked to S2, which
+ * has 012h and no primary FM either: the claim of S1 is not sent, as S2
+ * would take it, and S2 is found, and claimed, as itself.
+ * Mode 1: the same S1, and S0 turns incomplete: S1 is not claimed through
+ * it. Mode 2: S1 has no PID, and was found by a pass that did not end, so
+ * that it is still to be assigned one when S0 turns incomplete.
+ */
+static void test_crawl_claim_moved(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct fmd_switch *s0, *s1, *s2;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		bool ok = true;
+		char dir[64];
+		int rc;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_new(ep, pbr_our_uuid);
+		for (int i = 0; ok && sim && i < 3; i++)
+			ok = sim_add_switch(sim, SIM_SERIAL + i) == i &&
+			     sim_add_port(sim, i, 4, SIM_PORT_FABRIC) &&
+			     sim_add_port(sim, i, 5, SIM_PORT_FABRIC) &&
+			     sim_add_port(sim, i, 8, SIM_PORT_DS_EDGE);
+		/* in mode 2, S2 is behind port 5 of S0 from the start */
+		if (!sim || !ok || sim_link(sim, 0, 4, 1, 5) ||
+		    (mode == 2 && sim_link(sim, 0, 5, 2, 5))) {
+			printf("FAIL  cannot make a simulated fabric\n");
+			exit(1);
+		}
+		sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+		sim_own(sim, 1, mode == 2 ? SIM_PID_NONE : SIM_PID + 1,
+			SIM_PID_NONE, NULL);
+		sim_own(sim, 2, SIM_PID + 2, SIM_PID_NONE, NULL);
+		if (mode == 2)
+			ctx->pbr.budget = 1;
+		else
+			sim_fault(sim, 1, 0x0701, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INTERNAL);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s0 && s1 && !crawl_switch(ctx, 2) &&
+		      s1->pbr.owner == FMD_PBR_UNOWNED &&
+		      crawl_behind(s1, s0, 4, &out4) &&
+		      (mode == 2 ? s1->pbr.assign_due &&
+		       !crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) :
+		       s1->pbr.claim_retry.failures == 1 &&
+		       crawl_count(sim, 0, 1, 0x0701, &out4) == 1),
+		      "mode %d: fmd_discover %d: %d switch(es), %u claim(s)",
+		      mode, rc, ctx->topology.root->switch_count,
+		      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL));
+		if (!s0 || !s1)
+			goto next;
+
+		if (mode == 0) {
+			sim_unlink(sim, 0, 4);
+			if (sim_link(sim, 0, 4, 2, 5)) {
+				printf("FAIL  cannot link a simulated switch\n");
+				exit(1);
+			}
+		} else {
+			sim_fault(sim, 0, 0x5703, 1, SIM_FAULT_RC,
+				  CXLMI_RET_UNSUPPORTED);
+			ctx->pbr.budget = 0;
+		}
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		s2 = crawl_switch(ctx, 2);
+		/* S1 is as it was, and was sent nothing */
+		CHECK(crawl_switch(ctx, 1) == s1 &&
+		      s1->pbr.owner == FMD_PBR_UNOWNED && s1->pbr.unreachable &&
+		      s1->pbr.id.pid == (mode == 2 ? 0xfff : SIM_PID + 1) &&
+		      !crawl_ports(s1) && !crawl_count(sim, n0, 1, 0, NULL) &&
+		      sim->sw[1].primary_pid == SIM_PID_NONE &&
+		      sim->sw[1].pid == (mode == 2 ? SIM_PID_NONE : SIM_PID + 1),
+		      "mode %d: a re-scan %d: the switch that was behind port "
+		      "4: owner %d, PID %03xh, %d port(s), sent %u command(s); "
+		      "it has the primary FM %03xh", mode, rc, s1->pbr.owner,
+		      s1->pbr.id.pid, crawl_ports(s1),
+		      crawl_count(sim, n0, 1, 0, NULL), sim->sw[1].primary_pid);
+		if (mode == 0) {
+			/* S2: asked who it is first, and claimed as itself */
+			CHECK(s2 && crawl_behind(s2, s0, 4, &out4) &&
+			      crawl_first(sim, n0, 2) == 0x0001 &&
+			      crawl_count(sim, n0, 2, 0x0701, NULL) == 1 &&
+			      claim_is(claim_entry(sim, n0, 2, 0x0701, 1),
+				       &out4, SIM_PID + 2) &&
+			      claim_took(sim, 2, SIM_PID + 2) &&
+			      s2->pbr.owner == FMD_PBR_SELF &&
+			      s2->pbr.id.pid == SIM_PID + 2 &&
+			      s2->identify.serial_num == SIM_SERIAL + 2 &&
+			      crawl_ports(s2) == 3 &&
+			      ctx->topology.root->switch_count == 3,
+			      "mode 0: the switch behind port 4 now: %s, sent "
+			      "%04xh first and %u claim(s), PID %03xh",
+			      s2 ? "found" : "not found",
+			      crawl_first(sim, n0, 2),
+			      crawl_count(sim, n0, 2, 0x0701, NULL),
+			      sim->sw[2].pid);
+			/* one record for each: failed, and done */
+			CHECK(journal_count(dir, "\"kind\":\"pbr_claim\"") == 2 &&
+			      journal_count(dir, "\"result\":\"failed\"") == 1 &&
+			      journal_count(dir, "\"result\":\"done\"") == 1 &&
+			      !fmd_journal_open_ops(ctx),
+			      "mode 0: %d record(s), %d failed, %d done",
+			      journal_count(dir, "\"kind\":\"pbr_claim\""),
+			      journal_count(dir, "\"result\":\"failed\""),
+			      journal_count(dir, "\"result\":\"done\""));
+		} else {
+			CHECK(s0->pbr.incomplete && !s2 &&
+			      !crawl_count(sim, n0, SIM_ANY, 0x0701, NULL) &&
+			      !crawl_count(sim, n0, SIM_ANY, 0, &out4) &&
+			      !sim->sw[2].requests &&
+			      sim->sw[2].primary_pid == SIM_PID_NONE &&
+			      journal_count(dir, "\"kind\":\"pbr_claim\"") ==
+			      (mode == 1),
+			      "mode %d: through a switch that is incomplete "
+			      "(%d): %u claim(s), %u command(s) out port 4, %d "
+			      "record(s)", mode, s0->pbr.incomplete,
+			      crawl_count(sim, n0, SIM_ANY, 0x0701, NULL),
+			      crawl_count(sim, n0, SIM_ANY, 0, &out4),
+			      journal_count(dir, "\"kind\":\"pbr_claim\""));
+			/* nor at the next */
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(!crawl_count(sim, n0, SIM_ANY, 0x0701, NULL) &&
+			      !crawl_count(sim, n0, 1, 0, NULL) &&
+			      sim->sw[1].primary_pid == SIM_PID_NONE,
+			      "mode %d: the next re-scan: %u claim(s)", mode,
+			      crawl_count(sim, n0, SIM_ANY, 0x0701, NULL));
+		}
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated &&
+		      !sim->lost,
+		      "mode %d: %u unmatched, %u over the limit, %u gated, %u "
+		      "lost", mode, sim->unmatched, sim->over_limit, sim->gated,
+		      sim->lost);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR crawl: no claim along a path that no longer leads to the "
+	       "switch, or through a switch that is incomplete", before);
+}
+
+/*
+ * The star, where S2 has the Device Serial Number of S1 and another PCIe
+ * Vendor ID: another Link Partner ID, and the name S1 has in the topology,
+ * which is made of the serial number alone. It cannot be added, so it is
+ * not claimed either: it is sent the Identify that says who it is, and
+ * nothing more, then or later.
+ */
+static void test_crawl_claim_same_serial(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct cxlmi_endpoint *ep;
+	int before = failures, rc;
+	struct fmd_switch *s0, *s1;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	struct fmd_port *p5;
+	char dir[64], log[4096];
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ep = new_device(ctx);
+	sim = sim_star(ep);
+	sim->sw[2].serial = SIM_SERIAL + 1;
+	sim->sw[2].vendor = 0x1234;
+	/* and the ports send what they have now */
+	sim_own(sim, 1, SIM_PID + 1, SIM_PID_NONE, NULL);
+	sim_own(sim, 2, SIM_PID + 2, SIM_PID_NONE, NULL);
+
+	rc = fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	p5 = s0 ? fmd_switch_find_port(s0, 5) : NULL;
+	CHECK(rc == 1 && s0 && s1 && p5 &&
+	      ctx->topology.root->switch_count == 3 &&
+	      s1->identify.vendor_id == 0x8086 &&
+	      s1->pbr.owner == FMD_PBR_SELF && claim_took(sim, 1, SIM_PID + 1),
+	      "fmd_discover %d: %d switch(es)", rc,
+	      ctx->topology.root->switch_count);
+	if (!p5)
+		goto out;
+	CHECK(sim->sw[2].requests == 1 && !sim->sw[2].refused &&
+	      crawl_count(sim, 0, 2, 0x0001, &out5) == 1 &&
+	      sim->sw[2].primary_pid == SIM_PID_NONE &&
+	      !crawl_count(sim, 0, 2, 0x0701, NULL) &&
+	      journal_count(dir, "\"kind\":\"pbr_claim\"") == 1 &&
+	      journal_count(dir, "\"result\":\"done\"") == 1 &&
+	      !fmd_journal_open_ops(ctx) && !ctx->pbr.npending,
+	      "the switch with a serial number that is taken: sent %u "
+	      "command(s), %u of them a claim; it has the primary FM %03xh; "
+	      "%d record(s)", sim->sw[2].requests,
+	      crawl_count(sim, 0, 2, 0x0701, NULL), sim->sw[2].primary_pid,
+	      journal_count(dir, "\"kind\":\"pbr_claim\""));
+	CHECK(p5->lp_retry.failures == FMD_RETRY_MAX,
+	      "port 5: %u failure(s)", p5->lp_retry.failures);
+
+	/* not asked again while port 5 has that link partner */
+	for (int i = 0; i < 3; i++) {
+		rescan_logged(ctx, log, sizeof(log));
+		CHECK(sim->sw[2].requests == 1 && !strstr(log, "not added") &&
+		      ctx->topology.root->switch_count == 3,
+		      "re-scan %d: %u command(s) to it: %s", i,
+		      sim->sw[2].requests, log);
+	}
+	CHECK(!sim->unmatched && !sim->over_limit && !sim->gated && !sim->lost,
+	      "%u unmatched, %u over the limit, %u gated, %u lost",
+	      sim->unmatched, sim->over_limit, sim->gated, sim->lost);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR crawl: a switch that cannot be added is not claimed",
+	       before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -26087,6 +26970,13 @@ static void test_pbr_sim(void)
 	test_crawl_moved();
 	test_crawl_mismatch();
 	test_crawl_known_endpoint();
+	test_crawl_claim();
+	test_crawl_claim_retry();
+	test_crawl_claim_through();
+	test_crawl_claim_pid();
+	test_crawl_claim_pid_budget();
+	test_crawl_claim_moved();
+	test_crawl_claim_same_serial();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

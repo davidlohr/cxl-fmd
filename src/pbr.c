@@ -825,9 +825,16 @@ claim:
 		claim_end(ctx, sw, &pbr, claim, claim_rc);
 		/* ended: not again if the rest of this call fails */
 		sw->pbr.claim_id[0] = '\0';
-	} else if (pbr.owner == FMD_PBR_UNOWNED && ctx->config.pbr_manage &&
-		   !remote) {
-		/* a switch behind another is found and read, and not claimed */
+	} else if (pbr.owner == FMD_PBR_UNOWNED && ctx->config.pbr_manage) {
+		/*
+		 * Behind another switch too, along the path it just answered
+		 * along: "The FM uses the Fabric Crawl Out command [...]
+		 * using switch port number as the target to manage the
+		 * devices on the far end of each switch port. The FM claims
+		 * ownership and assigns a PID to each" (Section 7.7.12.2
+		 * step 3). That path is through switches of this FM alone:
+		 * another's carries out no Fabric Crawl Out for it (step 1).
+		 */
 		pbr.state = FMD_PBR_STATE_IDENTIFIED;
 		pbr.no_claim = sw->pbr.no_claim && sw->pbr.id.pid == pbr.id.pid;
 		/* the claim that failed stands as its last error until the next */
@@ -1677,15 +1684,34 @@ static int crawl_port(struct fmd_ctx *ctx, struct fmd_switch *s,
 	rc = fmd_switch_remote_add(ctx, s, port->port_number, &path, &ident,
 				   &x);
 	crawl_spend(ctx, FMD_PBR_COST_PROBE);
+	if (rc == -ECANCELED || rc == -EEXIST) {
+		/*
+		 * It was claimed, and the claim could not be kept: found
+		 * again it would be claimed a second time. Or it has the
+		 * name of another component, and that does not change. These
+		 * are the tries that are the last, for as long as the port
+		 * has this link partner.
+		 */
+		port->lp_retry.failures = FMD_RETRY_MAX;
+		port->lp_retry.skip = 0;
+		return 0;
+	}
 	if (rc < 0) {
 		crawl_failed(&port->lp_retry);
 		return 0;
 	}
 	fmd_retry_reset(&port->lp_retry);
 	ctx->pbr.pass_added++;
-	/* only observed: who it is and whose is all that is read of it */
-	if (rc)
+	/*
+	 * Only observed: who it is and whose is all that is read of it. One
+	 * that is to be assigned a PID is claimed, and read, when the pass
+	 * ends: that is of this pass too.
+	 */
+	if (rc) {
+		if (x->pbr.assign_due)
+			crawl_spend(ctx, FMD_PBR_COST_READ);
 		return 0;
+	}
 
 	if (crawl_by_pid_due(s, port, x))
 		crawl_by_pid(ctx, x);

@@ -2834,8 +2834,9 @@ In summary:
     one, is kept as a `Switch` without ports or VCSs and is only
     observed: it is sent nothing but commands of that list, and each
     re-scan asks it again who its primary FM is. With `--pbr-manage`, a
-    switch on an endpoint of its own that has a PID and no primary FM is
-    claimed when it is found, and at a re-scan that finds it so:
+    switch that has a PID and no primary FM is claimed, on an endpoint
+    of its own or behind a `Self` switch (below), when it is found, and
+    at a re-scan that finds it so:
     Operation "00h = Register Primary FM and assign PID" (Table 8-304)
     with the PID of `--fm-pid`, the UUID of `fm-uuid`, and as Assigned
     PID the PID the switch has, so that what routes to it still does.
@@ -2850,7 +2851,9 @@ In summary:
     assigned to a switch that has not been read since. Such a switch is
     claimed once every switch found by the same discovery or re-scan has
     said the PID it has, so that it is not given the PID of one found
-    after it.
+    after it: one on an endpoint of its own once every endpoint has been
+    discovered, one behind another switch once the switches behind those
+    that are read have been looked for.
     PIDs in use behind a switch cxl-fmd does not read are not known to
     it.
     The claim is recorded in the operation journal first, and is not
@@ -2881,8 +2884,17 @@ In summary:
     7.7.13.2). What answers is a `Switch` only if the first 16 bytes of
     its Identify are the Link Partner ID the port received (Section
     7.7.11.5.1). It is then asked who its primary FM is, and is observed
-    or read as any other, but for the claim: a switch found behind
-    another is not claimed, with `--pbr-manage` or without it. One that
+    or read as any other. With `--pbr-manage` one that has no primary
+    FM is claimed as above, the Claim Ownership sent along the path it
+    answered on, through the switch and out that port ("The FM uses the
+    Fabric Crawl Out command [...] using switch port number as the
+    target to manage the devices on the far end of each switch port. The
+    FM claims ownership and assigns a PID to each", Section 7.7.12.2
+    step 3). One that keeps its PID is read, and the switches behind it
+    looked for, in the same discovery or re-scan; those behind one that
+    was assigned a PID, at the next re-scan. Nothing is sent through a
+    switch that is not `Self`, so what is behind an `OtherFM` or
+    `Unowned` switch is neither found nor claimed. One that
     is `Self` and has a PID is asked for by that PID as well, and is
     reached by it from then on if it answers, which it does only where
     the routing tables of the switches on the way lead there and back:

@@ -2541,12 +2541,33 @@ int fmd_switch_remote_add(struct fmd_ctx *ctx, const struct fmd_switch *via,
 	*out = NULL;
 	/* the name it has on an endpoint of its own: see discover_endpoint() */
 	serial_dev_id(dev_id, identify->serial_num);
+	/*
+	 * A component has that name: one with the same Device Serial Number,
+	 * and not the same Link Partner ID, or fmd_pbr_sync() had not asked
+	 * this one. It cannot be added, so it is not asked whose it is
+	 * either: that claims it.
+	 */
+	if (fmd_topology_find(&ctx->topology, dev_id)) {
+		fmd_warn(ctx, "%s: the switch behind port %d of %s has the "
+			 "Device Serial Number of a component that is known, "
+			 "and is not that component: not added, not claimed, "
+			 "and not asked again while the port has this link "
+			 "partner", dev_id, port, via->base.id);
+		return -EEXIST;
+	}
 	sw = fmd_switch_create(dev_id);
 	if (!sw)
 		return -ENOMEM;
 	sw->identify = *identify;
 	fmd_switch_reached(ctx, sw, via->base.ep, path, 0);
 
+	/*
+	 * As a switch on an endpoint (discover_endpoint()): a claim of it
+	 * outlives a switch that is not added, by the endpoint it is reached
+	 * on and its serial number, and it is not claimed a second time
+	 * when it is found again
+	 */
+	fmd_pbr_claim_take(ctx, sw);
 	observe = fmd_pbr_probe(ctx, sw);
 	if (observe >= 0 && sw->pbr.owner == FMD_PBR_NOT) {
 		/* "MP = Mandatory for PBR Components" (Table 8-215) */
@@ -2556,6 +2577,9 @@ int fmd_switch_remote_add(struct fmd_ctx *ctx, const struct fmd_switch *via,
 		observe = -ENOTSUP;
 	}
 	if (observe < 0) {
+		/* not again, if the claim cannot be kept */
+		if (fmd_pbr_claim_keep(ctx, sw))
+			observe = -ECANCELED;
 		fmd_component_free(&sw->base);
 		return observe;
 	}
@@ -3045,14 +3069,28 @@ static int assign_due_cmp(const void *a, const void *b)
 	       x->pbr.assign_due > y->pbr.assign_due;
 }
 
+/* Whether @sw is to be assigned a PID, and is behind another switch or not */
+static bool assign_is_due(const struct fmd_switch *sw, bool remote)
+{
+	/* not one that nothing is sent to (fmd_pbr_path_check()) */
+	return sw->pbr.assign_due && !sw->pbr.unreachable &&
+	       (fmd_path_len(&sw->path) != 0) == remote;
+}
+
 /*
  * Claim the switches that have no PID and no primary FM, which assigns
  * each a PID (fmd_pbr_assign()): once every endpoint has been discovered,
  * and every switch that is found has said the PID it has, so that none of
  * them is given the PID of another; in the order they were found. So is
  * one of an earlier pass that is claimed again, as one whose claim failed.
+ *
+ * Those on an endpoint of their own first, before the switches behind
+ * them are looked for: nothing is behind a switch that is not this FM's
+ * as far as cxl-fmd can see. Those found behind another switch (@remote)
+ * once fmd_pbr_sync() has found what it finds in the pass: see
+ * assign_remote_pids().
  */
-static void assign_pids(struct fmd_ctx *ctx)
+static void assign_pids(struct fmd_ctx *ctx, bool remote)
 {
 	struct fmd_component *comp;
 	struct fmd_switch **due;
@@ -3060,7 +3098,7 @@ static void assign_pids(struct fmd_ctx *ctx)
 
 	/* reading a switch adds to the topology */
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH)
-		n += fmd_to_switch(comp)->pbr.assign_due != 0;
+		n += assign_is_due(fmd_to_switch(comp), remote);
 	if (!n)
 		return;
 	due = calloc(n, sizeof(*due));
@@ -3071,7 +3109,7 @@ static void assign_pids(struct fmd_ctx *ctx)
 	}
 	n = 0;
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
-		if (fmd_to_switch(comp)->pbr.assign_due)
+		if (assign_is_due(fmd_to_switch(comp), remote))
 			due[n++] = fmd_to_switch(comp);
 	}
 	/* as they were found: which is assigned which PID is not left to chance */
@@ -3081,6 +3119,20 @@ static void assign_pids(struct fmd_ctx *ctx)
 			fmd_switch_set_up(ctx, due[i]);
 	}
 	free(due);
+}
+
+/*
+ * After fmd_pbr_sync(): the PIDs of the switches behind another that have
+ * none, if the pass looked at every port. One that stopped as it had spent
+ * what it may (it left where in ctx->pbr.cursor) has not asked every
+ * neighbour for its PID, and a PID that is free now may be that of a
+ * switch the next pass finds. The switches stay marked, and are assigned
+ * their PIDs by the pass that ends.
+ */
+static void assign_remote_pids(struct fmd_ctx *ctx)
+{
+	if (!ctx->pbr.cursor.sw[0])
+		assign_pids(ctx, true);
 }
 
 /*
@@ -3210,7 +3262,7 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 	}
 	free(found);
 
-	assign_pids(ctx);
+	assign_pids(ctx, false);
 	return count;
 }
 
@@ -3467,6 +3519,7 @@ int fmd_rescan(struct fmd_ctx *ctx)
 
 	/* the switches behind those that are read, then the PIDs of them all */
 	fmd_pbr_sync(ctx);
+	assign_remote_pids(ctx);
 	fmd_pbr_pid_conflicts(ctx);
 
 	added = ctx->topology.added - added;
@@ -3496,8 +3549,10 @@ int fmd_discover(struct fmd_ctx *ctx)
 	if (count < 0)
 		return -1;
 
-	/* the switches behind those that were found */
+	/* the switches behind those that were found, and a PID for those of
+	 * them that have none and no primary FM */
 	fmd_pbr_sync(ctx);
+	assign_remote_pids(ctx);
 	/* a PID that two of what was found have */
 	fmd_pbr_pid_conflicts(ctx);
 

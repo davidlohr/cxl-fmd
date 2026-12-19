@@ -639,8 +639,11 @@ primary (Section 7.7.12.2).
 Without
 .B \-\-pbr\-manage
 no Claim Ownership is sent.
-With it, a PBR switch on an endpoint of its own that has no
-primary Fabric Manager is claimed, when it is found and at a re-scan that
+With it, a PBR switch that has no
+primary Fabric Manager is claimed, on an endpoint of its own or behind a
+switch that
+.B cxl-fmd
+reads (see below), when it is found and at a re-scan that
 finds it so: Claim Ownership (0701h) with the operation Register Primary FM
 and assign PID, the PID of
 .BR \-\-fm\-pid ,
@@ -657,7 +660,9 @@ from the far end of its link, or one a claim assigned to a switch that has
 not been read since.
 Such a switch is claimed once every switch found by the same discovery or
 re-scan has said the PID it has, so that it is not given the PID of one
-found after it.
+found after it: one on an endpoint of its own once every endpoint has been
+discovered, and one behind another switch once the switches behind those
+that are read have been looked for.
 PIDs in use behind a switch that
 .B cxl-fmd
 does not read are not known to it.
@@ -686,15 +691,31 @@ The PBR switches behind a switch that
 .B cxl-fmd
 reads are found, with
 .B \-\-pbr\-manage
-or without it, and nothing is written to them.
+or without it.
 A port whose link is up and that received the Link Partner Info of a PBR
 switch has that switch at the far end of its link: Identify is sent there
 through the switch, out that port (Fabric Crawl Out, 5701h), and what
 answers is taken for a switch only if its Identify is the Link Partner ID
 the port received.
 It is then asked who its primary Fabric Manager is, and is read or only
-observed as a switch on an endpoint of its own is, but that it is not
-claimed.
+observed as a switch on an endpoint of its own is.
+With
+.B \-\-pbr\-manage
+one that has no primary Fabric Manager is claimed as above, the Claim
+Ownership sent along the path it answered on, through the switch and out
+that port ("The FM uses the Fabric Crawl Out command [...] using switch port
+number as the target to manage the devices on the far end of each switch
+port. The FM claims ownership and assigns a PID to each", Section 7.7.12.2);
+one that keeps the PID it has is then read, and the switches behind it
+looked for, in the same discovery or re-scan, and those behind one that was
+assigned a PID at the next re-scan.
+A PID is assigned only once a discovery or re-scan has looked at every port,
+not by one that stopped at its 64 commands: a switch it has not asked yet
+may have the PID that is free.
+A switch whose Device Serial Number is that of a component already known,
+and that is not that component, cannot be added, and is not claimed.
+Nothing is sent through a switch that is another Fabric Manager's, or
+nobody's, so what is behind it is neither found nor claimed.
 A switch of this Fabric Manager's that has a PID is also asked for by that
 PID, and reached by it from then on if it answers, which takes routing
 tables that lead there and back:

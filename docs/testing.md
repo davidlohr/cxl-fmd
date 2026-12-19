@@ -240,7 +240,18 @@ is sent through it; a switch that is no longer behind the port it was found
 behind is sent nothing there, and is found again behind another;
 a component that answers and is not the one
 the port named makes no switch; and a switch found behind another, then on
-an endpoint of its own, is reached there.
+an endpoint of its own, is reached there. With `--pbr-manage`
+(`test_crawl_claim*`) a switch behind its own that has no primary FM is
+claimed along the path out the port, the request checked byte by byte
+against Table 8-304, recorded in the journal first and ended on what the
+switch says after it, and then read; one whose claim failed is claimed again,
+and one whose claim was not read back is not; a switch that is another FM's
+is not claimed, and nothing is sent through it; and a switch with no PID is
+assigned one that no switch found in the same pass has, and by no pass that
+stopped on its budget before it had looked at every port; no claim is sent
+along a path that no longer leads to the switch, or through a switch that
+turned incomplete; and a switch that cannot be added, as a component has its
+serial number, is not claimed.
 
 ## Mock Topologies
 

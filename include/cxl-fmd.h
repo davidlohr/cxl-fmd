@@ -2876,7 +2876,9 @@ void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
  *    PBR Switch (5700h) sent; see incomplete and refused.
  *  - A primary FM with another UUID: FMD_PBR_OTHER.
  *  - With --pbr-manage, an FMD_PBR_UNOWNED switch that has a PID is claimed
- *    (fmd_pbr_claim()), and 0700h sent again whatever the claim returned:
+ *    (fmd_pbr_claim()), along its path if it is behind another switch
+ *    (Section 7.7.12.2 step 3), and 0700h sent again whatever the claim
+ *    returned:
  *    the switch is what that answer says, by the rules above, and the
  *    record of the claim ends on it. Still FMD_PBR_UNOWNED, the claim is
  *    its last_error, and it is claimed again at a later call, when
@@ -2904,8 +2906,10 @@ int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw);
 /*
  * Claim @sw, a switch of the topology that fmd_pbr_probe() left to be
  * assigned a PID (assign_due), once every endpoint of the pass has been
- * discovered, and in the order the switches were found: the claim and what follows it in fmd_pbr_probe(), from the
- * answer the switch gave in this pass, which is not asked for again.
+ * discovered or, for a switch behind another, once fmd_pbr_sync() has
+ * looked for those, and in the order the switches were found: the claim
+ * and what follows it in fmd_pbr_probe(), from the answer the switch gave
+ * in this pass, which is not asked for again.
  * Returns what fmd_pbr_probe() does, and 1 for a switch that is not so
  * marked.
  */
@@ -2919,7 +2923,8 @@ int fmd_pbr_assign(struct fmd_ctx *ctx, struct fmd_switch *sw);
  * a claim that was read back, of a switch that could not be read after it
  * (sw->pbr.claim_made): no switch of the topology has it then, and it is
  * not free. So the claim outlives the switch, in ctx->pbr.pending, by the
- * endpoint the switch is on and its serial number:
+ * endpoint the switch is on, or is reached on behind another switch
+ * (fmd_switch_remote_add()), and its serial number:
  *
  *  - fmd_pbr_claim_keep() before @sw is freed. Returns 0, also if @sw has
  *    no such claim, and -ENOMEM if the claim could not be kept: then the
@@ -3082,7 +3087,12 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
  *    switch it is behind, and its path the one it answered along.
  *  - fmd_pbr_probe() says whose it is, with no 5100h: only a PBR switch
  *    sends Link Partner Info. One that is not this FM's is added and only
- *    observed (state Identified), and is not claimed here.
+ *    observed (state Identified). With --pbr-manage one that has no
+ *    primary FM is claimed, as fmd_pbr_probe() claims, along that path:
+ *    in that call if it keeps the PID it has, and then it is this FM's;
+ *    by fmd_pbr_assign() after a pass that looked at every port if it
+ *    is to be assigned one, as only then has every neighbour said its
+ *    PID, and then its ports are gone through at the next pass.
  *  - One that is this FM's and has a PID is sent Identify along the path
  *    of that PID alone, [PBR_PID pid] from the endpoint, which the DRTs
  *    carry there and back if they were written so. If the same switch
@@ -3099,7 +3109,9 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
  * A switch found before that is this FM's, has a PID and is still reached
  * out a port is tried by its PID again, from the port it was found
  * through. What fails is tried again at later passes with backoff (lp_retry
- * of the port, reach_retry of the switch), and never given up.
+ * of the port, reach_retry of the switch), and never given up, but for a
+ * switch that was sent a claim that could not be kept for it, and for one
+ * that cannot be added as a component has its name.
  *
  * A pass spends FMD_PBR_PASS_BUDGET at the most (see there), and the next
  * one goes on with the port after the last this one looked at, around to
@@ -3141,7 +3153,12 @@ bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw);
  * the topology, in @sw. Returns 0 if it is to be read (fmd_switch_set_up()),
  * 1 if it is only observed, and a negative value if it was not added:
  * -EAGAIN if it could not say for the moment, -ENOTSUP if it is no PBR
- * component by its own account.
+ * component by its own account, -EEXIST if a component of the topology
+ * has its Id (the same Device Serial Number, and another Link Partner ID),
+ * which is seen before it is asked anything, so that it is not claimed,
+ * and -ECANCELED if it was sent a claim that could not be kept for it
+ * (fmd_pbr_claim_keep()). After either of the last two it is not to be
+ * looked for again while the port has this link partner.
  */
 int fmd_switch_remote_add(struct fmd_ctx *ctx, const struct fmd_switch *via,
 			  uint8_t port, const struct fmd_path *path,
