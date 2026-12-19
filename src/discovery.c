@@ -1880,10 +1880,23 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	 * further down: a Fabric Port is not a DSP, and a DSP with a PBR
 	 * component on it has no device that is discovered through it.
 	 */
-	if (!fmd_port_pbr_link(port))
+	if (!fmd_port_pbr_link(port)) {
 		memset(&port->lp, 0, sizeof(port->lp));
-	else if (lp)
+		lp = &port->lp;
+	} else if (lp) {
+		/* what was tried was for the link partner it had before */
+		if (lp->valid != port->lp.valid ||
+		    lp->dev_type != port->lp.dev_type ||
+		    memcmp(lp->id, port->lp.id, sizeof(lp->id))) {
+			fmd_retry_reset(&port->lp_retry);
+			port->lp_far = false;
+		}
 		port->lp = *lp;
+	}
+	if (!port->lp.valid) {
+		fmd_retry_reset(&port->lp_retry);
+		port->lp_far = false;
+	}
 
 	fmd_dbg(ctx, "%s: port %d conn_type=%d link=%s width=%d",
 		sw->base.id, port->port_number,
@@ -2310,6 +2323,8 @@ static int discover_new_mhd(struct fmd_ctx *ctx, const char *dev_id,
  *  - Of a Multi-Headed device, one that answers Get LD Info instead is a
  *    head's FM-owned LD, and anything else is a CCI of the device whose
  *    role is not known. The route is kept (mhd_route_found()).
+ *  - A switch that was found behind another, and reached along a path
+ *    from that one's endpoint, is reached on @ep from then on.
  *  - Otherwise, the device stays as it was first found.
  *
  * A probe that fails for the moment returns -EAGAIN: @ep is asked again
@@ -2332,6 +2347,33 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 	struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = { 0 };
 	enum fmd_cci_role role = FMD_CCI_UNKNOWN;
 	int rc;
+
+	/*
+	 * A switch that was found behind another (fmd_pbr_sync()), where
+	 * it shares that switch's endpoint, and is now on one of its own:
+	 * it is reached there from now on, with no tunnel to go through and
+	 * no other switch to depend on, and can send its notifications.
+	 * What was read of it stands. Its limit is asked only if it is read
+	 * at all: Get Response Message Limit is not a command a PBR switch
+	 * accepts from an FM that is not its primary.
+	 */
+	if (known->type == FMD_COMPONENT_SWITCH &&
+	    identify->component_type == CXL_COMPONENT_SWITCH &&
+	    fmd_path_len(&fmd_to_switch(known)->path)) {
+		struct fmd_switch *sw = fmd_to_switch(known);
+
+		fmd_info(ctx, "%s: on an endpoint of its own now: reached "
+			 "there, and no longer through %s", known->id,
+			 sw->pbr.parent[0] ? sw->pbr.parent : "another switch");
+		fmd_switch_reached(ctx, sw, ep, &FMD_PATH({ 0 }),
+				   fmd_pbr_observe_only(sw) ? 0 :
+				   endpoint_msg_limit(ep, identify, from_sysfs));
+		sw->pbr.parent[0] = '\0';
+		sw->pbr.parent_port = 0;
+		fmd_retry_reset(&sw->pbr.reach_retry);
+		fmd_switch_events_enable(ctx, sw);
+		return 1;
+	}
 
 	if (identify->component_type != CXL_COMPONENT_TYPE3 ||
 	    (known->type != FMD_COMPONENT_MHD && known->type != FMD_COMPONENT_MLD &&
@@ -2413,7 +2455,7 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
  * of the commands a PBR switch accepts from an FM that is not its primary.
  * A switch reached along a path keeps the limit it was given.
  */
-static int switch_set_up(struct fmd_ctx *ctx, struct fmd_switch *sw)
+int fmd_switch_set_up(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	if (!fmd_path_len(&sw->path))
 		sw->base.msg_limit = endpoint_msg_limit(sw->base.ep,
@@ -2425,6 +2467,108 @@ static int switch_set_up(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	 */
 	fmd_switch_events_enable(ctx, sw);
 	return discover_switch(ctx, sw);
+}
+
+/* The switch on @ep itself, which those behind it are reached through */
+static struct fmd_switch *endpoint_switch(struct fmd_ctx *ctx,
+					  const struct cxlmi_endpoint *ep)
+{
+	struct fmd_component *comp;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (comp->ep == ep && !fmd_path_len(&fmd_to_switch(comp)->path))
+			return fmd_to_switch(comp);
+	}
+	return NULL;
+}
+
+/*
+ * What is under @parent and was reached as it was, on @old, is reached on
+ * @ep: a port as its switch, a device on a port through one more Tunnel
+ * Management Command, and what is under a device as the device
+ */
+static void reach_children(struct fmd_component *parent,
+			   const struct cxlmi_endpoint *old,
+			   struct cxlmi_endpoint *ep)
+{
+	struct fmd_component *child;
+
+	fmd_for_each_child(parent, child) {
+		if (child->ep != old)
+			continue;
+		child->ep = ep;
+		child->msg_limit = parent->type == FMD_COMPONENT_PORT ?
+				   tunnelled_msg_limit(parent) : parent->msg_limit;
+		reach_children(child, old, ep);
+	}
+}
+
+void fmd_switch_reached(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			struct cxlmi_endpoint *ep, const struct fmd_path *path,
+			uint16_t msg_limit)
+{
+	struct cxlmi_endpoint *old = sw->base.ep;
+	const struct fmd_switch *root;
+
+	/*
+	 * Along a path, what the path can carry of the limit of the switch
+	 * on the endpoint, whose CCI every command goes through: what the
+	 * switch itself accepts is at least the 256 bytes that is held to
+	 * (fmd_path_msg_limit())
+	 */
+	if (fmd_path_len(path)) {
+		root = endpoint_switch(ctx, ep);
+		msg_limit = fmd_path_msg_limit(fmd_cci_msg_limit(root ?
+						&root->base : NULL), path);
+	}
+	sw->base.ep = ep;
+	sw->path = *path;
+	sw->base.msg_limit = msg_limit;
+	/* wherever it was not (fmd_pbr_path_check()), it is here */
+	sw->pbr.unreachable = false;
+	reach_children(&sw->base, old, ep);
+}
+
+int fmd_switch_remote_add(struct fmd_ctx *ctx, const struct fmd_switch *via,
+			  uint8_t port, const struct fmd_path *path,
+			  const struct cxlmi_cmd_identify_rsp *identify,
+			  struct fmd_switch **out)
+{
+	char dev_id[FMD_MAX_ID_LEN];
+	struct fmd_switch *sw;
+	int observe, rc;
+
+	*out = NULL;
+	/* the name it has on an endpoint of its own: see discover_endpoint() */
+	serial_dev_id(dev_id, identify->serial_num);
+	sw = fmd_switch_create(dev_id);
+	if (!sw)
+		return -ENOMEM;
+	sw->identify = *identify;
+	fmd_switch_reached(ctx, sw, via->base.ep, path, 0);
+
+	observe = fmd_pbr_probe(ctx, sw);
+	if (observe >= 0 && sw->pbr.owner == FMD_PBR_NOT) {
+		/* "MP = Mandatory for PBR Components" (Table 8-215) */
+		fmd_warn(ctx, "%s: found behind port %d of %s, as a PBR switch "
+			 "is, and it does not answer Identify PBR Component: "
+			 "not added", dev_id, port, via->base.id);
+		observe = -ENOTSUP;
+	}
+	if (observe < 0) {
+		fmd_component_free(&sw->base);
+		return observe;
+	}
+	snprintf(sw->pbr.parent, sizeof(sw->pbr.parent), "%s", via->base.id);
+	sw->pbr.parent_port = port;
+
+	fmd_info(ctx, "%s: switch found behind port %d of %s", dev_id, port,
+		 via->base.id);
+	rc = discovered_add(ctx, &sw->base, NULL);
+	if (rc)
+		return rc;
+	*out = sw;
+	return observe;
 }
 
 /*
@@ -2450,7 +2594,9 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	 * be reached more than one way: on two interconnects, by MCTP and by
 	 * its mailbox, or as the MLD on a switch port and on its own. It is
 	 * one component however it is reached: the first way stands, but for
-	 * a Multi-Headed device, which keeps each (discover_known_endpoint()).
+	 * a Multi-Headed device, which keeps each, and for a switch that was
+	 * found behind another, which is reached on its own endpoint from
+	 * then on (discover_known_endpoint()).
 	 *
 	 * A serial number of 0 identifies nothing. Such a device is named
 	 * after its endpoint, and is never taken for another.
@@ -2503,7 +2649,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		if (rc || observe)
 			return rc;
 
-		rc = switch_set_up(ctx, sw);
+		rc = fmd_switch_set_up(ctx, sw);
 		break;
 	}
 
@@ -2932,7 +3078,7 @@ static void assign_pids(struct fmd_ctx *ctx)
 	qsort(due, n, sizeof(*due), assign_due_cmp);
 	for (int i = 0; i < n; i++) {
 		if (!fmd_pbr_assign(ctx, due[i]))
-			switch_set_up(ctx, due[i]);
+			fmd_switch_set_up(ctx, due[i]);
 	}
 	free(due);
 }
@@ -3260,9 +3406,26 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	 */
 	fmd_dcd_retry_pending(ctx);
 
+	/*
+	 * A switch behind another after those its path goes through, which
+	 * say whether it is still there
+	 */
+	for (int i = 1; i < n; i++) {
+		struct fmd_switch *sw = switches[i];
+		int j = i;
+
+		for (; j && fmd_path_len(&switches[j - 1]->path) >
+			    fmd_path_len(&sw->path); j--)
+			switches[j] = switches[j - 1];
+		switches[j] = sw;
+	}
+
 	for (int i = 0; i < n; i++) {
 		struct fmd_switch *sw = switches[i];
 
+		/* nothing along a path that no longer leads to it */
+		if (!fmd_pbr_path_check(ctx, sw))
+			continue;
 		if (!fmd_pbr_observe_only(sw)) {
 			discover_switch(ctx, sw);
 			continue;
@@ -3273,7 +3436,7 @@ int fmd_rescan(struct fmd_ctx *ctx)
 		 * and refuses it is not asked again.
 		 */
 		if (sw->pbr.owner != FMD_PBR_SELF && !fmd_pbr_probe(ctx, sw))
-			switch_set_up(ctx, sw);
+			fmd_switch_set_up(ctx, sw);
 	}
 	free(switches);
 
@@ -3302,7 +3465,8 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SLD)
 		fmd_sld_partition_refresh(ctx, fmd_to_sld(comp));
 
-	/* PIDs as the switches say them now, and those found now */
+	/* the switches behind those that are read, then the PIDs of them all */
+	fmd_pbr_sync(ctx);
 	fmd_pbr_pid_conflicts(ctx);
 
 	added = ctx->topology.added - added;
@@ -3332,6 +3496,8 @@ int fmd_discover(struct fmd_ctx *ctx)
 	if (count < 0)
 		return -1;
 
+	/* the switches behind those that were found */
+	fmd_pbr_sync(ctx);
 	/* a PID that two of what was found have */
 	fmd_pbr_pid_conflicts(ctx);
 

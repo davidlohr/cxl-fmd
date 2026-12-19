@@ -701,6 +701,9 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 	struct fmd_pbr_switch pbr = {
 		.claim_retry = sw->pbr.claim_retry,
 		.pid_conflict = sw->pbr.pid_conflict,
+		/* where it was found (fmd_pbr_sync()) */
+		.parent_port = sw->pbr.parent_port,
+		.reach_retry = sw->pbr.reach_retry,
 		/* the switch's, until it is seen not to be this FM's */
 		.targets = sw->pbr.targets,
 		.ntargets = sw->pbr.ntargets,
@@ -711,10 +714,13 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 		.tables_valid = sw->pbr.tables_valid,
 	};
 	char claim[FMD_TASK_ID_LEN] = "";
+	/* found behind another switch: see fmd_pbr_sync() */
+	bool remote = fmd_path_len(&sw->path) != 0;
 	struct cxlmi_tunnel_info tbuf;
 	char uuid[FMD_UUID_STR_LEN];
 	int rc, claim_rc = 0, ret = 1;
 
+	memcpy(pbr.parent, sw->pbr.parent, sizeof(pbr.parent));
 	/* a claim an earlier call could not read the outcome of */
 	if (sw->pbr.claim_id[0]) {
 		snprintf(claim, sizeof(claim), "%s", sw->pbr.claim_id);
@@ -767,7 +773,12 @@ again:
 				 "FM: taken as a PBR switch for its PID, as one "
 				 "initialized statically has", sw->base.id,
 				 pbr.id.pid);
-	} else if (known) {
+	} else if (known || remote) {
+		/*
+		 * Known as a PBR switch before; or found as the link partner
+		 * of a PBR switch, where only a PBR switch sends Link Partner
+		 * Info with the Device Type of one (Section 7.7.11.5.1)
+		 */
 		pbr.owner = FMD_PBR_UNOWNED;
 	} else {
 		/*
@@ -814,7 +825,9 @@ claim:
 		claim_end(ctx, sw, &pbr, claim, claim_rc);
 		/* ended: not again if the rest of this call fails */
 		sw->pbr.claim_id[0] = '\0';
-	} else if (pbr.owner == FMD_PBR_UNOWNED && ctx->config.pbr_manage) {
+	} else if (pbr.owner == FMD_PBR_UNOWNED && ctx->config.pbr_manage &&
+		   !remote) {
+		/* a switch behind another is found and read, and not claimed */
 		pbr.state = FMD_PBR_STATE_IDENTIFIED;
 		pbr.no_claim = sw->pbr.no_claim && sw->pbr.id.pid == pbr.id.pid;
 		/* the claim that failed stands as its last error until the next */
@@ -890,9 +903,10 @@ int fmd_pbr_assign(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	return pbr_probe(ctx, sw, true);
 }
 
-void fmd_switch_link_id(const struct fmd_switch *sw, uint8_t id[16])
+/* The first 16 bytes of the Identify Output Payload @ident was read from */
+static void identify_link_id(const struct cxlmi_cmd_identify_rsp *ident,
+			     uint8_t id[16])
 {
-	const struct cxlmi_cmd_identify_rsp *ident = &sw->identify;
 	uint64_t serial = ident->serial_num;
 
 	id[0] = (uint8_t)ident->vendor_id;
@@ -905,6 +919,11 @@ void fmd_switch_link_id(const struct fmd_switch *sw, uint8_t id[16])
 	id[7] = (uint8_t)(ident->subsys_id >> 8);
 	for (int i = 0; i < 8; i++)
 		id[8 + i] = (uint8_t)(serial >> (8 * i));
+}
+
+void fmd_switch_link_id(const struct fmd_switch *sw, uint8_t id[16])
+{
+	identify_link_id(&sw->identify, id);
 }
 
 /*
@@ -973,7 +992,7 @@ static void ports_unread(struct fmd_switch *sw)
 static bool pbr_readable(const struct fmd_switch *sw)
 {
 	return sw->base.ep && sw->pbr.owner == FMD_PBR_SELF &&
-	       !sw->pbr.incomplete;
+	       !sw->pbr.incomplete && !sw->pbr.unreachable;
 }
 
 /*
@@ -997,6 +1016,10 @@ static int read_result(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		break;
 	}
 	sw->pbr.incomplete = true;
+	/* nor is it read as a PBR switch any longer: as probe_own() has it */
+	if (sw->pbr.state > FMD_PBR_STATE_OWNED)
+		sw->pbr.state = sw->pbr.id.pid != FMD_PID_NONE ?
+				FMD_PBR_STATE_OWNED : FMD_PBR_STATE_IDENTIFIED;
 	sw->pbr.last_error.opcode = opcode;
 	sw->pbr.last_error.rc = rc;
 	snprintf(sw->pbr.last_error.msg, sizeof(sw->pbr.last_error.msg),
@@ -1287,5 +1310,487 @@ int fmd_pbr_switch_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	tables = read_tables(ctx, sw);
 	if (tables == -ENOTSUP)
 		return 0;
-	return targets || tables ? -EAGAIN : 0;
+	if (targets || tables)
+		return -EAGAIN;
+	/*
+	 * This is the last of what is read of a switch (discover_switch()):
+	 * "FM explores all switch ports" (Section 7.7.12.2 step 2)
+	 */
+	if (sw->pbr.state < FMD_PBR_STATE_READ)
+		sw->pbr.state = FMD_PBR_STATE_READ;
+	return 0;
+}
+
+
+/*
+ * fmd_pbr_sync(): the switches behind those this FM reads
+ */
+
+static uint64_t get_le64(const uint8_t *p)
+{
+	uint64_t v = 0;
+
+	for (int i = 7; i >= 0; i--)
+		v = v << 8 | p[i];
+	return v;
+}
+
+/* A switch whose ports are gone through, and how many switches it is behind */
+struct crawl_sw {
+	struct fmd_switch *sw;
+	int depth;
+};
+
+/* The switch of the topology whose Link Partner ID is @id, NULL if none */
+static struct fmd_switch *switch_by_link_id(struct fmd_ctx *ctx,
+					    const uint8_t id[16])
+{
+	struct fmd_component *comp;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (link_id_names(id, fmd_to_switch(comp)))
+			return fmd_to_switch(comp);
+	}
+	return NULL;
+}
+
+/* How many switches @sw was found behind, one after the other */
+static int switch_depth(struct fmd_ctx *ctx, const struct fmd_switch *sw)
+{
+	int depth = 0;
+
+	/* no more of them than there are switches */
+	while (sw && sw->pbr.parent[0] &&
+	       depth < ctx->topology.root->switch_count) {
+		sw = fmd_topology_find_switch(&ctx->topology, sw->pbr.parent);
+		depth++;
+	}
+	return depth;
+}
+
+static int crawl_sw_cmp(const void *a, const void *b)
+{
+	const struct crawl_sw *x = a, *y = b;
+
+	if (x->depth != y->depth)
+		return x->depth < y->depth ? -1 : 1;
+	return strcmp(x->sw->base.id, y->sw->base.id);
+}
+
+/* Whether port @port of a switch at @depth, @id, is after the cursor @cur */
+static bool crawl_after(int depth, const char *id, int port, int cur_depth,
+			const struct fmd_pbr_cursor *cur)
+{
+	int cmp;
+
+	if (depth != cur_depth)
+		return depth > cur_depth;
+	cmp = strcmp(id, cur->sw);
+	return cmp ? cmp > 0 : port > cur->port;
+}
+
+/* Take @cost of what is left of the pass */
+static void crawl_spend(struct fmd_ctx *ctx, unsigned int cost)
+{
+	ctx->pbr.pass_left -= cost < ctx->pbr.pass_left ? cost :
+						       ctx->pbr.pass_left;
+}
+
+/*
+ * A try failed. It is never the last: a link partner, or a route, can be
+ * there after any time. FMD_RETRY_MAX failures leave 15 passes between two
+ * tries, and that is kept up.
+ */
+static void crawl_failed(struct fmd_retry *r)
+{
+	if (fmd_retry_failed(r))
+		r->failures = FMD_RETRY_MAX - 1;
+}
+
+/*
+ * Identify along @path from @ep: 0 if a switch whose Link Partner ID is
+ * @id answered, in @ident; 1 if another component did; what libcxlmi
+ * returned if none did
+ */
+static int crawl_identify(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			  const struct fmd_path *path, const uint8_t id[16],
+			  struct cxlmi_cmd_identify_rsp *ident, int *cmd_rc)
+{
+	struct cxlmi_tunnel_info tbuf;
+	uint8_t got[16];
+
+	memset(ident, 0, sizeof(*ident));
+	*cmd_rc = cxlmi_cmd_identify(ep, fmd_path_tunnel(path, &tbuf), ident);
+	crawl_spend(ctx, FMD_PBR_COST_IDENTIFY);
+	if (*cmd_rc)
+		return -1;
+	identify_link_id(ident, got);
+	return ident->component_type != CXL_COMPONENT_SWITCH ||
+	       memcmp(got, id, sizeof(got));
+}
+
+/*
+ * Whether @x, this FM's and behind another switch, answers along the path
+ * of its PID alone: then that is its path. The DRTs of the switches on the
+ * way carry a command to that PID there, and its reply back, only if they
+ * were written to (Section 7.7.12.2 step 3): cxl-fmd writes none here, and
+ * finds what a fabric that was configured before has. What answers is
+ * asked who it is, as a PID that two components have leads to one of them.
+ */
+static void crawl_by_pid(struct fmd_ctx *ctx, struct fmd_switch *x)
+{
+	struct fmd_path path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					  x->pbr.id.pid });
+	struct cxlmi_cmd_identify_rsp ident;
+	char text[64];
+	uint8_t id[16];
+	int rc, cmd_rc;
+
+	fmd_switch_link_id(x, id);
+	rc = crawl_identify(ctx, x->base.ep, &path, id, &ident, &cmd_rc);
+	if (rc) {
+		if (!x->pbr.reach_retry.failures)
+			fmd_info(ctx, "%s: not reached by its PID %03xh (%s): "
+				 "reached out a port of the switch it is "
+				 "behind, and asked by its PID again later",
+				 x->base.id, x->pbr.id.pid, rc > 0 ?
+				 "another component answers" : "no answer");
+		crawl_failed(&x->pbr.reach_retry);
+		return;
+	}
+	fmd_retry_reset(&x->pbr.reach_retry);
+	fmd_switch_reached(ctx, x, x->base.ep, &path, 0);
+	if (x->pbr.state < FMD_PBR_STATE_ROUTED)
+		x->pbr.state = FMD_PBR_STATE_ROUTED;
+	fmd_path_format(&path, text, sizeof(text));
+	fmd_info(ctx, "%s: reached by its PID from now on (%s)", x->base.id,
+		 text);
+}
+
+/* Whether @x, found behind @port of @s, is to be asked by its PID */
+static bool crawl_by_pid_due(const struct fmd_switch *s,
+			     const struct fmd_port *port,
+			     const struct fmd_switch *x)
+{
+	return fmd_path_len(&x->path) &&
+	       x->path.hop[0].type != CXLMI_TUNNEL_HOP_PBR_PID &&
+	       x->pbr.owner == FMD_PBR_SELF && !x->pbr.refused &&
+	       x->pbr.id.pid != FMD_PID_NONE &&
+	       !strcmp(x->pbr.parent, s->base.id) &&
+	       x->pbr.parent_port == port->port_number;
+}
+
+/*
+ * Whether a switch is looked for out @port: a link that is up, to a PBR
+ * switch that has a serial number, as 0 names none
+ */
+static bool crawl_link(const struct fmd_port *port)
+{
+	return port && fmd_port_pbr_link(port) &&
+	       port->link_status == FMD_LINK_UP && port->lp.valid &&
+	       port->lp.dev_type == FMD_LINK_PARTNER_SWITCH &&
+	       get_le64(port->lp.id + 8);
+}
+
+bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	const struct fmd_switch *root = NULL, *via;
+	struct cxlmi_cmd_identify_rsp ident;
+	const struct fmd_port *port = NULL;
+	struct fmd_component *comp;
+	struct fmd_path path;
+	char text[64], was[64];
+	const char *why;
+	uint8_t id[16];
+	int cmd_rc;
+
+	if (!fmd_path_len(&sw->path))
+		return true;
+
+	/* the switch on its endpoint carries out the first hop of any path */
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (comp->ep == sw->base.ep &&
+		    !fmd_path_len(&fmd_to_switch(comp)->path))
+			root = fmd_to_switch(comp);
+	}
+	via = fmd_topology_find_switch(&ctx->topology, sw->pbr.parent);
+	if (via)
+		port = fmd_switch_find_port((struct fmd_switch *)via,
+					    sw->pbr.parent_port);
+	fmd_switch_link_id(sw, id);
+	fmd_path_format(&sw->path, was, sizeof(was));
+
+	if (!root || !pbr_readable(root)) {
+		why = "the switch on its endpoint is not read as a PBR switch";
+		goto unreachable;
+	}
+	/*
+	 * By its PID, wherever the DRTs lead that PID now: what answers
+	 * there is asked who it is, as when the path was taken
+	 * (crawl_by_pid()). If it is not this switch, out the port again.
+	 */
+	if (sw->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
+	    fmd_path_len(&sw->path) == 1) {
+		if (!crawl_identify(ctx, sw->base.ep, &sw->path, id, &ident,
+				    &cmd_rc))
+			goto reachable;
+		crawl_failed(&sw->pbr.reach_retry);
+	}
+	/*
+	 * Out a port of the switch it was found behind: that switch is read
+	 * (it is before this one in a re-scan), and says what the port has
+	 * received since. Its path may be another by now.
+	 */
+	if (!via || !pbr_readable(via)) {
+		why = "the switch it was found behind is not read";
+		goto unreachable;
+	}
+	if (!crawl_link(port) || memcmp(port->lp.id, id, sizeof(id))) {
+		why = "the port it was found behind has another link partner "
+		      "now, or none";
+		goto unreachable;
+	}
+	path = via->path;
+	if (fmd_path_append(&path, CXLMI_TUNNEL_HOP_PBR_PORT,
+			    port->port_number) || !fmd_path_ok(&path)) {
+		why = "too many layers of tunnelling away";
+		goto unreachable;
+	}
+	if (!fmd_path_equal(&path, &sw->path)) {
+		fmd_path_format(&path, text, sizeof(text));
+		fmd_info(ctx, "%s: no longer reached along %s: along %s from "
+			 "now on", sw->base.id, was, text);
+		fmd_switch_reached(ctx, sw, via->base.ep, &path, 0);
+	}
+reachable:
+	sw->pbr.unreachable = false;
+	return true;
+unreachable:
+	/* said once */
+	if (!sw->pbr.unreachable)
+		fmd_warn(ctx, "%s: it is not where it was found, behind port "
+			 "%d of %s along %s (%s): nothing is sent to it before "
+			 "it is found again", sw->base.id, sw->pbr.parent_port,
+			 sw->pbr.parent, was, why);
+	sw->pbr.unreachable = true;
+	return false;
+}
+
+/*
+ * The switch at the far end of the link of @port of @s, which @port
+ * received the Link Partner Info of: see fmd_pbr_sync(). Returns 0, with
+ * the switch in @found if it was added and is one whose ports are to be
+ * gone through in turn, and -ENOSPC if nothing was done as nothing is
+ * left of the pass.
+ */
+static int crawl_port(struct fmd_ctx *ctx, struct fmd_switch *s,
+		      struct fmd_port *port, struct fmd_switch **found)
+{
+	struct fmd_switch *x = switch_by_link_id(ctx, port->lp.id);
+	struct cxlmi_cmd_identify_rsp ident;
+	struct fmd_path path = s->path;
+	char text[64];
+	int rc, cmd_rc;
+
+	*found = NULL;
+	/*
+	 * One that is known, unless it is no longer where it was found
+	 * (fmd_pbr_path_check()): that one is looked for as one that is not
+	 * known, and is behind this port from now on if it answers here.
+	 */
+	if (x && !x->pbr.unreachable) {
+		/* a loop ends here: a switch is found once */
+		if (!crawl_by_pid_due(s, port, x))
+			return 0;
+		if (!ctx->pbr.pass_left)
+			return -ENOSPC;
+		if (fmd_retry_due(&x->pbr.reach_retry))
+			crawl_by_pid(ctx, x);
+		return 0;
+	}
+
+	/*
+	 * Out the port, from the switch: "Tunneled command is sent to the
+	 * PBR switch to which the PBR device is attached with a target
+	 * specifying the PBR switch port to which the PBR device is
+	 * connected" (Fabric Crawl Out, Section 7.7.13.2). No more than two
+	 * layers: "Components shall terminate the processing of a request
+	 * that includes more than two layers of tunneling".
+	 */
+	if (fmd_path_append(&path, CXLMI_TUNNEL_HOP_PBR_PORT,
+			    port->port_number) || !fmd_path_ok(&path)) {
+		if (!port->lp_far)
+			fmd_info(ctx, "%s: the PBR switch on port %d is more "
+				 "than %d layers of tunnelling away: not found "
+				 "before %s is reached by its PID", s->base.id,
+				 port->port_number, FMD_PBR_MAX_LAYERS,
+				 s->base.id);
+		port->lp_far = true;
+		return 0;
+	}
+	port->lp_far = false;
+	if (!ctx->pbr.pass_left)
+		return -ENOSPC;
+	if (!fmd_retry_due(&port->lp_retry))
+		return 0;
+
+	fmd_path_format(&path, text, sizeof(text));
+	errno = 0;
+	rc = crawl_identify(ctx, s->base.ep, &path, port->lp.id, &ident,
+			    &cmd_rc);
+	if (rc) {
+		/* said once of a link partner */
+		if (port->lp_retry.failures) {
+			/* as before */
+		} else if (rc > 0) {
+			fmd_warn(ctx, "%s: link partner ID mismatch on port "
+				 "%d: what answers Identify there (%s) is not "
+				 "the PBR switch the port received the Link "
+				 "Partner Info of (serial %016llx, not "
+				 "%016llx): no switch is made of it",
+				 s->base.id, port->port_number, text,
+				 (unsigned long long)ident.serial_num,
+				 (unsigned long long)get_le64(port->lp.id + 8));
+		} else {
+			fmd_warn(ctx, "%s: the PBR switch on port %d does not "
+				 "answer Identify (%s: %d): looked for again "
+				 "later", s->base.id, port->port_number, text,
+				 cmd_rc);
+		}
+		crawl_failed(&port->lp_retry);
+		return 0;
+	}
+
+	if (x) {
+		snprintf(x->pbr.parent, sizeof(x->pbr.parent), "%s",
+			 s->base.id);
+		x->pbr.parent_port = port->port_number;
+		fmd_switch_reached(ctx, x, s->base.ep, &path, 0);
+		fmd_retry_reset(&port->lp_retry);
+		fmd_retry_reset(&x->pbr.reach_retry);
+		fmd_info(ctx, "%s: found again, behind port %d of %s (%s): "
+			 "read at the next re-scan", x->base.id,
+			 port->port_number, s->base.id, text);
+		return 0;
+	}
+
+	rc = fmd_switch_remote_add(ctx, s, port->port_number, &path, &ident,
+				   &x);
+	crawl_spend(ctx, FMD_PBR_COST_PROBE);
+	if (rc < 0) {
+		crawl_failed(&port->lp_retry);
+		return 0;
+	}
+	fmd_retry_reset(&port->lp_retry);
+	ctx->pbr.pass_added++;
+	/* only observed: who it is and whose is all that is read of it */
+	if (rc)
+		return 0;
+
+	if (crawl_by_pid_due(s, port, x))
+		crawl_by_pid(ctx, x);
+	fmd_switch_set_up(ctx, x);
+	crawl_spend(ctx, FMD_PBR_COST_READ);
+	if (pbr_readable(x))
+		*found = x;
+	return 0;
+}
+
+int fmd_pbr_sync(struct fmd_ctx *ctx)
+{
+	struct fmd_pbr_cursor cur = ctx->pbr.cursor, last = cur;
+	struct crawl_sw *list = NULL, *more;
+	struct fmd_component *comp;
+	struct fmd_switch *found;
+	int n = 0, cap = 0, cur_depth = 0;
+	bool resume = false;
+
+	ctx->pbr.pass_added = 0;
+	if (!ctx->config.pbr_probe || fmd_is_mock(ctx))
+		return 0;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+
+		/* through a switch that is read as its primary FM only */
+		if (!pbr_readable(sw))
+			continue;
+		if (n == cap) {
+			cap = cap ? 2 * cap : 8;
+			more = realloc(list, (size_t)cap * sizeof(*list));
+			if (!more)
+				goto out;
+			list = more;
+		}
+		list[n].sw = sw;
+		list[n++].depth = switch_depth(ctx, sw);
+	}
+	if (!n) {
+		memset(&ctx->pbr.cursor, 0, sizeof(ctx->pbr.cursor));
+		goto out;
+	}
+	qsort(list, (size_t)n, sizeof(*list), crawl_sw_cmp);
+
+	/* where the last pass stopped, if that switch is still there */
+	if (cur.sw[0]) {
+		struct fmd_switch *sw = fmd_topology_find_switch(&ctx->topology,
+								 cur.sw);
+
+		if (sw) {
+			resume = true;
+			cur_depth = switch_depth(ctx, sw);
+		}
+	}
+	ctx->pbr.pass_left = ctx->pbr.budget ? ctx->pbr.budget :
+					       FMD_PBR_PASS_BUDGET;
+
+	/* the ports after the one the last pass stopped at, then the others */
+	for (int part = resume ? 0 : 1; part < 2; part++) {
+		for (int i = 0; i < n; i++) {
+			struct fmd_switch *s = list[i].sw;
+
+			for (int p = 0; p < 256; p++) {
+				struct fmd_port *port = fmd_switch_find_port(s, p);
+
+				if (!crawl_link(port))
+					continue;
+				if (resume &&
+				    crawl_after(list[i].depth, s->base.id, p,
+						cur_depth, &cur) != (part == 0))
+					continue;
+				if (crawl_port(ctx, s, port, &found) == -ENOSPC) {
+					ctx->pbr.cursor = last;
+					fmd_dbg(ctx, "PBR fabric: the pass has "
+						"spent what it may, and the "
+						"next goes on after port %d of "
+						"%s", last.port, last.sw);
+					goto out;
+				}
+				snprintf(last.sw, sizeof(last.sw), "%s",
+					 s->base.id);
+				last.port = p;
+				if (!found)
+					continue;
+				/* its ports too, after those of the switches
+				 * before it */
+				if (n == cap) {
+					cap *= 2;
+					more = realloc(list, (size_t)cap *
+						       sizeof(*list));
+					if (!more)
+						goto out;
+					list = more;
+				}
+				list[n].sw = found;
+				list[n++].depth = list[i].depth + 1;
+				qsort(list + i + 1, (size_t)(n - i - 1),
+				      sizeof(*list), crawl_sw_cmp);
+			}
+		}
+	}
+	/* the pass ended: the next begins at the first port */
+	memset(&ctx->pbr.cursor, 0, sizeof(ctx->pbr.cursor));
+out:
+	free(list);
+	return ctx->pbr.pass_added;
 }

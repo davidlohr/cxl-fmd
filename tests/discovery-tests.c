@@ -19587,7 +19587,7 @@ static void test_pbr_detect_self(unsigned int hbr)
 			continue;
 		}
 		CHECK(sw->pbr.owner == FMD_PBR_SELF &&
-		      sw->pbr.state == FMD_PBR_STATE_OWNED &&
+		      sw->pbr.state == FMD_PBR_STATE_READ &&
 		      !fmd_pbr_observe_only(sw) && !sw->pbr.incomplete,
 		      "mode %d: owner %d, state %d, incomplete %d", mode,
 		      sw->pbr.owner, sw->pbr.state, sw->pbr.incomplete);
@@ -19987,7 +19987,7 @@ static void test_pbr_redfish(void)
 		"\"Incomplete\":false,\"NumberOfDRTs\":2,\"NumberOfRGTs\":1,"
 		"\"Ownership\":\"Self\",\"PID\":32,"
 		"\"PrimaryFM\":{\"PID\":5,\"UUID\":\"" OUR_UUID "\"},"
-		"\"SecondaryFM\":" NO_FM ",\"State\":\"Owned\"}");
+		"\"SecondaryFM\":" NO_FM ",\"State\":\"Read\"}");
 	snprintf(pbr, sizeof(pbr),
 		"{\"FMPIDMismatch\":false,\"Incomplete\":true,"
 		"\"LastError\":{\"Message\":\"lists this FM as primary but "
@@ -20787,7 +20787,7 @@ static void test_pbr_claim(unsigned int hbr)
 		case FLOW_REPLY_LOST:
 		case FLOW_NO_PID:
 			CHECK(sw->pbr.owner == FMD_PBR_SELF &&
-			      sw->pbr.state == FMD_PBR_STATE_OWNED &&
+			      sw->pbr.state == FMD_PBR_STATE_READ &&
 			      !fmd_pbr_observe_only(sw) &&
 			      sw->pbr.id.pid == pid &&
 			      sw->pbr.id.primary_fm_pid == 0x001 &&
@@ -20943,7 +20943,7 @@ static void test_pbr_claim_failed(void)
 	answer_vcs(ep, 0, 0, unbound, unbound);
 	fmd_rescan(ctx);
 	CHECK(sw->pbr.owner == FMD_PBR_SELF &&
-	      sw->pbr.state == FMD_PBR_STATE_OWNED && !fmd_pbr_observe_only(sw) &&
+	      sw->pbr.state == FMD_PBR_STATE_READ && !fmd_pbr_observe_only(sw) &&
 	      !sw->pbr.last_error.opcode && sw->num_dsps == 1 && sw->num_vcs == 1,
 	      "the third re-scan: owner %d, state %d, last error %04xh, %d "
 	      "DSP(s), %d VCS(s), %u command(s)", sw->pbr.owner, sw->pbr.state,
@@ -22370,15 +22370,6 @@ static void test_pbr_switch_read(void)
 	      sw->pbr.incomplete, sw->pbr.last_error.opcode);
 	check_pbr_read(sw, "discovered");
 
-	/* the last request: Start Index 6, Number of Descriptors 2 */
-	len = last_payload(ep, &opcode, pl, sizeof(pl));
-	CHECK(opcode == 0x5707 && len == 4 && pl[0] == 6 && pl[1] == 0 &&
-	      pl[2] == 2 && pl[3] == 0,
-	      "the last command %04xh, %zu bytes: %02x %02x %02x %02x", opcode,
-	      len, pl[0], pl[1], pl[2], pl[3]);
-	CHECK(last_tunnel_is(ep, CXLMI_NO_TUNNEL),
-	      "5707h sent through a tunnel to a switch on its own endpoint");
-
 	/* every PID of the two lists is in use */
 	fmd_pbr_pid_map(ctx, &map, NULL);
 	CHECK(fmd_pid_used(&map, 0x345) && fmd_pid_used(&map, 0x031) &&
@@ -22403,6 +22394,19 @@ static void test_pbr_switch_read(void)
 	      "read again: %d, %u command(s), not 8", rc,
 	      commands_sent(ep) - sent);
 	check_pbr_read(sw, "read again");
+
+	/*
+	 * The last request: Start Index 6, Number of Descriptors 2. Looked
+	 * at here and not after fmd_discover(), which goes on to look for
+	 * the switches behind this one (fmd_pbr_sync()).
+	 */
+	len = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(opcode == 0x5707 && len == 4 && pl[0] == 6 && pl[1] == 0 &&
+	      pl[2] == 2 && pl[3] == 0,
+	      "the last command %04xh, %zu bytes: %02x %02x %02x %02x", opcode,
+	      len, pl[0], pl[1], pl[2], pl[3]);
+	CHECK(last_tunnel_is(ep, CXLMI_NO_TUNNEL),
+	      "5707h sent through a tunnel to a switch on its own endpoint");
 
 	/*
 	 * With no table to ask for the second Get PID Target List is the
@@ -24757,6 +24761,1310 @@ static void test_sim_faults(void)
 	report("the simulator: faults", before);
 }
 
+/* a switch as any fabric manager reads one: its ports, and no VCS */
+static void test_sim_switch(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	uint8_t preq[1 + 5] = { 5, 0, 4, 5, 8, 9 }, pbuf[4 + 5 * 0x10];
+	struct cxlmi_cmd_fmapi_get_phys_port_state_rsp *ps = (void *)pbuf;
+	uint8_t vreq[3 + 2] = { 0, 4, 2, 0, 7 }, vbuf[4 + 2 * (4 + 4 * 4)];
+	struct cxlmi_cmd_fmapi_get_vcs_info_rsp *vi = (void *)vbuf;
+	struct cxlmi_cmd_fmapi_identify_sw_device_rsp id;
+	struct cxlmi_cmd_fmapi_vcs_info_block *vb;
+	int before = failures, n, bits = 0;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint16_t cel[64];
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+
+	/* Identify Switch Device, Table 7-18 */
+	memset(&id, 0xa5, sizeof(id));
+	n = cxlmi_cmd_fmapi_identify_sw_device(ep, CXLMI_NO_TUNNEL, &id);
+	for (int i = 0; i < 256; i++)
+		bits += !!(id.active_port_bitmask[i / 8] & (1 << (i % 8)));
+	CHECK(!n && id.num_physical_ports == 4 && !id.num_vcs && bits == 4 &&
+	      id.active_port_bitmask[0] == 0x31 &&
+	      id.active_port_bitmask[1] == 0x01 && !id.num_total_vppb &&
+	      !id.num_active_vppb && !id.ingress_port_id,
+	      "5100h %d: %u port(s), %d active, %u VCS(s)", n,
+	      id.num_physical_ports, bits, id.num_vcs);
+	for (int i = 0; i < 32; i++)
+		bits += id.active_vcs_bitmask[i];
+	CHECK(bits == 4, "5100h: a VCS is active");
+
+	/*
+	 * Get Physical Port State, Table 7-21: a Host Edge Port, a Fabric
+	 * Port with no link, one with a link, a Downstream Edge Port, and a
+	 * port there is not
+	 */
+	memset(pbuf, 0xa5, sizeof(pbuf));
+	n = cxlmi_cmd_fmapi_get_phys_port_state(ep, CXLMI_NO_TUNNEL,
+						(void *)preq, ps);
+	CHECK(!n && ps->num_ports == 5, "5101h %d: %u port(s)", n,
+	      ps->num_ports);
+	if (!n && ps->num_ports == 5) {
+		CHECK(ps->ports[0].port_id == 0 &&
+		      (ps->ports[0].config_state & 0xf) == 0x4 &&
+		      !ps->ports[0].conn_dev_type,
+		      "5101h: the Host Edge Port: state %xh",
+		      ps->ports[0].config_state);
+		CHECK(ps->ports[1].port_id == 4 &&
+		      (ps->ports[1].config_state & 0xf) == 0x5 &&
+		      !ps->ports[1].conn_dev_type &&
+		      ps->ports[1].ltssm_state == 0x00 &&
+		      (ps->ports[1].port_cxl_ver_bitmask & 0x10),
+		      "5101h: a Fabric Port with no link: state %xh, device "
+		      "%02xh, LTSSM %02xh", ps->ports[1].config_state,
+		      ps->ports[1].conn_dev_type, ps->ports[1].ltssm_state);
+		CHECK(ps->ports[2].port_id == 5 &&
+		      (ps->ports[2].config_state & 0xf) == 0x5 &&
+		      ps->ports[2].conn_dev_type == 0x06 &&
+		      ps->ports[2].ltssm_state == 0x04 &&
+		      ps->ports[2].negotiated_link_width == 0x10 &&
+		      (ps->ports[2].link_state & 0x4),
+		      "5101h: a Fabric Port with a link: state %xh, device "
+		      "%02xh, LTSSM %02xh", ps->ports[2].config_state,
+		      ps->ports[2].conn_dev_type, ps->ports[2].ltssm_state);
+		CHECK(ps->ports[3].port_id == 8 &&
+		      (ps->ports[3].config_state & 0xf) == 0x3 &&
+		      !ps->ports[3].conn_dev_type &&
+		      !(ps->ports[3].conn_dev_cxl_ver & 0xf),
+		      "5101h: the Downstream Edge Port: state %xh, device %02xh",
+		      ps->ports[3].config_state, ps->ports[3].conn_dev_type);
+		CHECK(ps->ports[4].port_id == 9 &&
+		      (ps->ports[4].config_state & 0xf) == 0xf,
+		      "5101h: a port there is not: state %xh",
+		      ps->ports[4].config_state);
+	}
+	/* a link that is down: nothing is detected on the port */
+	sim_link_set(sim, 0, 5, false);
+	preq[0] = 1;
+	preq[1] = 5;
+	n = cxlmi_cmd_fmapi_get_phys_port_state(ep, CXLMI_NO_TUNNEL,
+						(void *)preq, ps);
+	CHECK(!n && ps->num_ports == 1 && !ps->ports[0].conn_dev_type &&
+	      ps->ports[0].ltssm_state == 0x00,
+	      "5101h %d of a link that is down: device %02xh, LTSSM %02xh", n,
+	      ps->ports[0].conn_dev_type, ps->ports[0].ltssm_state);
+	sim_link_set(sim, 0, 5, true);
+
+	/* Get Virtual CXL Switch Info, Table 7-34: it has no VCS */
+	memset(vbuf, 0xa5, sizeof(vbuf));
+	n = cxlmi_cmd_fmapi_get_vcs_info(ep, CXLMI_NO_TUNNEL, (void *)vreq, vi);
+	vb = n ? NULL : cxlmi_fmapi_vcs_info_block(vi, 4, 1);
+	CHECK(!n && vi->num_vcs == 2 && vb && vb->vcs_id == 7 &&
+	      vb->vcs_state == 0xff && !vb->num_vppbs,
+	      "5200h %d: %u block(s), the second of VCS %d in state %02xh", n,
+	      vi->num_vcs, vb ? vb->vcs_id : -1, vb ? vb->vcs_state : 0);
+
+	/* they are of the commands its primary FM is told it has */
+	n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(sim_cel_has(cel, n, 0x5100) && sim_cel_has(cel, n, 0x5101) &&
+	      sim_cel_has(cel, n, 0x5200), "the CEL of %d commands lacks one",
+	      n);
+	/* and no command another FM is answered */
+	n = cxlmi_cmd_fmapi_identify_sw_device(ep, &to1, &id);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[1].refused == 1,
+	      "5100h to a switch that is nobody's: %d", n);
+	n = cxlmi_cmd_fmapi_get_phys_port_state(ep, &to1, (void *)preq, ps);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && sim->sw[1].refused == 2,
+	      "5101h to a switch that is nobody's: %d", n);
+	CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+	      "%u unmatched, %u unmodelled, %u lost", sim->unmatched,
+	      sim->unmodelled, sim->lost);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: the ports of a switch, and no VCS", before);
+}
+
+/*
+ * cxl-fmd on a simulated fabric: fmd_discover() and fmd_rescan() find the
+ * switches behind the one on the endpoint (fmd_pbr_sync()).
+ */
+
+/* switch @i of a simulated fabric in the topology, NULL if it is not there */
+static struct fmd_switch *crawl_switch(struct fmd_ctx *ctx, int i)
+{
+	char id[FMD_MAX_ID_LEN];
+
+	device_id(id, sizeof(id), SIM_SERIAL + i);
+	return fmd_topology_find_switch(&ctx->topology, id);
+}
+
+/*
+ * How many of the requests from the @from-th on reached switch @sw
+ * (SIM_ANY: whichever, or none) with @opcode (0: any) along @path (NULL:
+ * any)
+ */
+static unsigned int crawl_count(const struct sim_fabric *sim, unsigned int from,
+				int sw, uint16_t opcode,
+				const struct fmd_path *path)
+{
+	unsigned int n = 0;
+
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		const struct sim_log_entry *e = &sim->log[i];
+
+		if ((sw == SIM_ANY || e->sw == sw) &&
+		    (!opcode || e->opcode == opcode) &&
+		    (!path || fmd_path_equal(&e->path, path)))
+			n++;
+	}
+	return n;
+}
+
+/*
+ * The opcode of the first of the requests from the @from-th on that
+ * reached switch @sw, 0 if none did
+ */
+static uint16_t crawl_first(const struct sim_fabric *sim, unsigned int from,
+			    int sw)
+{
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		if (sim->log[i].sw == sw)
+			return sim->log[i].opcode;
+	}
+	return 0;
+}
+
+/* whether @sw is behind port @port of @via, on its endpoint, along @path */
+static bool crawl_behind(const struct fmd_switch *sw,
+			 const struct fmd_switch *via, uint8_t port,
+			 const struct fmd_path *path)
+{
+	return sw && via && sw->base.ep == via->base.ep &&
+	       fmd_path_equal(&sw->path, path) &&
+	       !strcmp(sw->pbr.parent, via->base.id) &&
+	       sw->pbr.parent_port == port;
+}
+
+/* how many ports @sw has in the topology */
+static int crawl_ports(const struct fmd_switch *sw)
+{
+	const struct fmd_component *child;
+	int n = 0;
+
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT)
+		n++;
+	return n;
+}
+
+/*
+ * S0, this FM's, and S1 behind its port 5, which is not: nobody's with no
+ * PID (mode 0), nobody's with a PID (1), another FM's (2), and nobody's
+ * with a PID under --pbr-manage and with a journal (3). S1 is found by
+ * the Link Partner ID port 5 received, asked who it is and whose, and
+ * only observed: nothing is written to it.
+ */
+static void test_crawl_observe(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	int before = failures;
+
+	for (int mode = 0; mode < 4; mode++) {
+		struct fmd_switch *s0, *s1;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64] = "";
+		unsigned int n0;
+		int rc;
+
+		if (mode == 3) {
+			journal_tmpdir(dir, sizeof(dir));
+			ctx = pbr_journal_ctx(dir);
+			ctx->config.pbr_manage = true;
+		} else {
+			ctx = new_pbr_ctx();
+		}
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+		if (mode == 1 || mode == 3)
+			sim_own(sim, 1, SIM_PID + 1, SIM_PID_NONE, NULL);
+		else if (mode == 2)
+			sim_own(sim, 1, SIM_PID + 1, 0x003, pbr_other_uuid);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s0 && s1 &&
+		      ctx->topology.root->switch_count == 2,
+		      "mode %d: fmd_discover %d: %d switch(es), the second %s",
+		      mode, rc, ctx->topology.root->switch_count,
+		      s1 ? "found" : "not found");
+		if (!s0 || !s1)
+			goto next;
+		CHECK(s0->pbr.owner == FMD_PBR_SELF &&
+		      s0->pbr.state == FMD_PBR_STATE_READ &&
+		      !fmd_path_len(&s0->path) && !s0->pbr.parent[0] &&
+		      crawl_ports(s0) == 4,
+		      "mode %d: the first switch: owner %d, state %d, %d port(s)",
+		      mode, s0->pbr.owner, s0->pbr.state, crawl_ports(s0));
+		CHECK(s1->pbr.owner == (mode == 2 ? FMD_PBR_OTHER :
+						   FMD_PBR_UNOWNED) &&
+		      s1->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
+		      fmd_pbr_observe_only(s1) && !crawl_ports(s1) &&
+		      s1->pbr.id.pid == (mode ? SIM_PID + 1 : 0xfff),
+		      "mode %d: the second: owner %d, state %d, PID %03xh, %d "
+		      "port(s)", mode, s1->pbr.owner, s1->pbr.state,
+		      s1->pbr.id.pid, crawl_ports(s1));
+		CHECK(crawl_behind(s1, s0, 5, &out5) &&
+		      s1->identify.serial_num == SIM_SERIAL + 1,
+		      "mode %d: the second is not behind port 5 of the first, "
+		      "along [PBR_PORT 5]: behind %s port %u, %d hop(s)", mode,
+		      s1->pbr.parent, s1->pbr.parent_port,
+		      fmd_path_len(&s1->path));
+		/* Identify and Identify PBR Component, out port 5, and no more */
+		CHECK(sim->sw[1].requests == 2 && !sim->sw[1].refused &&
+		      crawl_count(sim, 0, 1, 0x0001, &out5) == 1 &&
+		      crawl_count(sim, 0, 1, 0x0700, &out5) == 1,
+		      "mode %d: the second was sent %u command(s) and refused "
+		      "%u: not 0001h and 0700h along [PBR_PORT 5] alone", mode,
+		      sim->sw[1].requests, sim->sw[1].refused);
+		CHECK(!crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: a Claim Ownership was sent", mode);
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated &&
+		      !sim->lost && !sim->invalid,
+		      "mode %d: %u unmatched, %u over the limit, %u gated, %u "
+		      "lost, %u invalid", mode, sim->unmatched, sim->over_limit,
+		      sim->gated, sim->lost, sim->invalid);
+
+		/* a re-scan asks it whose it is, along its path, and no more */
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		CHECK(rc == 0 && ctx->topology.root->switch_count == 2 &&
+		      crawl_switch(ctx, 1) == s1 &&
+		      crawl_count(sim, n0, 1, 0, NULL) == 1 &&
+		      crawl_count(sim, n0, 1, 0x0700, &out5) == 1 &&
+		      crawl_behind(s1, s0, 5, &out5) &&
+		      s1->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x0701, NULL),
+		      "mode %d: a re-scan: %d, %u command(s) to the second, "
+		      "behind %s port %u", mode, rc,
+		      crawl_count(sim, n0, 1, 0, NULL), s1->pbr.parent,
+		      s1->pbr.parent_port);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		if (dir[0])
+			journal_rmdir(dir);
+	}
+	report("PBR crawl: a switch behind its own that is not this FM's is "
+	       "identified, and only observed", before);
+}
+
+/*
+ * S0 and S1 behind its port 5, both this FM's, with no --pbr-manage: S1 is
+ * read. Along the path out port 5 when the DRTs do not route its PID
+ * (mode 0), or route it there and not back (2); along the path of its PID
+ * alone when they route it both ways (1), as a fabric that was configured
+ * before has it.
+ */
+static void test_crawl_read(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path pid1 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						SIM_PID + 1 });
+	static const uint16_t reads[] = { 0x5100, 0x5101, 0x5702, 0x5703,
+					  0x5707 };
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		const struct fmd_path *want = mode == 1 ? &pid1 : &out5;
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sim_fabric *sim = sim_line(ep, 2);
+		const struct fmd_component *child;
+		struct fmd_switch *s0, *s1;
+		struct fmd_port *p4, *p5;
+		unsigned int n0;
+		bool ok = true;
+		int rc;
+
+		sim_own_all(sim);
+		/* there, out port 5 of the first; back, out port 4 of the second */
+		if (mode)
+			sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+		if (mode == 1)
+			sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+
+		rc = fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(rc == 1 && s0 && s1 &&
+		      ctx->topology.root->switch_count == 2,
+		      "mode %d: fmd_discover %d: %d switch(es)", mode, rc,
+		      ctx->topology.root->switch_count);
+		if (!s0 || !s1)
+			goto next;
+		CHECK(s1->pbr.owner == FMD_PBR_SELF &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      !s1->pbr.incomplete && s1->pbr.ident_valid &&
+		      s1->pbr.targets_valid && s1->pbr.ntargets == 4 &&
+		      s1->pbr.tables_valid && s1->pbr.ntables == 1 &&
+		      crawl_ports(s1) == 4,
+		      "mode %d: the second: owner %d, state %d, %d target(s), "
+		      "%d table(s), %d port(s)", mode, s1->pbr.owner,
+		      s1->pbr.state, s1->pbr.ntargets, s1->pbr.ntables,
+		      crawl_ports(s1));
+		CHECK(crawl_behind(s1, s0, 5, want),
+		      "mode %d: the second: behind %s port %u, %d hop(s), the "
+		      "first of type %u to %03xh", mode, s1->pbr.parent,
+		      s1->pbr.parent_port, fmd_path_len(&s1->path),
+		      s1->path.hop[0].type, s1->path.hop[0].id);
+		/* found out port 5, asked along its PID alone, then read */
+		CHECK(crawl_count(sim, 0, 1, 0x0001, &out5) == 1 &&
+		      crawl_count(sim, 0, 1, 0x0700, &out5) == 1 &&
+		      crawl_count(sim, 0, SIM_ANY, 0x0001, &pid1) == 1 &&
+		      crawl_count(sim, 0, 1, 0x0001, &pid1) == (mode != 0),
+		      "mode %d: %u 0001h and %u 0700h out port 5, %u 0001h to "
+		      "its PID", mode, crawl_count(sim, 0, 1, 0x0001, &out5),
+		      crawl_count(sim, 0, 1, 0x0700, &out5),
+		      crawl_count(sim, 0, SIM_ANY, 0x0001, &pid1));
+		for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+			ok &= crawl_count(sim, 0, 1, reads[i], want) >= 1 &&
+			      crawl_count(sim, 0, 1, reads[i], want) ==
+			      crawl_count(sim, 0, 1, reads[i], NULL);
+		CHECK(ok, "mode %d: the second was not read along its path alone",
+		      mode);
+		/* no route: Invalid Input; no way back: no reply */
+		CHECK(sim->invalid == (mode == 0) && sim->lost == (mode == 2) &&
+		      !sim->unmatched && !sim->over_limit && !sim->gated,
+		      "mode %d: %u invalid, %u lost, %u unmatched, %u over the "
+		      "limit, %u gated", mode, sim->invalid, sim->lost,
+		      sim->unmatched, sim->over_limit, sim->gated);
+		/* nothing is written, and the non-PBR switch commands are read */
+		CHECK(!crawl_count(sim, 0, SIM_ANY, 0x0701, NULL) &&
+		      sim->unmodelled == 2 &&
+		      crawl_count(sim, 0, 0, 0x0003, NULL) == 1 &&
+		      crawl_count(sim, 0, 0, 0x0104, NULL) == 1,
+		      "mode %d: %u command(s) the simulator has not, %u claim(s)",
+		      mode, sim->unmodelled,
+		      crawl_count(sim, 0, SIM_ANY, 0x0701, NULL));
+		/* what its path can carry: 256 bytes less one Fabric Crawl Out */
+		ok = s1->base.msg_limit == 256 - 18;
+		fmd_for_each_child_type(&s1->base, child, FMD_COMPONENT_PORT)
+			ok &= child->ep == ep && child->msg_limit == 256 - 18;
+		CHECK(ok && s0->base.msg_limit == 256,
+		      "mode %d: the limits: %u for the first, %u for the second",
+		      mode, s0->base.msg_limit, s1->base.msg_limit);
+		/* each end of the link is the peer of the other */
+		p5 = fmd_switch_find_port(s0, 5);
+		p4 = fmd_switch_find_port(s1, 4);
+		CHECK(p5 && p4 && fmd_port_peer(&ctx->topology, p5) == p4 &&
+		      fmd_port_peer(&ctx->topology, p4) == p5 &&
+		      fmd_port_isl(&ctx->topology, p5) &&
+		      fmd_port_isl(&ctx->topology, p4),
+		      "mode %d: the link is not one between the two switches",
+		      mode);
+
+		/* a re-scan reads it again, along its path, and finds no more */
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		ok = true;
+		for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+			ok &= crawl_count(sim, n0, 1, reads[i], want) >= 1 &&
+			      crawl_count(sim, n0, 1, reads[i], want) ==
+			      crawl_count(sim, n0, 1, reads[i], NULL);
+		CHECK(rc == 0 && ok && crawl_switch(ctx, 1) == s1 &&
+		      ctx->topology.root->switch_count == 2 &&
+		      !crawl_count(sim, n0, 1, 0x0001, &out5) &&
+		      crawl_behind(s1, s0, 5, want) &&
+		      s1->pbr.state == FMD_PBR_STATE_READ,
+		      "mode %d: a re-scan: %d, %d switch(es), %u 0001h out port 5",
+		      mode, rc, ctx->topology.root->switch_count,
+		      crawl_count(sim, n0, 1, 0x0001, &out5));
+		/*
+		 * Asked by its PID again while it is reached out the port;
+		 * and when it is reached by its PID, who answers there now,
+		 * before anything else is sent there
+		 */
+		CHECK(crawl_count(sim, n0, SIM_ANY, 0x0001, &pid1) == 1 &&
+		      (mode != 1 || crawl_first(sim, n0, 1) == 0x0001),
+		      "mode %d: a re-scan: %u 0001h to its PID", mode,
+		      crawl_count(sim, n0, SIM_ANY, 0x0001, &pid1));
+
+		if (mode == 1)
+			goto next;
+		/*
+		 * Routed since. It was asked by its PID twice, so one
+		 * re-scan is let pass, and the next finds it there.
+		 */
+		sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+		sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		CHECK(crawl_behind(s1, s0, 5, &out5) &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x0001, &pid1) &&
+		      s1->pbr.reach_retry.failures == 2,
+		      "mode %d: routed since: asked by its PID at the re-scan "
+		      "to let pass (%u failure(s))", mode,
+		      s1->pbr.reach_retry.failures);
+		fmd_rescan(ctx);
+		ok = crawl_behind(s1, s0, 5, &pid1) &&
+		     !s1->pbr.reach_retry.failures;
+		fmd_for_each_child_type(&s1->base, child, FMD_COMPONENT_PORT)
+			ok &= child->ep == ep && child->msg_limit == 256 - 18;
+		CHECK(ok && s1->pbr.state == FMD_PBR_STATE_READ &&
+		      crawl_ports(s1) == 4,
+		      "mode %d: routed since: %d hop(s), the first of type %u",
+		      mode, fmd_path_len(&s1->path), s1->path.hop[0].type);
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		ok = true;
+		for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+			ok &= crawl_count(sim, n0, 1, reads[i], &pid1) >= 1;
+		CHECK(ok && crawl_count(sim, n0, 1, 0, NULL) ==
+		      crawl_count(sim, n0, 1, 0, &pid1) &&
+		      crawl_count(sim, n0, SIM_ANY, 0x0001, &pid1) == 1 &&
+		      crawl_first(sim, n0, 1) == 0x0001,
+		      "mode %d: routed since: %u of %u command(s) to it by its "
+		      "PID", mode, crawl_count(sim, n0, 1, 0, &pid1),
+		      crawl_count(sim, n0, 1, 0, NULL));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+	}
+	report("PBR crawl: its own switch behind another is read, by its PID "
+	       "when the DRTs route it", before);
+}
+
+/*
+ * Four switches in a line, all this FM's, none routed: the third is two
+ * hops out, and the fourth would be three, which no request may have. It
+ * is found once the third is reached by its PID.
+ */
+static void test_crawl_depth(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path out55 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 },
+					       { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path pid2 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						SIM_PID + 2 });
+	const struct fmd_path pid2out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						    SIM_PID + 2 },
+						  { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_fabric *sim = sim_line(ep, 4);
+	struct fmd_switch *s[4];
+	int before = failures, rc;
+	struct fmd_port *far;
+
+	sim_own_all(sim);
+	rc = fmd_discover(ctx);
+	for (int i = 0; i < 4; i++)
+		s[i] = crawl_switch(ctx, i);
+	CHECK(rc == 1 && s[0] && s[1] && s[2] && !s[3] &&
+	      ctx->topology.root->switch_count == 3,
+	      "fmd_discover %d: %d switch(es)", rc,
+	      ctx->topology.root->switch_count);
+	if (!s[0] || !s[1] || !s[2])
+		goto out;
+	CHECK(crawl_behind(s[1], s[0], 5, &out5) &&
+	      crawl_behind(s[2], s[1], 5, &out55) &&
+	      s[2]->pbr.state == FMD_PBR_STATE_READ && crawl_ports(s[2]) == 4,
+	      "the third: behind %s port %u, %d hop(s), state %d",
+	      s[2]->pbr.parent, s[2]->pbr.parent_port,
+	      fmd_path_len(&s[2]->path), s[2]->pbr.state);
+	/* two Fabric Crawl Outs of 18 bytes */
+	CHECK(s[2]->base.msg_limit == 256 - 36, "the limit of the third: %u",
+	      s[2]->base.msg_limit);
+	far = fmd_switch_find_port(s[2], 5);
+	CHECK(!sim->sw[3].requests && !sim->sw[3].refused && !sim->over_limit &&
+	      !sim->unmatched && far && far->lp.valid && far->lp_far,
+	      "the fourth: sent %u command(s), %u over the limit, %u unmatched",
+	      sim->sw[3].requests, sim->over_limit, sim->unmatched);
+
+	/* the same at a re-scan */
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && !crawl_switch(ctx, 3) && !sim->sw[3].requests &&
+	      !sim->over_limit, "a re-scan: %d, %u over the limit", rc,
+	      sim->over_limit);
+
+	/* the third routed, there and back through the second */
+	sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+	sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 4);
+	/* asked by its PID twice before: one re-scan is let pass */
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && !crawl_switch(ctx, 3) &&
+	      crawl_behind(s[2], s[1], 5, &out55),
+	      "the third routed: the re-scan to let pass: %d", rc);
+	rc = fmd_rescan(ctx);
+	s[3] = crawl_switch(ctx, 3);
+	CHECK(rc > 0 && s[3] && crawl_behind(s[2], s[1], 5, &pid2) &&
+	      crawl_behind(s[1], s[0], 5, &out5),
+	      "the third routed: a re-scan %d, the fourth %s, the third along "
+	      "%d hop(s)", rc, s[3] ? "found" : "not found",
+	      fmd_path_len(&s[2]->path));
+	if (s[3])
+		CHECK(crawl_behind(s[3], s[2], 5, &pid2out5) &&
+		      s[3]->pbr.state == FMD_PBR_STATE_READ &&
+		      crawl_ports(s[3]) == 4 && !far->lp_far &&
+		      sim->sw[3].requests ==
+		      crawl_count(sim, 0, 3, 0, &pid2out5),
+		      "the fourth: behind %s port %u, %d hop(s), state %d",
+		      s[3]->pbr.parent, s[3]->pbr.parent_port,
+		      fmd_path_len(&s[3]->path), s[3]->pbr.state);
+	CHECK(!sim->over_limit && !sim->unmatched && !sim->gated,
+	      "%u over the limit, %u unmatched, %u gated", sim->over_limit,
+	      sim->unmatched, sim->gated);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR crawl: paths of two layers at the most", before);
+}
+
+/*
+ * A star: S1, S2 and S3 behind ports 4, 5 and 6 of S0, all this FM's, none
+ * routed. A pass that may spend less than it takes to find them all stops,
+ * and the next goes on after the port the last one looked at.
+ */
+static struct sim_fabric *sim_star(struct cxlmi_endpoint *ep)
+{
+	struct sim_fabric *sim = sim_new(ep, pbr_our_uuid);
+	bool ok = sim && sim_add_switch(sim, SIM_SERIAL) == 0;
+
+	for (int i = 0; ok && i < 3; i++)
+		ok = sim_add_port(sim, 0, 4 + i, SIM_PORT_FABRIC);
+	for (int i = 1; ok && i < 4; i++)
+		ok = sim_add_switch(sim, SIM_SERIAL + i) == i &&
+		     sim_add_port(sim, i, 4, SIM_PORT_FABRIC) &&
+		     sim_add_port(sim, i, 8, SIM_PORT_DS_EDGE) &&
+		     !sim_link(sim, 0, 3 + i, i, 4);
+	if (!ok) {
+		printf("FAIL  cannot make a simulated fabric\n");
+		exit(1);
+	}
+	sim_own_all(sim);
+	return sim;
+}
+
+static void test_crawl_budget(void)
+{
+	const struct fmd_path out[3] = {
+		FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 }),
+		FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 }),
+		FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 6 }),
+	};
+	int before = failures;
+
+	/*
+	 * mode 0: enough for one switch a pass. mode 1: enough to begin one
+	 * step, and the switch behind port 4 does not answer the first time.
+	 */
+	for (int mode = 0; mode < 2; mode++) {
+		/* the switches there are after each pass */
+		static const bool want[2][5][3] = {
+			{ { 1, 0, 0 }, { 1, 1, 0 }, { 1, 1, 1 }, { 1, 1, 1 },
+			  { 1, 1, 1 } },
+			{ { 0, 0, 0 }, { 0, 1, 0 }, { 0, 1, 1 }, { 1, 1, 1 },
+			  { 1, 1, 1 } },
+		};
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sim_fabric *sim = sim_star(ep);
+		struct fmd_switch *s0;
+		int pass;
+
+		ctx->pbr.budget = mode ? 1 : 10;
+		if (mode)
+			sim_fault(sim, 1, 0x0001, 1, SIM_FAULT_DROP, 0);
+
+		for (pass = 0; pass < 5; pass++) {
+			bool have[3], ok = true;
+			unsigned int n0 = sim->nlog, spent = 0;
+
+			if (pass)
+				fmd_rescan(ctx);
+			else
+				fmd_discover(ctx);
+			for (int i = 0; i < 3; i++) {
+				have[i] = crawl_switch(ctx, 1 + i) != NULL;
+				ok &= have[i] == want[mode][pass][i];
+				/* a switch that is not found yet was sent nothing */
+				if (!have[i] && !(mode && i == 0))
+					ok &= !sim->sw[1 + i].requests;
+				spent += crawl_count(sim, n0, SIM_ANY, 0x0001,
+						     &out[i]);
+			}
+			CHECK(ok, "mode %d, pass %d: the switches behind ports "
+			      "4, 5 and 6: %d, %d and %d", mode, pass, have[0],
+			      have[1], have[2]);
+			/* one switch is looked for in a pass at the most */
+			CHECK(spent <= 1, "mode %d, pass %d: %u switches looked "
+			      "for", mode, pass, spent);
+			/* where the next pass goes on */
+			s0 = crawl_switch(ctx, 0);
+			if (pass < 2)
+				CHECK(s0 && !strcmp(ctx->pbr.cursor.sw,
+						    s0->base.id) &&
+				      ctx->pbr.cursor.port == 4 + pass,
+				      "mode %d, pass %d: stopped at %s port %d",
+				      mode, pass, ctx->pbr.cursor.sw,
+				      ctx->pbr.cursor.port);
+		}
+		/* each was looked for out its port once, but the one that failed */
+		for (int i = 0; i < 3; i++)
+			CHECK(crawl_count(sim, 0, SIM_ANY, 0x0001, &out[i]) ==
+			      1 + (unsigned int)(mode && i == 0),
+			      "mode %d: %u Identify out port %d", mode,
+			      crawl_count(sim, 0, SIM_ANY, 0x0001, &out[i]),
+			      4 + i);
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated,
+		      "mode %d: %u unmatched, %u over the limit, %u gated", mode,
+		      sim->unmatched, sim->over_limit, sim->gated);
+
+		/* with enough, a pass ends, and the next begins at the first port */
+		ctx->pbr.budget = 0;
+		fmd_rescan(ctx);
+		CHECK(!ctx->pbr.cursor.sw[0] &&
+		      ctx->topology.root->switch_count == 4,
+		      "mode %d: a pass with the whole budget stopped at %s port "
+		      "%d", mode, ctx->pbr.cursor.sw, ctx->pbr.cursor.port);
+
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+	}
+	report("PBR crawl: a pass spends its budget, and the next goes on "
+	       "where it stopped", before);
+}
+
+/*
+ * What answers out port 5 is not the switch whose Link Partner ID the port
+ * received: no switch is made of it, and it is sent nothing more. Nor is
+ * anything sent out a port whose link is down.
+ */
+static void test_crawl_mismatch(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_fabric *sim = sim_line(ep, 2);
+	int before = failures, rc;
+	struct fmd_switch *s0;
+	struct fmd_port *p5;
+	char log[2048], id[FMD_MAX_ID_LEN];
+
+	sim_own_all(sim);
+	sim_link_set(sim, 0, 5, false);
+	rc = fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	p5 = s0 ? fmd_switch_find_port(s0, 5) : NULL;
+	CHECK(rc == 1 && p5 && p5->lp.valid &&
+	      p5->link_status != FMD_LINK_UP &&
+	      ctx->topology.root->switch_count == 1 && !sim->sw[1].requests &&
+	      !sim->invalid,
+	      "a link that is down: fmd_discover %d, %d switch(es), %u "
+	      "command(s) to the far end, %u invalid", rc,
+	      ctx->topology.root->switch_count, sim->sw[1].requests,
+	      sim->invalid);
+	if (!p5)
+		goto out;
+
+	/* the link comes up, and another switch is there than was */
+	sim_link_set(sim, 0, 5, true);
+	sim->sw[1].serial = SIM_SERIAL + 0x55;
+	rescan_logged(ctx, log, sizeof(log));
+	device_id(id, sizeof(id), SIM_SERIAL + 0x55);
+	CHECK(ctx->topology.root->switch_count == 1 && !crawl_switch(ctx, 1) &&
+	      !fmd_topology_find_switch(&ctx->topology, id) &&
+	      sim->sw[1].requests == 1 &&
+	      crawl_count(sim, 0, 1, 0x0001, &out5) == 1 &&
+	      strstr(log, "link partner ID mismatch") &&
+	      p5->lp_retry.failures == 1,
+	      "another switch answers: %d switch(es), %u command(s) to it, "
+	      "%u failure(s): %s", ctx->topology.root->switch_count,
+	      sim->sw[1].requests, p5->lp_retry.failures, log);
+
+	/* asked again at the next re-scan, and said once */
+	rescan_logged(ctx, log, sizeof(log));
+	CHECK(ctx->topology.root->switch_count == 1 &&
+	      sim->sw[1].requests == 2 && p5->lp_retry.failures == 2 &&
+	      !strstr(log, "link partner ID mismatch"),
+	      "the next re-scan: %u command(s) to it, %u failure(s): %s",
+	      sim->sw[1].requests, p5->lp_retry.failures, log);
+	/* then with one re-scan let pass */
+	fmd_rescan(ctx);
+	CHECK(sim->sw[1].requests == 2, "a re-scan to let pass: %u command(s)",
+	      sim->sw[1].requests);
+
+	/* the switch the port received the ID of answers after all */
+	sim->sw[1].serial = SIM_SERIAL + 1;
+	rc = fmd_rescan(ctx);
+	CHECK(rc > 0 && crawl_behind(crawl_switch(ctx, 1), s0, 5, &out5) &&
+	      !p5->lp_retry.failures,
+	      "the switch it named answers: a re-scan %d, %d switch(es)", rc,
+	      ctx->topology.root->switch_count);
+	CHECK(!sim->unmatched && !sim->over_limit && !sim->gated,
+	      "%u unmatched, %u over the limit, %u gated", sim->unmatched,
+	      sim->over_limit, sim->gated);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR crawl: who answers is checked against the Link Partner ID",
+	       before);
+}
+
+/*
+ * The star, every switch found and none routed: each is asked for by its
+ * PID again, as a route can be there after any time, and that Identify is
+ * of the pass as well. A pass that may spend one asks one of them, and
+ * stops before the port of the next.
+ */
+static void test_crawl_budget_known(void)
+{
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_fabric *sim = sim_star(ep);
+	int before = failures;
+	struct fmd_switch *s0;
+
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	CHECK(s0 && ctx->topology.root->switch_count == 4 &&
+	      !ctx->pbr.cursor.sw[0], "fmd_discover: %d switch(es)",
+	      ctx->topology.root->switch_count);
+	if (!s0)
+		goto out;
+
+	ctx->pbr.budget = 1;
+	for (int pass = 0; pass < 3; pass++) {
+		unsigned int n0 = sim->nlog, asked[3];
+
+		fmd_rescan(ctx);
+		for (int i = 0; i < 3; i++) {
+			const struct fmd_path pid =
+				FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					   SIM_PID + 1 + i });
+
+			asked[i] = crawl_count(sim, n0, SIM_ANY, 0x0001, &pid);
+		}
+		/* the one behind port 4, then 5, then 6, and no other */
+		CHECK(asked[0] == (pass == 0) && asked[1] == (pass == 1) &&
+		      asked[2] == (pass == 2),
+		      "pass %d: %u, %u and %u Identify to the PIDs of the "
+		      "switches behind ports 4, 5 and 6", pass, asked[0],
+		      asked[1], asked[2]);
+		/*
+		 * Before the port of the next one. The third pass went on
+		 * to the ports of the switches behind S0, which costs
+		 * nothing, and stopped back at port 4 of S0.
+		 */
+		CHECK(!strcmp(ctx->pbr.cursor.sw, pass < 2 ? s0->base.id :
+			      crawl_switch(ctx, 3)->base.id) &&
+		      ctx->pbr.cursor.port == (pass < 2 ? 4 + pass : 4),
+		      "pass %d: stopped at %s port %d", pass,
+		      ctx->pbr.cursor.sw, ctx->pbr.cursor.port);
+	}
+	CHECK(!sim->unmatched && !sim->over_limit && !sim->gated,
+	      "%u unmatched, %u over the limit, %u gated", sim->unmatched,
+	      sim->over_limit, sim->gated);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR crawl: asking a switch that is known by its PID is of the "
+	       "pass's budget", before);
+}
+
+/*
+ * The star, where S1 and S2 have the same PID and the DRTs lead that PID
+ * to S2, and back. S1, found out port 4, is asked for by its PID: S2
+ * answers, which is not the switch port 4 received the Link Partner ID of,
+ * so S1 stays reached out the port. S2 is the one that PID leads to.
+ */
+static void test_crawl_pid_shared(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	const struct fmd_path pid = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					       SIM_PID + 1 });
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_fabric *sim = sim_star(ep);
+	struct fmd_switch *s0, *s1, *s2;
+	int before = failures;
+
+	sim_own(sim, 2, SIM_PID + 1, SIM_FM_PID, pbr_our_uuid);
+	/* there, out port 5 of S0; back, out port 4 of S2 */
+	sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 5);
+	sim_drt_set(sim, 2, 0, SIM_PID, SIM_DRT_PORT, 4);
+
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	s2 = crawl_switch(ctx, 2);
+	CHECK(s0 && s1 && s2 && ctx->topology.root->switch_count == 4,
+	      "fmd_discover: %d switch(es)", ctx->topology.root->switch_count);
+	if (!s0 || !s1 || !s2)
+		goto out;
+	CHECK(crawl_behind(s1, s0, 4, &out4) &&
+	      s1->pbr.reach_retry.failures == 1 &&
+	      s1->pbr.state == FMD_PBR_STATE_READ && crawl_ports(s1) == 2,
+	      "the switch behind port 4: %d hop(s), the first of type %u, %u "
+	      "failure(s), state %d", fmd_path_len(&s1->path),
+	      s1->path.hop[0].type, s1->pbr.reach_retry.failures,
+	      s1->pbr.state);
+	/* asked for once by that PID, where S2 answered; and nothing more */
+	CHECK(crawl_count(sim, 0, 2, 0x0001, &pid) == 2 &&
+	      !crawl_count(sim, 0, 1, 0, &pid) &&
+	      crawl_count(sim, 0, 1, 0, NULL) ==
+	      crawl_count(sim, 0, 1, 0, &out4) &&
+	      crawl_count(sim, 0, 1, 0x5703, &out4) == 1,
+	      "%u Identify to the PID reached S2, %u command(s) to it reached "
+	      "S1, and %u of the %u to S1 went out port 4",
+	      crawl_count(sim, 0, 2, 0x0001, &pid),
+	      crawl_count(sim, 0, 1, 0, &pid),
+	      crawl_count(sim, 0, 1, 0, &out4),
+	      crawl_count(sim, 0, 1, 0, NULL));
+	CHECK(crawl_behind(s2, s0, 5, &pid) &&
+	      !s2->pbr.reach_retry.failures,
+	      "the switch behind port 5: %d hop(s), the first of type %u",
+	      fmd_path_len(&s2->path), s2->path.hop[0].type);
+	CHECK(!sim->unmatched && !sim->over_limit && !sim->gated && !sim->lost,
+	      "%u unmatched, %u over the limit, %u gated, %u lost",
+	      sim->unmatched, sim->over_limit, sim->gated, sim->lost);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR crawl: a switch is reached by its PID only if it is the "
+	       "one that answers there", before);
+}
+
+/*
+ * What port 5 of S0 received is not the Link Partner Info of a PBR switch
+ * that can be found: the Device Type of a GFD (mode 0: "0 = PBR switch, 1
+ * = GFD", Section 7.7.11.5.1), or the Device Serial Number 0, which names
+ * no component (1). Nothing is sent out the port.
+ */
+static void test_crawl_partner(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sim_fabric *sim = sim_line(ep, 2);
+		struct fmd_switch *s0;
+		struct fmd_port *p5;
+		int rc;
+
+		sim_own_all(sim);
+		if (mode == 0)
+			sim->sw[1].dev_type = 1;
+		else
+			sim->sw[1].serial = 0;
+		/* its ports send what has changed */
+		sim_link_set(sim, 0, 5, true);
+
+		rc = fmd_discover(ctx);
+		fmd_rescan(ctx);
+		s0 = crawl_switch(ctx, 0);
+		p5 = s0 ? fmd_switch_find_port(s0, 5) : NULL;
+		CHECK(rc == 1 && p5 && p5->lp.valid &&
+		      p5->link_status == FMD_LINK_UP &&
+		      p5->lp.dev_type == (mode ? FMD_LINK_PARTNER_SWITCH :
+						 FMD_LINK_PARTNER_GFD) &&
+		      p5->lp.far_port == 4,
+		      "mode %d: fmd_discover %d: port 5 %s, Device Type %u",
+		      mode, rc, p5 && p5->lp.valid ? "received a Link Partner "
+		      "Info" : "received none", p5 ? p5->lp.dev_type : 0);
+		CHECK(ctx->topology.root->switch_count == 1 &&
+		      !sim->sw[1].requests && !sim->sw[1].refused &&
+		      !crawl_count(sim, 0, SIM_ANY, 0, &out5) &&
+		      !sim->invalid && !sim->unmatched,
+		      "mode %d: %d switch(es), %u command(s) to the far end, %u "
+		      "out port 5", mode, ctx->topology.root->switch_count,
+		      sim->sw[1].requests + sim->sw[1].refused,
+		      crawl_count(sim, 0, SIM_ANY, 0, &out5));
+
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+	}
+	report("PBR crawl: nothing is asked out a port whose link partner is "
+	       "a GFD, or has no serial number", before);
+}
+
+/*
+ * Another switch than the one port 5 received the Link Partner ID of
+ * answers, every time. It is asked less and less often, and never given
+ * up: after FMD_RETRY_MAX failures every 16th pass still asks. When the
+ * port receives another Link Partner ID, that is a link partner nothing
+ * was tried for: it is asked at the next pass.
+ */
+static void test_crawl_retry(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_fabric *sim = sim_line(ep, 2);
+	int before = failures, rc, passes = 0, last = 0, gap = 0;
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_switch *s0, *x;
+	struct fmd_port *p5;
+
+	sim_own_all(sim);
+	/* not the switch whose ID port 5 of S0 has received */
+	sim->sw[1].serial = SIM_SERIAL + 0x55;
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	p5 = s0 ? fmd_switch_find_port(s0, 5) : NULL;
+	CHECK(p5 && sim->sw[1].requests == 1 && p5->lp_retry.failures == 1,
+	      "fmd_discover: %u command(s) to the far end",
+	      sim->sw[1].requests);
+	if (!p5)
+		goto out;
+
+	/* until it has been asked once more than FMD_RETRY_MAX times */
+	while (sim->sw[1].requests < FMD_RETRY_MAX + 1 && passes < 200) {
+		unsigned int n = sim->sw[1].requests;
+
+		fmd_rescan(ctx);
+		passes++;
+		if (sim->sw[1].requests != n) {
+			gap = passes - last;
+			last = passes;
+		}
+	}
+	CHECK(sim->sw[1].requests == FMD_RETRY_MAX + 1 && gap == 16 &&
+	      p5->lp_retry.failures == FMD_RETRY_MAX - 1 &&
+	      ctx->topology.root->switch_count == 1,
+	      "after %d re-scan(s): asked %u time(s), the last %d re-scan(s) "
+	      "after the one before, %u failure(s)", passes,
+	      sim->sw[1].requests, gap, p5->lp_retry.failures);
+	/* an Identify out the port each time, and nothing else */
+	CHECK(!sim->sw[1].refused && !sim->unmatched && !sim->over_limit && !sim->gated,
+	      "%u refused, %u unmatched, %u over the limit, %u gated",
+	      sim->sw[1].refused, sim->unmatched, sim->over_limit, sim->gated);
+
+	/* the port receives the ID of the switch that is there */
+	sim_link_set(sim, 0, 5, true);
+	rc = fmd_rescan(ctx);
+	device_id(id, sizeof(id), SIM_SERIAL + 0x55);
+	x = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(rc > 0 && crawl_behind(x, s0, 5, &out5) &&
+	      !p5->lp_retry.failures && !p5->lp_retry.skip &&
+	      sim->sw[1].requests > FMD_RETRY_MAX + 2,
+	      "another Link Partner ID: a re-scan %d, the switch %s, %u "
+	      "failure(s), %u command(s) to it", rc, x ? "found" : "not found",
+	      p5->lp_retry.failures, sim->sw[1].requests);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR crawl: a link partner is never given up, and another one "
+	       "is asked at once", before);
+}
+
+/*
+ * S0 and S1 behind its port 5, both this FM's and read. S0 then says it
+ * has a command of the PBR Switch command set not (5703h, Unsupported):
+ * it is incomplete, and no longer in state Read. No switch is reached
+ * through it: S1 is sent nothing while S0 is so.
+ */
+static void test_crawl_incomplete(void)
+{
+	struct fmd_ctx *ctx = new_pbr_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx), *own;
+	struct sim_fabric *sim = sim_line(ep, 2);
+	int before = failures, ports;
+	struct fmd_switch *s0, *s1;
+	json_t *j, *pbr;
+	unsigned int n0;
+	char log[4096];
+
+	sim_own_all(sim);
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	CHECK(s0 && s1 && s0->pbr.state == FMD_PBR_STATE_READ &&
+	      s1->pbr.state == FMD_PBR_STATE_READ && !s0->pbr.incomplete,
+	      "fmd_discover: %d switch(es)", ctx->topology.root->switch_count);
+	if (!s0 || !s1)
+		goto out;
+	ports = crawl_ports(s1);
+
+	sim_fault(sim, 0, 0x5703, 1, SIM_FAULT_RC, CXLMI_RET_UNSUPPORTED);
+	n0 = sim->nlog;
+	rescan_logged(ctx, log, sizeof(log));
+	CHECK(s0->pbr.incomplete && s0->pbr.owner == FMD_PBR_SELF &&
+	      s0->pbr.state == FMD_PBR_STATE_OWNED &&
+	      !s0->pbr.targets_valid && !s0->pbr.tables_valid &&
+	      s0->pbr.last_error.opcode == 0x5703 &&
+	      strstr(log, "no switch is reached through it"),
+	      "5703h Unsupported: incomplete %d, state %d, last error %04xh: "
+	      "%s", s0->pbr.incomplete, s0->pbr.state,
+	      s0->pbr.last_error.opcode, log);
+	j = fmd_redfish_switch(ctx, "CXL", s0->base.id);
+	pbr = json_object_get(json_object_get(json_object_get(j, "Oem"),
+					      "Cxl"), "PBR");
+	CHECK(!strcmp(json_string_value(json_object_get(pbr, "State")) ?: "",
+		      "Owned") &&
+	      json_is_true(json_object_get(pbr, "Incomplete")),
+	      "its Oem.Cxl.PBR: State %s",
+	      json_string_value(json_object_get(pbr, "State")) ?: "none");
+	json_decref(j);
+
+	/* S1 stays as it was read, and is sent nothing: then, and after */
+	CHECK(!crawl_count(sim, n0, 1, 0, NULL) && crawl_switch(ctx, 1) == s1 &&
+	      crawl_ports(s1) == ports && s1->pbr.unreachable,
+	      "that re-scan: %u command(s) to the switch behind it",
+	      crawl_count(sim, n0, 1, 0, NULL));
+	n0 = sim->nlog;
+	rescan_logged(ctx, log, sizeof(log));
+	CHECK(!crawl_count(sim, n0, 1, 0, NULL) && !sim->sw[1].refused &&
+	      s0->pbr.incomplete && s0->pbr.state == FMD_PBR_STATE_OWNED &&
+	      crawl_ports(s1) == ports && !strstr(log, s1->base.id),
+	      "the next re-scan: %u command(s) to the switch behind it: %s",
+	      crawl_count(sim, n0, 1, 0, NULL), log);
+	CHECK(!sim->unmatched && !sim->over_limit && !sim->gated,
+	      "%u unmatched, %u over the limit, %u gated", sim->unmatched,
+	      sim->over_limit, sim->gated);
+
+	/* on an endpoint of its own S1 is reached, whatever S0 is */
+	own = new_device(ctx);
+	answer_identify(own, SIM_SERIAL + 1, 0x00);
+	fmd_rescan(ctx);
+	CHECK(crawl_switch(ctx, 1) == s1 && s1->base.ep == own &&
+	      !fmd_path_len(&s1->path) && !s1->pbr.unreachable,
+	      "on an endpoint of its own: %d hop(s), %s", fmd_path_len(&s1->path),
+	      s1->pbr.unreachable ? "not reached" : "reached");
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR crawl: a switch that turns incomplete is no longer Read, "
+	       "and nothing is sent through it", before);
+}
+
+/*
+ * S1 behind port 4 of S0, all this FM's. The link of port 4 is then one to
+ * S2 (mode 0): what is sent along [PBR_PORT 4] would reach S2, so S1 is
+ * sent nothing, and S2 is found as itself. S1 is found again behind
+ * another port, and is read there. In mode 1 S1 is reached by its PID,
+ * which the DRTs then no longer route: it is reached out the port again.
+ */
+static void test_crawl_moved(void)
+{
+	const struct fmd_path out4 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 });
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path pid1 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+						SIM_PID + 1 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct sim_fabric *sim = sim_new(ep, pbr_our_uuid);
+		struct fmd_switch *s0, *s1, *s2;
+		bool ok = sim != NULL;
+		unsigned int n0, sent;
+		char log[4096];
+		int rc;
+
+		/* S1 has the ports 4, 5 and 8, and S2 a port 9 as well */
+		for (int i = 0; ok && i < 3; i++)
+			ok = sim_add_switch(sim, SIM_SERIAL + i) == i &&
+			     sim_add_port(sim, i, 4, SIM_PORT_FABRIC) &&
+			     sim_add_port(sim, i, 5, SIM_PORT_FABRIC) &&
+			     sim_add_port(sim, i, 8, SIM_PORT_DS_EDGE) &&
+			     (i < 2 || sim_add_port(sim, i, 9, SIM_PORT_DS_EDGE));
+		if (!ok || sim_link(sim, 0, 4, 1, 5)) {
+			printf("FAIL  cannot make a simulated fabric\n");
+			exit(1);
+		}
+		sim_own_all(sim);
+		if (mode) {
+			sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 4);
+			sim_drt_set(sim, 1, 0, SIM_PID, SIM_DRT_PORT, 5);
+		}
+
+		fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(crawl_behind(s1, s0, 4, mode ? &pid1 : &out4) &&
+		      crawl_ports(s1) == 3 && !s1->pbr.unreachable,
+		      "mode %d: fmd_discover: %d switch(es)", mode,
+		      ctx->topology.root->switch_count);
+		if (!s0 || !s1)
+			goto next;
+
+		if (mode) {
+			/* who answers its PID is asked at each re-scan */
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(crawl_count(sim, n0, 1, 0x0001, &pid1) == 1 &&
+			      crawl_count(sim, n0, 1, 0x5703, &pid1) == 1 &&
+			      crawl_behind(s1, s0, 4, &pid1),
+			      "mode 1: a re-scan: %u Identify to its PID",
+			      crawl_count(sim, n0, 1, 0x0001, &pid1));
+			/* no route to its PID any more */
+			sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_INVALID, 0);
+			n0 = sim->nlog;
+			fmd_rescan(ctx);
+			CHECK(crawl_behind(s1, s0, 4, &out4) &&
+			      !s1->pbr.unreachable &&
+			      s1->pbr.state == FMD_PBR_STATE_READ &&
+			      crawl_count(sim, n0, SIM_ANY, 0, &pid1) == 2 &&
+			      crawl_count(sim, n0, SIM_ANY, 0x0001, &pid1) == 2 &&
+			      crawl_count(sim, n0, 1, 0x5703, &out4) == 1 &&
+			      crawl_ports(s1) == 3,
+			      "mode 1: not routed any more: %d hop(s), the "
+			      "first of type %u, %u command(s) to its PID",
+			      fmd_path_len(&s1->path), s1->path.hop[0].type,
+			      crawl_count(sim, n0, SIM_ANY, 0, &pid1));
+			goto next;
+		}
+
+		/* port 4 of S0 is linked to S2 now, and S1 to nothing */
+		sim_unlink(sim, 0, 4);
+		if (sim_link(sim, 0, 4, 2, 5)) {
+			printf("FAIL  cannot link a simulated switch\n");
+			exit(1);
+		}
+		sent = sim->sw[1].requests;
+		n0 = sim->nlog;
+		rescan_logged(ctx, log, sizeof(log));
+		s2 = crawl_switch(ctx, 2);
+		CHECK(crawl_switch(ctx, 1) == s1 && s1->pbr.unreachable &&
+		      crawl_ports(s1) == 3 && !fmd_switch_find_port(s1, 9) &&
+		      sim->sw[1].requests == sent &&
+		      strstr(log, s1->base.id),
+		      "mode 0: another switch behind port 4: the one that was "
+		      "there has %d port(s), was sent %u command(s): %s",
+		      crawl_ports(s1), sim->sw[1].requests - sent, log);
+		/* S2: Identify first, then the rest, as a switch that is found */
+		CHECK(crawl_behind(s2, s0, 4, &out4) && crawl_ports(s2) == 4 &&
+		      s2->pbr.id.pid == SIM_PID + 2 &&
+		      crawl_first(sim, n0, 2) == 0x0001,
+		      "mode 0: the switch that is there now: %s, %d port(s), "
+		      "sent %04xh first", s2 ? "found" : "not found",
+		      s2 ? crawl_ports(s2) : 0, crawl_first(sim, n0, 2));
+		/* said once */
+		sent = sim->sw[1].requests;
+		rescan_logged(ctx, log, sizeof(log));
+		CHECK(s1->pbr.unreachable && sim->sw[1].requests == sent &&
+		      !strstr(log, s1->base.id),
+		      "mode 0: the next re-scan: %u command(s) to it: %s",
+		      sim->sw[1].requests - sent, log);
+
+		/* S1 is behind port 5 of S0 now: found there, then read */
+		if (sim_link(sim, 0, 5, 1, 4)) {
+			printf("FAIL  cannot link a simulated switch\n");
+			exit(1);
+		}
+		n0 = sim->nlog;
+		rc = fmd_rescan(ctx);
+		CHECK(rc == 0 && crawl_switch(ctx, 1) == s1 &&
+		      crawl_behind(s1, s0, 5, &out5) && !s1->pbr.unreachable &&
+		      crawl_count(sim, n0, 1, 0, NULL) == 1 &&
+		      crawl_count(sim, n0, 1, 0x0001, &out5) == 1 &&
+		      ctx->topology.root->switch_count == 3,
+		      "mode 0: behind port 5: a re-scan %d, behind %s port %u, "
+		      "%u command(s) to it", rc, s1->pbr.parent,
+		      s1->pbr.parent_port, crawl_count(sim, n0, 1, 0, NULL));
+		n0 = sim->nlog;
+		fmd_rescan(ctx);
+		CHECK(crawl_count(sim, n0, 1, 0x5703, &out5) == 1 &&
+		      crawl_count(sim, n0, 1, 0, NULL) ==
+		      crawl_count(sim, n0, 1, 0, &out5) &&
+		      s1->pbr.state == FMD_PBR_STATE_READ &&
+		      crawl_ports(s1) == 3,
+		      "mode 0: the next re-scan: %u of %u command(s) to it out "
+		      "port 5", crawl_count(sim, n0, 1, 0, &out5),
+		      crawl_count(sim, n0, 1, 0, NULL));
+		CHECK(!sim->unmatched && !sim->over_limit && !sim->gated,
+		      "mode 0: %u unmatched, %u over the limit, %u gated",
+		      sim->unmatched, sim->over_limit, sim->gated);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+	}
+	report("PBR crawl: a switch that is no longer where it was found is "
+	       "sent nothing there, and found again", before);
+}
+
+/*
+ * A switch found behind another turns up on an MCTP endpoint of its own:
+ * it is reached there from then on. One that is this FM's (mode 0) is asked
+ * its limit and for its notifications there; one that is only observed (1)
+ * is sent nothing but the Identify that found it.
+ */
+static void test_crawl_known_endpoint(void)
+{
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx), *own;
+		struct sim_fabric *sim = sim_line(ep, 2);
+		const struct fmd_component *child;
+		struct fmd_switch *s0, *s1;
+		unsigned int n0;
+		bool ok = true;
+		int rc;
+
+		sim_own(sim, 0, SIM_PID, SIM_FM_PID, pbr_our_uuid);
+		if (!mode)
+			sim_own(sim, 1, SIM_PID + 1, SIM_FM_PID, pbr_our_uuid);
+		fmd_discover(ctx);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(crawl_behind(s1, s0, 5, &out5) &&
+		      crawl_ports(s1) == (mode ? 0 : 4),
+		      "mode %d: the second is not behind port 5 of the first",
+		      mode);
+		if (!s0 || !s1)
+			goto next;
+
+		own = new_device(ctx);
+		answer_identify(own, SIM_SERIAL + 1, 0x00);
+		rc = fmd_rescan(ctx);
+		fmd_for_each_child_type(&s1->base, child, FMD_COMPONENT_PORT)
+			ok &= child->ep == own &&
+			      child->msg_limit == s1->base.msg_limit;
+		CHECK(rc == 0 && crawl_switch(ctx, 1) == s1 &&
+		      ctx->topology.root->switch_count == 2 &&
+		      s1->base.ep == own && !fmd_path_len(&s1->path) &&
+		      !s1->pbr.parent[0] && ok &&
+		      s1->base.msg_limit == (mode ? 0 : 256) &&
+		      s1->pbr.owner == (mode ? FMD_PBR_UNOWNED : FMD_PBR_SELF),
+		      "mode %d: on an endpoint of its own: a re-scan %d, %d "
+		      "switch(es), %d hop(s), behind \"%s\", limit %u", mode, rc,
+		      ctx->topology.root->switch_count,
+		      fmd_path_len(&s1->path), s1->pbr.parent,
+		      s1->base.msg_limit);
+		/* 0001h; of its own, 0003h and 0104h too, which the mock refuses */
+		CHECK(commands_sent(own) == (mode ? 1 : 3),
+		      "mode %d: %u command(s) on its endpoint", mode,
+		      commands_sent(own));
+
+		/* and nothing is sent to it through the first switch again */
+		n0 = sim->nlog;
+		cxlmi_mock_clear_responses(own);
+		fmd_rescan(ctx);
+		CHECK(!crawl_count(sim, n0, 1, 0, NULL) &&
+		      commands_sent(own) > (mode ? 1 : 3) &&
+		      s1->base.ep == own && !fmd_path_len(&s1->path),
+		      "mode %d: the next re-scan: %u command(s) to it through "
+		      "the first switch", mode, crawl_count(sim, n0, 1, 0, NULL));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+	}
+	report("PBR crawl: a switch found behind another, then on an endpoint "
+	       "of its own", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -24766,6 +26074,19 @@ static void test_pbr_sim(void)
 	test_sim_drt_walk();
 	test_sim_reads();
 	test_sim_faults();
+	test_sim_switch();
+	test_crawl_observe();
+	test_crawl_read();
+	test_crawl_depth();
+	test_crawl_budget();
+	test_crawl_budget_known();
+	test_crawl_pid_shared();
+	test_crawl_partner();
+	test_crawl_retry();
+	test_crawl_incomplete();
+	test_crawl_moved();
+	test_crawl_mismatch();
+	test_crawl_known_endpoint();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

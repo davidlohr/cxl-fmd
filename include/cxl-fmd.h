@@ -181,6 +181,23 @@ uint16_t fmd_pid_alloc(struct fmd_pid_map *map, uint16_t first, uint16_t last);
 #define FMD_MHD_MAX_LAYERS 3
 
 /*
+ * How much one pass of fmd_pbr_sync() sends to find the switches behind
+ * those it reads, counted in commands: each may wait for the endpoint's
+ * timeout, and the pass holds the fabric lock. Its own are counted as they
+ * are sent: an Identify along a path (FMD_PBR_COST_IDENTIFY), and the
+ * Identify PBR Component of a switch that is found (FMD_PBR_COST_PROBE).
+ * Reading a switch that is this FM's is counted as FMD_PBR_COST_READ
+ * whatever it takes: its CEL, 5700h, 5100h, and at least one each of 5101h,
+ * 5702h, 5703h and 5707h, of which one that fails ends the reading. A step
+ * is begun while something of the budget is left, and then finished. The
+ * numbers are cxl-fmd's choice: the specification gives none.
+ */
+#define FMD_PBR_PASS_BUDGET   64
+#define FMD_PBR_COST_IDENTIFY 1
+#define FMD_PBR_COST_PROBE    1
+#define FMD_PBR_COST_READ     8
+
+/*
  * libcxlmi copies as many list entries into a response as the device says
  * it returned, which need not be as many as were asked for. Every response
  * whose entry count is a single byte gets room for the most that byte can
@@ -763,13 +780,27 @@ struct fmd_switch {
 		 */
 		bool sw_identify_read;
 		/*
-		 * The switch it is behind and that switch's Fabric Port; ""
-		 * for a switch on an endpoint of its own. Only a mock
-		 * topology gives it ("reached_through"): discovery finds no
-		 * switch behind another yet.
+		 * The switch it was found behind and the port of that
+		 * switch whose link partner it is; "" for a switch on an
+		 * endpoint of its own. From fmd_pbr_sync(), or what a mock
+		 * topology gives ("reached_through").
 		 */
 		char parent[FMD_MAX_ID_LEN];
 		uint8_t parent_port;
+		/*
+		 * A switch behind another is not where its path leads: see
+		 * fmd_pbr_path_check(). It is in the topology as it was
+		 * read last, nothing is sent to it, and no switch is looked
+		 * for through it, until it is found again (fmd_pbr_sync()).
+		 */
+		bool unreachable;
+		/*
+		 * A switch behind another that is this FM's and has a PID
+		 * did not answer along the path of its PID alone: when that
+		 * is tried again, every 16th pass at the least
+		 * (fmd_pbr_sync())
+		 */
+		struct fmd_retry reach_retry;
 		struct fmd_pbr_error last_error;
 		/*
 		 * A claim (fmd_pbr_claim()) left it with no primary FM: when
@@ -969,6 +1000,17 @@ struct fmd_port {
 	 * sends.
 	 */
 	struct fmd_link_partner lp;
+
+	/*
+	 * The switch lp names is not in the topology, and fmd_pbr_sync()
+	 * did not find it through this port: it did not answer, another
+	 * answered, or it could not say whose it is. When it is looked for
+	 * again (every 16th pass at the least), and whether it was said
+	 * that no path of few enough layers leads to it (lp_far). Both are
+	 * of the link partner: forgotten when the port has received another.
+	 */
+	struct fmd_retry lp_retry;
+	bool lp_far;
 };
 
 /*
@@ -2146,6 +2188,20 @@ struct fmd_ctx {
 		int npending;
 		/* the last assign_due of struct fmd_pbr_switch */
 		unsigned int assign_seq;
+		/*
+		 * fmd_pbr_sync(): what a pass may spend, FMD_PBR_PASS_BUDGET
+		 * if 0 (the tests set it); what is left of it in the pass
+		 * under way; and the last port a pass that ran out of it
+		 * looked at, sw "" if the last pass ended: the next one goes
+		 * on after it.
+		 */
+		unsigned int budget;
+		unsigned int pass_left;
+		int pass_added;		/* switches the pass has added */
+		struct fmd_pbr_cursor {
+			char sw[FMD_MAX_ID_LEN];
+			int port;
+		} cursor;
 	} pbr;
 };
 
@@ -3001,6 +3057,113 @@ struct fmd_port *fmd_port_peer(struct fmd_topology *topo,
  * asymmetric: it is known, and is not to be routed over.
  */
 bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
+
+/*
+ * Find the switches behind those of the topology that this FM is the
+ * primary FM of and has read ("FM explores all switch ports", CXL r4.0
+ * Section 7.7.12.2 step 2), and add them. Nothing is written: no claim, no
+ * PID, no route. Called when the topology was discovered and at every
+ * re-scan, with the fabric lock held exclusively; not for a mock topology,
+ * nor with --no-pbr.
+ *
+ * Breadth first, the switches by how many switches they are behind and
+ * then by Id, the ports of each by number: for each port whose link is up
+ * and that received the Link Partner Info of a PBR switch (lp) that no
+ * switch of the topology has the ID of,
+ *
+ *  - the path is that of the switch and one hop out the port (Fabric Crawl
+ *    Out, 5701h, with the port number as its target). A path of more than
+ *    FMD_PBR_MAX_LAYERS hops is not sent along, and the switch is not
+ *    found before the one in front of it is reached by its PID.
+ *  - Identify (0001h) is sent along it. The switch is made only if what
+ *    answers is a switch whose first 16 bytes of Identify are the Link
+ *    Partner ID the port received (Section 7.7.11.5.1): its Id is
+ *    cxl_<serial>, as on an endpoint of its own, its endpoint that of the
+ *    switch it is behind, and its path the one it answered along.
+ *  - fmd_pbr_probe() says whose it is, with no 5100h: only a PBR switch
+ *    sends Link Partner Info. One that is not this FM's is added and only
+ *    observed (state Identified), and is not claimed here.
+ *  - One that is this FM's and has a PID is sent Identify along the path
+ *    of that PID alone, [PBR_PID pid] from the endpoint, which the DRTs
+ *    carry there and back if they were written so. If the same switch
+ *    answers, that is its path from then on (state Routed). Then it is
+ *    read as a switch on an endpoint is, along its path (state Read), and
+ *    its ports are gone through in the same pass.
+ *
+ * A switch that is known and no longer where it was found
+ * (pbr.unreachable, fmd_pbr_path_check()) is looked for as one that is not
+ * known: if it answers Identify out the port, it is behind that port from
+ * then on, along that path, and is read again at the next re-scan. No
+ * switch is looked for through it until then.
+ *
+ * A switch found before that is this FM's, has a PID and is still reached
+ * out a port is tried by its PID again, from the port it was found
+ * through. What fails is tried again at later passes with backoff (lp_retry
+ * of the port, reach_retry of the switch), and never given up.
+ *
+ * A pass spends FMD_PBR_PASS_BUDGET at the most (see there), and the next
+ * one goes on with the port after the last this one looked at, around to
+ * the first. Returns how many switches it added.
+ */
+int fmd_pbr_sync(struct fmd_ctx *ctx);
+
+/*
+ * Whether @sw, a switch of the topology, is still where its path leads:
+ * asked at a re-scan before anything is sent to it, as what is sent along
+ * the path of a switch that is no longer there reaches whatever is there
+ * now. True for a switch on an endpoint of its own. For one behind another
+ * (fmd_pbr_sync()):
+ *
+ *  - Every command along a path is carried out by the switch on the
+ *    endpoint first, and one out a port by the switch that has the port:
+ *    both must be read as PBR switches of this FM. No switch is reached
+ *    through one that is not.
+ *  - A path that ends out a port leads to the switch if the port, read
+ *    again before this is called, has a link that is up and has received
+ *    the switch's Link Partner ID. The path is then that of the switch
+ *    with the port, and the port: @sw is given it if it had another.
+ *  - The path of its PID alone leads wherever the DRTs lead that PID now:
+ *    Identify is sent along it, and the switch is reached by it if what
+ *    answers is the switch. If not, it is reached out the port again, as
+ *    above.
+ *
+ * A switch that fails this is marked (pbr.unreachable), which is said
+ * once, and is sent nothing: it stays in the topology as it was read
+ * last, until this succeeds again or fmd_pbr_sync() finds it behind
+ * another port.
+ */
+bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * A switch found behind @via, out its port @port (src/discovery.c, for
+ * fmd_pbr_sync()): made with @identify, which it answered along @path from
+ * the endpoint of @via, asked whose it is (fmd_pbr_probe()) and added to
+ * the topology, in @sw. Returns 0 if it is to be read (fmd_switch_set_up()),
+ * 1 if it is only observed, and a negative value if it was not added:
+ * -EAGAIN if it could not say for the moment, -ENOTSUP if it is no PBR
+ * component by its own account.
+ */
+int fmd_switch_remote_add(struct fmd_ctx *ctx, const struct fmd_switch *via,
+			  uint8_t port, const struct fmd_path *path,
+			  const struct cxlmi_cmd_identify_rsp *identify,
+			  struct fmd_switch **sw);
+
+/*
+ * Read a switch of the topology that cxl-fmd may read (not
+ * fmd_pbr_observe_only()) for the first time: see discover_switch()
+ */
+int fmd_switch_set_up(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * @sw is reached on @ep along @path from now on, and so is what is under
+ * it: its ports, and the devices on them that were reached through it.
+ * @msg_limit is the switch's own on an endpoint of its own (no hops), 0 if
+ * not known; along a path it is what the path can carry
+ * (fmd_path_msg_limit()), whatever is given.
+ */
+void fmd_switch_reached(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			struct cxlmi_endpoint *ep, const struct fmd_path *path,
+			uint16_t msg_limit);
 
 /*
  * Mark each PBR switch of the topology whose PID is in use elsewhere as

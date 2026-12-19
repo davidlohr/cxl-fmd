@@ -575,7 +575,7 @@ re-scan, read: a `GET` sends nothing.
 | `PID` | 0700h, PID, Bits[11:0] | The PID of the switch; `null` for FFFh, "no PID has been assigned" |
 | `PrimaryFM`, `SecondaryFM` | 0700h, the PID and UUID of each | `{"PID", "UUID"}`: the UUID as RFC 4122 writes it, bytes in the order of the field. Both `null` when the PID is FFFh, no such FM being registered: the UUID field then names nobody (cxl-fmd's reading: the table does not say what it holds) |
 | `FMPIDMismatch` | 0700h and `--fm-pid` | `true` when the primary FM has cxl-fmd's UUID and a PID that is not `--fm-pid`. Only reported: no operation of Claim Ownership changes the PID of a registered FM (Table 8-304). `false` without `--fm-pid` |
-| `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID: found so, or claimed with `--pbr-manage`), `Routed`, `Read`. Only `Identified` and `Owned` are served yet |
+| `State` | cxl-fmd | How far cxl-fmd is with the switch, in steps of its own naming after "PBR Fabric Discovery" (Section 7.7.12.2): `Seen`, `Identified` (0001h and 0700h read), `Owned` (`Self`, and the switch has a PID: found so, or claimed with `--pbr-manage`), `Routed` (it answers along the path of its PID alone), `Read` (its ports, link partners, PID targets and table descriptors were read). `Seen` is not served yet |
 | `Incomplete` | 5700h, 5702h, 5703h, 5707h | `true` for a `Self` switch that answered 5700h, or one of the three commands it is then read with, Unsupported: each is "MPSW = Mandatory for PBR Switches" (Table 8-397). `LastError` says which, and for 5700h why. No command of the PBR Switch command set is sent to it again |
 | `NumberOfDRTs`, `NumberOfRGTs` | 5700h, Number of DRTs and Number of RGTs (Table 7-114) | Absent unless 5700h was read: it is sent only to a `Self` switch |
 | `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
@@ -2871,7 +2871,36 @@ In summary:
     switch whose PID is found in use elsewhere, at discovery or at a
     re-scan, is named in a warning of the log, whoever its primary FM
     is; it is not in `Oem.Cxl.PBR`, and cxl-fmd does not change the PID. Its `Oem.Cxl.PBR` and
-    its `Status` say whose it is (see "PBR switches"). A switch that answers
+    its `Status` say whose it is (see "PBR switches").
+    The PBR switches behind a `Self` switch are found: a port whose link
+    is up and that received the Link Partner Info of a PBR switch
+    (5702h) has it at the far end, and Identify is sent there through
+    the switch, out that port (Fabric Crawl Out, 5701h, with at most two
+    layers of tunnelling: "Components shall terminate the processing of
+    a request that includes more than two layers of tunneling", Section
+    7.7.13.2). What answers is a `Switch` only if the first 16 bytes of
+    its Identify are the Link Partner ID the port received (Section
+    7.7.11.5.1). It is then asked who its primary FM is, and is observed
+    or read as any other, but for the claim: a switch found behind
+    another is not claimed, with `--pbr-manage` or without it. One that
+    is `Self` and has a PID is asked for by that PID as well, and is
+    reached by it from then on if it answers, which it does only where
+    the routing tables of the switches on the way lead there and back:
+    cxl-fmd writes no routing table. A switch that is more than two
+    layers away and has no such route is not found. A discovery or
+    re-scan sends about 64 commands to find and read new switches, and
+    the next re-scan goes on where it stopped. At a re-scan nothing is
+    sent to such a switch unless it is still where it was found: the
+    port must have its link up and have received its Link Partner ID,
+    the switches a command goes through must still be read as PBR
+    switches, and one reached by its PID is first sent an Identify
+    there, and is reached out the port again if another component
+    answers. One that is not there any more is served as it was last
+    read, and is sent nothing until a port receives its Link Partner ID
+    again. A switch found this way
+    that is later on an endpoint of its own is reached there from then
+    on.
+    A switch that answers
     0700h Unsupported is not a PBR switch; neither is one that answers
     it with no PID in any field and then answers Identify Switch Device
     (5100h), which a PBR switch fails for an FM that is not its primary:

@@ -681,6 +681,41 @@ It is then not claimed until its PID is another, or
 is restarted.
 Any PBR switch whose PID is found in use elsewhere, at discovery or at a
 re-scan, is named in a warning; its PID is not changed.
+.PP
+The PBR switches behind a switch that
+.B cxl-fmd
+reads are found, with
+.B \-\-pbr\-manage
+or without it, and nothing is written to them.
+A port whose link is up and that received the Link Partner Info of a PBR
+switch has that switch at the far end of its link: Identify is sent there
+through the switch, out that port (Fabric Crawl Out, 5701h), and what
+answers is taken for a switch only if its Identify is the Link Partner ID
+the port received.
+It is then asked who its primary Fabric Manager is, and is read or only
+observed as a switch on an endpoint of its own is, but that it is not
+claimed.
+A switch of this Fabric Manager's that has a PID is also asked for by that
+PID, and reached by it from then on if it answers, which takes routing
+tables that lead there and back:
+.B cxl-fmd
+writes none.
+No command is sent through more than two layers of tunnelling (Section
+7.7.13.2), so a switch further away than that is found only once the one
+before it is reached by its PID.
+A discovery or re-scan spends about 64 commands on finding and reading
+such switches, and the next re-scan goes on where it stopped.
+At a re-scan nothing is sent to a switch behind another unless it is still
+there: the port it was found behind must have its link up and have received
+that switch's Link Partner ID, both switches a command goes through must
+still be read as PBR switches, and a switch reached by its PID is first sent
+an Identify there, and reached out the port again if another component
+answers.
+A switch that is not there any more is left as it was last read and sent
+nothing, until a port receives its Link Partner ID again.
+A switch that was found behind another and is later found on an endpoint of
+its own is reached there from then on.
+.PP
 With
 .B \-\-no\-pbr
 none of this is done, and every switch is discovered as one that is not a

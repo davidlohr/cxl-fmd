@@ -201,6 +201,10 @@ What the simulator models, each from the CXL r4.0 text it names:
   Unsupported (Section 7.7.13.2).
 - **Faults**: the Nth request of an opcode to a switch is dropped, or carried
   out with its reply dropped, or answered a return code.
+- **The ports of a switch**, as its primary FM reads them: Identify Switch
+  Device (5100h), Get Physical Port State (5101h), where a Fabric Port
+  whose link is up has a PBR component on it, and Get Virtual CXL Switch
+  Info (5200h) of a switch that has no VCS.
 
 Where the specification leaves something open the simulator takes a choice of
 its own, listed at the top of `tests/pbr-sim.c`. The ones a test of cxl-fmd
@@ -214,12 +218,29 @@ out and never answered.
 
 Not modelled yet: RGTs, Configure PID Assignment (5704h), Get and Set DRT
 (5708h, 5709h; a test sets DRT entries with `sim_drt_set()`), PID bindings
-(5705h, 5706h), the non-PBR commands of a switch, GFDs, and hops made with
-the Tunnel Management Command (5300h). A command the simulator does not have
-is answered Unsupported and counted, and so is a request whose tunnel is no
-path it looks for. The tests so far are the simulator's own, which send
-commands with libcxlmi: no test runs cxl-fmd's discovery on a simulated
-fabric yet.
+(5705h, 5706h), VCSs and what is bound to them, devices, Get Response
+Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h) and the
+event logs, GFDs, and hops made with the Tunnel Management Command (5300h).
+A command the simulator does not have is answered Unsupported and counted,
+and so is a request whose tunnel is no path it looks for.
+
+The first tests are the simulator's own, which send commands with libcxlmi.
+The others run cxl-fmd's discovery and re-scan on a simulated fabric
+(`test_crawl_*`): the switches behind its own are found by the Link Partner
+ID a port received, asked who they are along the path out that port, and
+only observed unless they are this FM's; a switch of its own is reached by
+its PID once the DRTs route there and back, and only while it is the one that
+answers there; nothing is asked out a port whose link partner is a GFD or has
+no serial number; no command is sent through more than two layers of
+tunnelling; a pass that has spent its budget is taken up by the next where it
+stopped; a link partner that does not answer is asked less and less often,
+never given up, and asked at once when the port receives another Link
+Partner ID; a switch that turns incomplete is no longer `Read`, and nothing
+is sent through it; a switch that is no longer behind the port it was found
+behind is sent nothing there, and is found again behind another;
+a component that answers and is not the one
+the port named makes no switch; and a switch found behind another, then on
+an endpoint of its own, is reached there.
 
 ## Mock Topologies
 

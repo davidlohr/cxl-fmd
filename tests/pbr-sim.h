@@ -26,14 +26,20 @@
  * - DRTs (5707h for their descriptors). A hop by PID is walked through
  *   them switch by switch, and so is the way back of the reply.
  * - The limit of two layers of tunnelling (Section 7.7.13.2).
+ * - What a fabric manager reads of any switch, as far as discovery needs
+ *   it to read a PBR switch: its ports (5100h, 5101h), a Fabric Port with a
+ *   PBR component on it while its link is up, and no VCS (5200h).
  * - Faults: the Nth request of an opcode to a switch is dropped, or its
  *   reply is, or it is answered a return code.
  *
  * What it does not: RGTs (a switch has none), Configure PID Assignment,
  * Get/Set DRT and PID bindings (the commits that send those commands add
- * them), the non-PBR commands of a switch, GFDs, and hops made with the
- * Tunnel Management Command (5300h). A Fabric Crawl Out (5701h) sent as a
- * command of its own, not as a hop of a tunnel, is not unwrapped either.
+ * them), VCSs and what is bound in them, devices on Edge Ports, the other
+ * commands of a switch (Get Response Message Limit, the event logs and
+ * their MCTP notifications, background operations), GFDs, and hops made
+ * with the Tunnel Management Command (5300h). A Fabric Crawl Out (5701h)
+ * sent as a command of its own, not as a hop of a tunnel, is not unwrapped
+ * either.
  *
  * The tunnel of a request is never read. The simulator makes the tunnels
  * of the paths a request could have come along, with fmd_path_tunnel(),
@@ -93,6 +99,7 @@ struct sim_link_partner {
 	bool valid;		/* one was received */
 	uint8_t far_port;
 	uint16_t pid;		/* of the port that sent it */
+	uint8_t dev_type;	/* of the sender */
 	uint8_t id[16];		/* first 16 bytes of the sender's Identify */
 	uint8_t primary[16];	/* all 0s if no primary FM is registered */
 	uint8_t secondary[16];
@@ -115,6 +122,13 @@ struct sim_switch {
 	uint16_t vendor, device, subsys_vendor, subsys;
 	uint64_t serial;
 	uint8_t msg_size;	/* Maximum Supported Message Size, as 2^n */
+	/*
+	 * The Device Type its ports send in the Link Partner Info VDM: "0 =
+	 * PBR switch, 1 = GFD" (Section 7.7.11.5.1). It answers as a switch
+	 * whatever this is: what it says of itself over a link is all that
+	 * changes, for a test of what is asked out a port.
+	 */
+	uint8_t dev_type;
 
 	/* Identify PBR Component (0700h) */
 	uint16_t pid;
@@ -252,6 +266,13 @@ struct sim_port *sim_port(struct sim_fabric *sim, int sw, uint8_t num);
  * no link.
  */
 int sim_link(struct sim_fabric *sim, int a, uint8_t pa, int b, uint8_t pb);
+
+/*
+ * The link of port @num of switch @sw is taken away, at both ends: each
+ * is a Fabric Port with no link again, which keeps what it received, and
+ * sim_link() can give it another.
+ */
+void sim_unlink(struct sim_fabric *sim, int sw, uint8_t num);
 
 /*
  * The link of port @num of switch @sw goes down or comes up, at both

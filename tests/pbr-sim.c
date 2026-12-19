@@ -56,6 +56,9 @@ static const uint16_t sim_opcodes[] = {
 	0x5702,		/* Get PBR Link Partner Info */
 	0x5703,		/* Get PID Target List */
 	0x5707,		/* Get Table Descriptors */
+	0x5100,		/* Identify Switch Device */
+	0x5101,		/* Get Physical Port State */
+	0x5200,		/* Get Virtual CXL Switch Info */
 };
 #define SIM_NOPCODES (sizeof(sim_opcodes) / sizeof(sim_opcodes[0]))
 
@@ -171,6 +174,7 @@ static void sim_vdms(struct sim_fabric *sim)
 			lp->valid = true;
 			lp->far_port = p->num;
 			lp->pid = p->pid;
+			lp->dev_type = s->dev_type;
 			identify_head(s, lp->id);
 			/* "If this value has not been initialized, this value
 			 * shall read all 0s" */
@@ -569,8 +573,9 @@ static uint16_t cmd_link_partners(const struct sim_switch *s,
 			return RC_INVALID_INPUT;
 		b[0x00] = p->num;		/* Port ID */
 		b[0x01] = p->lp.far_port;	/* Far End Port ID */
-		/* Bits[11:0] PID, Bits[15:12] Device Type: 0, a PBR switch */
-		put16(b + 0x02, p->lp.pid & 0x0fff);
+		/* Bits[11:0] PID, Bits[15:12] Device Type */
+		put16(b + 0x02, (p->lp.pid & 0x0fff) |
+				(p->lp.dev_type & 0xf) << 12);
 		memcpy(b + 0x04, p->lp.id, 0x10);	/* Link Partner ID */
 		b[0x14] = 0;			/* Standard FC VC List */
 		b[0x15] = 0;			/* UIO FC VC List */
@@ -639,6 +644,107 @@ static uint16_t cmd_table_descs(const struct sim_switch *s, const uint8_t *in,
 	return RC_SUCCESS;
 }
 
+/*
+ * Identify Switch Device (5100h): Table 7-18. A switch has the ports it
+ * was given, all of them enabled, and no VCS.
+ */
+static uint16_t cmd_identify_sw(const struct sim_switch *s, uint8_t *out,
+				size_t *out_size)
+{
+	out[0x00] = 0;			/* Ingress Port ID */
+	out[0x02] = s->nports;		/* Number of Physical Ports */
+	out[0x03] = 0;			/* Number of VCSs */
+	/* Active Port Bitmask: "the least significant bit corresponding to
+	 * Port 0" */
+	for (int i = 0; i < s->nports; i++)
+		out[0x04 + s->port[i].num / 8] |= 1 << (s->port[i].num % 8);
+	/* Active VCS Bitmask at 24h, Total Number of vPPBs at 44h, Number of
+	 * Bound vPPBs at 46h and Number of HDM Decoders at 48h: none */
+	*out_size = 0x49;
+	return RC_SUCCESS;
+}
+
+/*
+ * Get Physical Port State (5101h): Tables 7-19, 7-20 and 7-21. A Fabric
+ * Port is in the state 5h, with a PBR component on it and its link in L0
+ * while its link is up; a Host Edge Port is a USP (4h) and a Downstream
+ * Edge Port a DSP (3h), neither with anything on it.
+ */
+static uint16_t cmd_port_state(const struct sim_switch *s, const uint8_t *in,
+			       size_t in_size, uint8_t *out, size_t *out_size)
+{
+	unsigned int n;
+
+	if (in_size < 1 || in_size != 1 + (size_t)in[0x0])
+		return RC_INVALID_PAYLOAD_LEN;
+	n = in[0x0];				/* Number of Ports */
+	for (unsigned int i = 0; i < n; i++) {
+		const struct sim_port *p = find_port(s, in[0x1 + i]);
+		uint8_t *b = out + 0x4 + i * 0x10;
+		bool up = port_linked(p);
+
+		b[0x0] = in[0x1 + i];		/* Port ID */
+		if (!p) {
+			/* "Fh = Invalid Port_ID; all subsequent field values
+			 * are undefined" */
+			b[0x1] = 0xf;
+			continue;
+		}
+		/* Bits[3:0]: Current Port Configuration State */
+		b[0x1] = p->type == SIM_PORT_FABRIC ? 0x5 :
+			 p->type == SIM_PORT_HOST_EDGE ? 0x4 : 0x3;
+		b[0x2] = 0;			/* Connected Device Mode */
+		/* Connected Device Type: "06h = PBR component" */
+		b[0x4] = up ? 0x06 : 0x00;
+		/* Supported CXL Modes: Bit[2] 256B Flit, Bit[4] PBR Capable */
+		b[0x5] = p->type == SIM_PORT_FABRIC ? 0x14 : 0x04;
+		b[0x6] = 0x10;			/* Maximum Link Width: x16 */
+		b[0x7] = up ? 0x10 : 0;		/* Negotiated Link Width */
+		b[0x8] = 0x3f;			/* Supported Link Speeds Vector */
+		b[0x9] = 6;			/* Max Link Speed */
+		b[0xa] = up ? 6 : 0;		/* Current Link Speed */
+		b[0xb] = up ? 0x04 : 0x00;	/* LTSSM State: L0, or Detect */
+		b[0xc] = 0;			/* First Negotiated Lane Number */
+		/* Link State Flags, Bit[2]: Port Presence Pin State */
+		put16(b + 0xd, up ? 1 << 2 : 0);
+		b[0xf] = 0;			/* Supported LD Count */
+	}
+	out[0x0] = n;				/* Number of Ports */
+	*out_size = 0x4 + n * 0x10;
+	return RC_SUCCESS;
+}
+
+/*
+ * Get Virtual CXL Switch Info (5200h): Tables 7-32, 7-33 and 7-34. A
+ * switch has no VCS, so each one asked about is "FFh = Invalid VCS ID; all
+ * subsequent field values are invalid": a block of the four bytes before
+ * the vPPB list, with no vPPB.
+ */
+static uint16_t cmd_vcs_info(const uint8_t *in, size_t in_size, uint8_t *out,
+			     size_t *out_size)
+{
+	unsigned int n;
+
+	if (in_size < 3 || in_size != 3 + (size_t)in[0x2])
+		return RC_INVALID_PAYLOAD_LEN;
+	/* vPPB List Limit and Number of VCSs "shall have a minimum value of
+	 * 1" */
+	if (!in[0x1] || !in[0x2])
+		return RC_INVALID_INPUT;
+	n = in[0x2];				/* Number of VCSs */
+	for (unsigned int i = 0; i < n; i++) {
+		uint8_t *b = out + 0x4 + i * 0x4;
+
+		b[0x0] = in[0x3 + i];		/* Virtual CXL Switch ID */
+		b[0x1] = 0xff;			/* VCS State */
+		b[0x2] = 0;			/* USP ID */
+		b[0x3] = 0;			/* Number of vPPBs */
+	}
+	out[0x0] = n;				/* Number of VCSs */
+	*out_size = 0x4 + n * 0x4;
+	return RC_SUCCESS;
+}
+
 /* carry out a command that passed the gate, at @s */
 static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 			    bool primary, uint16_t opcode, const uint8_t *in,
@@ -648,7 +754,8 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 
 	/* the commands with no input payload */
 	if (in_size && (opcode == 0x0001 || opcode == 0x0400 ||
-			opcode == 0x0700 || opcode == 0x5700))
+			opcode == 0x0700 || opcode == 0x5700 ||
+			opcode == 0x5100))
 		return RC_INVALID_PAYLOAD_LEN;
 
 	switch (opcode) {
@@ -670,6 +777,12 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_pid_targets(s, in, in_size, out, out_size);
 	case 0x5707:
 		return cmd_table_descs(s, in, in_size, out, out_size);
+	case 0x5100:
+		return cmd_identify_sw(s, out, out_size);
+	case 0x5101:
+		return cmd_port_state(s, in, in_size, out, out_size);
+	case 0x5200:
+		return cmd_vcs_info(in, in_size, out, out_size);
 	}
 	/* 5701h too: a Fabric Crawl Out of its own is not unwrapped */
 	sim->unmodelled++;
@@ -930,6 +1043,21 @@ int sim_link(struct sim_fabric *sim, int a, uint8_t pa, int b, uint8_t pb)
 	p->up = q->up = true;
 	sim_vdms(sim);
 	return 0;
+}
+
+void sim_unlink(struct sim_fabric *sim, int sw, uint8_t num)
+{
+	struct sim_port *p = sim_port(sim, sw, num), *q;
+
+	if (!p || p->peer_sw < 0)
+		return;
+	q = sim_port(sim, p->peer_sw, p->peer_port);
+	p->peer_sw = -1;
+	p->up = false;
+	if (q) {
+		q->peer_sw = -1;
+		q->up = false;
+	}
 }
 
 void sim_link_set(struct sim_fabric *sim, int sw, uint8_t num, bool up)
