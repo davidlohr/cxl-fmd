@@ -25,6 +25,8 @@ cxl-fmd \- CXL Fabric Manager daemon with a Redfish API
 .RB [ \-\-pbr\-pids
 .IR first \- last ]
 .RB [ \-\-no\-pbr ]
+.RB [ \-\-pbr\-isl\-latency\-ns
+.IR n ]
 .RB [ \-v ...]
 .br
 .B cxl-fmd
@@ -292,6 +294,13 @@ has not seen in use.
 .B \-\-no\-pbr
 Send no PBR command at all, not even the one that tells whether a switch is
 a PBR switch.
+.TP
+.BI \-\-pbr\-isl\-latency\-ns\  n
+The latency of an Inter-Switch Link, from 1 to 1000000 nanoseconds.
+A PID binding whose latency is not given is given the number of ISLs of its
+path times
+.IR n .
+Without it, the latency of a PID binding has to be given.
 .TP
 .BR \-v ", " \-\-verbose
 Log debug messages too.
@@ -880,6 +889,36 @@ read, and a task on it is Interrupted until the switch is found and read
 again.
 A switch that was found behind another and is later found on an endpoint of
 its own is reached there from then on.
+.PP
+With
+.B \-\-pbr\-manage
+and an operation journal, a vDSP of a Host ES VCS of its own PBR switches
+has the Redfish actions
+.I Cxl.BindPID
+and
+.IR Cxl.UnbindPID ,
+which bind it to a Downstream ES VCS of another of its switches, and unbind
+it, with Configure PID Binding (5706h): one command to each switch, to the
+Downstream ES first for a bind and to the Host ES first for an unbind (CXL
+r4.0 Sections 7.7.12.3 and 7.7.11.4.1).
+The latency and the bandwidth of the path go to the Downstream ES.
+Each that is not given with the bind is computed for the path the Host PID
+takes: the latency is the number of its ISLs times
+.BR \-\-pbr\-isl\-latency\-ns ,
+and the bandwidth the least of its ISLs', each the negotiated width of the
+link times the rate of its current speed.
+A Downstream ES VCS bound already to the Host PID, half a binding, is sent
+nothing: only the Host ES is.
+A command with no answer is followed until the switch says it is done with
+it; one whose switch is no longer reached ends with the outcome not known,
+nothing undone, and its record is left for the next start.
+Each command is recorded in the journal before it is sent; if the second
+fails, the first is undone.
+A command left under way when
+.B cxl-fmd
+stopped is not sent again: at the next start both switches are read, and
+half a binding is warned of.
+See PID bindings in docs/Redfish-API.md.
 .PP
 With
 .B \-\-no\-pbr

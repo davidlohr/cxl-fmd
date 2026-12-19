@@ -221,11 +221,14 @@ What the simulator models, each from the CXL r4.0 text it names:
   Info (5200h) of the VCSs a test gives it (`sim_add_vcs()`), with their
   vPPBs and what each is bound to; a switch has no VCS unless it is given
   one.
-- **PID bindings**, read only: Get PID Binding (5705h, Tables 7-125 and
-  7-126) gives what a test has a Downstream ES VCS, one whose USP ID is a
-  Fabric Port, bound to, with the latency and the bandwidth of the path,
-  and the Bound PID of a vPPB of any other VCS. It is answered at once: a
-  test has it answered Background Command Started with a fault.
+- **PID bindings**: Get PID Binding (5705h, Tables 7-125 and 7-126) gives
+  what a Downstream ES VCS, one whose USP ID is a Fabric Port, is bound
+  to, with the latency and the bandwidth of the path, and the Bound PID of
+  a vPPB of any other VCS. It is answered at once: a test has it answered
+  Background Command Started with a fault. A test sets the bindings, or
+  Configure PID Binding (5706h, Table 7-127) binds and unbinds them, at
+  once or, with `pid_bg`, in the background, which Background Operation
+  Status (0002h, Table 8-217) reports.
 - **The event logs of a switch**: Get Event Records (0100h, Table 8-232)
   and Clear Event Records (0101h, Table 8-233) of its four logs. A test puts
   a record in one with `sim_event()`; the handles of each log of each switch
@@ -405,8 +408,8 @@ port PID that is there gets no Get DRT and no Set DRT (`test_drt_off`).
 PID and each edge port PID is carried from the first switch, and each
 Fabric Port PID from the far end of its link.
 
-PID bindings are read and resolved, and never made. The simulator's own
-test is `test_sim_bindings`: the VCSs in Identify Switch Device and Get
+PID bindings are read and resolved, and made with Configure PID Binding.
+The simulator's own test is `test_sim_bindings`: the VCSs in Identify Switch Device and Get
 Virtual CXL Switch Info, and Get PID Binding byte by byte against Table
 7-126. On a fabric of a Host ES and a Downstream ES behind it
 (`test_binding_fabric`), Get PID Binding is sent once, to the Downstream ES
@@ -422,6 +425,29 @@ no Get PID Binding for a VCS whose 5200h failed
 (`test_pbr_pid_binding`, `test_pbr_pid_binding_unread`), and what is and is
 not resolved on fabrics built by hand, with two candidates among them
 (`test_pbr_resolve_binding`), are tests of the queue harness.
+
+A bind and an unbind are two Configure PID Binding commands, byte by byte
+against Table 7-127 and in the order of Sections 7.7.12.3 and 7.7.11.4.1,
+each with its journal record first (`test_pid_bind_steps`); a second step
+that fails is undone (`test_pid_bind_undo`); steps run in the background
+are followed with 0002h (`test_pid_bind_background`). A step with no
+answer (its reply lost, or 0002h lost) is followed with 0002h until the
+switch has nothing under way, and only then judged on what it reads;
+0002h lost five times ends the task with the outcome not known, nothing
+undone and the record open (`test_pid_bind_unanswered`). Nothing is sent
+to, or read of, a switch that is no longer reached or is another FM's once
+a task has started (`test_pid_bind_unreachable`). Half a binding is
+finished with the Host ES step alone, and never undone
+(`test_pid_bind_half`). Retry Required is sent again once, a background
+operation that ended Success on something else is not the step's, and a
+second bind while one runs is `-EBUSY` (`test_pid_bind_answers`). A record
+left open at a stop ends on what both switches read, or is kept, with
+nothing sent, when a switch is not reached or is another FM's
+(`test_pid_bind_journal`). Every refusal of the bind rule is reached, each
+for its own reason, with nothing sent (`test_pid_bind_rule`). The latency
+and bandwidth computed for the path are in `test_pid_bind_hmat`, and the
+mock's Configure PID Binding refuses what the simulator does
+(`test_mock_pid_binding`).
 
 ## Mock Topologies
 
@@ -639,7 +665,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
 | `test_conditions.py` | `Status.Conditions` from Get Health Info, and the `CxlHealth` registry | 20 |
-| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; a Downstream ES VCS with no host, its Fabric Port and its targets; the role of a VCS and the PID binding of a Downstream ES VCS, the VCS a vPPB bound to a PID leads to, the Zone of a Host ES VCS with the switch and the targets of the Downstream ES VCS bound to it, and a vPPB bound in that VCS a Connection of the Host ES's host, none of which is so when the binding is missing or unbound; their shapes against `Port.v1_20_0` and `Switch.v1_11_0` | 30 |
+| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; a Downstream ES VCS with no host, its Fabric Port and its targets; the role of a VCS and the PID binding of a Downstream ES VCS, the VCS a vPPB bound to a PID leads to, the Zone of a Host ES VCS with the switch and the targets of the Downstream ES VCS bound to it, and a vPPB bound in that VCS a Connection of the Host ES's host, none of which is so when the binding is missing or unbound; their shapes against `Port.v1_20_0` and `Switch.v1_11_0`; `#Cxl.BindPID` and `#Cxl.UnbindPID` of a vDSP with `--pbr-manage`: their ActionInfo, a task whose monitor is 204 and the binding then resolved, in the background too, 400 for a parameter missing or out of range and for a binding the bind rule refuses, `ActionNotSupported` without `--pbr-manage`, a second step that fails (`pbr_faults`) undone, a first refused Busy at once, half a binding finished with the Host ES step alone, 409 for a second bind while one runs and 503 for one the switch is Busy for, and the latency and bandwidth computed when they are left out, the latency only with `--pbr-isl-latency-ns` | 50 |
 | `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch, of a port and of a VCS of one, and `Links.Oem.Cxl` of a vPPB, from the mock topologies and as the discovery harness has it served | 13 |
 | `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 27 |
 | `test_protocol.py` | Query parameters, methods a resource does not take (`405`, `Allow`), conditional requests, and the request and response headers the Protocol Validator checks | 95 |
@@ -650,7 +676,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu (skipped without a guest) | 7 |
-| **Total** | | **1254** |
+| **Total** | | **1274** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

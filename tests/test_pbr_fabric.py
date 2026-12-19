@@ -759,3 +759,354 @@ def test_downstream_es_vcs_that_is_not_bound(cxl_fmd_executable, tmp_path,
         proc.terminate()
         proc.wait(timeout=10)
         log.close()
+
+
+# #Cxl.BindPID and #Cxl.UnbindPID (src/pid_bind.c): mock/pbr-fabric.json
+# with vPPB 2 of pbr_sw0 VCS 0 (Host ES, Host Edge PID 100h) and pbr_sw2 VCS
+# 0 (Downstream ES, Fabric Port PID 060h) unbound, so that the one may be
+# bound to the other with Configure PID Binding (5706h). The mock carries
+# out each command as the switch would, and "pbr_faults" answers one with a
+# return code.
+VDSP = f"{HOST_ES_VCS}/VPPBs/2"
+BIND_PID = {
+    "DownstreamVCS": {"@odata.id": DS_ES_VCS},
+    "LatencyEntryBaseUnit": 1000, "LatencyEntry": 5,
+    "BWEntryBaseUnit": 1000, "BWEntry": 16,
+}
+
+
+class PidFabric:
+    """cxl-fmd on an unbound copy of mock/pbr-fabric.json"""
+
+    def __init__(self, executable, tmp_path, manage=True, faults=None,
+                 bind_time_ms=None, half=False, second_vcs=False,
+                 args=()):
+        import subprocess
+        from conftest import PROJECT_ROOT, _find_free_port, _wait_for_service
+
+        topology = json.loads(
+            (PROJECT_ROOT / "mock" / "pbr-fabric.json").read_text())
+        vppbs = topology["switches"][0]["vcs"][0]["vppbs"]
+        vppbs[2] = {"vppb_id": 2, "binding_status": "unbound"}
+        # half: the Downstream ES VCS stays bound to the Host Edge PID,
+        # the first step of a bind whose second did not happen
+        if not half:
+            del topology["switches"][2]["vcs"][0]["pid_binding"]["pid"]
+        # second_vcs: another Downstream ES VCS, VCS 1, unbound
+        if second_vcs:
+            topology["switches"][2]["vcs"].append({
+                "vcs_id": 1, "state": 1, "upstream_port_id": 4,
+                "pid_binding": {},
+                "vppbs": [{"vppb_id": 0, "binding_status": "unbound"},
+                          {"vppb_id": 1, "binding_status": "unbound"}]})
+        if faults:
+            topology["pbr_faults"] = faults
+        if bind_time_ms:
+            for sw in topology["switches"]:
+                sw["bind_time_ms"] = bind_time_ms
+        path = tmp_path / "topology.json"
+        path.write_text(json.dumps(topology))
+        state = tmp_path / "state"
+        state.mkdir()
+        port = _find_free_port()
+        self.log = (tmp_path / "log").open("w+")
+        extra = args
+        args = [str(executable), "--mock", str(path), "--port", str(port),
+                "--state-dir", str(state)]
+        if manage:
+            args.append("--pbr-manage")
+        args += list(extra)
+        self.proc = subprocess.Popen(args, stdout=self.log,
+                                     stderr=subprocess.STDOUT)
+        self.base = f"http://localhost:{port}"
+        if not _wait_for_service(self.base + "/redfish/v1"):
+            self.close()
+            raise AssertionError("cxl-fmd did not start")
+
+    def get(self, uri):
+        import requests
+        response = requests.get(self.base + uri, timeout=30)
+        assert response.status_code == 200, (uri, response.status_code)
+        return response.json()
+
+    def post(self, uri, body=None, data=None):
+        import requests
+        return requests.post(self.base + uri, json=body, data=data,
+                             timeout=30)
+
+    def finish(self, response):
+        """the monitor of the task @response started, once it is over"""
+        import time
+        import requests
+        assert response.status_code == 202, (response.status_code,
+                                             response.text)
+        monitor = response.headers["Location"]
+        assert monitor == response.json()["TaskMonitor"]
+        for _ in range(100):
+            done = requests.get(self.base + monitor, timeout=30)
+            if done.status_code != 202:
+                return done
+            time.sleep(0.05)
+        raise AssertionError(f"{monitor} still running")
+
+    def sent(self, switch):
+        """how many Configure PID Binding cxl-fmd sent @switch"""
+        self.log.flush()
+        self.log.seek(0)
+        return self.log.read().count(
+            f"Configure PID Binding to {switch}:")
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        self.log.close()
+
+
+@pytest.fixture
+def make_pid_fabric(cxl_fmd_executable, tmp_path):
+    """PidFabric(**kwargs), closed at the end of the test"""
+    made = []
+
+    def make(**kwargs):
+        made.append(PidFabric(cxl_fmd_executable, tmp_path, **kwargs))
+        return made[-1]
+    yield make
+    for fabric in made:
+        fabric.close()
+
+
+@pytest.fixture
+def pid_fabric(make_pid_fabric):
+    return make_pid_fabric()
+
+
+def message_id(response):
+    return response.json()["error"]["@Message.ExtendedInfo"][0]["MessageId"]
+
+
+def test_bind_pid_and_unbind_pid(pid_fabric):
+    """BindPID makes a task that ends Completed, its monitor 204; then the
+    vPPB is bound to the PID of the Fabric Port of the Downstream ES VCS,
+    which is bound to the Host Edge PID with the latency and bandwidth
+    given, and the binding resolves: BoundVCS, and the Connection of the
+    Downstream ES VCS's vPPB with the host. UnbindPID undoes both."""
+    from test_oem_schema import check_oem
+
+    vppb = pid_fabric.get(VDSP)
+    actions = vppb["Actions"]["Oem"]
+    assert actions["#Cxl.BindPID"] == {
+        "target": f"{VDSP}/Actions/Oem/Cxl.BindPID",
+        "@Redfish.ActionInfo": f"{VDSP}/BindPIDActionInfo"}
+    assert actions["#Cxl.UnbindPID"] == {
+        "target": f"{VDSP}/Actions/Oem/Cxl.UnbindPID"}
+    check_oem(VDSP, vppb)
+    info = pid_fabric.get(f"{VDSP}/BindPIDActionInfo")
+    assert info["@odata.type"] == "#ActionInfo.v1_6_0.ActionInfo"
+    assert [(p["Name"], p["Required"], p["DataType"])
+            for p in info["Parameters"]] == [
+        ("DownstreamVCS", True, "Object"),
+        ("LatencyEntryBaseUnit", False, "Number"),
+        ("LatencyEntry", False, "Number"),
+        ("BWEntryBaseUnit", False, "Number"),
+        ("BWEntry", False, "Number")]
+    assert info["Parameters"][0]["ObjectDataType"] == \
+        "#VirtualCXLSwitch.VirtualCXLSwitch"
+    # vPPB 0, the vUSP, and the Downstream ES VCS's vPPBs have none
+    assert "Actions" not in pid_fabric.get(f"{HOST_ES_VCS}/VPPBs/0")
+    assert "Actions" not in pid_fabric.get(f"{DS_ES_VCS}/VPPBs/1")
+
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    task = started.json()
+    assert task["Name"] == "Bind PID"
+    assert task["Payload"] == {
+        "TargetUri": f"{VDSP}/Actions/Oem/Cxl.BindPID",
+        "HttpOperation": "POST"}
+    assert pid_fabric.finish(started).status_code == 204
+    task = pid_fabric.get(task["@odata.id"])
+    assert (task["TaskState"], task["TaskStatus"]) == ("Completed", "OK")
+
+    vppb = pid_fabric.get(VDSP)
+    assert (vppb["BindingStatus"], vppb["BoundPBRId"]) == ("BoundPID", 0x060)
+    assert vppb["Links"]["Oem"]["Cxl"]["BoundVCS"] == {"@odata.id": DS_ES_VCS}
+    assert pid_fabric.get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"]["PIDBinding"] == {
+        "PID": 0x100, "LatencyEntryBaseUnit": 1000, "LatencyEntry": 5,
+        "BWEntryBaseUnit": 1000, "BWEntry": 16}
+    connections = [m["@odata.id"] for m in
+                   pid_fabric.get(f"{FABRIC}/Connections")["Members"]]
+    assert f"{FABRIC}/Connections/pbr_sw2_vcs0_vppb1_p2" in connections
+
+    # bound: a second bind is refused, before anything is sent
+    again = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert again.status_code == 400, again.text
+
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.UnbindPID")
+    assert started.json()["Name"] == "Unbind PID"
+    assert pid_fabric.finish(started).status_code == 204
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "Unbound"
+    assert pid_fabric.get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"]["PIDBinding"][
+        "PID"] is None
+    connections = [m["@odata.id"] for m in
+                   pid_fabric.get(f"{FABRIC}/Connections")["Members"]]
+    assert f"{FABRIC}/Connections/pbr_sw2_vcs0_vppb1_p2" not in connections
+
+
+def test_bind_pid_in_the_background(make_pid_fabric):
+    """Switches that carry Configure PID Binding out in the background:
+    the task runs, its monitor 202, until both steps are done."""
+    pid_fabric = make_pid_fabric(bind_time_ms=300)
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert started.json()["TaskState"] == "Running"
+    assert pid_fabric.finish(started).status_code == 204
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "BoundPID"
+
+
+@pytest.mark.parametrize("change, status, message", [
+    (lambda b: b.pop("DownstreamVCS"), 400, "PropertyMissing"),
+    (lambda b: b.pop("BWEntry"), 400, "PropertyMissing"),
+    (lambda b: b.update(LatencyEntry=0x10000), 400, "PropertyValueError"),
+    (lambda b: b.update(BWEntryBaseUnit=-1), 400, "PropertyValueError"),
+    (lambda b: b.update(LatencyEntry="5"), 400, "PropertyValueError"),
+    (lambda b: b.update(DownstreamVCS={"@odata.id": f"{SWITCHES}/nope/VCSs/0"}),
+     400, "PropertyValueError"),
+    (lambda b: b.update(DownstreamVCS={"@odata.id": f"{SWITCHES}/pbr_sw2/VCSs/7"}),
+     400, "PropertyValueError"),
+    # the Host ES VCS itself: no Downstream ES VCS
+    (lambda b: b.update(DownstreamVCS={"@odata.id": HOST_ES_VCS}),
+     400, "GeneralError"),
+])
+def test_bind_pid_bad_parameters(pid_fabric, change, status, message):
+    """400 for a parameter that is missing or not allowed, and for a
+    binding the bind rule refuses; nothing is bound."""
+    body = copy.deepcopy(BIND_PID)
+    change(body)
+    response = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", body)
+    assert response.status_code == status, response.text
+    assert message_id(response).split(".")[-1] == message
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "Unbound"
+    tasks = pid_fabric.get("/redfish/v1/TaskService/Tasks")
+    assert tasks["Members"] == []
+
+
+def test_bind_pid_malformed_body(pid_fabric):
+    response = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID",
+                               data="{not json")
+    assert response.status_code == 400
+    assert message_id(response).split(".")[-1] == "MalformedJSON"
+
+
+def test_unbind_pid_of_an_unbound_vppb(pid_fabric):
+    response = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.UnbindPID")
+    assert response.status_code == 400, response.text
+
+
+def test_bind_pid_without_pbr_manage(make_pid_fabric):
+    """Without --pbr-manage cxl-fmd writes nothing: no action is offered,
+    and one asked for is ActionNotSupported."""
+    pid_fabric = make_pid_fabric(manage=False)
+    assert "Actions" not in pid_fabric.get(VDSP)
+    response = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert response.status_code == 400
+    assert message_id(response).split(".")[-1] == "ActionNotSupported"
+    import requests
+    assert requests.get(pid_fabric.base + f"{VDSP}/BindPIDActionInfo",
+                        timeout=30).status_code == 404
+
+
+def test_bind_pid_second_step_fails(make_pid_fabric):
+    """The Host ES answers the second step Internal Error: the first, to
+    the Downstream ES, is undone, and the task ends Exception, its monitor
+    500 with what happened."""
+    pid_fabric = make_pid_fabric(faults=[
+        {"switch": "pbr_sw0", "action": "bind_pid", "rc": "internal_error"}])
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    done = pid_fabric.finish(started)
+    assert done.status_code == 500, done.text
+    assert "the first step was undone" in done.json()["error"]["message"]
+    task = pid_fabric.get(started.json()["@odata.id"])
+    assert (task["TaskState"], task["TaskStatus"]) == ("Exception", "Critical")
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "Unbound"
+    assert pid_fabric.get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"]["PIDBinding"][
+        "PID"] is None
+    # the fault was the first bind only: a second goes through
+    again = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert pid_fabric.finish(again).status_code == 204
+
+
+def test_bind_pid_first_step_busy(make_pid_fabric):
+    """The Downstream ES answers the first step Busy: nothing else is sent,
+    and the action is 503 at once, with no task."""
+    pid_fabric = make_pid_fabric(faults=[
+        {"switch": "pbr_sw2", "action": "bind_pid", "rc": "busy"}])
+    response = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert response.status_code == 503, response.text
+    assert pid_fabric.get("/redfish/v1/TaskService/Tasks")["Members"] == []
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "Unbound"
+
+
+def test_bind_pid_finishes_a_half_binding(make_pid_fabric):
+    """The Downstream ES VCS is bound to the Host Edge PID already, and the
+    vPPB is not: BindPID sends only the Host ES its step, and completes."""
+    pid_fabric = make_pid_fabric(half=True)
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert pid_fabric.finish(started).status_code == 204
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "BoundPID"
+    assert (pid_fabric.sent("pbr_sw2"), pid_fabric.sent("pbr_sw0")) == (0, 1)
+
+
+def test_bind_pid_while_one_runs(make_pid_fabric):
+    """A second BindPID of the vPPB while the first runs: 409, and no
+    second task."""
+    pid_fabric = make_pid_fabric(bind_time_ms=3000)
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert started.status_code == 202, started.text
+    again = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert again.status_code == 409, again.text
+    assert message_id(again).split(".")[-1] == "ResourceInUse"
+    tasks = pid_fabric.get("/redfish/v1/TaskService/Tasks")["Members"]
+    assert len(tasks) == 1
+
+
+def test_bind_pid_on_a_busy_switch(make_pid_fabric):
+    """Another vPPB bound to another Downstream ES VCS of the same switch
+    while the first bind runs there in the background: the switch answers
+    Busy, and the action is 503 with no task."""
+    pid_fabric = make_pid_fabric(bind_time_ms=3000, second_vcs=True)
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", BIND_PID)
+    assert started.status_code == 202, started.text
+    body = dict(BIND_PID,
+                DownstreamVCS={"@odata.id": f"{SWITCHES}/pbr_sw2/VCSs/1"})
+    busy = pid_fabric.post(f"{HOST_ES_VCS}/VPPBs/3/Actions/Oem/Cxl.BindPID",
+                           body)
+    assert busy.status_code == 503, busy.text
+    tasks = pid_fabric.get("/redfish/v1/TaskService/Tasks")["Members"]
+    assert len(tasks) == 1
+
+
+def test_bind_pid_computes_latency_and_bandwidth(make_pid_fabric):
+    """With no latency and bandwidth given, they are computed for the path
+    of two ISLs, each x16 at 32.0 GT/s (the mock's defaults): the latency
+    two times --pbr-isl-latency-ns, in a base unit of 1000 ps, and the
+    bandwidth 16 lanes of 4000 MB/s, in a base unit of 1 MB/s."""
+    pid_fabric = make_pid_fabric(args=["--pbr-isl-latency-ns", "50"])
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID",
+                              {"DownstreamVCS": {"@odata.id": DS_ES_VCS}})
+    assert pid_fabric.finish(started).status_code == 204
+    assert pid_fabric.get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"]["PIDBinding"] == {
+        "PID": 0x100, "LatencyEntryBaseUnit": 1000, "LatencyEntry": 100,
+        "BWEntryBaseUnit": 1, "BWEntry": 64000}
+
+
+def test_bind_pid_latency_without_isl_latency(make_pid_fabric):
+    """No latency given, and no --pbr-isl-latency-ns to compute it with:
+    400, and nothing is bound. The bandwidth alone may be left out."""
+    pid_fabric = make_pid_fabric()
+    body = {"DownstreamVCS": {"@odata.id": DS_ES_VCS}}
+    response = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", body)
+    assert response.status_code == 400, response.text
+    assert "--pbr-isl-latency-ns" in response.json()["error"]["message"]
+    assert pid_fabric.get(VDSP)["BindingStatus"] == "Unbound"
+    body.update(LatencyEntryBaseUnit=1000, LatencyEntry=7)
+    started = pid_fabric.post(f"{VDSP}/Actions/Oem/Cxl.BindPID", body)
+    assert pid_fabric.finish(started).status_code == 204
+    binding = pid_fabric.get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"]["PIDBinding"]
+    assert (binding["LatencyEntry"], binding["BWEntry"]) == (7, 64000)

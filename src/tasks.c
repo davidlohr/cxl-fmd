@@ -126,6 +126,8 @@ static void task_free(struct fmd_task *task)
 		free(task->dc->done);
 		free(task->dc);
 	}
+	if (task)
+		free(task->pid);
 	free(task);
 }
 
@@ -165,8 +167,8 @@ void fmd_dc_task_list(struct fmd_ctx *ctx, struct fmd_task *task)
 }
 
 /* The task is over, Completed if @ok, else an Exception, for @message */
-static void task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
-		     const char *message)
+static void task_over(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
+		      const char *message)
 {
 	task->state = ok ? FMD_TASK_COMPLETED : FMD_TASK_EXCEPTION;
 	task->end = time(NULL);
@@ -175,6 +177,12 @@ static void task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
 		fmd_info(ctx, "Task %s: %s", task->id, message);
 	else
 		fmd_err(ctx, "Task %s: %s", task->id, message);
+}
+
+static void task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
+		     const char *message)
+{
+	task_over(ctx, task, ok, message);
 	fmd_journal_end(ctx, task->id, ok ? "Completed" : "Exception");
 }
 
@@ -183,6 +191,31 @@ void fmd_dc_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
 {
 	task->outcome = outcome;
 	task_end(ctx, task, ok, message);
+}
+
+void fmd_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
+		  enum fmd_task_outcome outcome, const char *message)
+{
+	task->outcome = outcome;
+	task->percent = ok ? 100 : task->percent;
+	task_end(ctx, task, ok, message);
+}
+
+void fmd_task_end_unknown(struct fmd_ctx *ctx, struct fmd_task *task,
+			  const char *message)
+{
+	task->outcome = FMD_TASK_UNKNOWN;
+	task_over(ctx, task, false, message);
+	fmd_warn(ctx, "Task %s: its journal record is kept for the next start",
+		 task->id);
+}
+
+void fmd_task_list(struct fmd_ctx *ctx, struct fmd_task *task)
+{
+	task_name(ctx, task);
+	task->start = time(NULL);
+	task->next = ctx->tasks;
+	ctx->tasks = task;
 }
 
 struct fmd_task *fmd_task_activate(struct fmd_ctx *ctx, struct fmd_task *task,
@@ -318,7 +351,7 @@ void fmd_task_remove(struct fmd_ctx *ctx, struct fmd_task *task)
 		if (*pp == task) {
 			*pp = task->next;
 			/* a bind's or unbind's hold on its vPPB goes with it */
-			if (!fmd_task_is_dc(task))
+			if (fmd_task_is_vppb(task))
 				task_drop_op(ctx, task);
 			fmd_journal_end(ctx, task->id, "Deleted");
 			task_free(task);
@@ -693,7 +726,7 @@ bool fmd_task_binding_changed(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	uint16_t rc = CXLMI_RET_SUCCESS;
 
 	for (task = ctx->tasks; task; task = task->next) {
-		if (task->state != FMD_TASK_RUNNING || fmd_task_is_dc(task) ||
+		if (task->state != FMD_TASK_RUNNING || !fmd_task_is_vppb(task) ||
 		    task->vcs_id != vcs_id || task->vppb_id != vppb_id ||
 		    strcmp(task->switch_id, sw->base.id) != 0)
 			continue;
@@ -783,7 +816,7 @@ void fmd_tasks_reconcile(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		struct fmd_vcs *vcs;
 		struct fmd_vppb *vppb;
 
-		if (task->state != FMD_TASK_INTERRUPTED || fmd_task_is_dc(task) ||
+		if (task->state != FMD_TASK_INTERRUPTED || !fmd_task_is_vppb(task) ||
 		    strcmp(task->switch_id, sw->base.id) != 0)
 			continue;
 		vcs = fmd_switch_find_vcs(sw, task->vcs_id);
@@ -847,6 +880,12 @@ void fmd_tasks_poll(struct fmd_ctx *ctx)
 		if ((task->state != FMD_TASK_RUNNING &&
 		     task->state != FMD_TASK_INTERRUPTED) || fmd_task_is_dc(task))
 			continue;
+		/* a PID binding: the switch of the step under way */
+		if (fmd_task_is_pid(task)) {
+			if (task->state == FMD_TASK_RUNNING)
+				fmd_pid_task_poll(ctx, task);
+			continue;
+		}
 
 		sw = fmd_topology_find_switch(&ctx->topology, task->switch_id);
 		/*

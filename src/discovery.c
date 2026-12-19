@@ -3598,6 +3598,9 @@ int fmd_discover(struct fmd_ctx *ctx)
  */
 static bool mock_bg_busy(struct fmd_switch *sw)
 {
+	/* an emulated Configure PID Binding (src/pid_bind.c) */
+	if (sw->mock_pid_done_ms)
+		return true;
 	for (int v = 0; v < sw->num_vcs; v++) {
 		for (int i = 0; i < sw->vcs[v].num_vppbs; i++) {
 			if (sw->vcs[v].vppbs[i].mock_done_ms)
@@ -3882,6 +3885,12 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	if (vppb->binding_status != FMD_VPPB_UNBOUND) {
 		fmd_warn(ctx, "%s: vPPB %d in VCS %d is not unbound (status=%d)",
 			 sw->base.id, vppb_id, vcs_id, vppb->binding_status);
+		return -EALREADY;
+	}
+	/* a PID binding task is about to bind it (src/pid_bind.c) */
+	if (fmd_pid_task_holds(ctx, sw->base.id, vcs_id, vppb_id)) {
+		fmd_warn(ctx, "%s: vPPB %d in VCS %d is being bound to a PID",
+			 sw->base.id, vppb_id, vcs_id);
 		return -EALREADY;
 	}
 
@@ -4184,6 +4193,14 @@ int fmd_switch_bg_status(struct fmd_ctx *ctx, struct fmd_switch *sw,
 					fmd_mock_binding_record(sw, 1, sw->vcs[v].vcs_id,
 								vppb);
 			}
+		}
+		/* an emulated Configure PID Binding (src/pid_bind.c) */
+		if (sw->mock_pid_done_ms && now < sw->mock_pid_done_ms) {
+			running = true;
+		} else if (sw->mock_pid_done_ms) {
+			if (sw->mock_bg_rc == CXLMI_RET_SUCCESS)
+				fmd_mock_pid_apply(sw, &sw->mock_pid_req);
+			sw->mock_pid_done_ms = 0;
 		}
 		/* the return code of the last command run in the background */
 		if (sw->mock_bg_opcode == opcode)

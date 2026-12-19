@@ -93,6 +93,12 @@ or reading, not the specification's, says so.
   a different PBR switch" (Section 7.7.5), and a port is one end of one
   link. An MLD on a port of a PBR switch is warned of: "MLDs are not
   supported by PBR switches" (Section 14.7.4.1).
+- **PID bindings.** A mock PBR switch carries out Configure PID Binding
+  (5706h) of `#Cxl.BindPID` and `#Cxl.UnbindPID` on what the file gave it,
+  and `pbr_faults` has it answer one with a return code instead (see
+  [docs/mock-topology.md](../docs/mock-topology.md)). What it does is
+  cxl-fmd's reading of Table 7-127: a Downstream ES VCS is bound whole, by
+  its PID binding, and another VCS by the vPPB Target vPPB names.
 - **Dynamic capacity.** The Host ID of an LD-FAM device is the LD-ID of the
   host interface (Table 7-66). On a Multi-Headed device cxl-fmd takes it to be
   the pool LD index; the specification does not say (see

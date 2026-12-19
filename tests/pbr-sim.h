@@ -36,8 +36,10 @@
  * - What a VCS is bound to by PID (Get PID Binding, 5705h): a Downstream
  *   ES VCS, whose USP ID is a Fabric Port, to the PID of a Host Edge Port
  *   with the latency and bandwidth of the path, and a vPPB of any other
- *   VCS to the PID 5200h gives as its Bound PID. A test sets them: nothing
- *   binds (5706h).
+ *   VCS to the PID 5200h gives as its Bound PID. A test sets them, or
+ *   Configure PID Binding (5706h) binds and unbinds them, at once or in
+ *   the background, whose outcome Background Operation Status (0002h)
+ *   reports.
  * - Faults: the Nth request of an opcode to a switch is dropped, or its
  *   reply is, or it is answered a return code, or by another switch.
  * - The Message Payload a switch takes and gives: a request over its
@@ -47,11 +49,12 @@
  * - The four event logs of a switch (Get Event Records, 0100h, and Clear
  *   Event Records, 0101h): a test puts a record in one with sim_event().
  *
- * What it does not: RGTs (a switch has none), Configure PID Binding
- * (5706h), Bind vPPB and Unbind vPPB (5201h, 5202h),
+ * What it does not: RGTs (a switch has none), Bind vPPB and Unbind vPPB
+ * (5201h, 5202h),
  * several PIDs for one target, devices on Edge Ports, the other
  * commands of a switch (Get Response Message Limit, the MCTP
- * notifications of its event logs, background operations), GFDs, and hops made
+ * notifications of its event logs, background operations other than a
+ * Configure PID Binding), GFDs, and hops made
  * with the Tunnel Management Command (5300h). A Fabric Crawl Out (5701h)
  * sent as a command of its own, not as a hop of a tunnel, is not unwrapped
  * either.
@@ -243,6 +246,22 @@ struct sim_switch {
 	unsigned int drt_writes; /* Set DRT commands it carried out */
 	unsigned int pid_assigns; /* Configure PID Assignments it carried out */
 	unsigned int binding_reads; /* Get PID Bindings it answered Success */
+	unsigned int pid_binds;	/* Configure PID Bindings it carried out */
+
+	/*
+	 * Configure PID Binding (5706h) runs in the background when set: it
+	 * is answered Background Command Started, and carried out at the
+	 * second Background Operation Status (0002h) that follows, which
+	 * reports it complete; the first reports it in progress at 50%.
+	 */
+	bool pid_bg;
+	struct {
+		bool running;
+		int polls;		/* 0002h seen while it runs */
+		uint8_t req[0x1c];	/* the 5706h payload (Table 7-127) */
+		uint16_t opcode;	/* of the last background command */
+		uint16_t rc;		/* and its Return Code */
+	} bg;
 
 	struct sim_event_log elog[SIM_EVENT_LOGS];
 	unsigned int event_reads;  /* Get Event Records it answered Success */

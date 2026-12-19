@@ -100,6 +100,21 @@
  *   VCS"), and Invalid Input for a vPPB the VCS has not. It is answered at
  *   once: its Command Effect, Background Operation, is not modelled, and a
  *   test has it answered otherwise with a fault.
+ * - Configure PID Binding (5706h) of a VCS the switch has not, or that is
+ *   not enabled, or with a reserved Operation, fails with Invalid Input.
+ *   Of a Downstream ES VCS it binds the VCS whole, whatever Target vPPB is
+ *   (as Get PID Binding reads it), with the latency and bandwidth of the
+ *   request; of another VCS it binds the vPPB Target vPPB names (Bound PID,
+ *   04h). A Bind of what is bound already, an Unbind of what is not bound
+ *   to the PID of the request, a Bind to the PID FFFh, and one of vPPB 0
+ *   of a VCS that is not a Downstream ES VCS (its vUSP) fail with Invalid
+ *   Input: the text gives no rule for any of them. Unbind clears the
+ *   latency and bandwidth. With pid_bg set the switch runs it in the
+ *   background, one at a time (Busy for another meanwhile); the checks
+ *   are then made when it is carried out, and a refusal is the Return
+ *   Code Background Operation Status gives. Background Operation Status
+ *   reports the last command that ran so, and none (all zero) before the
+ *   first.
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -111,8 +126,10 @@
 
 /* CXL-defined Command Return Codes, Table 8-208 */
 #define RC_SUCCESS		0x0000
+#define RC_BACKGROUND		0x0001
 #define RC_INVALID_INPUT	0x0002
 #define RC_UNSUPPORTED		0x0003
+#define RC_BUSY			0x0006
 #define RC_INVALID_HANDLE	0x000e
 #define RC_INVALID_PAYLOAD_LEN	0x0016
 #define RC_INVALID_LOG		0x0017
@@ -151,6 +168,8 @@ static const uint16_t sim_opcodes[] = {
 	0x5709,		/* Set DRT */
 	0x0100,		/* Get Event Records */
 	0x0101,		/* Clear Event Records */
+	0x5706,		/* Configure PID Binding */
+	0x0002,		/* Background Operation Status */
 };
 #define SIM_NOPCODES (sizeof(sim_opcodes) / sizeof(sim_opcodes[0]))
 
@@ -194,6 +213,11 @@ static uint16_t get16(const uint8_t *p)
 static uint32_t get32(const uint8_t *p)
 {
 	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t get64(const uint8_t *p)
+{
+	return get32(p) | (uint64_t)get32(p + 4) << 32;
 }
 
 static struct sim_switch *sim_sw(struct sim_fabric *sim, int sw)
@@ -1065,6 +1089,89 @@ static uint16_t cmd_pid_binding(struct sim_switch *s, const uint8_t *in,
 	return RC_SUCCESS;
 }
 
+/* What a Configure PID Binding @in (Table 7-127), checked, does to @s */
+static uint16_t pid_binding_apply(struct sim_switch *s, const uint8_t *in)
+{
+	uint8_t op = in[0x0] & 0x7;		/* Bits[2:0] Operation */
+	uint16_t pid = get16(in + 0x4) & 0x0fff;	/* PID, Bits[11:0] */
+	struct sim_vcs *v = (struct sim_vcs *)find_vcs(s, in[0x1]);
+	struct sim_vppb *x;
+
+	if (op > 1 || !v || !v->enabled)
+		return RC_INVALID_INPUT;
+	if (vcs_ds_es(s, v)) {
+		/* Target vPPB: "Reserved when the binding target is a
+		 * Downstream ES VCS" */
+		if (op == 0) {
+			if (v->bound_pid != SIM_PID_NONE || pid == SIM_PID_NONE)
+				return RC_INVALID_INPUT;
+			v->bound_pid = pid;
+			v->lat_base = get64(in + 0x08);	/* Latency Entry Base Unit */
+			v->lat = get16(in + 0x10);	/* Latency Entry */
+			v->bw_base = get64(in + 0x12);	/* BW Entry Base Unit */
+			v->bw = get16(in + 0x1a);	/* BW Entry */
+		} else {
+			if (v->bound_pid != pid)
+				return RC_INVALID_INPUT;
+			v->bound_pid = SIM_PID_NONE;
+			v->lat_base = v->lat = v->bw_base = v->bw = 0;
+		}
+	} else {
+		if (in[0x2] == 0 || in[0x2] >= v->nvppbs)	/* Target vPPB */
+			return RC_INVALID_INPUT;
+		x = &v->vppb[in[0x2]];
+		if (op == 0) {
+			if (x->status != 0x00 || pid == SIM_PID_NONE)
+				return RC_INVALID_INPUT;
+			x->status = 0x04;
+			x->pid = pid;
+		} else {
+			if (x->status != 0x04 || x->pid != pid)
+				return RC_INVALID_INPUT;
+			x->status = 0x00;
+			x->pid = 0;
+		}
+	}
+	s->pid_binds++;
+	return RC_SUCCESS;
+}
+
+/* Configure PID Binding (5706h): Table 7-127. It has no output payload. */
+static uint16_t cmd_configure_pid_binding(struct sim_switch *s,
+					  const uint8_t *in, size_t in_size)
+{
+	if (in_size != 0x1c)
+		return RC_INVALID_PAYLOAD_LEN;
+	if (s->bg.running)
+		return RC_BUSY;
+	if (!s->pid_bg)
+		return pid_binding_apply(s, in);
+	s->bg.running = true;
+	s->bg.polls = 0;
+	s->bg.opcode = 0x5706;
+	s->bg.rc = 0;
+	memcpy(s->bg.req, in, sizeof(s->bg.req));
+	return RC_BACKGROUND;
+}
+
+/* Background Operation Status (0002h): Table 8-217 */
+static uint16_t cmd_bg_status(struct sim_switch *s, uint8_t *out,
+			      size_t *out_size)
+{
+	if (s->bg.running && ++s->bg.polls >= 2) {
+		s->bg.rc = pid_binding_apply(s, s->bg.req);
+		s->bg.running = false;
+	}
+	memset(out, 0, 8);
+	/* Bit[0] Background Operation, Bits[7:1] Percentage Complete */
+	out[0x0] = s->bg.running ? (50 << 1) | 1 :
+		   s->bg.opcode ? 100 << 1 : 0;
+	put16(out + 0x2, s->bg.opcode);		/* Command Opcode */
+	put16(out + 0x4, s->bg.rc);		/* Return Code */
+	*out_size = 8;
+	return RC_SUCCESS;
+}
+
 /* Get DRT (5708h): Tables 7-131, 7-132 and 7-133 */
 static uint16_t cmd_get_drt(const struct sim_switch *s, const uint8_t *in,
 			    size_t in_size, uint8_t *out, size_t *out_size)
@@ -1217,7 +1324,7 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 	/* the commands with no input payload */
 	if (in_size && (opcode == 0x0001 || opcode == 0x0400 ||
 			opcode == 0x0700 || opcode == 0x5700 ||
-			opcode == 0x5100))
+			opcode == 0x5100 || opcode == 0x0002))
 		return RC_INVALID_PAYLOAD_LEN;
 
 	switch (opcode) {
@@ -1249,6 +1356,10 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_vcs_info(s, in, in_size, out, out_size);
 	case 0x5705:
 		return cmd_pid_binding(s, in, in_size, out, out_size);
+	case 0x5706:
+		return cmd_configure_pid_binding(s, in, in_size);
+	case 0x0002:
+		return cmd_bg_status(s, out, out_size);
 	case 0x5708:
 		return cmd_get_drt(s, in, in_size, out, out_size);
 	case 0x5709:

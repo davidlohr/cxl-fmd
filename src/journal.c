@@ -905,6 +905,54 @@ int fmd_journal_pbr_pids(struct fmd_ctx *ctx, const char *id,
 			 "assignments", pids_json(list, n)));
 }
 
+static const char *const pid_steps[] = {
+	[FMD_PID_STEP_FIRST] = "first",
+	[FMD_PID_STEP_SECOND] = "second",
+	[FMD_PID_STEP_UNDO] = "undo",
+};
+
+/*
+ * What is asked is the step under way, the switch it goes to as the dev,
+ * and the whole binding in the scope: the vDSP of the Host ES, the
+ * Downstream ES VCS, the two PIDs (Table 7-127's PID of each command), and
+ * the latency and bandwidth of the path that go to the Downstream ES. The
+ * baseline is what both halves were before the task. One record a step,
+ * all under the task's Id: the last is what is under way.
+ */
+int fmd_journal_pid(struct fmd_ctx *ctx, const struct fmd_task *task)
+{
+	const struct fmd_pid_task *p = task->pid;
+	struct fmd_switch *hes, *des, *to;
+	bool bind = task->kind == FMD_TASK_PID_BIND;
+	bool ds;
+
+	if (!ctx->journal)
+		return 0;
+	hes = fmd_topology_find_switch(&ctx->topology, task->switch_id);
+	des = fmd_topology_find_switch(&ctx->topology, p->des_id);
+	if (!hes || !des)
+		return -EIO;
+	/* the Downstream ES: the first step of a bind and its undo, the
+	 * second of an unbind */
+	ds = bind ? p->step != FMD_PID_STEP_SECOND : p->step == FMD_PID_STEP_SECOND;
+	to = ds ? des : hes;
+	return journal_intent(ctx, task->id, json_pack(
+		"{s:s, s:o, s:{s:s, s:i, s:{s:o, s:i, s:i}, s:{s:o, s:i},"
+		" s:i, s:i, s:{s:o, s:i}, s:{s:o, s:i}}}",
+		"kind", bind ? "pid_bind" : "pid_unbind",
+		"dev", dev_json(&to->base),
+		"scope", "step", pid_steps[p->step],
+			 "operation", (p->step == FMD_PID_STEP_UNDO) == bind ? 1 : 0,
+			 "host_es", "dev", dev_json(&hes->base),
+				    "vcs", task->vcs_id, "vppb", task->vppb_id,
+			 "ds_es", "dev", dev_json(&des->base), "vcs", p->ds_vcs,
+			 "host_pid", p->host_pid, "ds_pid", p->ds_pid,
+			 "latency", "base", hex64(p->hmat.lat_base),
+				    "entry", p->hmat.lat,
+			 "bandwidth", "base", hex64(p->hmat.bw_base),
+				      "entry", p->hmat.bw));
+}
+
 /* ---- start-up ---- */
 
 static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
@@ -1295,6 +1343,104 @@ static void recover_pbr_pids(struct fmd_ctx *ctx, const char *id,
 	fmd_journal_end(ctx, id, FMD_PIDS_FAILED);
 }
 
+/*
+ * A PID binding task whose record has no end: one of its steps was under
+ * way. Both switches say how far it got: the vDSP is read with Get Virtual
+ * CXL Switch Info (5200h) and the Downstream ES VCS with Get PID Binding
+ * (5705h), each along its switch's path as discovery found it, and the
+ * record ends "done" if both show what the task was to make of them,
+ * "failed" if neither does, and "partial" if one does (a bind whose second
+ * step did not happen, or whose first was not undone): that is warned of,
+ * for an operator to bind or unbind again. Nothing is sent from the
+ * record, and no task is made again. A switch that is not found, is not
+ * read as one of this FM's, or cannot be read keeps the record.
+ */
+#define PID_DONE	"done"
+#define PID_FAILED	"failed"
+#define PID_PARTIAL	"partial"
+
+static void recover_pid(struct fmd_ctx *ctx, const char *id, const json_t *rec,
+			bool bind)
+{
+	const json_t *scope = json_object_get(rec, "scope");
+	const json_t *jh = json_object_get(scope, "host_es");
+	const json_t *jd = json_object_get(scope, "ds_es");
+	struct fmd_component *hc = find_dev(ctx, jh), *dc = find_dev(ctx, jd);
+	int ds_pid = get_int(scope, "ds_pid", -1);
+	int host_pid = get_int(scope, "host_pid", -1);
+	bool hes_set, hes_clear, des_set, des_clear, done, none;
+	const char *what = bind ? "PID bind" : "PID unbind";
+	struct fmd_switch *hes, *des;
+	struct fmd_vppb *vppb;
+	struct fmd_vcs *vcs, *w;
+
+	if (!hc || hc->type != FMD_COMPONENT_SWITCH || !dc ||
+	    dc->type != FMD_COMPONENT_SWITCH) {
+		fmd_warn(ctx, "journal: %s: %s of a switch not found: kept for "
+			 "the next start", id, what);
+		return;
+	}
+	hes = fmd_to_switch(hc);
+	des = fmd_to_switch(dc);
+	for (int i = 0; i < 2; i++) {
+		struct fmd_switch *sw = i ? des : hes;
+
+		if (sw->pbr.owner != FMD_PBR_SELF || sw->pbr.incomplete ||
+		    sw->pbr.unreachable) {
+			fmd_warn(ctx, "journal: %s: %s: %s is not read as a PBR "
+				 "switch of this FM: kept for the next start",
+				 id, what, sw->base.id);
+			return;
+		}
+	}
+
+	/* the vDSP */
+	if (hc->ep)
+		fmd_vcs_refresh(ctx, hes);
+	vcs = fmd_switch_find_vcs(hes, (uint8_t)get_int(jh, "vcs", 0));
+	w = fmd_switch_find_vcs(des, (uint8_t)get_int(jd, "vcs", 0));
+	if (!vcs || vcs->stale || !w || fmd_pbr_binding_read(ctx, des, w)) {
+		fmd_warn(ctx, "journal: %s: %s of vPPB %d of VCS %d of %s and "
+			 "VCS %d of %s: they could not be read: kept for the "
+			 "next start", id, what, get_int(jh, "vppb", 0),
+			 get_int(jh, "vcs", 0), hc->id, get_int(jd, "vcs", 0),
+			 dc->id);
+		return;
+	}
+	vppb = fmd_vcs_find_vppb(vcs, (uint8_t)get_int(jh, "vppb", 0));
+	hes_set = vppb && vppb->binding_status == FMD_VPPB_BOUND_PBR &&
+		  vppb->bound_pbr_id == ds_pid;
+	hes_clear = !vppb || vppb->binding_status == FMD_VPPB_UNBOUND;
+	des_set = w->pid_binding.pid == host_pid;
+	des_clear = w->pid_binding.pid == FMD_PID_NONE;
+	done = bind ? hes_set && des_set : hes_clear && des_clear;
+	none = bind ? !hes_set && !des_set : !hes_clear && !des_clear;
+
+	if (done) {
+		fmd_info(ctx, "journal: %s: %s of vPPB %d of VCS %d of %s and VCS "
+			 "%d of %s: both read it done: " PID_DONE, id, what,
+			 vppb ? vppb->vppb_id : -1, vcs->vcs_id, hc->id,
+			 w->vcs_id, dc->id);
+		fmd_journal_end(ctx, id, PID_DONE);
+		return;
+	}
+	if (none) {
+		fmd_warn(ctx, "journal: %s: %s of vPPB %d of VCS %d of %s and VCS "
+			 "%d of %s: neither reads it done: " PID_FAILED, id,
+			 what, get_int(jh, "vppb", 0), vcs->vcs_id, hc->id,
+			 w->vcs_id, dc->id);
+		fmd_journal_end(ctx, id, PID_FAILED);
+		return;
+	}
+	fmd_warn(ctx, "journal: %s: %s of vPPB %d of VCS %d of %s and VCS %d of "
+		 "%s: only the %s reads it done, and the binding is half made: "
+		 "bind it again with #Cxl.BindPID, then unbind it if it is not "
+		 "wanted: " PID_PARTIAL, id, what, get_int(jh, "vppb", 0),
+		 vcs->vcs_id, hc->id, w->vcs_id, dc->id,
+		 (bind ? hes_set : hes_clear) ? "vDSP" : "Downstream ES VCS");
+	fmd_journal_end(ctx, id, PID_PARTIAL);
+}
+
 void fmd_journal_recover(struct fmd_ctx *ctx)
 {
 	struct fmd_journal *j = ctx->journal;
@@ -1324,6 +1470,8 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 			recover_pbr_drt(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_pids"))
 			recover_pbr_pids(ctx, id, rec);
+		else if (!strcmp(kind, "pid_bind") || !strcmp(kind, "pid_unbind"))
+			recover_pid(ctx, id, rec, !strcmp(kind, "pid_bind"));
 		else
 			fmd_err(ctx, "journal: %s: an operation of kind \"%s\" "
 				"is not known: kept", id, kind);

@@ -567,6 +567,7 @@ DSP0288 maps none of these commands. The mapping is cxl-fmd's own:
 | Get PBR Link Partner Info (5702h) | `Port` | `GET`: the rest of `LinkPartnerReceived` and `LinkPartnerTransmit` (`PBRId`, `DeviceType`, `PrimaryFMId`, `SecondaryFMId`), `Links/ConnectedSwitches`, `Links/ConnectedSwitchPorts` and `Oem.Cxl.PBR/Asymmetric` (see "PBR links and PID targets") |
 | Get PID Target List (5703h) | `Switch`, `Port` | `GET`: `CXL/PIDTargetList` of the switch and `Oem.Cxl.PBR/PIDs` of each port (see "PBR links and PID targets") |
 | Get PID Binding (5705h) | `VirtualCXLSwitch`, `VirtualPCI2PCIBridge`, `Zone` | `GET`: `Oem.Cxl.PBR/PIDBinding` of a Downstream ES VCS; with the Bound PID of a vPPB (5200h), its `Links/Oem/Cxl/BoundVCS`, and `Links/InvolvedSwitches` and `Links/Endpoints` of the Zone of the Host ES VCS (see "Systems Model") |
+| Configure PID Binding (5706h) | `VirtualPCI2PCIBridge` | `POST .../VPPBs/{vppb}/Actions/Oem/Cxl.BindPID` and `Cxl.UnbindPID`, one command to each switch, with `--pbr-manage` (cxl-fmd's Oem actions; see "PID bindings") |
 
 DSP0288 1.4.0 is silent on Bind vPPB and Unbind vPPB: it names neither
 command, nor a `Connection`, and of Get Virtual CXL Switch Info it maps
@@ -779,6 +780,7 @@ The write operations on a `Connection`, which no DSP0288 rule maps (see
 - `POST /redfish/v1/Fabrics/CXL/Connections` - Bind vPPB for a switch-attached host; for a direct-attached pair, the Connection it has already
 - `DELETE /redfish/v1/Fabrics/CXL/Connections/{conn}` - Unbind vPPB, Simulate Managed Hot-Remove (switch-attached only)
 - `POST /redfish/v1/Fabrics/CXL/Connections/{conn}/Actions/Oem/Cxl.ForceUnbind` - Unbind vPPB, Simulate Surprise Hot-Remove (cxl-fmd's Oem action)
+- `POST /redfish/v1/Fabrics/CXL/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}/Actions/Oem/Cxl.BindPID` and `.../Cxl.UnbindPID` - Configure PID Binding (5706h) of a vDSP of a Host ES VCS, with `--pbr-manage` (cxl-fmd's Oem actions; see "PID bindings")
 
 A `POST` to `.../MemoryChunks/Members` or `/redfish/v1/Fabrics/CXL/Connections/Members`
 is the same request as one to the collection, and is answered the same:
@@ -994,7 +996,9 @@ derived from `Resource.OemObject`, and so has the one `Links.Oem.Cxl`,
 The action `#Cxl.ForceUnbind` of a switch-attached `Connection` is the
 `ForceUnbind` action of the `Cxl` namespace, bound to
 `Connection.v1_0_0.OemActions`: "#<OEMSchemaName>.<Action>" (Section
-9.8.8). The schema, its names and every definition in it are cxl-fmd's;
+9.8.8). `#Cxl.BindPID` and `#Cxl.UnbindPID` of a vPPB are bound to
+`VirtualPCI2PCIBridge.v1_0_0.OemActions` the same way (see "PID
+bindings"). The schema, its names and every definition in it are cxl-fmd's;
 see "Oem identifier" under Known Gaps for `Cxl`. There is no JSON Schema
 of it, and no `/redfish/v1/JsonSchemas`.
 
@@ -1326,6 +1330,122 @@ What is served of a VCS of a PBR switch, and of what it is bound to:
   and has its own targets, and no host. A target Endpoint's `Links.Zones`
   has both Zones. `InvolvedSwitches` is served for a VCS of a PBR switch
   only.
+
+#### PID bindings
+
+With `--pbr-manage` and the operation journal (`--state-dir`), a vDSP (a
+vPPB other than vPPB 0) of a `HostES` VCS of a PBR switch whose primary
+FM is cxl-fmd has two Oem actions, `#Cxl.BindPID` and `#Cxl.UnbindPID`.
+Without them neither is offered, and a `POST` to either is `400`
+`ActionNotSupported`: nothing is written. DSP0288 1.4.0 maps no PBR
+command, and the explicit actions are cxl-fmd's choice.
+
+`#Cxl.BindPID` binds the vDSP to a Downstream ES VCS of another switch.
+Its parameters are in its `@Redfish.ActionInfo`
+(`.../VPPBs/{vppb}/BindPIDActionInfo`, `#ActionInfo.v1_6_0.ActionInfo`);
+only `DownstreamVCS` is required:
+
+| Parameter | Value |
+|-----------|-------|
+| `DownstreamVCS` | `{"@odata.id": "/redfish/v1/Fabrics/CXL/Switches/{sw}/VCSs/{vcs}"}`, the Downstream ES VCS |
+| `LatencyEntryBaseUnit`, `LatencyEntry`, `BWEntryBaseUnit`, `BWEntry` | The fields of Table 7-127 sent to the Downstream ES, "so that CDAT information can be generated in the Downstream ES" (Section 7.7.12.3): integers, the entries from 0 to 65535, a base unit from 0 to the largest `Edm.Int64` |
+
+A `DownstreamVCS` that is missing, or the entry or the base unit of the
+latency or the bandwidth given without the other, is `400`
+`PropertyMissing`; one out of its range, or a `DownstreamVCS` that names
+no VCS, `400` `PropertyValueError`.
+
+The latency or the bandwidth that is left out, entry and base unit, is
+computed for the path the Host PID takes from the Downstream ES to the
+Host ES on the routes cxl-fmd computes (cxl-fmd's choice). The entries and
+base units are read as those of an ACPI HMAT System Locality Latency and
+Bandwidth Information Structure, picoseconds and MB/s, and each base unit
+is the least power of 10 times 1000 ps, or 1 MB/s, whose entry fits 16
+bits:
+
+- the latency is the number of ISLs of the path times
+  `--pbr-isl-latency-ns`; without that option it cannot be computed, and
+  a bind that leaves it out is `400`;
+- the bandwidth is the least of the ISLs' of the path, each its negotiated
+  link width (Get Physical Port State, 5101h) times the rate of its
+  current link speed (1h 2.5 GT/s to 6h 64.0 GT/s) over 8 bits a byte,
+  with nothing taken off for the encoding; an ISL whose width or speed is
+  not read makes a bind that leaves it out `400`.
+
+A bind is two Configure PID Binding (5706h) commands, in the order of
+Section 7.7.12.3: "First, a binding command is sent to the Downstream ES,
+assigning the PID of the Host edge port to a Downstream ES VCS", with the
+latency and bandwidth and Target vPPB 0 ("Reserved when the binding target
+is a Downstream ES VCS", Table 7-127); then one "to the Host ES, assigning
+the PID of the desired Downstream ES FPort and associating the binding
+with a specified vDSP", with the latency and bandwidth 0 ("Reserved when
+the binding target is a Host ES VCS"). `#Cxl.UnbindPID` takes no
+parameters, and unbinds the other way about, the vDSP first and then the
+Downstream ES VCS, as the FM's tasks after an ISL goes down list them
+("Unbinding any affected VHs' vDSP" before "Unbinding any affected VHs'
+vUSP", Section 7.7.11.4.1); each command names the PID it unbinds.
+
+What may be bound to what (cxl-fmd's rule, so that the binding reads back
+as "Systems Model" resolves it), checked before anything is sent, `400`
+otherwise with the reason in the message:
+
+- the two switches are PBR switches of cxl-fmd's, read whole, with their
+  PID targets (5703h), and are two;
+- the vDSP is unbound; for an unbind it is bound to a PID and resolves to
+  a Downstream ES VCS bound to its VCS alone (its `BoundVCS`);
+- the Downstream ES VCS has its binding read (5705h), and is unbound, or
+  bound to the PID this bind gives it with no vDSP leading to it (half a
+  binding, whose second step did not happen: the bind then sends only the
+  command to the Host ES, and does not undo the Downstream ES half if that
+  command fails, as it was there before);
+- the Host Edge Port of the vDSP's VCS and the Fabric Port of the
+  Downstream ES VCS have PIDs;
+- both PIDs are routed, and the Downstream ES sends the Host PID out a
+  port that has the Downstream ES PID: traffic "is always transmitted by
+  the same Host ES FPort and received by the same Downstream ES FPort"
+  (Section 7.7.6.5);
+- nothing would make two bindings that cxl-fmd could not tell apart: no
+  other vPPB of the VCS is bound to that Downstream ES PID, and no other
+  Downstream ES VCS on a Fabric Port with that PID is bound to that Host
+  PID.
+
+A PID binding of the vDSP or of the Downstream ES VCS under way is `409`;
+Bind vPPB of a vDSP that a PID bind holds is refused.
+
+Each action answers `202` with a `Task` (`Bind PID` or `Unbind PID`, its
+`Payload` the action), even when both commands were answered at once. A
+first command the switch refuses is answered at once, with no task, as
+`503` (Busy, or Retry Required twice), `501` (Unsupported), `400`
+(Invalid Input) or `500`. Configure PID Binding has the Command Effect
+Background Operation (Section 7.7.13.7): a command answered Background
+Command Started is followed with Background Operation Status (0002h) of
+its switch, along its path, and the task runs meanwhile. When the second
+command fails, the first is undone, by the inverse command to the same
+switch, and the task ends `Exception` with what failed and whether the
+undo did. The task ends `Completed` when both switches, read again (5705h
+of the Downstream ES VCS, 5200h of the Host ES), show the binding asked
+for. Its monitor is then `204`, as the action has no response body; an
+`Exception` is answered as the action would have been had the switch
+refused it at once, `500` "Outcome unknown" when what a command did is not
+known.
+
+A command with no response may have started in the background all the
+same: it is followed with Background Operation Status too, and judged on
+what its switch reads only once that shows no operation under way, so
+that nothing is undone that the switch is still carrying out. What a
+command did is not known when its switch does not answer Background
+Operation Status five times in a row, cannot be read, or is no longer a
+PBR switch of cxl-fmd's that it reaches (another FM's, incomplete, or not
+reached by its path): nothing more is sent to it or read of it, nothing
+is undone, the task ends `Exception` with that said, and the journal
+record of the command is left open, for the next start to end on what
+both switches read.
+
+Each command has its record in the journal before it is sent, under the
+task's Id (see "Operations under way across a restart"). A mock topology
+carries out each command on what it holds, and its `"pbr_faults"` has a
+switch answer a Bind or Unbind with a return code (see
+[mock-topology.md](mock-topology.md)).
 
 **MemoryDomains from Connections:** A host's MemoryDomains are computed,
 when served, from its Connections (see "Memory Binding (Connections)"),
@@ -2566,6 +2686,20 @@ require a task to outlive a restart.
     a record of its own. The record is kept for the next start if the
     switch is not found, is not read as a PBR switch of cxl-fmd's, or
     does not answer.
+  - a Configure PID Binding (5706h, sent only with `--pbr-manage`; a
+    record of kind `pid_bind` or `pid_unbind` for each of the two
+    commands, and for the undo of the first, all under the task's Id,
+    with the switch the command goes to, the step, the Operation, the
+    vDSP and its switch, the Downstream ES VCS and its switch, both PIDs
+    and the latency and bandwidth) holds nothing once cxl-fmd stops: the
+    task is not made again. For a record left open the vDSP is read
+    (5200h) and the Downstream ES VCS (5705h), and the record ends `done`
+    if both show what the task was to make of them, `failed` if neither
+    does, and `partial`, with a warning, if one does: half a binding,
+    which a `#Cxl.BindPID` finishes or which a `#Cxl.BindPID` and an
+    `#Cxl.UnbindPID` clear. No Configure PID Binding is sent from a
+    record. The record is kept for the next start if a switch is not
+    found, is not read as a PBR switch of cxl-fmd's, or cannot be read.
 - A `DELETE` of the monitor of a task taken up again ends it while no read
   has (`204`; its monitor `GET` has `Allow: GET, DELETE`), and frees what
   it held: nothing is sent. A task whose switch or device is not found at

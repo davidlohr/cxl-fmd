@@ -3,7 +3,7 @@
 <!--################################################################################       -->
 <!--# cxl-fmd Oem Schema:  Cxl v1.0.0                                                       -->
 <!--#                                                                                      -->
-<!--# The Oem properties and the Oem action cxl-fmd serves, under "Oem": {"Cxl": ...} and  -->
+<!--# The Oem properties and the Oem actions cxl-fmd serves, under "Oem": {"Cxl": ...} and -->
 <!--# "Actions": {"Oem": {"#Cxl.<Action>": ...}}.  Not a DMTF schema: every definition is  -->
 <!--# cxl-fmd's.  Served at /redfish/v1/Schemas/Cxl_v1.xml and named in $metadata.        -->
 <!--# SPDX-License-Identifier: LGPL-2.1                                                    -->
@@ -33,6 +33,9 @@
   <edmx:Reference Uri="http://redfish.dmtf.org/schemas/v1/VirtualCXLSwitch_v1.xml">
     <edmx:Include Namespace="VirtualCXLSwitch"/>
   </edmx:Reference>
+  <edmx:Reference Uri="http://redfish.dmtf.org/schemas/v1/VirtualPCI2PCIBridge_v1.xml">
+    <edmx:Include Namespace="VirtualPCI2PCIBridge.v1_0_0"/>
+  </edmx:Reference>
 
   <edmx:DataServices>
 
@@ -43,6 +46,38 @@
         <Annotation Term="OData.Description" String="This action unbinds the vPPB of a switch-attached connection with Unbind Option 2h, Simulate Surprise Hot-Remove."/>
         <Annotation Term="OData.LongDescription" String="This action shall send Unbind vPPB (5202h) for the vPPB of this connection with Unbind Option 2h, Simulate Surprise Hot-Remove (CXL r4.0 Table 7-36).  It shall be offered only on a connection that is a vPPB binding of a switch.  It takes no parameters."/>
         <Parameter Name="Connection" Type="Connection.v1_0_0.OemActions"/>
+      </Action>
+
+      <Action Name="BindPID" IsBound="true">
+        <Annotation Term="OData.Description" String="This action binds a vDSP of a Host ES VCS to a Downstream ES VCS of another PBR switch."/>
+        <Annotation Term="OData.LongDescription" String="This action shall bind the vPPB to the Downstream ES VCS with two Configure PID Binding (5706h) commands, in the order of CXL r4.0 Section 7.7.12.3: first to the Downstream ES, binding the VCS to the PID of the Host Edge Port of the vPPB's VCS with the latency and bandwidth given, then to the Host ES, binding the vPPB to the PID of the Fabric Port of the Downstream ES VCS.  If the second fails, the first shall be undone.  It shall be offered only on a vDSP of a Host ES VCS of a PBR switch the service manages.  The service shall answer with a task."/>
+        <Parameter Name="VirtualPCI2PCIBridge" Type="VirtualPCI2PCIBridge.v1_0_0.OemActions"/>
+        <Parameter Name="DownstreamVCS" Type="VirtualCXLSwitch.VirtualCXLSwitch" Nullable="false">
+          <Annotation Term="OData.Description" String="The Downstream ES VCS to bind the vPPB to."/>
+          <Annotation Term="OData.LongDescription" String="This parameter shall contain a link to a resource of type `VirtualCXLSwitch` that represents a Downstream ES VCS, one whose USP ID is a Fabric Port, of another PBR switch."/>
+        </Parameter>
+        <Parameter Name="LatencyEntryBaseUnit" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Description" String="The Latency Entry Base Unit for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This parameter shall contain the Latency Entry Base Unit, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure, sent to the Downstream ES (CXL r4.0 Table 7-127)."/>
+        </Parameter>
+        <Parameter Name="LatencyEntry" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Description" String="The Latency Entry for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This parameter shall contain the Latency Entry, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure, sent to the Downstream ES (CXL r4.0 Table 7-127), from 0 to 65535."/>
+        </Parameter>
+        <Parameter Name="BWEntryBaseUnit" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Description" String="The Bandwidth Entry Base Unit for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This parameter shall contain the BW Entry Base Unit, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure, sent to the Downstream ES (CXL r4.0 Table 7-127)."/>
+        </Parameter>
+        <Parameter Name="BWEntry" Type="Edm.Int64" Nullable="false">
+          <Annotation Term="OData.Description" String="The Bandwidth Entry for the path between host and target device."/>
+          <Annotation Term="OData.LongDescription" String="This parameter shall contain the BW Entry, as defined in the ACPI HMAT System Locality Latency and Bandwidth Information Structure, sent to the Downstream ES (CXL r4.0 Table 7-127), from 0 to 65535."/>
+        </Parameter>
+      </Action>
+
+      <Action Name="UnbindPID" IsBound="true">
+        <Annotation Term="OData.Description" String="This action unbinds a vDSP of a Host ES VCS from the Downstream ES VCS it is bound to."/>
+        <Annotation Term="OData.LongDescription" String="This action shall unbind the vPPB and the Downstream ES VCS it leads to with two Configure PID Binding (5706h) commands, first to the Host ES, then to the Downstream ES (CXL r4.0 Section 7.7.11.4.1).  If the second fails, the first shall be undone.  It shall be offered only on a vDSP of a Host ES VCS of a PBR switch the service manages.  It takes no parameters.  The service shall answer with a task."/>
+        <Parameter Name="VirtualPCI2PCIBridge" Type="VirtualPCI2PCIBridge.v1_0_0.OemActions"/>
       </Action>
     </Schema>
 

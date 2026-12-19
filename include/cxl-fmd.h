@@ -809,6 +809,9 @@ enum fmd_route_cond {
  * USP identification: Ports with state == FMD_PORT_USP are upstream ports.
  * Each VCS references its USP via upstream_port_id.
  */
+/* the "pbr_faults" a mock switch holds (src/mock.c) */
+#define FMD_MOCK_PID_FAULTS 8
+
 struct fmd_switch {
 	struct fmd_component base;
 
@@ -1025,6 +1028,23 @@ struct fmd_switch {
 	uint16_t mock_bg_opcode;
 	uint16_t mock_bg_rc;
 	uint16_t mock_record_handle;
+
+	/*
+	 * Mock only: an emulated Configure PID Binding (5706h) the mock
+	 * switch carries out in the background, done when mock_pid_done_ms
+	 * is reached (0: none), and the faults of the topology's
+	 * "pbr_faults" for this switch: the nth Bind (op 0) or Unbind (op 1)
+	 * it is asked for is answered rc. mock_pid_ops counts each.
+	 */
+	int64_t mock_pid_done_ms;
+	struct cxlmi_cmd_fmapi_configure_pid_binding_req mock_pid_req;
+	struct {
+		uint8_t op;
+		unsigned int nth;
+		uint16_t rc;
+	} mock_pid_fault[FMD_MOCK_PID_FAULTS];
+	int mock_npid_faults;
+	unsigned int mock_pid_ops[2];
 };
 
 /*
@@ -2276,6 +2296,12 @@ struct fmd_ctx {
 		/* --fm-pid: this FM's own PID, FMD_PID_NONE if not given */
 		uint16_t fm_pid;
 		/*
+		 * --pbr-isl-latency-ns: the latency of an ISL, for the
+		 * latency of a PID binding that is not given (src/pid_bind.c);
+		 * 0 if not given
+		 */
+		unsigned int pbr_isl_latency_ns;
+		/*
 		 * --pbr-pids: the PIDs cxl-fmd assigns are of first to last
 		 * (fmd_pid_alloc()). Only a range that was given is checked
 		 * not to hold fm_pid: fmd_pbr_pid_map() has it in use.
@@ -2644,6 +2670,8 @@ enum fmd_task_kind {
 	FMD_TASK_UNBIND,
 	FMD_TASK_DC_ADD,	/* Initiate Dynamic Capacity Add (5604h) */
 	FMD_TASK_DC_RELEASE,	/* Initiate Dynamic Capacity Release (5605h) */
+	FMD_TASK_PID_BIND,	/* Configure PID Binding (5706h), Bind */
+	FMD_TASK_PID_UNBIND,	/* Configure PID Binding (5706h), Unbind */
 };
 enum fmd_task_state {
 	FMD_TASK_RUNNING,
@@ -2728,6 +2756,66 @@ struct fmd_dc_task {
  */
 #define FMD_DC_QUIET_READS 3
 
+/*
+ * The latency and bandwidth of the path between a host and a Downstream ES
+ * VCS, as Configure PID Binding (5706h, Table 7-127) takes them: the
+ * Latency Entry Base Unit, Latency Entry, BW Entry Base Unit and BW Entry
+ * "as defined in ACPI HMAT System Locality Latency and Bandwidth
+ * Information Structure", "Reserved when the binding target is a Host ES
+ * VCS"
+ */
+struct fmd_pid_hmat {
+	uint64_t lat_base;
+	uint16_t lat;
+	uint64_t bw_base;
+	uint16_t bw;
+	/* not asked for: computed for the path (src/pid_bind.c) */
+	bool lat_unset;
+	bool bw_unset;
+};
+
+/*
+ * The steps of a PID binding task (src/pid_bind.c). "The Configure PID
+ * Binding command (5706h) is used to bind Downstream ES VCS vUSPs to Host
+ * ES vDSPs in a two-step operation. First, a binding command is sent to
+ * the Downstream ES ... A binding command is also sent to the Host ES"
+ * (CXL r4.0 Section 7.7.12.3). An unbind goes the other way about: the
+ * vDSP, then the vUSP (Section 7.7.11.4.1). FMD_PID_STEP_UNDO undoes the
+ * first step when the second failed.
+ */
+enum fmd_pid_step {
+	FMD_PID_STEP_FIRST,
+	FMD_PID_STEP_SECOND,
+	FMD_PID_STEP_UNDO,
+};
+
+/*
+ * What a PID binding task binds or unbinds: vPPB task->vppb_id of VCS
+ * task->vcs_id of the Host ES task->switch_id, and VCS ds_vcs of the
+ * Downstream ES des_id. host_pid is the PID of the Host Edge Port of that
+ * VCS, which the Downstream ES VCS is bound to; ds_pid that of the Fabric
+ * Port of the Downstream ES that is the USP of its VCS, which the vDSP is
+ * bound to. Both are fixed when the task is made, and so is hmat.
+ */
+struct fmd_pid_task {
+	char des_id[FMD_MAX_ID_LEN];
+	uint8_t ds_vcs;
+	uint16_t host_pid;
+	uint16_t ds_pid;
+	struct fmd_pid_hmat hmat;
+	enum fmd_pid_step step;
+	bool waiting;			/* the step's 5706h runs in the background */
+	bool lost;			/* ... or had no response: what the switch
+					   reads says, once 0002h shows nothing
+					   under way */
+	bool half;			/* a bind whose Downstream ES VCS reads
+					   host_pid already: its step is neither
+					   sent nor undone */
+	uint16_t step2_rc;		/* how the second step failed, for the
+					   message once it is undone */
+	char step2_why[96];
+};
+
 struct fmd_task {
 	char id[FMD_TASK_ID_LEN];            /* "{boot}-{n}" */
 	enum fmd_task_kind kind;
@@ -2750,6 +2838,7 @@ struct fmd_task {
 	enum fmd_task_outcome outcome;       /* of an Exception */
 	uint16_t rc;                         /* FMD_TASK_RC: Table 8-208 code */
 	struct fmd_dc_task *dc;              /* FMD_TASK_DC_*: what it follows */
+	struct fmd_pid_task *pid;            /* FMD_TASK_PID_*: what it binds */
 	/*
 	 * Made again from the journal at start-up (src/journal.c): the
 	 * operation of an earlier run that had not ended. Served Interrupted,
@@ -2767,11 +2856,90 @@ static inline bool fmd_task_is_dc(const struct fmd_task *task)
 	return task->kind == FMD_TASK_DC_ADD || task->kind == FMD_TASK_DC_RELEASE;
 }
 
+static inline bool fmd_task_is_pid(const struct fmd_task *task)
+{
+	return task->kind == FMD_TASK_PID_BIND || task->kind == FMD_TASK_PID_UNBIND;
+}
+
+/* A task that follows a vPPB bound to a port or an LD (Bind or Unbind vPPB) */
+static inline bool fmd_task_is_vppb(const struct fmd_task *task)
+{
+	return task->kind == FMD_TASK_BIND || task->kind == FMD_TASK_UNBIND;
+}
+
 /* What a bind or unbind task does, as its messages and journal name it */
 static inline const char *fmd_task_bind_verb(enum fmd_task_kind kind)
 {
 	return kind == FMD_TASK_BIND ? "bind" : "unbind";
 }
+
+/*
+ * PID bindings (src/pid_bind.c): Configure PID Binding (5706h, CXL r4.0
+ * Section 7.7.13.7) of a vDSP of a Host ES and a Downstream ES VCS, in the
+ * two steps of Section 7.7.12.3, under --pbr-manage and with a journal.
+ *
+ * fmd_pid_task_start() binds vPPB @vppb_id of VCS @vcs_id of @hes to VCS
+ * @ds_vcs of @des with the latency and bandwidth @hmat (@bind; NULL, or
+ * lat_unset, bw_unset: computed for the path), or unbinds the vPPB from
+ * the Downstream ES VCS it leads to (@des NULL, @hmat NULL). What may be
+ * bound to what is checked first (the bind rule, see src/pid_bind.c),
+ * then the task is made, and the first step is recorded and sent (the
+ * second, for half a binding). Returns FMD_OP_STARTED with the task in
+ * *@task, listed: the rest goes on in fmd_tasks_poll(), a step with no
+ * response included. Otherwise nothing is listed, and it returns -EPERM
+ * if PID bindings are not managed (no --pbr-manage, or no journal),
+ * -ENOENT if there is no such VCS or vPPB, -EINVAL if the bind rule
+ * refuses it (why in @why), -EBUSY if a PID binding task holds the vPPB
+ * or the Downstream ES VCS, -ENOMEM, FMD_JOURNAL_UNAVAILABLE if the
+ * record could not be written (nothing is sent), or what the first
+ * Configure PID Binding was refused with: -EAGAIN for Busy or Retry
+ * Required twice, -EOPNOTSUPP for Unsupported, -EPROTO for Invalid
+ * Input, -EIO for another return code. fabric_lock held exclusively.
+ */
+int fmd_pid_task_start(struct fmd_ctx *ctx, bool bind, struct fmd_switch *hes,
+		       uint8_t vcs_id, uint8_t vppb_id, struct fmd_switch *des,
+		       uint8_t ds_vcs, const struct fmd_pid_hmat *hmat,
+		       struct fmd_task **task, char *why, size_t len);
+
+/* The PID binding task @task goes on: called by fmd_tasks_poll() */
+void fmd_pid_task_poll(struct fmd_ctx *ctx, struct fmd_task *task);
+
+/*
+ * Whether a PID binding task that is not over holds vPPB @vppb_id of VCS
+ * @vcs_id of switch @switch_id (@vppb_id < 0: any vPPB of that VCS, the
+ * Downstream ES VCS of a task included)
+ */
+bool fmd_pid_task_holds(const struct fmd_ctx *ctx, const char *switch_id,
+			uint8_t vcs_id, int vppb_id);
+
+/* Whether --pbr-manage and a journal let cxl-fmd bind PIDs */
+bool fmd_pid_managed(const struct fmd_ctx *ctx);
+
+/*
+ * Mock: Configure PID Binding @req to @sw, emulated: what it answers, as
+ * fmd_pid_task_start() would get it of a switch. A fault of the topology's
+ * "pbr_faults" that is due is answered. With "bind_time_ms" the switch
+ * carries it out in the background, as a switch does, and
+ * fmd_switch_bg_status() ends it.
+ */
+int fmd_mock_pid_binding(struct fmd_switch *sw,
+			 const struct cxlmi_cmd_fmapi_configure_pid_binding_req *req);
+/* Mock: what an emulated Configure PID Binding @req does to @sw */
+void fmd_mock_pid_apply(struct fmd_switch *sw,
+			const struct cxlmi_cmd_fmapi_configure_pid_binding_req *req);
+
+/* @task, made, is listed: it runs from now on */
+void fmd_task_list(struct fmd_ctx *ctx, struct fmd_task *task);
+/* @task is over: Completed if @ok, else an Exception known as @outcome */
+void fmd_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
+		  enum fmd_task_outcome outcome, const char *message);
+/*
+ * @task is over, an Exception whose outcome is not known
+ * (FMD_TASK_UNKNOWN): its journal record is left open, for the next start
+ * to end on what the device reads (fmd_journal_recover())
+ */
+void fmd_task_end_unknown(struct fmd_ctx *ctx, struct fmd_task *task,
+			  const char *message);
 
 /*
  * A task for the bind or unbind of @key on @sw, made before the command is
@@ -2988,6 +3156,12 @@ int fmd_journal_pbr_pids(struct fmd_ctx *ctx, const char *id,
  * synced (a record lost only has a restart look again). Nothing for an @id
  * with no record.
  */
+/*
+ * The record of the step of PID binding task @task that is about to be
+ * sent (struct fmd_pid_task): one under the task's Id for each step, the
+ * last of which is the one under way. It ends with the task.
+ */
+int fmd_journal_pid(struct fmd_ctx *ctx, const struct fmd_task *task);
 void fmd_journal_end(struct fmd_ctx *ctx, const char *id, const char *result);
 /* how many records are not ended */
 int fmd_journal_open_ops(struct fmd_ctx *ctx);
@@ -3250,6 +3424,18 @@ const struct fmd_vcs *fmd_pbr_resolve_binding(const struct fmd_ctx *ctx,
 					      const struct fmd_vcs *vcs,
 					      const struct fmd_vppb *vppb,
 					      const struct fmd_switch **ds_sw);
+
+/*
+ * Get PID Binding (5705h) of Downstream ES VCS @vcs of @sw alone, as
+ * fmd_pbr_switch_read() reads it, into its pid_binding. Returns 0 if it was
+ * read, -EAGAIN if it was not for the moment (pid_binding.read is cleared
+ * if a background operation kept it back), -ENOTSUP if the switch is not
+ * one this FM reads (or has just been found incomplete), -EINVAL if @vcs
+ * is no Downstream ES VCS. Of a mock switch nothing is sent: what it holds
+ * is what was read, 0 if it was.
+ */
+int fmd_pbr_binding_read(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			 struct fmd_vcs *vcs);
 
 /*
  * Free what fmd_pbr_switch_read() read of a switch, which then has none,
@@ -5173,6 +5359,25 @@ int fmd_redfish_delete_connection(struct fmd_ctx *ctx, const char *fabric_id,
 				  const char *connection_id, json_t **response);
 int fmd_redfish_action_force_unbind(struct fmd_ctx *ctx, const char *fabric_id,
 				    const char *connection_id, json_t **response);
+/*
+ * POST .../VPPBs/{vppb}/Actions/Oem/Cxl.BindPID (@bind) or Cxl.UnbindPID:
+ * FMD_OP_STARTED with the task in *@response, or -ENOENT (no such vPPB),
+ * -EPERM (the action is not offered on it), -EBADMSG (a body that is no
+ * JSON object), -ENODATA (parameter *@prop missing), -EDOM (parameter
+ * *@prop of a value that is not allowed), FMD_JOURNAL_UNAVAILABLE, or what
+ * fmd_pid_task_start() returned (why in @why).
+ */
+int fmd_redfish_action_pid(struct fmd_ctx *ctx, bool bind,
+			   const char *fabric_id, const char *switch_id,
+			   const char *vcs_id, const char *vppb_id,
+			   const char *body, size_t body_size,
+			   json_t **response, const char **prop, char *why,
+			   size_t len);
+/* The ActionInfo of #Cxl.BindPID of a vPPB, NULL where it is not offered */
+json_t *fmd_redfish_bind_pid_action_info(struct fmd_ctx *ctx,
+					 const char *fabric_id,
+					 const char *switch_id,
+					 const char *vcs_id, const char *vppb_id);
 
 /* Tasks: a bind or unbind in the background (src/tasks.c) */
 json_t *fmd_redfish_task_service(struct fmd_ctx *ctx);

@@ -667,13 +667,22 @@ json_t *fmd_redfish_task(struct fmd_ctx *ctx, const char *id)
 	if (fmd_task_is_dc(task))
 		return dc_task(ctx, task, uri, monitor, start);
 
-	task_connection_uri(task, conn_uri, sizeof(conn_uri));
+	if (fmd_task_is_pid(task))
+		snprintf(conn_uri, sizeof(conn_uri),
+			 "/redfish/v1/Fabrics/CXL/Switches/%s/VCSs/%d/VPPBs/%d"
+			 "/Actions/Oem/Cxl.%s", task->switch_id, task->vcs_id,
+			 task->vppb_id, task->kind == FMD_TASK_PID_BIND ?
+			 "BindPID" : "UnbindPID");
+	else
+		task_connection_uri(task, conn_uri, sizeof(conn_uri));
 
 	result = json_pack("{s:s, s:s, s:s, s:s, s:s, s:i, s:s, s:s, s:{s:s, s:s}}",
 		"@odata.id", uri,
 		"@odata.type", "#Task.v1_7_4.Task",
 		"Id", task->id,
-		"Name", task->kind == FMD_TASK_BIND ? "Bind vPPB" : "Unbind vPPB",
+		"Name", task->kind == FMD_TASK_BIND ? "Bind vPPB" :
+			task->kind == FMD_TASK_UNBIND ? "Unbind vPPB" :
+			task->kind == FMD_TASK_PID_BIND ? "Bind PID" : "Unbind PID",
 		"TaskState", task->state == FMD_TASK_RUNNING ? "Running" :
 			     task->state == FMD_TASK_COMPLETED ? "Completed" :
 			     task->state == FMD_TASK_INTERRUPTED ? "Interrupted" :
@@ -685,7 +694,7 @@ json_t *fmd_redfish_task(struct fmd_ctx *ctx, const char *id)
 		"Payload",
 			"TargetUri", task->kind == FMD_TASK_BIND ?
 				"/redfish/v1/Fabrics/CXL/Connections" : conn_uri,
-			"HttpOperation", task->kind == FMD_TASK_BIND ? "POST" : "DELETE");
+			"HttpOperation", task->kind == FMD_TASK_UNBIND ? "DELETE" : "POST");
 
 	/*
 	 * TaskStatus "shall not be set until the task completes", and EndTime
@@ -836,6 +845,50 @@ static int dc_task_monitor(const struct fmd_task *task, json_t **response)
 }
 
 /*
+ * The monitor of a PID binding task that is over: the action has no
+ * response body, so 204 once both steps are read done. One that failed
+ * with a return code of a switch is answered as the action would have
+ * been had the switch answered so at once: 400 for Invalid Input, 503 for
+ * Busy or Retry Required, 501 for Unsupported, 500 for another; one whose
+ * step had no response and whose switch could not be read is 500 "Outcome
+ * unknown", and any other failure 500. The message says which step failed
+ * and whether the first was undone.
+ */
+static int pid_task_monitor(const struct fmd_task *task, json_t **response)
+{
+	char msg[sizeof(task->message) + 32];
+	unsigned int status = 500;
+	const char *res = FMD_RES_FAILED;
+
+	if (task->state == FMD_TASK_COMPLETED)
+		return 204;
+	if (task->outcome == FMD_TASK_UNKNOWN) {
+		snprintf(msg, sizeof(msg), "Outcome unknown: %s", task->message);
+		return outcome_unknown(msg, response);
+	}
+	if (task->outcome == FMD_TASK_RC) {
+		switch (task->rc) {
+		case CXLMI_RET_INPUT:
+			status = 400;
+			res = FMD_RES_REFUSED;
+			break;
+		case CXLMI_RET_BUSY:
+		case CXLMI_RET_RETRY:
+			status = 503;
+			res = FMD_RES_RETRY;
+			break;
+		case CXLMI_RET_UNSUPPORTED:
+			status = 501;
+			res = FMD_RES_UNSUPPORTED;
+			break;
+		}
+	}
+	*response = fmd_redfish_error_body(task->message,
+		fmd_redfish_message(FMD_RF_GENERAL_ERROR, res, NULL, 0));
+	return (int)status;
+}
+
+/*
  * "If a service supports cancellation of a task, the Allow header shall
  * contain DELETE for the task monitor. To cancel the operation, the client
  * may perform a DELETE request on the task monitor URI. The service
@@ -911,6 +964,8 @@ int fmd_redfish_task_monitor(struct fmd_ctx *ctx, const char *id, json_t **respo
 
 	if (fmd_task_is_dc(task))
 		return dc_task_monitor(task, response);
+	if (fmd_task_is_pid(task))
+		return pid_task_monitor(task, response);
 
 	if (task->state == FMD_TASK_EXCEPTION) {
 		char msg[sizeof(task->message) + 128];
@@ -3121,6 +3176,23 @@ static void format_gcxlid(char *buf, size_t len, uint64_t serial, unsigned int l
 /*
  * vPPB - /redfish/v1/Fabrics/{fabric_id}/Switches/{switch_id}/VCSs/{vcs_id}/VPPBs/{vppb_id}
  */
+/*
+ * Whether the Oem actions #Cxl.BindPID and #Cxl.UnbindPID are offered on
+ * @vppb of @vcs of @sw: a vDSP (not vPPB 0, the vUSP) of a Host ES VCS, as
+ * vcs_pbr_oem() has the role, of a PBR switch this FM is the primary FM
+ * of, when cxl-fmd manages them (--pbr-manage, and a journal)
+ */
+static bool pid_actions_offered(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+				const struct fmd_vcs *vcs,
+				const struct fmd_vppb *vppb)
+{
+	const struct fmd_port *usp = fmd_switch_find_port(sw, vcs->upstream_port_id);
+
+	return fmd_pid_managed(ctx) && sw->pbr.owner == FMD_PBR_SELF &&
+	       vppb->vppb_id != 0 && vcs->state == 0x01 &&
+	       !fmd_vcs_ds_es(sw, vcs) && usp && usp->state == FMD_PORT_USP;
+}
+
 json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 			 const char *switch_id, const char *vcs_id, const char *vppb_id)
 {
@@ -3291,10 +3363,232 @@ json_t *fmd_redfish_vppb(struct fmd_ctx *ctx, const char *fabric_id,
 	}
 
 	/*
-	 * No actions: Bind vPPB and Unbind vPPB are reached through
-	 * Connections (POST and DELETE), which is cxl-fmd's mapping.
+	 * Bind vPPB and Unbind vPPB are reached through Connections (POST
+	 * and DELETE), which is cxl-fmd's mapping. A vDSP of a Host ES VCS
+	 * has cxl-fmd's Oem actions #Cxl.BindPID and #Cxl.UnbindPID, which
+	 * bind it to a Downstream ES VCS with Configure PID Binding (5706h),
+	 * when cxl-fmd manages PBR switches (fmd_pid_managed()).
 	 */
+	if (pid_actions_offered(ctx, sw, vcs, vppb))
+		json_object_set_new(result, "Actions", json_pack(
+			"{s:{s:{s:s, s:s}, s:{s:s}}}", "Oem",
+			"#Cxl.BindPID",
+				"target", rf_uri(0, "%s/Actions/Oem/Cxl.BindPID", uri),
+				"@Redfish.ActionInfo",
+				rf_uri(1, "%s/BindPIDActionInfo", uri),
+			"#Cxl.UnbindPID",
+				"target", rf_uri(2, "%s/Actions/Oem/Cxl.UnbindPID", uri)));
 	return result;
+}
+
+/*
+ * The vPPB of the URI's ids, NULL if there is none; its switch and VCS in
+ * @sw and @vcs
+ */
+static struct fmd_vppb *vppb_of(struct fmd_ctx *ctx, const char *fabric_id,
+				const char *switch_id, const char *vcs_id,
+				const char *vppb_id, struct fmd_switch **sw,
+				struct fmd_vcs **vcs)
+{
+	int v = safe_parse_int(vcs_id), b = parse_prefixed_id(vppb_id, "_vppb");
+
+	if (strcmp(fabric_id, "CXL") || v < 0 || v > 0xff || b < 0 || b > 0xff)
+		return NULL;
+	*sw = fmd_topology_find_switch(&ctx->topology, switch_id);
+	*vcs = *sw ? fmd_switch_find_vcs(*sw, (uint8_t)v) : NULL;
+	return *vcs ? fmd_vcs_find_vppb(*vcs, (uint8_t)b) : NULL;
+}
+
+/*
+ * ActionInfo of #Cxl.BindPID -
+ * /redfish/v1/Fabrics/CXL/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}/BindPIDActionInfo
+ *
+ * Served where the action is offered. The Downstream ES VCS is required.
+ * The latency and bandwidth of the path, which go to the Downstream ES in
+ * Configure PID Binding (Table 7-127) "so that CDAT information can be
+ * generated in the Downstream ES" (Section 7.7.12.3), are not: each, its
+ * entry and its base unit, that is left out is computed for the path
+ * (src/pid_bind.c), the latency with --pbr-isl-latency-ns.
+ */
+json_t *fmd_redfish_bind_pid_action_info(struct fmd_ctx *ctx,
+					 const char *fabric_id,
+					 const char *switch_id,
+					 const char *vcs_id, const char *vppb_id)
+{
+	struct fmd_switch *sw;
+	struct fmd_vcs *vcs;
+	struct fmd_vppb *vppb;
+
+	vppb = vppb_of(ctx, fabric_id, switch_id, vcs_id, vppb_id, &sw, &vcs);
+	if (!vppb || !pid_actions_offered(ctx, sw, vcs, vppb))
+		return NULL;
+	return json_pack("{s:s, s:s, s:s, s:s, s:[{s:s, s:b, s:s, s:s},"
+			 " {s:s, s:b, s:s, s:i}, {s:s, s:b, s:s, s:i, s:i},"
+			 " {s:s, s:b, s:s, s:i}, {s:s, s:b, s:s, s:i, s:i}]}",
+		"@odata.id", rf_uri(0, "/redfish/v1/Fabrics/CXL/Switches/%s/VCSs/%s/VPPBs/%s/BindPIDActionInfo",
+				    switch_id, vcs_id, vppb_id),
+		"@odata.type", "#ActionInfo.v1_6_0.ActionInfo",
+		"Id", "BindPIDActionInfo",
+		"Name", "Bind PID Action Info",
+		"Parameters",
+		"Name", "DownstreamVCS", "Required", 1, "DataType", "Object",
+			"ObjectDataType", "#VirtualCXLSwitch.VirtualCXLSwitch",
+		"Name", "LatencyEntryBaseUnit", "Required", 0, "DataType", "Number",
+			"MinimumValue", 0,
+		"Name", "LatencyEntry", "Required", 0, "DataType", "Number",
+			"MinimumValue", 0, "MaximumValue", 0xffff,
+		"Name", "BWEntryBaseUnit", "Required", 0, "DataType", "Number",
+			"MinimumValue", 0,
+		"Name", "BWEntry", "Required", 0, "DataType", "Number",
+			"MinimumValue", 0, "MaximumValue", 0xffff);
+}
+
+/*
+ * The switch and VCS @uri names, a VirtualCXLSwitch of the fabric:
+ * /redfish/v1/Fabrics/CXL/Switches/{sw}/VCSs/{vcs}
+ */
+static struct fmd_switch *vcs_uri(struct fmd_ctx *ctx, const char *uri,
+				  uint8_t *vcs_id)
+{
+	static const char prefix[] = "/redfish/v1/Fabrics/CXL/Switches/";
+	char id[FMD_MAX_ID_LEN];
+	const char *slash;
+	size_t n;
+	int v;
+
+	if (strncmp(uri, prefix, sizeof(prefix) - 1))
+		return NULL;
+	uri += sizeof(prefix) - 1;
+	slash = strstr(uri, "/VCSs/");
+	n = slash ? (size_t)(slash - uri) : 0;
+	if (!n || n >= sizeof(id))
+		return NULL;
+	memcpy(id, uri, n);
+	id[n] = '\0';
+	v = safe_parse_int(slash + 6);
+	if (v < 0 || v > 0xff)
+		return NULL;
+	*vcs_id = (uint8_t)v;
+	return fmd_topology_find_switch(&ctx->topology, id);
+}
+
+/*
+ * The entry @entry and base unit @base of @root, each an integer from 0 to
+ * its maximum, into @val[0] (the base unit) and @val[1]: 1 if neither is
+ * given, 0, or -ENODATA for one given without the other, -EDOM
+ */
+static int pid_param(json_t *root, const char *name, uint64_t max,
+		     uint64_t *val, const char **prop);
+
+static int pid_hmat_param(json_t *root, const char *base, const char *entry,
+			  uint64_t *val, const char **prop)
+{
+	int rc;
+
+	if (!json_object_get(root, base) && !json_object_get(root, entry))
+		return 1;
+	if ((rc = pid_param(root, base, INT64_MAX, &val[0], prop)) ||
+	    (rc = pid_param(root, entry, 0xffff, &val[1], prop)))
+		return rc;
+	return 0;
+}
+
+/* An integer parameter @name of @root from 0 to @max into @val */
+static int pid_param(json_t *root, const char *name, uint64_t max,
+		     uint64_t *val, const char **prop)
+{
+	json_t *j = json_object_get(root, name);
+
+	*prop = name;
+	if (!j)
+		return -ENODATA;
+	if (!json_is_integer(j) || json_integer_value(j) < 0 ||
+	    (uint64_t)json_integer_value(j) > max)
+		return -EDOM;
+	*val = (uint64_t)json_integer_value(j);
+	return 0;
+}
+
+int fmd_redfish_action_pid(struct fmd_ctx *ctx, bool bind,
+			   const char *fabric_id, const char *switch_id,
+			   const char *vcs_id, const char *vppb_id,
+			   const char *body, size_t body_size,
+			   json_t **response, const char **prop, char *why,
+			   size_t len)
+{
+	struct fmd_pid_hmat hmat = { 0 };
+	struct fmd_switch *sw, *des = NULL;
+	struct fmd_task *task = NULL;
+	json_t *root = NULL, *jd;
+	struct fmd_vppb *vppb;
+	struct fmd_vcs *vcs;
+	uint8_t ds_vcs = 0;
+	uint64_t v[4];
+	int rc;
+
+	*response = NULL;
+	*prop = NULL;
+	why[0] = '\0';
+	vppb = vppb_of(ctx, fabric_id, switch_id, vcs_id, vppb_id, &sw, &vcs);
+	if (!vppb)
+		return -ENOENT;
+	if (!pid_actions_offered(ctx, sw, vcs, vppb))
+		return -EPERM;
+
+	/* UnbindPID takes no parameters: the body, if any, is not read */
+	if (bind) {
+		root = json_loadb(body ? body : "", body_size, 0, NULL);
+		if (!root || !json_is_object(root)) {
+			json_decref(root);
+			return -EBADMSG;
+		}
+		*prop = "DownstreamVCS";
+		jd = json_object_get(root, "DownstreamVCS");
+		if (!jd) {
+			rc = -ENODATA;
+			goto out;
+		}
+		jd = json_object_get(jd, "@odata.id");
+		des = json_is_string(jd) ?
+		      vcs_uri(ctx, json_string_value(jd), &ds_vcs) : NULL;
+		if (!des) {
+			rc = -EDOM;
+			goto out;
+		}
+		/* either left out is computed (fmd_pid_task_start()) */
+		rc = pid_hmat_param(root, "LatencyEntryBaseUnit",
+				    "LatencyEntry", &v[0], prop);
+		if (rc < 0)
+			goto out;
+		hmat.lat_unset = rc == 1;
+		rc = pid_hmat_param(root, "BWEntryBaseUnit", "BWEntry", &v[2],
+				    prop);
+		if (rc < 0)
+			goto out;
+		hmat.bw_unset = rc == 1;
+		*prop = NULL;
+		if (!hmat.lat_unset) {
+			hmat.lat_base = v[0];
+			hmat.lat = (uint16_t)v[1];
+		}
+		if (!hmat.bw_unset) {
+			hmat.bw_base = v[2];
+			hmat.bw = (uint16_t)v[3];
+		}
+	}
+
+	rc = fmd_pid_task_start(ctx, bind, sw, vcs->vcs_id, vppb->vppb_id, des,
+				ds_vcs, bind ? &hmat : NULL, &task, why, len);
+	if (rc == -ENOENT) {
+		/* the vPPB is there: the Downstream ES VCS is not */
+		*prop = "DownstreamVCS";
+		rc = -EDOM;
+	}
+	if (rc == FMD_OP_STARTED)
+		*response = fmd_redfish_task(ctx, task->id);
+out:
+	json_decref(root);
+	return rc;
 }
 
 

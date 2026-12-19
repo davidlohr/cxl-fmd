@@ -3271,6 +3271,82 @@ static int parse_host(struct fmd_ctx *ctx, json_t *jhost)
 }
 
 
+/*
+ * The faults of the emulated Configure PID Binding (src/pid_bind.c), the
+ * "pbr_faults" of the file:
+ *
+ *   "pbr_faults": [ { "switch": "sw1", "action": "bind_pid",
+ *                     "rc": "internal_error", "nth": 1 } ]
+ *
+ * The nth (from 1, 1 if not given) Bind ("bind_pid") or Unbind
+ * ("unbind_pid") the switch is asked for is answered rc, one of the return
+ * codes of "bind_result": busy and unsupported at once, the others at once
+ * too, or at the end of the background operation with "bind_time_ms".
+ * Only the PBR switches of this FM's are asked for one.
+ */
+static void parse_pbr_faults(struct fmd_ctx *ctx, json_t *root)
+{
+	json_t *faults = json_object_get(root, "pbr_faults"), *jf;
+	size_t n;
+
+	if (!faults)
+		return;
+	if (!json_is_array(faults)) {
+		load_error("pbr_faults is not an array");
+		return;
+	}
+	json_array_foreach(faults, n, jf) {
+		const char *id, *action;
+		struct fmd_component *c;
+		struct fmd_switch *sw;
+		int64_t nth;
+		int op;
+
+		if (!json_is_object(jf)) {
+			load_error("pbr_faults %zu is not an object", n);
+			continue;
+		}
+		id = json_str_or(jf, "switch", NULL);
+		action = json_str_or(jf, "action", NULL);
+		c = id ? fmd_topology_find(&ctx->topology, id) : NULL;
+		if (!c || c->type != FMD_COMPONENT_SWITCH ||
+		    fmd_to_switch(c)->pbr.owner != FMD_PBR_SELF) {
+			load_error("pbr_faults %zu: switch %s is not a PBR switch "
+				   "of this FM's in the topology", n,
+				   id ? id : "(none)");
+			continue;
+		}
+		sw = fmd_to_switch(c);
+		if (!action || (strcmp(action, "bind_pid") &&
+				strcmp(action, "unbind_pid"))) {
+			load_error("pbr_faults %zu: action \"%s\" is not bind_pid "
+				   "or unbind_pid", n, action ? action : "");
+			continue;
+		}
+		op = strcmp(action, "bind_pid") ? 1 : 0;
+		if (!json_object_get(jf, "rc")) {
+			load_error("pbr_faults %zu: no rc", n);
+			continue;
+		}
+		nth = json_int_or(jf, "nth", 1);
+		if (nth < 1 || nth > INT_MAX) {
+			load_error("pbr_faults %zu: nth %lld is not 1 or more", n,
+				   (long long)nth);
+			continue;
+		}
+		if (sw->mock_npid_faults >= FMD_MOCK_PID_FAULTS) {
+			load_error("pbr_faults %zu: %s has %d already, the most "
+				   "there may be", n, id, FMD_MOCK_PID_FAULTS);
+			continue;
+		}
+		sw->mock_pid_fault[sw->mock_npid_faults].op = (uint8_t)op;
+		sw->mock_pid_fault[sw->mock_npid_faults].nth = (unsigned int)nth;
+		sw->mock_pid_fault[sw->mock_npid_faults].rc =
+			parse_bind_result(jf, "rc");
+		sw->mock_npid_faults++;
+	}
+}
+
 int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 {
 	json_t *root = NULL;
@@ -3344,6 +3420,7 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 
 	/* The links between the switches, when all of them are there */
 	parse_links(root);
+	parse_pbr_faults(ctx, root);
 
 	/* Parse direct-attached devices (no parent_switch) */
 	if (devices && json_is_array(devices)) {

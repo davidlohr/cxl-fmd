@@ -80,6 +80,7 @@ A topology file is a JSON object with the following top-level structure:
 | `hosts` | array | No | Array of host objects (for MHD topologies) |
 | `devices` | array | Yes | Array of CXL device objects (SLD, MLD, or MHD) |
 | `switches` | array | No | Array of CXL switch objects |
+| `pbr_faults` | array | No | Return codes PBR switches answer Configure PID Binding with: see *Configure PID Binding* |
 
 ## Device Configuration
 
@@ -1178,6 +1179,47 @@ in [Redfish-API.md](Redfish-API.md)): its Fabric Port has the
 VCS then has the host of that VCS, and a vPPB bound in it is a Connection
 of that host.
 
+### Configure PID Binding
+
+With `--pbr-manage` and `--state-dir`, `#Cxl.BindPID` and `#Cxl.UnbindPID`
+of a vDSP of a Host ES VCS (see "PID bindings" in
+[Redfish-API.md](Redfish-API.md)) send Configure PID Binding (5706h) to two
+PBR switches of the topology. The mock switch carries each out on what it
+holds: a Bind of a Downstream ES VCS sets its `pid_binding` (the PID, the
+latency and the bandwidth sent), one of a vDSP makes it `"bound_pbr"` with
+the PID sent as its `bound_pbr_id`; an Unbind makes the VCS unbound
+(FFFh) or the vPPB `"unbound"`. With `bind_time_ms` it is done in the
+background, as a bind is, and Busy while another runs. It answers Invalid
+Input, and does nothing, as the PBR simulator of the discovery tests does
+(the mock's choice: Table 7-127 does not say which requests are Invalid
+Input), for an operation other than Bind and Unbind, a VCS the switch has
+not or that is not enabled, and:
+
+- of a Downstream ES VCS, a Bind when it is bound already or to the PID
+  FFFh, an Unbind of a PID it is not bound to;
+- of another VCS, vPPB 0 or a vPPB it has not, a Bind of a vPPB that is
+  not unbound or to the PID FFFh, an Unbind of a vPPB that is not bound to
+  that PID (one bound to a port or an LD included).
+
+`pbr_faults` has a switch answer one of them with a return code instead:
+
+```json
+"pbr_faults": [
+    {"switch": "pbr_sw0", "action": "bind_pid", "rc": "internal_error"},
+    {"switch": "pbr_sw2", "action": "unbind_pid", "rc": "busy", "nth": 2}
+]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `switch` | string | - | A PBR switch of the topology whose primary FM is the `fm` |
+| `action` | string | - | `bind_pid`, a Bind (Operation 000b, Table 7-127), or `unbind_pid`, an Unbind (001b) |
+| `rc` | string | - | A value of `bind_result` (see *Bind and Unbind Outcomes*): `busy` and `unsupported` at once, the others at once too, or at the end of the background operation with `bind_time_ms`; nothing is done |
+| `nth` | integer | 1 | Which of the switch's Binds, or Unbinds, it is, counted from 1 |
+
+A switch has 8 at most. An unknown switch or action, a switch that is not
+the `fm`'s, a missing or unknown `rc` and an `nth` below 1 are errors.
+
 ## Multi-Headed Devices and Switches
 
 A head is a CXL port of a Multi-Headed device, so the device is never on one
@@ -1855,7 +1897,7 @@ The following features are planned for future releases:
 
 - **Dynamic Capacity events**: Simulated host acceptance of pending extents
 - **Event Injection**: Simulate device events and errors
-- **Port-Based Routing (PBR)**: Full PBR fabric topologies. Whose each PBR switch is can be described (*PBR Switches*); so can port PIDs, links between Fabric Ports and the PID binding of a Downstream ES VCS; routing tables cannot yet
+- **Port-Based Routing (PBR)**: Full PBR fabric topologies. Whose each PBR switch is can be described (*PBR Switches*); so can port PIDs, links between Fabric Ports and the PID binding of a Downstream ES VCS, and faults of Configure PID Binding; routing tables cannot yet
 
 ## References
 

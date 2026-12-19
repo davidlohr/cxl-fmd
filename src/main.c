@@ -62,6 +62,7 @@ enum {
 	OPT_FM_PID,
 	OPT_PBR_PIDS,
 	OPT_NO_PBR,
+	OPT_PBR_ISL_LATENCY_NS,
 };
 
 /* Where the lock file is when --lock-file does not say */
@@ -214,6 +215,10 @@ static void print_usage(const char *prog)
 	       "                        0x%03x-0x%03x); the range cannot hold the FM PID\n"
 	       "      --no-pbr          Send no PBR command at all, not even to see\n"
 	       "                        whether a switch is a PBR switch\n"
+	       "      --pbr-isl-latency-ns N\n"
+	       "                        The latency of an Inter-Switch Link, 1 to\n"
+	       "                        1000000 ns, for the latency of a PID binding\n"
+	       "                        that is not given\n"
 	       "  -v, --verbose         Log debug messages too\n"
 	       "  -h, --help            Show this help\n"
 	       "  -V, --version         Show version\n"
@@ -390,6 +395,8 @@ int main(int argc, char *argv[])
 		{"fm-pid",  required_argument, NULL, OPT_FM_PID},
 		{"pbr-pids", required_argument, NULL, OPT_PBR_PIDS},
 		{"no-pbr",  no_argument,       NULL, OPT_NO_PBR},
+		{"pbr-isl-latency-ns", required_argument, NULL,
+		 OPT_PBR_ISL_LATENCY_NS},
 		{"verbose", no_argument,       NULL, 'v'},
 		{"help",    no_argument,       NULL, 'h'},
 		{"version", no_argument,       NULL, 'V'},
@@ -417,6 +424,7 @@ int main(int argc, char *argv[])
 	uint16_t pid_first = FMD_PBR_PID_FIRST;
 	uint16_t pid_last = FMD_PBR_PID_LAST;
 	const char *pbr_pids = NULL;
+	unsigned int isl_latency_ns = 0;
 	int lock_fd = -1;
 	int invalid;
 	long val;
@@ -504,6 +512,14 @@ int main(int argc, char *argv[])
 		case OPT_NO_PBR:
 			pbr_probe = false;
 			break;
+		case OPT_PBR_ISL_LATENCY_NS:
+			if (!parse_long(optarg, 1, 1000000, &val)) {
+				fprintf(stderr, "Invalid ISL latency: %s (1 to "
+					"1000000 ns)\n", optarg);
+				return EXIT_FAILURE;
+			}
+			isl_latency_ns = (unsigned int)val;
+			break;
 		case 'v':
 			verbosity++;
 			break;
@@ -583,6 +599,7 @@ int main(int argc, char *argv[])
 	ctx->config.pbr_manage = pbr_manage && !check_only;
 	ctx->config.pbr_probe = pbr_probe;
 	ctx->config.fm_pid = fm_pid;
+	ctx->config.pbr_isl_latency_ns = isl_latency_ns;
 	ctx->config.pid_first = pid_first;
 	ctx->config.pid_last = pid_last;
 

@@ -1485,17 +1485,61 @@ out:
  * reading and the vUSP by the other ("the USP vPPB, then the DSP vPPBs",
  * Section 7.1.4).
  */
-static int read_bindings(struct fmd_ctx *ctx, struct fmd_switch *sw)
+static int binding_read(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			struct fmd_vcs *vcs, bool *answered)
 {
 	static const char name[] = "Get PID Binding";
+	struct cxlmi_cmd_fmapi_get_pid_binding_req req = { 0 };
+	struct cxlmi_cmd_fmapi_get_pid_binding_rsp rsp;
+	struct cxlmi_tunnel_info tbuf;
+	int rc, r;
+
+	*answered = true;
+	req.target_vcs = vcs->vcs_id;
+	memset(&rsp, 0, sizeof(rsp));
+	errno = 0;	/* see fmd_probe_result() */
+	rc = cxlmi_cmd_fmapi_get_pid_binding(sw->base.ep,
+					     fmd_switch_tunnel(sw, &tbuf),
+					     &req, &rsp);
+	if (rc == CXLMI_RET_BACKGROUND || rc == CXLMI_RET_BUSY) {
+		/*
+		 * Not given: run in the background, with no payload, or not
+		 * run for an operation that is ("Busy: The device is
+		 * currently busy processing a background operation", Table
+		 * 8-208). What it is bound to is not known until it is read.
+		 */
+		fmd_info(ctx, "%s: %s (5705h) of VCS %d is kept back by a "
+			 "background operation (%d): not read, and read again "
+			 "later", sw->base.id, name, vcs->vcs_id, rc);
+		memset(&vcs->pid_binding, 0, sizeof(vcs->pid_binding));
+		return -EAGAIN;
+	}
+	r = read_result(ctx, sw, 0x5705, name, rc);
+	if (r) {
+		*answered = rc >= 0;
+		return r;
+	}
+	vcs->pid_binding = (struct fmd_pid_binding) {
+		.read = true,
+		.pid = rsp.pid & FMD_PID_MASK,
+		.lat_base = rsp.latency_entry_base_unit,
+		.lat = rsp.latency_entry,
+		.bw_base = rsp.bw_entry_base_unit,
+		.bw = rsp.bw_entry,
+	};
+	fmd_dbg(ctx, "%s: VCS %d, a Downstream ES VCS, is bound to the PID "
+		"%03xh", sw->base.id, vcs->vcs_id, vcs->pid_binding.pid);
+	return 0;
+}
+
+static int read_bindings(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
 	int ret = 0;
 
 	for (int i = 0; i < sw->num_vcs; i++) {
-		struct cxlmi_cmd_fmapi_get_pid_binding_req req = { 0 };
-		struct cxlmi_cmd_fmapi_get_pid_binding_rsp rsp;
 		struct fmd_vcs *vcs = &sw->vcs[i];
-		struct cxlmi_tunnel_info tbuf;
-		int rc, r;
+		bool answered;
+		int r;
 
 		if (!fmd_vcs_ds_es(sw, vcs)) {
 			memset(&vcs->pid_binding, 0, sizeof(vcs->pid_binding));
@@ -1505,51 +1549,33 @@ static int read_bindings(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		if (vcs->stale)
 			continue;
 
-		req.target_vcs = vcs->vcs_id;
-		memset(&rsp, 0, sizeof(rsp));
-		errno = 0;	/* see fmd_probe_result() */
-		rc = cxlmi_cmd_fmapi_get_pid_binding(sw->base.ep,
-						fmd_switch_tunnel(sw, &tbuf),
-						&req, &rsp);
-		if (rc == CXLMI_RET_BACKGROUND || rc == CXLMI_RET_BUSY) {
-			/*
-			 * Not given: run in the background, with no payload,
-			 * or not run for an operation that is ("Busy: The
-			 * device is currently busy processing a background
-			 * operation", Table 8-208). What it is bound to is
-			 * not known until it is read.
-			 */
-			fmd_info(ctx, "%s: %s (5705h) of VCS %d is kept back by "
-				 "a background operation (%d): not read, and "
-				 "read again later", sw->base.id, name,
-				 vcs->vcs_id, rc);
-			memset(&vcs->pid_binding, 0, sizeof(vcs->pid_binding));
-			ret = -EAGAIN;
-			continue;
-		}
-		r = read_result(ctx, sw, 0x5705, name, rc);
+		r = binding_read(ctx, sw, vcs, &answered);
 		if (r == -ENOTSUP)
 			return r;
 		if (r) {
 			ret = r;
 			/* no answer at all: the other VCSs are not asked */
-			if (rc < 0)
+			if (!answered)
 				break;
-			continue;
 		}
-		vcs->pid_binding = (struct fmd_pid_binding) {
-			.read = true,
-			.pid = rsp.pid & FMD_PID_MASK,
-			.lat_base = rsp.latency_entry_base_unit,
-			.lat = rsp.latency_entry,
-			.bw_base = rsp.bw_entry_base_unit,
-			.bw = rsp.bw_entry,
-		};
-		fmd_dbg(ctx, "%s: VCS %d, a Downstream ES VCS, is bound to the "
-			"PID %03xh", sw->base.id, vcs->vcs_id,
-			vcs->pid_binding.pid);
 	}
 	return ret;
+}
+
+int fmd_pbr_binding_read(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			 struct fmd_vcs *vcs)
+{
+	bool answered;
+
+	if (!fmd_vcs_ds_es(sw, vcs))
+		return -EINVAL;
+	/* a mock switch's binding is what the file, or an emulated Configure
+	 * PID Binding, made it */
+	if (!sw->base.ep)
+		return vcs->pid_binding.read ? 0 : -EAGAIN;
+	if (!pbr_readable(sw))
+		return -ENOTSUP;
+	return binding_read(ctx, sw, vcs, &answered);
 }
 
 int fmd_pbr_targets_read(struct fmd_ctx *ctx, struct fmd_switch *sw)

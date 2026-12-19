@@ -10940,6 +10940,162 @@ static void test_mock_pbr_links(void)
 	       before);
 }
 
+/* a Configure PID Binding request (Table 7-127) for the mock */
+static struct cxlmi_cmd_fmapi_configure_pid_binding_req
+mock_pid_req(uint8_t op, uint8_t vcs, uint8_t vppb, uint16_t pid)
+{
+	struct cxlmi_cmd_fmapi_configure_pid_binding_req req = { 0 };
+
+	req.operation = op;
+	req.target_vcs = vcs;
+	req.target_vppb = vppb;
+	req.pid = pid;
+	return req;
+}
+
+/*
+ * The mock answers an emulated Configure PID Binding (5706h) Invalid
+ * Input, and does nothing, for what the PBR simulator does
+ * (pid_binding_apply() in tests/pbr-sim.c): a Downstream ES VCS that is
+ * bound already, a PID of FFFh, an Unbind of a PID it is not bound to; a
+ * vDSP that is not unbound, vPPB 0 of a VCS that is no Downstream ES VCS,
+ * an Unbind of a vPPB that is not bound to that PID (one bound to a port
+ * included), and a VCS that is not enabled. And Busy while it carries one
+ * out in the background.
+ */
+static void test_mock_pid_binding(void)
+{
+	static const char topology[] =
+		"{\"fm\": {\"uuid\": \"6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31\","
+		" \"pid\": \"0x001\", \"switch\": \"sw_a\"},"
+		" \"switches\": ["
+		"{\"id\": \"sw_a\", \"vendor_id\": \"0x8086\","
+		" \"device_id\": \"0x0d93\", \"serial_number\": \"0x7f30\","
+		" \"pbr\": {\"owner\": \"self\", \"pid\": \"0x010\"}, \"ports\": ["
+		"{\"port_number\": 1, \"type\": \"upstream\", \"link_status\": \"up\","
+		" \"pids\": [\"0x100\"]},"
+		"{\"port_number\": 2, \"type\": \"upstream\", \"link_status\": \"up\","
+		" \"pids\": [\"0x101\"]},"
+		"{\"port_number\": 4, \"type\": \"fabric\", \"link_status\": \"up\","
+		" \"pids\": [\"0x020\"]}],"
+		" \"vcs\": [{\"vcs_id\": 0, \"upstream_port_id\": 1, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"bound_physical_port\","
+		" \"bound_port_id\": 1},"
+		"{\"vppb_id\": 1, \"binding_status\": \"bound_pbr\","
+		" \"bound_pbr_id\": \"0x021\"},"
+		"{\"vppb_id\": 2, \"binding_status\": \"unbound\"},"
+		"{\"vppb_id\": 3, \"binding_status\": \"bound_physical_port\","
+		" \"bound_port_id\": 2}]},"
+		"{\"vcs_id\": 1, \"state\": 0, \"upstream_port_id\": 2, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"unbound\"},"
+		"{\"vppb_id\": 1, \"binding_status\": \"unbound\"}]}]},"
+		"{\"id\": \"sw_b\", \"vendor_id\": \"0x8086\","
+		" \"device_id\": \"0x0d93\", \"serial_number\": \"0x7f31\","
+		" \"pbr\": {\"owner\": \"self\", \"pid\": \"0x011\","
+		" \"reached_through\": {\"switch\": \"sw_a\", \"port\": 4}},"
+		" \"max_vcs\": 2, \"ports\": ["
+		"{\"port_number\": 6, \"type\": \"fabric\", \"link_status\": \"up\","
+		" \"pids\": [\"0x021\"]}],"
+		" \"vcs\": [{\"vcs_id\": 0, \"upstream_port_id\": 6,"
+		" \"pid_binding\": {\"pid\": \"0x100\"}, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"unbound\"}]},"
+		"{\"vcs_id\": 1, \"upstream_port_id\": 6, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"unbound\"}]}]}],"
+		" \"links\": ["
+		"{\"a\": {\"switch\": \"sw_a\", \"port\": 4},"
+		" \"b\": {\"switch\": \"sw_b\", \"port\": 6}}]}";
+	static const struct {
+		int sw;			/* 0: sw_a, 1: sw_b */
+		uint8_t op, vcs, vppb;
+		uint16_t pid;
+		uint16_t rc;
+	} t[] = {
+		/* the Downstream ES VCS bound already */
+		{ 1, 0, 0, 0, 0x101, CXLMI_RET_INPUT },
+		/* to FFFh */
+		{ 1, 0, 1, 0, 0xfff, CXLMI_RET_INPUT },
+		/* the unbind of a PID it is not bound to, or of none */
+		{ 1, 1, 0, 0, 0x101, CXLMI_RET_INPUT },
+		{ 1, 1, 1, 0, 0x100, CXLMI_RET_INPUT },
+		/* vPPB 0 of a Host ES VCS */
+		{ 0, 0, 0, 0, 0x021, CXLMI_RET_INPUT },
+		/* a vPPB bound already, to a PID or to a port */
+		{ 0, 0, 0, 1, 0x022, CXLMI_RET_INPUT },
+		{ 0, 0, 0, 3, 0x022, CXLMI_RET_INPUT },
+		/* to FFFh */
+		{ 0, 0, 0, 2, 0xfff, CXLMI_RET_INPUT },
+		/* the unbind of another PID, of an unbound vPPB, of a port */
+		{ 0, 1, 0, 1, 0x022, CXLMI_RET_INPUT },
+		{ 0, 1, 0, 2, 0x021, CXLMI_RET_INPUT },
+		{ 0, 1, 0, 3, 0x021, CXLMI_RET_INPUT },
+		/* a VCS that is not enabled */
+		{ 0, 0, 1, 1, 0x021, CXLMI_RET_INPUT },
+		/* what is allowed */
+		{ 1, 0, 1, 0, 0x101, CXLMI_RET_SUCCESS },
+		{ 1, 1, 0, 0, 0x100, CXLMI_RET_SUCCESS },
+		{ 0, 0, 0, 2, 0x021, CXLMI_RET_SUCCESS },
+		{ 0, 1, 0, 1, 0x021, CXLMI_RET_SUCCESS },
+	};
+	char path[] = "/tmp/cxl-fmd-mock-XXXXXX";
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_cmd_fmapi_configure_pid_binding_req req;
+	struct fmd_switch *sw[2];
+	int before = failures, fd = mkstemp(path), rc;
+
+	if (fd < 0 || write(fd, topology, strlen(topology)) !=
+		      (ssize_t)strlen(topology)) {
+		printf("FAIL  cannot write a mock topology\n");
+		exit(1);
+	}
+	close(fd);
+	ctx->config.mock_topology_path = strdup(path);
+	rc = ctx->config.mock_topology_path ? fmd_mock_load(ctx, path) : -1;
+	unlink(path);
+	sw[0] = fmd_topology_find_switch(&ctx->topology, "sw_a");
+	sw[1] = fmd_topology_find_switch(&ctx->topology, "sw_b");
+	CHECK(rc == 0 && sw[0] && sw[1], "the topology is not loaded: %d", rc);
+	if (rc || !sw[0] || !sw[1])
+		goto out;
+
+	for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		struct fmd_switch *s = sw[t[i].sw];
+		struct fmd_vcs before_vcs = s->vcs[t[i].vcs];
+
+		req = mock_pid_req(t[i].op, t[i].vcs, t[i].vppb, t[i].pid);
+		rc = fmd_mock_pid_binding(s, &req);
+		CHECK(rc == t[i].rc, "%zu: %s %s of VCS %d vPPB %d PID %03xh: "
+		      "%d, not %d", i, s->base.id, t[i].op ? "Unbind" : "Bind",
+		      t[i].vcs, t[i].vppb, t[i].pid, rc, t[i].rc);
+		if (t[i].rc != CXLMI_RET_SUCCESS)
+			CHECK(!memcmp(&before_vcs.pid_binding,
+				      &s->vcs[t[i].vcs].pid_binding,
+				      sizeof(before_vcs.pid_binding)) &&
+			      !memcmp(before_vcs.vppbs, s->vcs[t[i].vcs].vppbs,
+				      sizeof(before_vcs.vppbs)),
+			      "%zu: refused, and the VCS changed", i);
+	}
+	CHECK(sw[1]->vcs[1].pid_binding.pid == 0x101 &&
+	      sw[1]->vcs[0].pid_binding.pid == FMD_PID_NONE &&
+	      sw[0]->vcs[0].vppbs[2].binding_status == FMD_VPPB_BOUND_PBR &&
+	      sw[0]->vcs[0].vppbs[2].bound_pbr_id == 0x021 &&
+	      sw[0]->vcs[0].vppbs[1].binding_status == FMD_VPPB_UNBOUND,
+	      "what is allowed is not done");
+
+	/* in the background: Busy for another until it is over */
+	sw[1]->mock_bind_time_ms = 60000;
+	req = mock_pid_req(0, 0, 0, 0x100);
+	rc = fmd_mock_pid_binding(sw[1], &req);
+	CHECK(rc == CXLMI_RET_BACKGROUND, "in the background: %d", rc);
+	req = mock_pid_req(1, 1, 0, 0x101);
+	rc = fmd_mock_pid_binding(sw[1], &req);
+	CHECK(rc == CXLMI_RET_BUSY && sw[1]->vcs[1].pid_binding.pid == 0x101,
+	      "while one runs: %d", rc);
+out:
+	fmd_ctx_free(ctx);
+	report("mock: Configure PID Binding refuses what a switch would",
+	       before);
+}
+
 /*
  * The validator's rules on bindings a real switch may report, which the mock
  * loader cannot load: a vPPB bound to an LD of a head of a Multi-Headed
@@ -33185,6 +33341,1059 @@ next:
 	       "along its path, and the vPPB bound to it resolved", before);
 }
 
+/*
+ * Configure PID Binding (5706h), the two steps of Section 7.7.12.3, on the
+ * fabric of sim_bound() with nothing bound: vPPB 2 of VCS 0 of S0 (Host
+ * ES, Host Edge PID 100h) and VCS 0 of S1 (Downstream ES, Fabric Port PID
+ * 141h). cxl-fmd manages PBR (--pbr-manage) and has a journal.
+ */
+
+/* the @nth (from 1) Configure PID Binding from the @from-th request on */
+static const struct sim_log_entry *pid_entry(const struct sim_fabric *sim,
+					     unsigned int from, unsigned int nth)
+{
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		if (sim->log[i].opcode == 0x5706 && !--nth)
+			return &sim->log[i];
+	}
+	return NULL;
+}
+
+/*
+ * Whether @e is a Configure PID Binding to switch @sw along @path with the
+ * 1Ch bytes of Table 7-127: Operation at 0h (Bits[2:0]), Target VCS at 1h,
+ * Target vPPB at 2h, the PID at 4h (Bits[11:0]), Latency Entry Base Unit at
+ * 8h, Latency Entry at 10h, BW Entry Base Unit at 12h and BW Entry at 1Ah,
+ * the reserved bytes 3h, 6h and 7h zero
+ */
+static bool pid_req_is(const struct sim_log_entry *e, int sw,
+		       const struct fmd_path *path, uint8_t op, uint8_t vcs,
+		       uint8_t vppb, uint16_t pid, uint64_t lat_base,
+		       uint16_t lat, uint64_t bw_base, uint16_t bw)
+{
+	uint8_t want[0x1c] = { 0 };
+
+	want[0x0] = op;
+	want[0x1] = vcs;
+	want[0x2] = vppb;
+	want[0x4] = pid & 0xff;
+	want[0x5] = pid >> 8;
+	for (int i = 0; i < 8; i++) {
+		want[0x08 + i] = lat_base >> (8 * i);
+		want[0x12 + i] = bw_base >> (8 * i);
+	}
+	want[0x10] = lat & 0xff;
+	want[0x11] = lat >> 8;
+	want[0x1a] = bw & 0xff;
+	want[0x1b] = bw >> 8;
+	return e && e->sw == sw && e->matched &&
+	       fmd_path_equal(&e->path, path) && e->payload_size == 0x1c &&
+	       !memcmp(e->payload, want, sizeof(want));
+}
+
+static void pid_req_dump(const char *what, const struct sim_log_entry *e)
+{
+	if (!e) {
+		printf("      %s: none\n", what);
+		return;
+	}
+	printf("      %s: switch %d, %zu bytes:", what, e->sw, e->payload_size);
+	for (size_t i = 0; i < e->payload_size && i < SIM_LOG_PAYLOAD; i++)
+		printf(" %02x", e->payload[i]);
+	printf("\n");
+}
+
+static const struct fmd_pid_hmat sim_hmat = {
+	.lat_base = SIM_BIND_LAT_BASE, .lat = SIM_BIND_LAT,
+	.bw_base = SIM_BIND_BW_BASE, .bw = SIM_BIND_BW,
+};
+
+/* sim_bound() with nothing bound, discovered by a context that manages it */
+static struct sim_fabric *pid_fabric(char *dir, size_t len,
+				     struct fmd_ctx **ctx, struct sim_vcs **hv,
+				     struct sim_vcs **dv, struct fmd_switch **s0,
+				     struct fmd_switch **s1)
+{
+	struct sim_fabric *sim;
+
+	*ctx = claim_ctx(dir, len);
+	sim = sim_bound(new_device(*ctx), hv, dv);
+	(*hv)->vppb[1].status = 0x00;
+	(*hv)->vppb[1].pid = 0;
+	(*dv)->bound_pid = SIM_PID_NONE;
+	(*dv)->lat_base = (*dv)->lat = (*dv)->bw_base = (*dv)->bw = 0;
+	fmd_discover(*ctx);
+	*s0 = crawl_switch(*ctx, 0);
+	*s1 = crawl_switch(*ctx, 1);
+	return sim;
+}
+
+/*
+ * A bind: first to the Downstream ES, the Host Edge PID 100h with the
+ * latency and bandwidth, Target vPPB 0; then to the Host ES, the Fabric
+ * Port PID 141h for vPPB 2, latency and bandwidth 0. Each step has its
+ * record first. Then an unbind: the vDSP first, then the Downstream ES VCS
+ * (Section 7.7.11.4.1), each naming the PID it unbinds.
+ */
+static void test_pid_bind_steps(void)
+{
+	const struct fmd_path none = { 0 };
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256];
+	const struct sim_log_entry *e1, *e2;
+	unsigned int n0;
+	int before = failures, rc;
+
+	sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+	if (!s0 || !s1) {
+		CHECK(0, "the fabric was not discovered");
+		goto out;
+	}
+	n0 = sim->nlog;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && task &&
+	      task->state == FMD_TASK_COMPLETED,
+	      "bind: %d, task state %d: %s", rc, task ? (int)task->state : -1,
+	      why);
+	e1 = pid_entry(sim, n0, 1);
+	e2 = pid_entry(sim, n0, 2);
+	CHECK(pid_req_is(e1, 1, &s1->path, 0, 0, 0, SIM_BIND_HOST_PID,
+			 SIM_BIND_LAT_BASE, SIM_BIND_LAT, SIM_BIND_BW_BASE,
+			 SIM_BIND_BW),
+	      "bind: the first 5706h is not the Downstream ES's");
+	CHECK(pid_req_is(e2, 0, &none, 0, 0, 2, SIM_BIND_FPORT_PID, 0, 0, 0, 0),
+	      "bind: the second 5706h is not the Host ES's");
+	CHECK(!pid_entry(sim, n0, 3), "bind: more than two 5706h");
+	if (failures > before) {
+		pid_req_dump("first", e1);
+		pid_req_dump("second", e2);
+	}
+	CHECK(dv->bound_pid == SIM_BIND_HOST_PID &&
+	      dv->lat_base == SIM_BIND_LAT_BASE && dv->lat == SIM_BIND_LAT &&
+	      dv->bw_base == SIM_BIND_BW_BASE && dv->bw == SIM_BIND_BW &&
+	      hv->vppb[2].status == 0x04 &&
+	      hv->vppb[2].pid == SIM_BIND_FPORT_PID,
+	      "bind: the switches: Downstream ES VCS %03xh, vPPB %02xh %03xh",
+	      dv->bound_pid, hv->vppb[2].status, hv->vppb[2].pid);
+	/* what cxl-fmd reads now */
+	CHECK(s1->vcs[0].pid_binding.read &&
+	      s1->vcs[0].pid_binding.pid == SIM_BIND_HOST_PID &&
+	      s0->vcs[0].vppbs[2].binding_status == FMD_VPPB_BOUND_PBR &&
+	      s0->vcs[0].vppbs[2].bound_pbr_id == SIM_BIND_FPORT_PID,
+	      "bind: not read back");
+	/* a record before each step, both ended */
+	CHECK(journal_count(dir, "\"kind\":\"pid_bind\"") == 2 &&
+	      journal_count(dir, "\"step\":\"first\"") == 1 &&
+	      journal_count(dir, "\"step\":\"second\"") == 1 &&
+	      fmd_journal_open_ops(ctx) == 0,
+	      "bind: %d record(s), %d open",
+	      journal_count(dir, "\"kind\":\"pid_bind\""),
+	      fmd_journal_open_ops(ctx));
+	/* the vPPB is bound now: refused, and nothing sent */
+	n0 = sim->nlog;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == -EINVAL && !pid_entry(sim, n0, 1),
+	      "bind again: %d, %s", rc, why);
+
+	n0 = sim->nlog;
+	rc = fmd_pid_task_start(ctx, false, s0, 0, 2, NULL, 0, NULL, &task,
+				why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && task &&
+	      task->state == FMD_TASK_COMPLETED,
+	      "unbind: %d, task state %d: %s", rc, task ? (int)task->state : -1,
+	      why);
+	e1 = pid_entry(sim, n0, 1);
+	e2 = pid_entry(sim, n0, 2);
+	CHECK(pid_req_is(e1, 0, &none, 1, 0, 2, SIM_BIND_FPORT_PID, 0, 0, 0, 0),
+	      "unbind: the first 5706h is not the Host ES's");
+	CHECK(pid_req_is(e2, 1, &s1->path, 1, 0, 0, SIM_BIND_HOST_PID, 0, 0, 0, 0),
+	      "unbind: the second 5706h is not the Downstream ES's");
+	if (failures > before) {
+		pid_req_dump("first", e1);
+		pid_req_dump("second", e2);
+	}
+	CHECK(dv->bound_pid == SIM_PID_NONE && hv->vppb[2].status == 0x00,
+	      "unbind: the switches: %03xh, %02xh", dv->bound_pid,
+	      hv->vppb[2].status);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PID binding: the two steps of a bind and an unbind on the wire",
+	       before);
+}
+
+/*
+ * The second step fails: the first is undone, with an Unbind of the PID it
+ * bound to the Downstream ES, and the task ends Exception with the return
+ * code of the second. A second step answered Busy is undone too. Without
+ * --pbr-manage nothing is sent.
+ */
+static void test_pid_bind_undo(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		uint16_t want = mode == 1 ? CXLMI_RET_BUSY : CXLMI_RET_INTERNAL;
+		struct fmd_switch *s0, *s1;
+		struct sim_vcs *hv, *dv;
+		struct fmd_task *task = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[256];
+		unsigned int n0;
+		int rc;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "mode %d: the fabric was not discovered", mode);
+			goto next;
+		}
+		n0 = sim->nlog;
+		if (mode == 2) {
+			ctx->config.pbr_manage = false;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			CHECK(rc == -EPERM && !task && !pid_entry(sim, n0, 1) &&
+			      !ctx->tasks,
+			      "no --pbr-manage: %d, %u 5706h", rc,
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL));
+			goto next;
+		}
+		sim_fault(sim, 0, 0x5706, 1, SIM_FAULT_RC, want);
+		rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat,
+					&task, why, sizeof(why));
+		CHECK(rc == FMD_OP_STARTED && task &&
+		      task->state == FMD_TASK_EXCEPTION &&
+		      task->outcome == FMD_TASK_RC && task->rc == want &&
+		      strstr(task->message, "undone"),
+		      "mode %d: %d, state %d, outcome %d, rc %d: %s", mode, rc,
+		      task ? (int)task->state : -1,
+		      task ? (int)task->outcome : -1, task ? task->rc : -1,
+		      task ? task->message : why);
+		CHECK(pid_req_is(pid_entry(sim, n0, 1), 1, &s1->path, 0, 0, 0,
+				 SIM_BIND_HOST_PID, SIM_BIND_LAT_BASE,
+				 SIM_BIND_LAT, SIM_BIND_BW_BASE, SIM_BIND_BW) &&
+		      pid_entry(sim, n0, 2) && pid_entry(sim, n0, 2)->sw == 0 &&
+		      pid_req_is(pid_entry(sim, n0, 3), 1, &s1->path, 1, 0, 0,
+				 SIM_BIND_HOST_PID, 0, 0, 0, 0) &&
+		      !pid_entry(sim, n0, 4),
+		      "mode %d: not bind, bind, unbind of the first step", mode);
+		CHECK(dv->bound_pid == SIM_PID_NONE && hv->vppb[2].status == 0 &&
+		      s1->vcs[0].pid_binding.pid == FMD_PID_NONE,
+		      "mode %d: left %03xh, %02xh", mode, dv->bound_pid,
+		      hv->vppb[2].status);
+		CHECK(journal_count(dir, "\"step\":\"undo\"") == 1 &&
+		      fmd_journal_open_ops(ctx) == 0,
+		      "mode %d: %d undo record(s), %d open", mode,
+		      journal_count(dir, "\"step\":\"undo\""),
+		      fmd_journal_open_ops(ctx));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: a second step that fails is undone", before);
+}
+
+/*
+ * Both switches run Configure PID Binding in the background: each step is
+ * answered Background Command Started, and its end is read with
+ * Background Operation Status (0002h) along the switch's path.
+ */
+static void test_pid_bind_background(void)
+{
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256];
+	unsigned int n0;
+	int before = failures, rc, polls = 0;
+
+	sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+	if (!s0 || !s1) {
+		CHECK(0, "the fabric was not discovered");
+		goto out;
+	}
+	sim->sw[0].pid_bg = sim->sw[1].pid_bg = true;
+	n0 = sim->nlog;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && task && task->state == FMD_TASK_RUNNING &&
+	      dv->bound_pid == SIM_PID_NONE && pid_entry(sim, n0, 1) &&
+	      !pid_entry(sim, n0, 2) && fmd_journal_open_ops(ctx) == 1,
+	      "started: %d, state %d: %s", rc, task ? (int)task->state : -1,
+	      why);
+	while (task && task->state == FMD_TASK_RUNNING && polls++ < 20)
+		fmd_tasks_poll(ctx);
+	CHECK(task && task->state == FMD_TASK_COMPLETED &&
+	      task->percent == 100 && dv->bound_pid == SIM_BIND_HOST_PID &&
+	      hv->vppb[2].status == 0x04,
+	      "after %d poll(s): state %d: %s", polls,
+	      task ? (int)task->state : -1, task ? task->message : "");
+	CHECK(crawl_count(sim, n0, 1, 0x0002, &s1->path) >= 2 &&
+	      crawl_count(sim, n0, 0, 0x0002, NULL) >= 2 &&
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) == 2,
+	      "%u 0002h to the Downstream ES along its path, %u to the Host "
+	      "ES, %u 5706h", crawl_count(sim, n0, 1, 0x0002, &s1->path),
+	      crawl_count(sim, n0, 0, 0x0002, NULL),
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL));
+	CHECK(fmd_journal_open_ops(ctx) == 0, "%d open",
+	      fmd_journal_open_ops(ctx));
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PID binding: steps that run in the background", before);
+}
+
+/* poll the tasks until @task is no longer Running, at most @max times */
+static int pid_poll(struct fmd_ctx *ctx, struct fmd_task *task, int max)
+{
+	int polls = 0;
+
+	while (task && task->state == FMD_TASK_RUNNING && polls++ < max)
+		fmd_tasks_poll(ctx);
+	return polls;
+}
+
+/*
+ * A step whose answer is not had is not judged on what the switch reads
+ * while the switch may still be carrying it out in the background: it is
+ * followed with Background Operation Status (0002h) first.
+ *
+ *  - mode 0: the second step runs in the background, and three 0002h in a
+ *    row are lost: the switch is asked again, and the task completes.
+ *  - mode 1: five are lost: what the switch did is not known. Nothing is
+ *    undone, and the record of the step stays open.
+ *  - mode 2: the reply to the second step, which started it in the
+ *    background, is lost: 0002h follows it, and the task completes.
+ *  - mode 3: the second step is lost before the switch has it: 0002h has
+ *    nothing under way, the vDSP is not bound, and the first step is
+ *    undone.
+ *  - mode 4: the reply to the first step, which started it in the
+ *    background, is lost: the task runs, and completes.
+ */
+static void test_pid_bind_unanswered(void)
+{
+	static const struct {
+		enum fmd_task_state state;
+		unsigned int pid_cmds;
+		int open;
+	} want[5] = {
+		{ FMD_TASK_COMPLETED, 2, 0 }, { FMD_TASK_EXCEPTION, 2, 1 },
+		{ FMD_TASK_COMPLETED, 2, 0 }, { FMD_TASK_EXCEPTION, 3, 0 },
+		{ FMD_TASK_COMPLETED, 2, 0 },
+	};
+	int before = failures;
+
+	for (int mode = 0; mode < 5; mode++) {
+		struct fmd_switch *s0, *s1;
+		struct sim_vcs *hv, *dv;
+		struct fmd_task *task = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[256];
+		unsigned int n0;
+		int rc;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "mode %d: the fabric was not discovered", mode);
+			goto next;
+		}
+		switch (mode) {
+		case 0:
+		case 1:
+			sim->sw[0].pid_bg = true;
+			for (unsigned int n = 1; n <= (mode ? 5u : 3u); n++)
+				sim_fault(sim, 0, 0x0002, n, SIM_FAULT_DROP, 0);
+			break;
+		case 2:
+			sim->sw[0].pid_bg = true;
+			sim_fault(sim, 0, 0x5706, 1, SIM_FAULT_DROP_REPLY, 0);
+			break;
+		case 3:
+			sim_fault(sim, 0, 0x5706, 1, SIM_FAULT_DROP, 0);
+			break;
+		case 4:
+			sim->sw[1].pid_bg = true;
+			sim_fault(sim, 1, 0x5706, 1, SIM_FAULT_DROP_REPLY, 0);
+			break;
+		}
+		n0 = sim->nlog;
+		rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat,
+					&task, why, sizeof(why));
+		CHECK(rc == FMD_OP_STARTED && task, "mode %d: %d: %s", mode,
+		      rc, why);
+		pid_poll(ctx, task, 30);
+		CHECK(task && task->state == want[mode].state &&
+		      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) ==
+		      want[mode].pid_cmds &&
+		      fmd_journal_open_ops(ctx) == want[mode].open,
+		      "mode %d: state %d, %u 5706h, %d open: %s", mode,
+		      task ? (int)task->state : -1,
+		      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+		      fmd_journal_open_ops(ctx), task ? task->message : why);
+		if (want[mode].state == FMD_TASK_COMPLETED)
+			CHECK(dv->bound_pid == SIM_BIND_HOST_PID &&
+			      hv->vppb[2].status == 0x04,
+			      "mode %d: the switches: %03xh, %02xh", mode,
+			      dv->bound_pid, hv->vppb[2].status);
+		if (mode == 1)
+			CHECK(task && task->outcome == FMD_TASK_UNKNOWN &&
+			      dv->bound_pid == SIM_BIND_HOST_PID,
+			      "mode 1: outcome %d, the Downstream ES VCS %03xh",
+			      task ? (int)task->outcome : -1, dv->bound_pid);
+		if (mode == 3)
+			CHECK(task && strstr(task->message, "undone") &&
+			      dv->bound_pid == SIM_PID_NONE &&
+			      hv->vppb[2].status == 0x00,
+			      "mode 3: %s; the switches: %03xh, %02xh",
+			      task ? task->message : "", dv->bound_pid,
+			      hv->vppb[2].status);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: a step with no answer is followed until the "
+	       "switch is done with it", before);
+}
+
+/*
+ * Nothing is sent to a switch that is no longer a PBR switch this FM
+ * reaches once a task has started: what the task did is then not known,
+ * and its record stays open.
+ *
+ *  - mode 0: the Downstream ES is not reached once the first step is
+ *    done, and the second (in the background) fails: the first is not
+ *    undone, as that would be sent to it.
+ *  - mode 1: the Host ES is not reached while the second step runs in
+ *    the background: it is asked nothing more, neither 0002h nor 5200h.
+ *  - mode 2: the Downstream ES is another FM's once the first step is
+ *    done: when the second is, it is not read (5705h) to see that the
+ *    binding is made.
+ *  - mode 3: an unbind, the Host ES not reached once its step, the
+ *    first, is done: when the second is, the Host ES is not read (5200h)
+ *    to see that the vDSP is unbound.
+ */
+static void test_pid_bind_unreachable(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 4; mode++) {
+		struct fmd_switch *s0, *s1, *gone;
+		struct sim_vcs *hv, *dv;
+		struct fmd_task *task = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[256];
+		unsigned int n0;
+		int rc, g;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "mode %d: the fabric was not discovered", mode);
+			goto next;
+		}
+		g = mode == 1 || mode == 3 ? 0 : 1;
+		gone = g ? s1 : s0;
+		if (mode == 3) {
+			/* bound at once first; the unbind's second step, to
+			 * the Downstream ES, runs in the background */
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			CHECK(rc == FMD_OP_STARTED && task &&
+			      task->state == FMD_TASK_COMPLETED,
+			      "mode 3: bind %d: %s", rc, why);
+			sim->sw[1].pid_bg = true;
+			task = NULL;
+		} else {
+			sim->sw[0].pid_bg = true;
+		}
+		/* the vDSP is bound already, which the second step finds */
+		if (mode == 0) {
+			hv->vppb[2].status = 0x04;
+			hv->vppb[2].pid = 0x0222;
+		}
+		rc = fmd_pid_task_start(ctx, mode != 3, s0, 0, 2, s1, 0,
+					&sim_hmat, &task, why, sizeof(why));
+		CHECK(rc == FMD_OP_STARTED && task &&
+		      task->state == FMD_TASK_RUNNING,
+		      "mode %d: %d, state %d: %s", mode, rc,
+		      task ? (int)task->state : -1, why);
+		if (mode == 2)
+			gone->pbr.owner = FMD_PBR_OTHER;
+		else
+			gone->pbr.unreachable = true;
+		n0 = sim->nlog;
+		pid_poll(ctx, task, 30);
+		CHECK(task && task->state == FMD_TASK_EXCEPTION &&
+		      task->outcome == FMD_TASK_UNKNOWN &&
+		      fmd_journal_open_ops(ctx) == 1,
+		      "mode %d: state %d, outcome %d, %d open: %s", mode,
+		      task ? (int)task->state : -1,
+		      task ? (int)task->outcome : -1,
+		      fmd_journal_open_ops(ctx), task ? task->message : "");
+		CHECK(!crawl_count(sim, n0, g, 0x5706, NULL) &&
+		      !crawl_count(sim, n0, g, 0x5200, NULL) &&
+		      !crawl_count(sim, n0, g, 0x5705, NULL) &&
+		      !crawl_count(sim, n0, g, 0x0002, NULL),
+		      "mode %d: to switch %d after: 5706h %u, 5200h %u, 5705h "
+		      "%u, 0002h %u", mode, g,
+		      crawl_count(sim, n0, g, 0x5706, NULL),
+		      crawl_count(sim, n0, g, 0x5200, NULL),
+		      crawl_count(sim, n0, g, 0x5705, NULL),
+		      crawl_count(sim, n0, g, 0x0002, NULL));
+		/* the first step stands, not undone */
+		if (mode == 0 || mode == 2)
+			CHECK(dv->bound_pid == SIM_BIND_HOST_PID,
+			      "mode %d: the Downstream ES VCS %03xh", mode,
+			      dv->bound_pid);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: nothing is sent to a switch no longer reached",
+	       before);
+}
+
+/*
+ * Half a binding, the first step of a bind whose second did not happen,
+ * is finished: the Downstream ES VCS that reads the Host PID already is
+ * sent nothing, and only the Host ES step is.
+ *
+ *  - mode 0: the second step succeeds: Completed, one 5706h.
+ *  - mode 1: the second step is refused at once: no task, and the half
+ *    that was there stays (it is not the task's to undo).
+ *  - mode 2: the second step fails in the background: Exception, and the
+ *    half that was there stays.
+ */
+static void test_pid_bind_half(void)
+{
+	const struct fmd_path none = { 0 };
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct fmd_switch *s0, *s1;
+		struct sim_vcs *hv, *dv;
+		struct fmd_task *task = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[256];
+		unsigned int n0;
+		int rc;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "mode %d: the fabric was not discovered", mode);
+			goto next;
+		}
+		dv->bound_pid = SIM_BIND_HOST_PID;
+		CHECK(!fmd_pbr_binding_read(ctx, s1, &s1->vcs[0]) &&
+		      s1->vcs[0].pid_binding.pid == SIM_BIND_HOST_PID,
+		      "mode %d: the half binding is not read", mode);
+		if (mode == 1)
+			sim_fault(sim, 0, 0x5706, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INTERNAL);
+		if (mode == 2) {
+			sim->sw[0].pid_bg = true;
+			hv->vppb[2].status = 0x04;
+			hv->vppb[2].pid = 0x0222;
+		}
+		n0 = sim->nlog;
+		rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat,
+					&task, why, sizeof(why));
+		pid_poll(ctx, task, 30);
+		CHECK(pid_req_is(pid_entry(sim, n0, 1), 0, &none, 0, 0, 2,
+				 SIM_BIND_FPORT_PID, 0, 0, 0, 0) &&
+		      !pid_entry(sim, n0, 2),
+		      "mode %d: not one 5706h, to the Host ES: %u", mode,
+		      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL));
+		CHECK(dv->bound_pid == SIM_BIND_HOST_PID,
+		      "mode %d: the Downstream ES VCS %03xh", mode,
+		      dv->bound_pid);
+		CHECK(journal_count(dir, "\"step\":\"first\"") == 0 &&
+		      journal_count(dir, "\"step\":\"second\"") == 1 &&
+		      fmd_journal_open_ops(ctx) == 0,
+		      "mode %d: %d first, %d second record(s), %d open", mode,
+		      journal_count(dir, "\"step\":\"first\""),
+		      journal_count(dir, "\"step\":\"second\""),
+		      fmd_journal_open_ops(ctx));
+		switch (mode) {
+		case 0:
+			CHECK(rc == FMD_OP_STARTED && task &&
+			      task->state == FMD_TASK_COMPLETED &&
+			      hv->vppb[2].status == 0x04,
+			      "mode 0: %d, state %d: %s", rc,
+			      task ? (int)task->state : -1,
+			      task ? task->message : why);
+			break;
+		case 1:
+			CHECK(rc == -EIO && !task && !ctx->tasks,
+			      "mode 1: %d: %s", rc, why);
+			break;
+		case 2:
+			CHECK(rc == FMD_OP_STARTED && task &&
+			      task->state == FMD_TASK_EXCEPTION &&
+			      task->outcome == FMD_TASK_RC &&
+			      task->rc == CXLMI_RET_INPUT &&
+			      strstr(task->message, "before the task"),
+			      "mode 2: %d, state %d, outcome %d, rc %d: %s", rc,
+			      task ? (int)task->state : -1,
+			      task ? (int)task->outcome : -1,
+			      task ? task->rc : -1,
+			      task ? task->message : why);
+			break;
+		}
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: half a binding is finished, and never undone",
+	       before);
+}
+
+/*
+ * What a switch answers that is not the end of a step:
+ *
+ *  - mode 0: Retry Required once: sent again, and the task completes.
+ *  - mode 1: Retry Required twice: -EAGAIN, no task.
+ *  - mode 2: the background operation of the second step ends Success,
+ *    and the vDSP does not read the binding (the switch has carried out
+ *    another): Exception, the first step undone.
+ *  - mode 3: a second bind of the vPPB while the first runs in the
+ *    background: -EBUSY, nothing sent.
+ */
+static void test_pid_bind_answers(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 4; mode++) {
+		struct fmd_switch *s0, *s1;
+		struct sim_vcs *hv, *dv;
+		struct fmd_task *task = NULL, *again = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[256];
+		unsigned int n0;
+		int rc;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "mode %d: the fabric was not discovered", mode);
+			goto next;
+		}
+		if (mode <= 1)
+			for (unsigned int n = 1; n <= (unsigned int)mode + 1; n++)
+				sim_fault(sim, 1, 0x5706, n, SIM_FAULT_RC,
+					  CXLMI_RET_RETRY);
+		if (mode == 2)
+			sim->sw[0].pid_bg = true;
+		if (mode == 3)
+			sim->sw[1].pid_bg = true;
+		n0 = sim->nlog;
+		rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat,
+					&task, why, sizeof(why));
+		switch (mode) {
+		case 0:
+			CHECK(rc == FMD_OP_STARTED && task &&
+			      task->state == FMD_TASK_COMPLETED &&
+			      crawl_count(sim, n0, 1, 0x5706, NULL) == 2 &&
+			      crawl_count(sim, n0, 0, 0x5706, NULL) == 1,
+			      "mode 0: %d, state %d, %u and %u 5706h: %s", rc,
+			      task ? (int)task->state : -1,
+			      crawl_count(sim, n0, 1, 0x5706, NULL),
+			      crawl_count(sim, n0, 0, 0x5706, NULL), why);
+			break;
+		case 1:
+			CHECK(rc == -EAGAIN && !task && !ctx->tasks &&
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) == 2 &&
+			      fmd_journal_open_ops(ctx) == 0,
+			      "mode 1: %d, %u 5706h: %s", rc,
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL), why);
+			break;
+		case 2:
+			CHECK(rc == FMD_OP_STARTED && task &&
+			      task->state == FMD_TASK_RUNNING,
+			      "mode 2: %d: %s", rc, why);
+			/* the switch carries out a bind to another PID */
+			sim->sw[0].bg.req[0x4] = 0x42;
+			sim->sw[0].bg.req[0x5] = 0x01;
+			pid_poll(ctx, task, 30);
+			CHECK(task && task->state == FMD_TASK_EXCEPTION &&
+			      strstr(task->message, "undone") &&
+			      dv->bound_pid == SIM_PID_NONE &&
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) == 3,
+			      "mode 2: state %d, %u 5706h: %s",
+			      task ? (int)task->state : -1,
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+			      task ? task->message : "");
+			break;
+		case 3:
+			CHECK(rc == FMD_OP_STARTED && task &&
+			      task->state == FMD_TASK_RUNNING,
+			      "mode 3: %d: %s", rc, why);
+			n0 = sim->nlog;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &again, why,
+						sizeof(why));
+			CHECK(rc == -EBUSY && !again &&
+			      !crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) &&
+			      fmd_journal_open_ops(ctx) == 1,
+			      "mode 3: %d, %u 5706h: %s", rc,
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL), why);
+			break;
+		}
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: Retry Required, a background operation that is "
+	       "not the step's, and a second bind while one runs", before);
+}
+
+/*
+ * The latency and bandwidth of a bind that are not given are computed for
+ * the path: one ISL, x16 at 64.0 GT/s (Current Link Speed 6h, as the
+ * simulator answers 5101h), so 128000 MB/s, an entry of 12800 in a base
+ * unit of 10 MB/s; the latency the ISL count times --pbr-isl-latency-ns,
+ * in picoseconds, in the least base unit of 1000 ps times a power of 10
+ * whose entry fits 16 bits. Without the option, a bind whose latency is
+ * not given is refused, and nothing is sent.
+ */
+static void test_pid_bind_hmat(void)
+{
+	static const struct {
+		unsigned int ns;	/* --pbr-isl-latency-ns, 0 none */
+		bool lat_given;
+		uint64_t lat_base;
+		uint16_t lat;
+	} t[] = {
+		{ 250, false, 1000, 250 },
+		{ 1000000, false, 100000, 10000 },
+		{ 0, true, SIM_BIND_LAT_BASE, SIM_BIND_LAT },
+		{ 0, false, 0, 0 },
+	};
+	int before = failures;
+
+	for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		struct fmd_pid_hmat hmat = {
+			.lat_base = SIM_BIND_LAT_BASE, .lat = SIM_BIND_LAT,
+			.lat_unset = !t[i].lat_given, .bw_unset = true,
+		};
+		struct fmd_switch *s0, *s1;
+		struct sim_vcs *hv, *dv;
+		struct fmd_task *task = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[256];
+		unsigned int n0;
+		int rc;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "%zu: the fabric was not discovered", i);
+			goto next;
+		}
+		ctx->config.pbr_isl_latency_ns = t[i].ns;
+		n0 = sim->nlog;
+		rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &hmat,
+					&task, why, sizeof(why));
+		if (!t[i].ns && !t[i].lat_given) {
+			CHECK(rc == -EINVAL && !task &&
+			      strstr(why, "--pbr-isl-latency-ns") &&
+			      !crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+			      "%zu: %d, %u 5706h: %s", i, rc,
+			      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL), why);
+			goto next;
+		}
+		CHECK(rc == FMD_OP_STARTED && task &&
+		      task->state == FMD_TASK_COMPLETED,
+		      "%zu: %d, state %d: %s", i, rc,
+		      task ? (int)task->state : -1, why);
+		CHECK(pid_req_is(pid_entry(sim, n0, 1), 1, &s1->path, 0, 0, 0,
+				 SIM_BIND_HOST_PID, t[i].lat_base, t[i].lat,
+				 10, 12800),
+		      "%zu: the first 5706h is not with the latency and "
+		      "bandwidth computed", i);
+		if (failures > before)
+			pid_req_dump("first", pid_entry(sim, n0, 1));
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: the latency and bandwidth of the path, computed",
+	       before);
+}
+
+/*
+ * cxl-fmd stops with a step of a bind under way; at the next start the
+ * record ends on what both switches read: "done" if both are bound,
+ * "failed" if neither is, "partial" if only the Downstream ES VCS is
+ * (the second step did not happen). Nothing is sent but reads. A switch
+ * that cannot be read keeps the record.
+ */
+enum pid_left {
+	PID_LEFT_BOTH, PID_LEFT_NONE, PID_LEFT_HALF, PID_LEFT_UNREAD,
+	/* at the start, the Host ES is not reached, or the Downstream ES is
+	 * another FM's: the record is kept, and nothing is sent to either */
+	PID_LEFT_HES_GONE, PID_LEFT_DES_OTHER,
+};
+
+static void journal_pid(enum pid_left left)
+{
+	static const char *const want[] = {
+		[PID_LEFT_BOTH] = ": done", [PID_LEFT_NONE] = ": failed",
+		[PID_LEFT_HALF] = ": partial", [PID_LEFT_UNREAD] = NULL,
+		[PID_LEFT_HES_GONE] = NULL, [PID_LEFT_DES_OTHER] = NULL,
+	};
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256], log[8192], text[16384];
+	unsigned int n0;
+	int rc;
+
+	sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+	if (!s0 || !s1) {
+		CHECK(0, "left %d: the fabric was not discovered", left);
+		goto out;
+	}
+	sim->sw[1].pid_bg = true;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && fmd_journal_open_ops(ctx) == 1,
+	      "left %d: %d, %d open: %s", left, rc, fmd_journal_open_ops(ctx),
+	      why);
+	/* cxl-fmd stops */
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+
+	ctx = pbr_journal_ctx(dir);
+	ctx->config.pbr_manage = true;
+	sim = sim_bound(new_device(ctx), &hv, &dv);
+	hv->vppb[1].status = 0x00;
+	hv->vppb[1].pid = 0;
+	if (left == PID_LEFT_NONE) {
+		dv->bound_pid = SIM_PID_NONE;
+		dv->lat_base = dv->lat = dv->bw_base = dv->bw = 0;
+	} else {
+		hv->vppb[2].status = left == PID_LEFT_HALF ? 0x00 : 0x04;
+		hv->vppb[2].pid = left == PID_LEFT_HALF ? 0 : SIM_BIND_FPORT_PID;
+	}
+	fmd_discover(ctx);
+	if (left == PID_LEFT_UNREAD)
+		sim_fault(sim, 1, 0x5705, 1, SIM_FAULT_RC, CXLMI_RET_INTERNAL);
+	if (left == PID_LEFT_HES_GONE && crawl_switch(ctx, 0))
+		crawl_switch(ctx, 0)->pbr.unreachable = true;
+	if (left == PID_LEFT_DES_OTHER && crawl_switch(ctx, 1))
+		crawl_switch(ctx, 1)->pbr.owner = FMD_PBR_OTHER;
+	n0 = sim->nlog;
+	recover_logged(ctx, log, sizeof(log));
+	journal_size(dir, text, sizeof(text));
+	CHECK(!crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+	      "left %d: %u 5706h sent at the start", left,
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL));
+	if (left >= PID_LEFT_HES_GONE)
+		CHECK(!crawl_count(sim, n0, SIM_ANY, 0x5200, NULL) &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x5705, NULL),
+		      "left %d: %u 5200h and %u 5705h sent at the start", left,
+		      crawl_count(sim, n0, SIM_ANY, 0x5200, NULL),
+		      crawl_count(sim, n0, SIM_ANY, 0x5705, NULL));
+	if (want[left]) {
+		CHECK(fmd_journal_open_ops(ctx) == 0 && !strstr(text, "pid_bind"),
+		      "left %d: %d open", left, fmd_journal_open_ops(ctx));
+		CHECK(strstr(log, want[left]),
+		      "left %d: no \"%s\" in what is logged: %s", left,
+		      want[left], log);
+	} else {
+		CHECK(fmd_journal_open_ops(ctx) == 1 &&
+		      strstr(text, "\"kind\":\"pid_bind\"") &&
+		      strstr(log, "kept for the next start"),
+		      "left %d: %d open: %s", left, fmd_journal_open_ops(ctx),
+		      log);
+	}
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
+static void test_pid_bind_journal(void)
+{
+	int before = failures;
+
+	journal_pid(PID_LEFT_BOTH);
+	journal_pid(PID_LEFT_NONE);
+	journal_pid(PID_LEFT_HALF);
+	journal_pid(PID_LEFT_UNREAD);
+	journal_pid(PID_LEFT_HES_GONE);
+	journal_pid(PID_LEFT_DES_OTHER);
+	report("PID binding: a step under way at a stop ends on what is read",
+	       before);
+}
+
+/*
+ * The bind rule: what may not be bound to what is refused before anything
+ * is sent
+ */
+static void test_pid_bind_rule(void)
+{
+	int before = failures;
+
+	/* what each mode is refused for, after mode 5 */
+	static const char *const reason[] = {
+		"which it would share", "could not be told apart",
+		"which has not the PID", "are not routed",
+		"is not read",
+	};
+
+	for (int mode = 0; mode < 11; mode++) {
+		struct fmd_switch *s0, *s1;
+		struct sim_vcs *hv, *dv, *v1;
+		struct fmd_task *task = NULL;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		struct fmd_port *p4;
+		char dir[64], why[256];
+		int want = -EINVAL, rc = 0;
+		unsigned int n0;
+
+		sim = pid_fabric(dir, sizeof(dir), &ctx, &hv, &dv, &s0, &s1);
+		if (!s0 || !s1) {
+			CHECK(0, "mode %d: the fabric was not discovered", mode);
+			goto next;
+		}
+		n0 = sim->nlog;
+		switch (mode) {
+		case 0:	/* vPPB 0, the vUSP */
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 0, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 1:	/* a Downstream ES VCS on the same switch */
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s0, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 2:	/* the Host ES VCS in place of a Downstream ES VCS */
+			rc = fmd_pid_task_start(ctx, true, s1, 0, 1, s0, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 3:	/* a Downstream ES VCS bound to another PID */
+			s1->vcs[0].pid_binding.pid = 0x222;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 4:	/* no such vPPB */
+			want = -ENOENT;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 7, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 5:	/* an unbind of a vPPB that is not bound */
+			rc = fmd_pid_task_start(ctx, false, s0, 0, 2, NULL, 0,
+						NULL, &task, why, sizeof(why));
+			break;
+		case 6:	/* another vPPB of the VCS bound to the same PID */
+			s0->vcs[0].vppbs[1].binding_status = FMD_VPPB_BOUND_PBR;
+			s0->vcs[0].vppbs[1].bound_pbr_id = SIM_BIND_FPORT_PID;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 7:	/* another Downstream ES VCS on the Fabric Port,
+			 * bound to the Host PID */
+			v1 = sim_add_vcs(sim, 1, 1, 4, 2);
+			if (v1)
+				v1->bound_pid = SIM_BIND_HOST_PID;
+			fmd_switch_rediscover(ctx, s1);
+			n0 = sim->nlog;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 8:	/* a second ISL, port 4 of the first to port 5 of
+			 * the second, which has a PID of its own, 142h: the
+			 * tree takes it, and the second sends the Host PID
+			 * out port 5, which has not 141h, the PID of port 4,
+			 * the Fabric Port of VCS 0 */
+			sim_free(sim);
+			fmd_ctx_free(ctx);
+			journal_rmdir(dir);
+			ctx = claim_ctx(dir, sizeof(dir));
+			sim = sim_bound(new_device(ctx), &hv, &dv);
+			hv->vppb[1].status = 0x00;
+			hv->vppb[1].pid = 0;
+			dv->bound_pid = SIM_PID_NONE;
+			sim_link(sim, 0, 4, 1, 5);
+			sim_port_pid(sim, 1, 5, 0x142);
+			fmd_discover(ctx);
+			s0 = crawl_switch(ctx, 0);
+			s1 = crawl_switch(ctx, 1);
+			if (!s0 || !s1) {
+				CHECK(0, "mode 8: the fabric was not discovered");
+				goto next;
+			}
+			n0 = sim->nlog;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 9:	/* the link is no ISL: what port 4 of the second
+			 * received is not valid, and nothing is routed */
+			p4 = fmd_switch_find_port(s1, 4);
+			if (p4)
+				p4->lp.valid = false;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		case 10: /* the binding of the Downstream ES VCS is not read */
+			s1->vcs[0].pid_binding.read = false;
+			rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0,
+						&sim_hmat, &task, why,
+						sizeof(why));
+			break;
+		}
+		CHECK(rc == want && !task && !ctx->tasks &&
+		      !crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) &&
+		      fmd_journal_open_ops(ctx) == 0,
+		      "mode %d: %d (not %d), %u 5706h: %s", mode, rc, want,
+		      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL), why);
+		if (mode > 5)
+			CHECK(strstr(why, reason[mode - 6]),
+			      "mode %d: refused for another reason: %s", mode,
+			      why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PID binding: the bind rule refuses before anything is sent",
+	       before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -33256,6 +34465,16 @@ static void test_pbr_sim(void)
 	test_drt_sync_foreign();
 	test_sim_bindings();
 	test_binding_fabric();
+	test_pid_bind_steps();
+	test_pid_bind_undo();
+	test_pid_bind_background();
+	test_pid_bind_unanswered();
+	test_pid_bind_unreachable();
+	test_pid_bind_half();
+	test_pid_bind_answers();
+	test_pid_bind_hmat();
+	test_pid_bind_journal();
+	test_pid_bind_rule();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 
@@ -34940,6 +36159,7 @@ int main(int argc, char **argv)
 	test_mock_fabric_port();
 	test_mock_fm_identity();
 	test_mock_pbr_links();
+	test_mock_pid_binding();
 	test_pbr_ds_es_host();
 	test_mock_ds_es_host();
 	test_overcount_switch();

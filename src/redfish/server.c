@@ -952,6 +952,10 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}",
 		  fmd_redfish_vppb(ctx, params[0], params[1], params[2], params[3]));
 
+	GET_ROUTE("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}/BindPIDActionInfo",
+		  fmd_redfish_bind_pid_action_info(ctx, params[0], params[1],
+						   params[2], params[3]));
+
 	GET_ROUTE("/redfish/v1/Fabrics/{id}/Endpoints",
 		  fmd_redfish_endpoints_collection(ctx, params[0]));
 
@@ -1789,6 +1793,87 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 			return send_vppb_failure(conn, FMD_TASK_UNBIND, -ENOMEM);
 		return send_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
 				  "Failed to unbind the connection", RF_GENERAL(FMD_RES_FAILED));
+	}
+
+	/*
+	 * POST .../VPPBs/{vppb}/Actions/Oem/Cxl.BindPID or Cxl.UnbindPID:
+	 * a PID binding of a vDSP of a Host ES VCS (cxl-fmd's Oem actions,
+	 * src/pid_bind.c)
+	 */
+	if (match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}/Actions/Oem/Cxl.BindPID",
+			norm_url, params, ROUTE_PARAMS) ||
+	    match_route("/redfish/v1/Fabrics/{id}/Switches/{sw}/VCSs/{vcs}/VPPBs/{vppb}/Actions/Oem/Cxl.UnbindPID",
+			norm_url, params, ROUTE_PARAMS)) {
+		bool bind = !strcmp(action_of(norm_url), "Cxl.BindPID");
+		const char *prop = NULL;
+		json_t *task = NULL;
+		char why[512], msg[600];
+
+		rc = fmd_redfish_action_pid(ctx, bind, params[0], params[1],
+					    params[2], params[3], body, body_size,
+					    &task, &prop, why, sizeof(why));
+		free_params(params, ROUTE_PARAMS);
+		free(norm_url);
+
+		if (rc == FMD_OP_STARTED && task)
+			return send_task_started(conn, task);
+		json_decref(task);
+		switch (rc) {
+		case FMD_JOURNAL_UNAVAILABLE:
+			return send_journal_unavailable(conn);
+		case -ENOENT:
+			return send_not_found(conn, url, "vPPB not found");
+		case -EPERM:
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  "BindPID and UnbindPID are offered only on a vDSP of a Host ES VCS of a PBR switch this service manages, with --pbr-manage and a journal",
+					  fmd_redfish_message(FMD_RF_ACTION_NOT_SUPPORTED,
+							      NULL, NULL, 1, action_of(url)));
+		case -EBADMSG:
+			return send_bad_body(conn, body, body_size,
+					     "The request body is not a JSON object",
+					     RF_MSG(FMD_RF_MALFORMED_JSON));
+		case -ENODATA:
+			snprintf(msg, sizeof(msg), "/%s", prop);
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  "A required parameter of BindPID is missing",
+					  fmd_redfish_message(FMD_RF_PROPERTY_MISSING, NULL,
+							      msg, 1, prop));
+		case -EDOM:
+			snprintf(msg, sizeof(msg), "/%s", prop);
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  !strcmp(prop, "DownstreamVCS") ?
+					  "DownstreamVCS is not a Virtual CXL Switch of this fabric" :
+					  "A parameter of BindPID is out of its range",
+					  fmd_redfish_message(FMD_RF_PROPERTY_VALUE_ERROR,
+							      NULL, msg, 1, prop));
+		case -EINVAL:
+			snprintf(msg, sizeof(msg), "The PID binding cannot be made: %s", why);
+			return send_error(conn, MHD_HTTP_BAD_REQUEST, msg,
+					  RF_GENERAL("Bind the vDSP to a Downstream ES VCS that is unbound, of another PBR switch this service manages, reached from the vDSP's switch; unbind only a vDSP bound to one."));
+		case -EBUSY:
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "A PID binding of the vPPB or of the Downstream ES VCS is under way",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+							      FMD_RES_RETRY, NULL, 0));
+		case -EAGAIN:
+			snprintf(msg, sizeof(msg), "The switch cannot carry out the PID binding now: %s", why);
+			return send_error(conn, MHD_HTTP_SERVICE_UNAVAILABLE, msg,
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+							      FMD_RES_RETRY, NULL, 0));
+		case -EOPNOTSUPP:
+			return send_error(conn, MHD_HTTP_NOT_IMPLEMENTED,
+					  "The switch does not support Configure PID Binding (Unsupported)",
+					  fmd_redfish_message(FMD_RF_ACTION_NOT_SUPPORTED,
+							      NULL, NULL, 1, action_of(url)));
+		case -EPROTO:
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  "The switch refused Configure PID Binding as Invalid Input",
+					  RF_GENERAL(FMD_RES_REFUSED));
+		}
+		snprintf(msg, sizeof(msg), "Failed to configure the PID binding%s%s",
+			 why[0] ? ": " : "", why);
+		return send_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, msg,
+				  RF_GENERAL(FMD_RES_FAILED));
 	}
 
 	/* POST /redfish/v1/Fabrics/{id}/Connections - create connection */
