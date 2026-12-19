@@ -206,9 +206,14 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 		return -1;
 	}
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
-		/* a log that is the host's is not drained */
+		/*
+		 * a log that is the host's is not drained, nor is one of a
+		 * PBR switch whose primary FM cxl-fmd is not: Get Event
+		 * Records is not a command it accepts from another
+		 */
 		if (likely(comp->ep) && fmd_endpoint_owns_events(ctx, comp->ep) &&
 		    fmd_component_on_ep(comp, ep) &&
+		    !fmd_pbr_observe_only(fmd_to_switch(comp)) &&
 		    n < ctx->topology.root->switch_count)
 			switches[n++] = fmd_to_switch(comp);
 	}
@@ -230,7 +235,8 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
  * Interrupt Policy, 0105h). A switch that will not is still read on the
  * timer, and so is one whose logs are the host's: those are not asked for.
  * Nor is a switch reached along a path: the endpoint is another switch's,
- * and the notifications it sends are of that one's logs.
+ * and the notifications it sends are of that one's logs. Nor is a PBR
+ * switch that is only observed: 0105h is not a command it accepts.
  */
 void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
@@ -238,7 +244,7 @@ void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	int rc;
 
 	if (unlikely(!sw->base.ep) || !fmd_endpoint_owns_events(ctx, sw->base.ep) ||
-	    fmd_path_len(&sw->path))
+	    fmd_path_len(&sw->path) || fmd_pbr_observe_only(sw))
 		return;
 
 	rc = fmd_event_interrupts_enable(sw->base.ep, want);

@@ -147,7 +147,7 @@ def test_the_lock_file_fences_one_host_only():
                   "is beyond the scope of this specification\" (Section 9.20.1)",
                   "Management of a PBR device requires that a primary FM is "
                   "registered.", "(Section 7.7.12.2)", "Section 8.2.10.8.2",
-                  "cxl-fmd sends no PBR command",
+                  "cxl-fmd does not send Claim Ownership",
                   "is cxl-fmd's reading of these sections"):
         assert words in item, words
     assert "item 15" in flat(section(text, "## Changes for Clients"))

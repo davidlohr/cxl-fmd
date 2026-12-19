@@ -551,6 +551,39 @@ struct fmd_path {
 #define FMD_PATH(...) ((struct fmd_path){ { __VA_ARGS__ } })
 
 /*
+ * What cxl-fmd is to a switch of a PBR fabric, from Identify PBR Component
+ * (0700h, CXL r4.0 Table 8-303): see fmd_pbr_probe(). "Management of a PBR
+ * device requires that a primary FM is registered" (Section 7.7.12.2).
+ */
+enum fmd_pbr_owner {
+	FMD_PBR_NOT,		/* not a PBR switch */
+	FMD_PBR_UNOWNED,	/* no primary FM is registered */
+	FMD_PBR_SELF,		/* the primary FM has this FM's UUID */
+	FMD_PBR_OTHER,		/* the primary FM is another */
+};
+
+/*
+ * How far cxl-fmd is with a PBR switch, in the order of "PBR Fabric
+ * Discovery" (Section 7.7.12.2). The steps and their names are cxl-fmd's.
+ */
+enum fmd_pbr_state {
+	FMD_PBR_STATE_NONE,		/* not a PBR switch */
+	FMD_PBR_STATE_SEEN,		/* known as a link partner only */
+	FMD_PBR_STATE_IDENTIFIED,	/* 0001h and 0700h read: owner known */
+	FMD_PBR_STATE_OWNED,		/* this FM is its primary; it has a PID */
+	FMD_PBR_STATE_ROUTED,		/* reached by its PID */
+	FMD_PBR_STATE_READ,		/* what it says of itself is read */
+	FMD_PBR_STATE_CONFIGURED,
+};
+
+/* The last command a PBR switch failed that keeps cxl-fmd from managing it */
+struct fmd_pbr_error {
+	uint16_t opcode;	/* 0 if none */
+	int rc;			/* as libcxlmi returned it */
+	char msg[80];
+};
+
+/*
  * CXL Switch
  *
  * Children: fmd_port nodes (both USPs and DSPs in component tree)
@@ -579,6 +612,53 @@ struct fmd_switch {
 	 * (fmd_switch_tunnel()).
 	 */
 	struct fmd_path path;
+
+	/* What the switch is in a PBR fabric (src/pbr.c); zeros if it is none */
+	struct fmd_pbr_switch {
+		enum fmd_pbr_owner owner;
+		enum fmd_pbr_state state;
+		/* Identify PBR Component (0700h) as last read, Table 8-303 */
+		struct cxlmi_cmd_identify_pbr_component_rsp id;
+		/*
+		 * The primary FM has this FM's UUID and a PID that is not
+		 * --fm-pid: no operation of Claim Ownership changes the PID
+		 * of a registered FM (Table 8-304), so it is only marked
+		 */
+		bool fm_pid_mismatch;
+		/* Identify PBR Switch (5700h), Table 7-114, if ident_valid */
+		struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ident;
+		bool ident_valid;
+		/*
+		 * Its primary FM is this one and it answered 5700h, which is
+		 * "MPSW = Mandatory for PBR Switches" (Table 8-397),
+		 * Unsupported: last_error says which of two causes. No other
+		 * command of the PBR Switch command set (57xxh) is sent to
+		 * it, and no switch is reached through it. One that is not
+		 * refused is otherwise set up, read and written as a switch
+		 * that is not a PBR switch: its event policy (0105h), its
+		 * logs, and the binding of its vPPBs (5201h, 5202h).
+		 */
+		bool incomplete;
+		/*
+		 * incomplete, and it answered 5100h Unsupported as well, as
+		 * to an FM that is not its primary: nothing more is sent
+		 */
+		bool refused;
+		/*
+		 * The commands of the PBR Component and PBR Switch command
+		 * sets in the CEL it gives its primary FM, if cel_valid: see
+		 * fmd_pbr_cel_has()
+		 */
+		uint16_t cel_pbr[4];
+		bool cel_valid;
+		/*
+		 * 5100h was answered while the switch was told from one that
+		 * is not PBR, into sw_identify: its discovery uses that
+		 * answer once, and does not send 5100h again
+		 */
+		bool sw_identify_read;
+		struct fmd_pbr_error last_error;
+	} pbr;
 
 	/* Port counts */
 	uint8_t num_usps;
@@ -2483,6 +2563,76 @@ extern int (*fmd_journal_sync)(int fd);
 int fmd_fm_identity_load(struct fmd_ctx *ctx, const char *dir, bool create);
 /* @uuid as RFC 4122 writes it, in lower case, into @buf (FMD_UUID_STR_LEN) */
 void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
+
+/*
+ * Whether @sw is a PBR switch (src/pbr.c), and whose: sent to a switch
+ * that is in no topology yet, or again to one that is only observed.
+ * Never called with --no-pbr. Every command goes along the switch's path.
+ *
+ *  - Identify PBR Component (0700h). Unsupported: not a PBR switch
+ *    (FMD_PBR_NOT), as is a switch that answers with no PID in any field
+ *    and then answers Identify Switch Device (5100h), which a PBR switch
+ *    "shall" fail for an FM that is not its primary (Section 7.7.12.2);
+ *    that answer is kept for the switch's discovery. 5100h Unsupported:
+ *    a PBR switch with no primary FM (FMD_PBR_UNOWNED).
+ *  - No primary FM and a PID of its own: FMD_PBR_UNOWNED, with no 5100h.
+ *    That only a PBR component has a PID is cxl-fmd's reading: nothing
+ *    in Table 8-303 keeps another component from reporting one.
+ *  - A primary FM with this FM's UUID: FMD_PBR_SELF. The CEL is read,
+ *    which lists the five commands alone to any other FM, and Identify
+ *    PBR Switch (5700h) sent; see incomplete and refused.
+ *  - A primary FM with another UUID: FMD_PBR_OTHER.
+ *
+ * Returns 0 if the switch is to be read (it is not a PBR switch, or it is
+ * this FM's own and not refused), 1 if it is only to be observed
+ * (fmd_pbr_observe_only()), and -EAGAIN if a command failed for the moment
+ * (enum fmd_probe): then @sw is as it was, and is to be asked again.
+ */
+int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * A switch cxl-fmd only observes: a PBR switch whose primary FM it is not,
+ * or that refuses it. It is in the topology with what Identify and
+ * Identify PBR Component say of it, without ports or VCSs, and is sent
+ * nothing else: "A PBR device shall accept only the following commands
+ * from an FM that is not registered as the primary FM: Identify, Get
+ * Supported Logs, Get Log, Identify PBR Component, Claim Ownership"
+ * (Section 7.7.12.2).
+ */
+static inline bool fmd_pbr_observe_only(const struct fmd_switch *sw)
+{
+	return sw->pbr.owner == FMD_PBR_UNOWNED ||
+	       sw->pbr.owner == FMD_PBR_OTHER ||
+	       (sw->pbr.owner == FMD_PBR_SELF && sw->pbr.refused);
+}
+
+/*
+ * The bit of @opcode in fmd_pbr_switch.cel_pbr, -1 if it has none: bits
+ * 0-15 are 0700h-070Fh, bits 16-63 are 5700h-572Fh (cxl-fmd's layout)
+ */
+static inline int fmd_pbr_cel_bit(uint16_t opcode)
+{
+	if (opcode >= 0x0700 && opcode <= 0x070f)
+		return opcode - 0x0700;
+	if (opcode >= 0x5700 && opcode <= 0x572f)
+		return 16 + opcode - 0x5700;
+	return -1;
+}
+
+/* Whether the CEL @sw gave its primary FM lists PBR command @opcode */
+static inline bool fmd_pbr_cel_has(const struct fmd_switch *sw, uint16_t opcode)
+{
+	int bit = fmd_pbr_cel_bit(opcode);
+
+	return bit >= 0 && (sw->pbr.cel_pbr[bit / 16] & (1u << (bit % 16)));
+}
+
+/*
+ * The CEL of @comp, read through @ti (src/discovery.c), as the bitmap
+ * fmd_pbr_cel_has() reads. Returns 0, or -1 if the CEL could not be read.
+ */
+int fmd_cel_read_pbr(struct fmd_ctx *ctx, const struct fmd_component *comp,
+		     struct cxlmi_tunnel_info *ti, uint16_t cel_pbr[4]);
 
 /*
  * Background Operation Status (0002h) of a switch, for an operation with

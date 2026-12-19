@@ -172,12 +172,16 @@ static uint16_t tunnelled_msg_limit(const struct fmd_component *parent)
  * known otherwise: "all possible command effects for a given command
  * shall be reported by the device in the CEL" (CXL r4.0 Section
  * 8.2.10.5.2.1).
+ *
+ * @cel_pbr, if not NULL, is given the commands of the PBR command sets the
+ * CEL lists (fmd_pbr_cel_bit()), and none if the CEL could not be read.
  */
 static int get_supported_commands(struct fmd_ctx *ctx,
 				  const struct fmd_component *comp,
 				  struct cxlmi_tunnel_info *ti,
 				  uint64_t *supported_cmds,
-				  struct fmd_cel_effect *part)
+				  struct fmd_cel_effect *part,
+				  uint16_t *cel_pbr)
 {
 	struct cxlmi_endpoint *ep = comp->ep;
 	struct cxlmi_cmd_get_supported_logs_rsp *logs_rsp = NULL;
@@ -191,6 +195,8 @@ static int get_supported_commands(struct fmd_ctx *ctx,
 	*supported_cmds = FMD_CMD_DEFAULT_MEMDEV;
 	if (part)
 		part->known = false;
+	if (cel_pbr)
+		memset(cel_pbr, 0, 4 * sizeof(*cel_pbr));
 
 	/* Allocate buffer for supported logs response */
 	/* the entry count is 16 bits and the device's to choose */
@@ -258,7 +264,11 @@ static int get_supported_commands(struct fmd_ctx *ctx,
 	num_entries = cel_size / sizeof(struct cxlmi_cmd_get_log_cel_rsp);
 	for (int i = 0; i < num_entries; i++) {
 		uint64_t bit = opcode_to_cmd_bit(cel_rsp[i].opcode);
+		int pbr_bit = fmd_pbr_cel_bit(cel_rsp[i].opcode);
+
 		*supported_cmds |= bit;
+		if (cel_pbr && pbr_bit >= 0)
+			cel_pbr[pbr_bit / 16] |= 1u << (pbr_bit % 16);
 		if (part && cel_rsp[i].opcode == 0x4101) {
 			part->known = true;
 			part->effect = cel_rsp[i].command_effect;
@@ -276,6 +286,14 @@ out:
 	free(logs_rsp);
 	free(cel_rsp);
 	return rc;
+}
+
+int fmd_cel_read_pbr(struct fmd_ctx *ctx, const struct fmd_component *comp,
+		     struct cxlmi_tunnel_info *ti, uint16_t cel_pbr[4])
+{
+	uint64_t cmds;
+
+	return get_supported_commands(ctx, comp, ti, &cmds, NULL, cel_pbr);
 }
 
 /* Forward declarations */
@@ -372,7 +390,7 @@ static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld)
 
 	/* Get supported commands from CEL */
 	get_supported_commands(ctx, &sld->base, CXLMI_NO_TUNNEL, &sld->supported_cmds,
-			       &sld->set_partition_effect);
+			       &sld->set_partition_effect, NULL);
 
 	fmd_dbg(ctx, "%s: FW=%.16s total=%" PRIu64 "MB volatile=%" PRIu64 "MB persistent=%" PRIu64 "MB",
 		sld->base.id, sld->memdev.fw_revision,
@@ -434,7 +452,8 @@ static void discover_ld(struct fmd_ctx *ctx, struct fmd_ld *ld,
 			mld->base.id, ld->ld_id, rc);
 
 	/* Get supported commands from CEL */
-	get_supported_commands(ctx, &ld->base, ti, &ld->supported_cmds, NULL);
+	get_supported_commands(ctx, &ld->base, ti, &ld->supported_cmds, NULL,
+			       NULL);
 
 	/* Memdev Identify (4000h) */
 	rc = cxlmi_cmd_memdev_identify(ep, ti, &ld->memdev);
@@ -1590,6 +1609,9 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		fmd_tasks_reconcile(ctx, sw, 0);
 		return 0;
 	}
+	/* no VCS of it is known, and 5200h is not sent to ask */
+	if (fmd_pbr_observe_only(sw))
+		return 0;
 
 	table = calloc(FMD_MAX_VCS, sizeof(*table));
 	if (!table)
@@ -1977,7 +1999,8 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 {
 	int rc;
 
-	if (unlikely(fmd_is_mock(ctx)) || nports <= 0)
+	if (unlikely(fmd_is_mock(ctx)) || nports <= 0 ||
+	    fmd_pbr_observe_only(sw))
 		return 0;
 
 	rc = read_switch_ports(ctx, sw, port_ids, nports);
@@ -2006,12 +2029,21 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (!ep)
 		return -1;
 
-	/* FM-API Identify Switch Device (5100h) */
-	rc = cxlmi_cmd_fmapi_identify_sw_device(ep, fmd_switch_tunnel(sw, &tbuf),
-						&sw->sw_identify);
-	if (rc) {
-		fmd_warn(ctx, "%s: FM-API switch identify failed: %d", sw->base.id, rc);
-		return rc;
+	/*
+	 * FM-API Identify Switch Device (5100h), unless fmd_pbr_probe() has
+	 * just read it
+	 */
+	if (sw->pbr.sw_identify_read) {
+		sw->pbr.sw_identify_read = false;
+	} else {
+		rc = cxlmi_cmd_fmapi_identify_sw_device(ep,
+							fmd_switch_tunnel(sw, &tbuf),
+							&sw->sw_identify);
+		if (rc) {
+			fmd_warn(ctx, "%s: FM-API switch identify failed: %d",
+				 sw->base.id, rc);
+			return rc;
+		}
 	}
 
 	sw->max_vcs = sw->sw_identify.num_vcs;
@@ -2291,6 +2323,27 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 }
 
 /*
+ * Read a switch that is in the topology and that cxl-fmd may read (not
+ * fmd_pbr_observe_only()), for the first time. Its Message Payload limit is
+ * asked here and not before: Get Response Message Limit (0003h) is not one
+ * of the commands a PBR switch accepts from an FM that is not its primary.
+ * A switch reached along a path keeps the limit it was given.
+ */
+static int switch_set_up(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	if (!fmd_path_len(&sw->path))
+		sw->base.msg_limit = endpoint_msg_limit(sw->base.ep,
+							&sw->identify, false);
+
+	/*
+	 * Have it say when something changes before it is read, so
+	 * that nothing changes unseen between the two.
+	 */
+	fmd_switch_events_enable(ctx, sw);
+	return discover_switch(ctx, sw);
+}
+
+/*
  * Discover the component on an endpoint that has answered Identify, or
  * whose Identify was read from sysfs (@from_sysfs: see fmd_sysfs_identify()).
  * Returns 0 if it was added, 1 if it is one that is already known, -EAGAIN
@@ -2305,7 +2358,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	struct cxlmi_cmd_identify_rsp identify = *id;
 	char dev_id[FMD_MAX_ID_LEN];
 	uint16_t msg_limit;
-	int rc;
+	int rc, observe;
 
 	/*
 	 * The Device Serial Number of Identify is the "unique identifier for
@@ -2329,8 +2382,6 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		(void)snprintf(dev_id, sizeof(dev_id), "cxl_ep%d", index);
 	}
 
-	msg_limit = endpoint_msg_limit(ep, &identify, from_sysfs);
-
 	fmd_info(ctx, "Discovered endpoint %s: vendor=%04x device=%04x type=%d",
 		 dev_id, identify.vendor_id, identify.device_id,
 		 identify.component_type);
@@ -2343,17 +2394,26 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 
 		sw->identify = identify;
 		sw->base.ep = ep;
-		sw->base.msg_limit = msg_limit;
-		rc = discovered_add(ctx, &sw->base, NULL);
-		if (rc)
-			return rc;
 
 		/*
-		 * Have it say when something changes before it is read, so
-		 * that nothing changes unseen between the two.
+		 * Whether it is a PBR switch, and whose, before anything
+		 * else is sent: one that is not this FM's accepts nothing
+		 * else (fmd_pbr_observe_only()), and is added as it is. One
+		 * that cannot say for the moment is not added.
 		 */
-		fmd_switch_events_enable(ctx, sw);
-		rc = discover_switch(ctx, sw);
+		observe = 0;
+		if (ctx->config.pbr_probe) {
+			observe = fmd_pbr_probe(ctx, sw);
+			if (observe < 0) {
+				fmd_component_free(&sw->base);
+				return observe;
+			}
+		}
+		rc = discovered_add(ctx, &sw->base, NULL);
+		if (rc || observe)
+			return rc;
+
+		rc = switch_set_up(ctx, sw);
 		break;
 	}
 
@@ -2371,6 +2431,8 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 				     FMD_CCI_LIST_MAX];
 		} mh = { 0 };
 		struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = {0};
+
+		msg_limit = endpoint_msg_limit(ep, &identify, from_sysfs);
 
 		/*
 		 * Try MHD detection first. Only the number of heads is wanted,
@@ -2870,7 +2932,10 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 /* Everything a switch says of itself, again. fabric_lock held exclusively */
 int fmd_switch_rediscover(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
-	return sw->base.ep ? discover_switch(ctx, sw) : 0;
+	/* one that is only observed has nothing that may be read */
+	if (!sw->base.ep || fmd_pbr_observe_only(sw))
+		return 0;
+	return discover_switch(ctx, sw);
 }
 
 /* the LD of an MLD or Multi-Headed device, as discovery read its health */
@@ -3056,8 +3121,21 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	 */
 	fmd_dcd_retry_pending(ctx);
 
-	for (int i = 0; i < n; i++)
-		discover_switch(ctx, switches[i]);
+	for (int i = 0; i < n; i++) {
+		struct fmd_switch *sw = switches[i];
+
+		if (!fmd_pbr_observe_only(sw)) {
+			discover_switch(ctx, sw);
+			continue;
+		}
+		/*
+		 * Only observed: who its primary FM is now (0700h), and no
+		 * more, unless it is this FM now. One that lists this FM
+		 * and refuses it is not asked again.
+		 */
+		if (sw->pbr.owner != FMD_PBR_SELF && !fmd_pbr_probe(ctx, sw))
+			switch_set_up(ctx, sw);
+	}
 	free(switches);
 
 	scan_endpoints(ctx);

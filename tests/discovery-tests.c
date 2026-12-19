@@ -18756,10 +18756,600 @@ static void test_path_helpers(void)
 	       before);
 }
 
+/*
+ * Identify PBR Component (0700h), Table 8-303: the component's PID, and
+ * the PID and UUID of the FMs registered as its primary and its
+ * secondary. A PID of FFFh is none; a NULL UUID is sent as zeros.
+ */
+static void answer_pbr_identify(struct cxlmi_endpoint *ep, uint16_t pid,
+				uint16_t primary_pid, const uint8_t *primary_uuid,
+				uint16_t secondary_pid,
+				const uint8_t *secondary_uuid)
+{
+	uint8_t pl[0x26] = { 0 };
+
+	put16(pl + 0x00, pid);			/* PID, Bits[11:0] */
+	put16(pl + 0x02, primary_pid);		/* Primary FM PID */
+	if (primary_uuid)
+		memcpy(pl + 0x04, primary_uuid, 0x10);	/* Primary FM UUID */
+	put16(pl + 0x14, secondary_pid);	/* Secondary FM PID */
+	if (secondary_uuid)
+		memcpy(pl + 0x16, secondary_uuid, 0x10); /* Secondary FM UUID */
+	answer(ep, 0x0700, pl, sizeof(pl));
+}
+
+/* Identify PBR Switch (5700h), Table 7-114 */
+static void answer_pbr_switch(struct cxlmi_endpoint *ep, uint64_t gae_map,
+			      uint8_t drts, uint8_t rgts, uint8_t modes)
+{
+	uint8_t pl[0x0c] = { 0 };
+
+	put64(pl + 0x0, gae_map);		/* GAE Support Map */
+	pl[0x8] = drts;				/* Number of DRTs */
+	pl[0x9] = rgts;				/* Number of RGTs */
+	pl[0xb] = modes;			/* dynamic routing modes supported */
+	answer(ep, 0x5700, pl, sizeof(pl));
+}
+
+/*
+ * Get Supported Logs (0400h, Tables 8-249 and 8-250) with the CEL alone,
+ * and Get Log (0401h) of it: a CEL Entry is the Opcode and the Command
+ * Effect, 2 bytes each (Table 8-254). Up to 32 opcodes.
+ */
+static void answer_cel(struct cxlmi_endpoint *ep, const uint16_t *opcodes,
+		       size_t n)
+{
+	static const uint8_t cel_uuid[16] = {
+		0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
+		0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
+	};
+	uint8_t logs[8 + 20] = { 0 }, cel[4 * 32] = { 0 };
+
+	logs[0] = 1;				/* Number of Supported Log Entries */
+	memcpy(logs + 8, cel_uuid, 16);		/* Log Identifier */
+	logs[8 + 16] = 4 * n;			/* Log Size */
+	for (size_t i = 0; i < n; i++)
+		put16(cel + 4 * i, opcodes[i]);	/* Opcode */
+	answer(ep, 0x0400, logs, sizeof(logs));
+	answer(ep, 0x0401, cel, 4 * n);
+}
+
+/* the UUID the tests' FM registers with, and another FM's */
+static const uint8_t pbr_our_uuid[16] = {
+	0x4f, 0x1d, 0x0b, 0x52, 0x8c, 0x1e, 0x4a, 0x7b,
+	0x9d, 0x35, 0x6e, 0x02, 0x11, 0xc8, 0x5a, 0x90
+};
+static const uint8_t pbr_other_uuid[16] = {
+	0x4f, 0x1d, 0x0b, 0x52, 0x8c, 0x1e, 0x4a, 0x7b,
+	0x9d, 0x35, 0x6e, 0x02, 0x11, 0xc8, 0x5a, 0x91
+};
+
+/* a context whose FM has the PID 001h and pbr_our_uuid */
+static struct fmd_ctx *new_pbr_ctx(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+
+	memcpy(ctx->pbr.fm_uuid, pbr_our_uuid, sizeof(ctx->pbr.fm_uuid));
+	ctx->pbr.fm_uuid_valid = true;
+	ctx->config.fm_pid = 0x001;
+	return ctx;
+}
+
+/*
+ * What a PBR switch lists to its primary FM in these tests: 5700h and
+ * 5709h of the PBR Switch command set, not 570Ah
+ */
+static const uint16_t pbr_cel[] = {
+	0x0001, 0x0400, 0x0401, 0x0700, 0x0701, 0x0702, 0x5100, 0x5101,
+	0x5200, 0x5700, 0x5701, 0x5702, 0x5703, 0x5708, 0x5709, 0x5716,
+};
+
+/*
+ * A switch that is not a PBR switch is discovered as it was, after one
+ * Identify PBR Component (0700h): one that answers it Unsupported, and one
+ * that answers it with no PID at all (it is not prohibited to a component
+ * that is not a PBR component, Table 8-215) and then answers Identify
+ * Switch Device (5100h), which a PBR switch "shall" refuse an FM that is
+ * not its primary (Section 7.7.12.2). That answer is the one the discovery
+ * of the switch uses: 5100h is not sent again. With --no-pbr no 0700h is
+ * sent. Returns how many commands the first of them was sent.
+ */
+static unsigned int test_pbr_detect_hbr(void)
+{
+	unsigned int sent[3] = { 0 };
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+		int rc;
+
+		answer_identify(ep, 0x7000 + mode, 0x00);
+		if (mode == 0)
+			answer_rc(ep, 0x0700, CXLMI_RET_UNSUPPORTED);
+		else if (mode == 1)
+			answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+		else
+			ctx->config.pbr_probe = false;
+		/* one 5100h: a second would be answered Unsupported */
+		answer_remote_switch(ep, true);
+		answer_vcs(ep, 0, 0, unbound, unbound);
+
+		rc = fmd_discover(ctx);
+		CHECK(rc == 1, "mode %d: fmd_discover: %d", mode, rc);
+		device_id(id, sizeof(id), 0x7000 + mode);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw, "mode %d: no switch", mode);
+		if (sw) {
+			CHECK(sw->pbr.owner == FMD_PBR_NOT &&
+			      sw->pbr.state == FMD_PBR_STATE_NONE &&
+			      !fmd_pbr_observe_only(sw),
+			      "mode %d: owner %d, state %d", mode,
+			      sw->pbr.owner, sw->pbr.state);
+			CHECK(sw->num_usps == 1 && sw->num_dsps == 1 &&
+			      sw->num_vcs == 1,
+			      "mode %d: %d USP(s), %d DSP(s), %d VCS(s)", mode,
+			      sw->num_usps, sw->num_dsps, sw->num_vcs);
+			CHECK(ctx->topology.root->host_count == 1,
+			      "mode %d: %d host(s)", mode,
+			      ctx->topology.root->host_count);
+		}
+		sent[mode] = commands_sent(ep);
+		fmd_ctx_free(ctx);
+	}
+	CHECK(sent[1] == sent[0], "no PID and 5100h answered: %u commands, not "
+	      "the %u of 0700h Unsupported", sent[1], sent[0]);
+	CHECK(sent[2] == sent[0] - 1, "--no-pbr: %u commands, not one fewer "
+	      "than %u", sent[2], sent[0]);
+
+	report("PBR detection: a switch that is not one is discovered as before",
+	       before);
+	return sent[0];
+}
+
+/*
+ * A PBR switch with no primary FM is kept, and only observed: nothing is
+ * sent to it but what it accepts from an FM that is not its primary
+ * ("Identify, Get Supported Logs, Get Log, Identify PBR Component, Claim
+ * Ownership", Section 7.7.12.2), and the one 5100h that tells it from a
+ * switch that is not a PBR switch when it has no PID. One that has a PID
+ * and no primary FM (as a fabric initialized statically has, Section
+ * 7.7.12.1.1) is not sent that 5100h. A re-scan sends 0700h and no more.
+ */
+static void test_pbr_detect_unowned(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+		unsigned int sent;
+		int rc;
+
+		answer_identify(ep, 0x7100 + mode, 0x00);
+		if (mode == 0) {
+			answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+			answer_rc(ep, 0x5100, CXLMI_RET_UNSUPPORTED);
+		} else {
+			/* Bits[15:12] of a PID are reserved: not read */
+			answer_pbr_identify(ep, 0xa020, 0xffff, NULL, 0xffff,
+					    NULL);
+		}
+
+		rc = fmd_discover(ctx);
+		CHECK(rc == 1, "mode %d: fmd_discover: %d", mode, rc);
+		device_id(id, sizeof(id), 0x7100 + mode);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw, "mode %d: no switch", mode);
+		if (!sw) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		CHECK(sw->pbr.owner == FMD_PBR_UNOWNED &&
+		      sw->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
+		      fmd_pbr_observe_only(sw),
+		      "mode %d: owner %d, state %d", mode, sw->pbr.owner,
+		      sw->pbr.state);
+		CHECK(sw->pbr.id.pid == (mode ? 0x020 : 0xfff) &&
+		      sw->pbr.id.primary_fm_pid == 0xfff &&
+		      sw->pbr.id.secondary_fm_pid == 0xfff,
+		      "mode %d: PID %03xh, primary %03xh, secondary %03xh",
+		      mode, sw->pbr.id.pid, sw->pbr.id.primary_fm_pid,
+		      sw->pbr.id.secondary_fm_pid);
+		if (mode == 0)
+			CHECK(commands_sent(ep) == 3 && last_opcode(ep) == 0x5100,
+			      "no PID: %u commands, the last %04xh: not 0001h, "
+			      "0700h and 5100h", commands_sent(ep),
+			      last_opcode(ep));
+		else
+			CHECK(commands_sent(ep) == 2 && last_opcode(ep) == 0x0700,
+			      "a PID: %u commands, the last %04xh: not 0001h "
+			      "and 0700h", commands_sent(ep), last_opcode(ep));
+		CHECK(!sw->base.first_child && sw->num_vcs == 0 &&
+		      ctx->topology.root->port_count == 0 &&
+		      ctx->topology.root->host_count == 0,
+		      "mode %d: %d port(s), %d VCS(s), %d host(s)", mode,
+		      ctx->topology.root->port_count, sw->num_vcs,
+		      ctx->topology.root->host_count);
+
+		/* nothing reads it: not its logs, nor a rediscovery */
+		sent = commands_sent(ep);
+		fmd_switch_events_poll(ctx);
+		rc = fmd_switch_rediscover(ctx, sw);
+		fmd_vcs_refresh(ctx, sw);
+		CHECK(rc == 0 && commands_sent(ep) == sent,
+		      "mode %d: rediscover %d, %u command(s) to a switch that "
+		      "is only observed, the last %04xh", mode, rc,
+		      commands_sent(ep) - sent, last_opcode(ep));
+		/* nor are the ports an event names read */
+		rc = fmd_switch_refresh_ports(ctx, sw, (const uint8_t[]){ 0, 1 },
+					      2);
+		CHECK(rc == 0 && commands_sent(ep) == sent,
+		      "mode %d: a read of two ports: %d, %u command(s) to a "
+		      "switch that is only observed, the last %04xh", mode, rc,
+		      commands_sent(ep) - sent, last_opcode(ep));
+
+		/* a re-scan asks who its primary FM is now, and no more */
+		if (mode == 0)
+			answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+		else
+			answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid,
+					    0xfff, NULL);
+		fmd_rescan(ctx);
+		CHECK(commands_sent(ep) == sent + 1 && last_opcode(ep) == 0x0700,
+		      "mode %d: a re-scan sent %u command(s), the last %04xh: "
+		      "not 0700h alone", mode, commands_sent(ep) - sent,
+		      last_opcode(ep));
+		CHECK(sw->pbr.owner == (mode ? FMD_PBR_OTHER : FMD_PBR_UNOWNED),
+		      "mode %d: owner %d after the re-scan", mode,
+		      sw->pbr.owner);
+		fmd_ctx_free(ctx);
+	}
+
+	/*
+	 * Only the device's own Unsupported to 5100h is the refusal of a
+	 * PBR switch: with no PID in any field, a 5100h the mailbox or the
+	 * CCI does not support says nothing of one, and the component is
+	 * left to the discovery of a switch, which sends 5100h itself
+	 */
+	{
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+
+		answer_identify(ep, 0x7102, 0x00);
+		answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+		answer_rc(ep, 0x5100, CXLMI_RET_MBUNSUPPORTED);
+		answer_rc(ep, 0x5100, CXLMI_RET_MBUNSUPPORTED);
+		fmd_discover(ctx);
+		device_id(id, sizeof(id), 0x7102);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw && sw->pbr.owner == FMD_PBR_NOT &&
+		      sw->pbr.state == FMD_PBR_STATE_NONE &&
+		      !fmd_pbr_observe_only(sw),
+		      "5100h Unsupported Mailbox or CCI: %s, owner %d: not a "
+		      "switch that is no PBR switch", sw ? "a switch" :
+		      "no switch", sw ? (int)sw->pbr.owner : -1);
+		CHECK(commands_sent(ep) > 3 && last_opcode(ep) == 0x5100,
+		      "5100h Unsupported Mailbox or CCI: %u commands, the last "
+		      "%04xh: not 0001h, 0700h, 5100h, and its discovery to "
+		      "5100h again", commands_sent(ep), last_opcode(ep));
+		fmd_ctx_free(ctx);
+	}
+
+	report("PBR detection: a switch with no primary FM is only observed",
+	       before);
+}
+
+/*
+ * A PBR switch another FM is the primary of is kept and only observed:
+ * the primary's UUID is not this FM's, this FM has no UUID at all, or this
+ * FM is the secondary.
+ */
+static void test_pbr_detect_other(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct fmd_ctx *ctx = mode == 1 ? new_ctx() : new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+		int rc;
+
+		answer_identify(ep, 0x7200 + mode, 0x00);
+		if (mode == 0)
+			answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid,
+					    0xfff, NULL);
+		else if (mode == 1)	/* a primary FM whose UUID is zeros */
+			answer_pbr_identify(ep, 0x020, 0x003, NULL, 0xfff, NULL);
+		else
+			answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid,
+					    0x001, pbr_our_uuid);
+
+		rc = fmd_discover(ctx);
+		CHECK(rc == 1, "mode %d: fmd_discover: %d", mode, rc);
+		device_id(id, sizeof(id), 0x7200 + mode);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw, "mode %d: no switch", mode);
+		if (sw) {
+			CHECK(sw->pbr.owner == FMD_PBR_OTHER &&
+			      sw->pbr.state == FMD_PBR_STATE_IDENTIFIED &&
+			      fmd_pbr_observe_only(sw) &&
+			      !sw->pbr.fm_pid_mismatch,
+			      "mode %d: owner %d, state %d", mode,
+			      sw->pbr.owner, sw->pbr.state);
+			CHECK(sw->pbr.id.primary_fm_pid == 0x003 &&
+			      !memcmp(sw->pbr.id.primary_fm_uuid,
+				      mode == 1 ? (const uint8_t[16]){ 0 } :
+				      pbr_other_uuid, 16),
+			      "mode %d: primary FM %03xh, or its UUID", mode,
+			      sw->pbr.id.primary_fm_pid);
+			CHECK(commands_sent(ep) == 2 && last_opcode(ep) == 0x0700,
+			      "mode %d: %u commands, the last %04xh: not 0001h "
+			      "and 0700h", mode, commands_sent(ep),
+			      last_opcode(ep));
+			CHECK(ctx->topology.root->port_count == 0,
+			      "mode %d: %d port(s)", mode,
+			      ctx->topology.root->port_count);
+		}
+		fmd_ctx_free(ctx);
+	}
+
+	report("PBR detection: another FM's switch is only observed", before);
+}
+
+/*
+ * A PBR switch whose primary FM has this FM's UUID is its own: the CEL is
+ * read, now that it lists more than the five commands, then Identify PBR
+ * Switch (5700h), and the switch is discovered. @hbr: the commands a
+ * switch that is not a PBR switch is sent. A registered FM PID that is not
+ * --fm-pid is marked, and the switch read all the same.
+ */
+static void test_pbr_detect_self(unsigned int hbr)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+		int rc;
+
+		answer_identify(ep, 0x7300 + mode, 0x00);
+		answer_pbr_identify(ep, 0x020, mode ? 0x005 : 0x001,
+				    pbr_our_uuid, 0xfff, NULL);
+		answer_cel(ep, pbr_cel, sizeof(pbr_cel) / sizeof(pbr_cel[0]));
+		answer_pbr_switch(ep, 0x8000000000000005ULL, 2, 1, 0xc3);
+		answer_remote_switch(ep, true);
+		answer_vcs(ep, 0, 0, unbound, unbound);
+
+		rc = fmd_discover(ctx);
+		CHECK(rc == 1, "mode %d: fmd_discover: %d", mode, rc);
+		device_id(id, sizeof(id), 0x7300 + mode);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw, "mode %d: no switch", mode);
+		if (!sw) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		CHECK(sw->pbr.owner == FMD_PBR_SELF &&
+		      sw->pbr.state == FMD_PBR_STATE_OWNED &&
+		      !fmd_pbr_observe_only(sw) && !sw->pbr.incomplete,
+		      "mode %d: owner %d, state %d, incomplete %d", mode,
+		      sw->pbr.owner, sw->pbr.state, sw->pbr.incomplete);
+		CHECK(sw->pbr.fm_pid_mismatch == (mode == 1),
+		      "mode %d: FM PID mismatch %d", mode,
+		      sw->pbr.fm_pid_mismatch);
+		CHECK(sw->pbr.id.pid == 0x020, "mode %d: PID %03xh", mode,
+		      sw->pbr.id.pid);
+		CHECK(sw->pbr.ident_valid &&
+		      sw->pbr.ident.gae_support_map == 0x8000000000000005ULL &&
+		      sw->pbr.ident.num_drts == 2 && sw->pbr.ident.num_rgts == 1 &&
+		      sw->pbr.ident.routing_modes_supported == 0xc3,
+		      "mode %d: 5700h valid %d: GAE map %" PRIx64 ", %d DRT(s), "
+		      "%d RGT(s), modes %02xh", mode, sw->pbr.ident_valid,
+		      (uint64_t)sw->pbr.ident.gae_support_map,
+		      sw->pbr.ident.num_drts, sw->pbr.ident.num_rgts,
+		      sw->pbr.ident.routing_modes_supported);
+		CHECK(sw->pbr.cel_valid && fmd_pbr_cel_has(sw, 0x0700) &&
+		      fmd_pbr_cel_has(sw, 0x0702) &&
+		      fmd_pbr_cel_has(sw, 0x5700) &&
+		      fmd_pbr_cel_has(sw, 0x5709) &&
+		      fmd_pbr_cel_has(sw, 0x5716),
+		      "mode %d: the CEL after the claim lacks a command it "
+		      "lists (valid %d)", mode, sw->pbr.cel_valid);
+		CHECK(!fmd_pbr_cel_has(sw, 0x570a) &&
+		      !fmd_pbr_cel_has(sw, 0x570b) &&
+		      !fmd_pbr_cel_has(sw, 0x5704) &&
+		      !fmd_pbr_cel_has(sw, 0x5100) &&
+		      !fmd_pbr_cel_has(sw, 0x0001),
+		      "mode %d: the CEL after the claim has a command it does "
+		      "not list, or one that is no PBR command", mode);
+		CHECK(sw->num_usps == 1 && sw->num_dsps == 1 && sw->num_vcs == 1,
+		      "mode %d: %d USP(s), %d DSP(s), %d VCS(s)", mode,
+		      sw->num_usps, sw->num_dsps, sw->num_vcs);
+		/* 0400h, 0401h and 5700h more than a switch that is not PBR */
+		CHECK(commands_sent(ep) == hbr + 3,
+		      "mode %d: %u commands, not %u", mode, commands_sent(ep),
+		      hbr + 3);
+		fmd_ctx_free(ctx);
+	}
+
+	report("PBR detection: its own switch: the CEL, 5700h, then the switch",
+	       before);
+}
+
+/*
+ * Its own PBR switch that answers Identify PBR Switch (5700h) Unsupported
+ * is incomplete, and 5100h says why. Unsupported as well: the switch lists
+ * this FM as its primary and refuses it as one that is not, and nothing
+ * more is sent to it. Answered: the PBR Switch command set is not there,
+ * and the switch is read with the commands of a switch that is not PBR,
+ * from that 5100h answer.
+ */
+static void test_pbr_self_incomplete(unsigned int hbr)
+{
+	/* what a PBR device lists to an FM that is not its primary */
+	static const uint16_t five[] = { 0x0001, 0x0400, 0x0401, 0x0700, 0x0701 };
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+		unsigned int sent;
+		int rc;
+
+		answer_identify(ep, 0x7400 + mode, 0x00);
+		answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+		answer_cel(ep, five, 5);
+		answer_rc(ep, 0x5700, CXLMI_RET_UNSUPPORTED);
+		if (mode == 0) {
+			answer_rc(ep, 0x5100, CXLMI_RET_UNSUPPORTED);
+		} else {
+			answer_remote_switch(ep, true);
+			answer_vcs(ep, 0, 0, unbound, unbound);
+		}
+
+		rc = fmd_discover(ctx);
+		CHECK(rc == 1, "mode %d: fmd_discover: %d", mode, rc);
+		device_id(id, sizeof(id), 0x7400 + mode);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw, "mode %d: no switch", mode);
+		if (!sw) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		CHECK(sw->pbr.owner == FMD_PBR_SELF && sw->pbr.incomplete &&
+		      !sw->pbr.ident_valid,
+		      "mode %d: owner %d, incomplete %d, 5700h valid %d", mode,
+		      sw->pbr.owner, sw->pbr.incomplete, sw->pbr.ident_valid);
+		CHECK(sw->pbr.last_error.opcode == 0x5700 &&
+		      sw->pbr.last_error.rc == CXLMI_RET_UNSUPPORTED,
+		      "mode %d: last error of %04xh, return code %d", mode,
+		      sw->pbr.last_error.opcode, sw->pbr.last_error.rc);
+		CHECK(!fmd_pbr_cel_has(sw, 0x5700), "mode %d: 5700h in a CEL "
+		      "that does not list it", mode);
+		if (mode == 0) {
+			CHECK(!strcmp(sw->pbr.last_error.msg, "lists this FM as "
+				      "primary but refuses it"),
+			      "last error \"%s\"", sw->pbr.last_error.msg);
+			CHECK(fmd_pbr_observe_only(sw), "a switch that refuses "
+			      "its primary FM is not only observed");
+			CHECK(commands_sent(ep) == 6 && last_opcode(ep) == 0x5100,
+			      "%u commands, the last %04xh: not 0001h, 0700h, "
+			      "0400h, 0401h, 5700h and 5100h", commands_sent(ep),
+			      last_opcode(ep));
+			CHECK(ctx->topology.root->port_count == 0, "%d port(s)",
+			      ctx->topology.root->port_count);
+			sent = commands_sent(ep);
+			fmd_switch_events_poll(ctx);
+			fmd_switch_rediscover(ctx, sw);
+			CHECK(commands_sent(ep) == sent, "%u command(s) to a "
+			      "switch that refuses this FM, the last %04xh",
+			      commands_sent(ep) - sent, last_opcode(ep));
+			/* nor does a re-scan ask it who its primary FM is */
+			fmd_rescan(ctx);
+			CHECK(commands_sent(ep) == sent &&
+			      sw->pbr.owner == FMD_PBR_SELF && sw->pbr.refused,
+			      "a re-scan sent %u command(s) to a switch that "
+			      "refuses this FM, the last %04xh; owner %d",
+			      commands_sent(ep) - sent, last_opcode(ep),
+			      sw->pbr.owner);
+		} else {
+			CHECK(!strcmp(sw->pbr.last_error.msg, "PBR switch "
+				      "commands (57xxh, MPSW) not implemented"),
+			      "last error \"%s\"", sw->pbr.last_error.msg);
+			CHECK(!fmd_pbr_observe_only(sw), "a switch without the "
+			      "PBR Switch command set is only observed");
+			CHECK(sw->num_usps == 1 && sw->num_dsps == 1 &&
+			      sw->num_vcs == 1, "%d USP(s), %d DSP(s), %d VCS(s)",
+			      sw->num_usps, sw->num_dsps, sw->num_vcs);
+			CHECK(commands_sent(ep) == hbr + 3,
+			      "%u commands, not %u: 5100h is sent once",
+			      commands_sent(ep), hbr + 3);
+		}
+		fmd_ctx_free(ctx);
+	}
+
+	report("PBR detection: its own switch without 5700h, for either cause",
+	       before);
+}
+
+/*
+ * A command of the detection that fails for the moment says nothing of
+ * the switch: it is not added, and is discovered at the next re-scan.
+ */
+static void test_pbr_detect_transient(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		struct fmd_ctx *ctx = new_pbr_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+		int rc;
+
+		answer_identify(ep, 0x7500 + mode, 0x00);
+		if (mode == 0) {
+			answer_rc(ep, 0x0700, CXLMI_RET_RETRY);
+		} else if (mode == 1) {
+			answer_pbr_identify(ep, 0xfff, 0xfff, NULL, 0xfff, NULL);
+			answer_rc(ep, 0x5100, CXLMI_RET_INTERNAL);
+		} else {
+			answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid,
+					    0xfff, NULL);
+			answer_cel(ep, pbr_cel, 16);
+			answer_rc(ep, 0x5700, CXLMI_RET_BUSY);
+		}
+
+		rc = fmd_discover(ctx);
+		device_id(id, sizeof(id), 0x7500 + mode);
+		CHECK(rc == 0 && !fmd_topology_find_switch(&ctx->topology, id),
+		      "mode %d: fmd_discover %d, the switch %s", mode, rc,
+		      fmd_topology_find_switch(&ctx->topology, id) ? "added" :
+		      "not added");
+		CHECK(last_opcode(ep) == (mode == 0 ? 0x0700 : mode == 1 ?
+					  0x5100 : 0x5700),
+		      "mode %d: last command %04xh", mode, last_opcode(ep));
+
+		/* the next time it answers as a switch that is not PBR */
+		answer_identify(ep, 0x7500 + mode, 0x00);
+		answer_rc(ep, 0x0700, CXLMI_RET_UNSUPPORTED);
+		answer_remote_switch(ep, true);
+		answer_vcs(ep, 0, 0, unbound, unbound);
+		fmd_rescan(ctx);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		CHECK(sw && sw->pbr.owner == FMD_PBR_NOT && sw->num_dsps == 1,
+		      "mode %d: the switch is %s after the re-scan", mode,
+		      sw ? "not read" : "not there");
+		fmd_ctx_free(ctx);
+	}
+
+	report("PBR detection: a failure of the moment is tried again", before);
+}
+
 int main(void)
 {
+	unsigned int hbr;
+
 	test_path_helpers();
 	test_fm_identity();
+	hbr = test_pbr_detect_hbr();
+	test_pbr_detect_unowned();
+	test_pbr_detect_other();
+	test_pbr_detect_self(hbr);
+	test_pbr_self_incomplete(hbr);
+	test_pbr_detect_transient();
 	test_sld();
 	test_two_mlds();
 	test_mld_granularity();

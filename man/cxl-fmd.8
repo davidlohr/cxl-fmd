@@ -554,10 +554,46 @@ only if
 .B \-\-state\-dir
 is given.
 .PP
+When it discovers a switch,
+.B cxl-fmd
+asks it who its primary Fabric Manager is (Identify PBR Component, opcode
+0700h), before anything else but Identify.
+A switch that answers Unsupported is not a PBR switch, and is discovered as
+it always was.
+So is one that answers with no PID in any field and then answers Identify
+Switch Device (5100h), which a PBR switch fails for a Fabric Manager that is
+not its primary (CXL r4.0 Section 7.7.12.2); that answer is used, and 5100h
+is not sent twice.
+A switch that has a PID and no primary Fabric Manager is taken as a PBR
+switch for its PID, as one initialized statically has.
+.PP
+A PBR switch whose primary Fabric Manager has the UUID of
+.I fm\-uuid
+is this Fabric Manager's: its Command Effects Log is read, then Identify PBR
+Switch (5700h) is sent, and the switch is discovered.
+If its primary has another PID than
+.BR \-\-fm\-pid ,
+a warning says so: no command changes the PID of a registered Fabric
+Manager.
+If it answers 5700h Unsupported, it is discovered as a switch that is not a
+PBR switch when it answers 5100h, and left alone when it refuses that too.
+.PP
+A PBR switch with no primary Fabric Manager, or with another one, is kept
+and only observed: it has no ports and no VCSs, its event logs are not
+read, and each re-scan asks it again who its primary is and nothing else.
+A PBR switch accepts only Identify, Get Supported Logs, Get Log, Identify
+PBR Component and Claim Ownership from a Fabric Manager that is not its
+primary (Section 7.7.12.2).
 This version of
 .B cxl-fmd
-sends no PBR command yet: these options and the UUID are what the commands
-will use.
+does not send Claim Ownership yet, with
+.B \-\-pbr\-manage
+or without: a switch is its own only if it was registered with its UUID by
+other means.
+With
+.B \-\-no\-pbr
+none of this is done, and every switch is discovered as one that is not a
+PBR switch.
 .SH ONE FABRIC MANAGER
 Two Fabric Managers driving one switch would each act on what the other
 does: a connection is each vPPB found bound, whoever bound it, and deleting
@@ -574,7 +610,10 @@ of its own), and another Fabric Manager are not detected.
 CXL r4.0 defines registration of a primary Fabric Manager for PBR
 components (Claim Ownership, Section 8.2.10.8.2);
 .B cxl-fmd
-reads it as giving HBR switches and MLDs none, and sends no PBR command.
+reads it as giving HBR switches and MLDs none, and does not send Claim
+Ownership (see
+.B PBR FABRICS
+above).
 Of components with several CCIs the specification says that
 \(lqCoordination between management entities attempting concurrent commands
 over separate CCIs that have component-level impact (e.g., FW update, etc.)

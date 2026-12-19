@@ -2664,8 +2664,23 @@ In summary:
     following commands from an FM that is not registered as the primary
     FM" (Section 7.7.12.2), and "Registration of FMs and assignment of a
     PID apply to all CCIs on a PBR component" (Claim Ownership, opcode
-    0701h, Section 8.2.10.8.2). cxl-fmd sends no PBR command, Claim
-    Ownership among them. That nothing in CXL r4.0 fences a fabric of HBR
+    0701h, Section 8.2.10.8.2). cxl-fmd does not send Claim Ownership.
+    It asks each switch who its primary FM is (Identify PBR Component,
+    opcode 0700h, not sent with `--no-pbr`), and reads a PBR switch only
+    if the primary FM has its own UUID, the one kept in `fm-uuid` of the
+    state directory. A PBR switch with no primary FM, or with another
+    one, is kept as a `Switch` without ports or VCSs and is only
+    observed: it is sent nothing but commands of that list, and each
+    re-scan asks it again who its primary FM is. A switch that answers
+    0700h Unsupported is not a PBR switch; neither is one that answers
+    it with no PID in any field and then answers Identify Switch Device
+    (5100h), which a PBR switch fails for an FM that is not its primary:
+    that one 5100h, sent to tell the two apart when 0700h does not, is
+    the only command outside the list that such a switch can be sent.
+    A switch with a PID and no primary FM is taken as a PBR switch
+    without it, as one initialized statically (Section 7.7.12.1.1): that
+    only a PBR component reports a PID is cxl-fmd's reading. That nothing
+    in CXL r4.0 fences a fabric of HBR
     switches and MLDs is cxl-fmd's reading of these sections, as are the
     lock file and its scope; keeping to one Fabric Manager per fabric is
     the deployment's job (see "Kubernetes MFM Deployment" in

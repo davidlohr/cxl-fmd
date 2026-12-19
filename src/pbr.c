@@ -2,7 +2,8 @@
 /*
  * CXL Fabric Manager Daemon - PBR fabric management
  *
- * What cxl-fmd is to a PBR fabric: the FM UUID.
+ * What cxl-fmd is to a PBR fabric: the FM UUID, and whether a switch is a
+ * PBR switch and whose (fmd_pbr_probe()).
  *
  * A PBR component names the FM registered as its primary by a PID and a
  * UUID (CXL r4.0 Table 8-303, Identify PBR Component), which the FM gives
@@ -246,4 +247,214 @@ have:
 out:
 	close(dir_fd);
 	return rc;
+}
+
+/* 5100h, for what it says of a PBR switch; see enum fmd_probe */
+static enum fmd_probe probe_sw_identify(struct fmd_switch *sw, int *rc,
+			struct cxlmi_cmd_fmapi_identify_sw_device_rsp *rsp)
+{
+	struct cxlmi_tunnel_info tbuf;
+
+	memset(rsp, 0, sizeof(*rsp));
+	errno = 0;	/* see fmd_probe_result() */
+	*rc = cxlmi_cmd_fmapi_identify_sw_device(sw->base.ep,
+						 fmd_switch_tunnel(sw, &tbuf),
+						 rsp);
+	return fmd_probe_result(*rc);
+}
+
+/*
+ * The rest of fmd_pbr_probe() for a switch whose primary FM is this one:
+ * into @pbr and @swid, with what fmd_pbr_probe() returns
+ */
+static int probe_own(struct fmd_ctx *ctx, struct fmd_switch *sw,
+		     struct fmd_pbr_switch *pbr,
+		     struct cxlmi_cmd_fmapi_identify_sw_device_rsp *swid)
+{
+	struct cxlmi_tunnel_info tbuf;
+	int rc;
+
+	/*
+	 * "The device's PID is also assigned as part of this operation"
+	 * (Claim Ownership, Section 8.2.10.8.2): a switch with a primary FM
+	 * has a PID, and one that reports none is not said to be owned
+	 */
+	pbr->state = pbr->id.pid != FMD_PID_NONE ? FMD_PBR_STATE_OWNED :
+						   FMD_PBR_STATE_IDENTIFIED;
+
+	if (ctx->config.fm_pid != FMD_PID_NONE &&
+	    pbr->id.primary_fm_pid != ctx->config.fm_pid) {
+		pbr->fm_pid_mismatch = true;
+		fmd_warn(ctx, "%s: its primary FM has this FM's UUID and the "
+			 "PID %03xh, not the %03xh of --fm-pid: no command "
+			 "changes the PID of a registered FM", sw->base.id,
+			 pbr->id.primary_fm_pid, ctx->config.fm_pid);
+	}
+
+	/*
+	 * The CEL, which lists "the commands in the above list" alone to
+	 * an FM that is not the primary (Section 7.7.12.2). Without it the
+	 * commands that are optional for a PBR switch are taken as absent.
+	 */
+	pbr->cel_valid = !fmd_cel_read_pbr(ctx, &sw->base,
+					   fmd_switch_tunnel(sw, &tbuf),
+					   pbr->cel_pbr);
+	if (!pbr->cel_valid)
+		fmd_warn(ctx, "%s: the CEL of a PBR switch could not be read",
+			 sw->base.id);
+
+	errno = 0;	/* see fmd_probe_result() */
+	rc = cxlmi_cmd_fmapi_identify_pbr_switch(sw->base.ep,
+						 fmd_switch_tunnel(sw, &tbuf),
+						 &pbr->ident);
+	switch (fmd_probe_result(rc)) {
+	case FMD_PROBE_OK:
+		pbr->ident_valid = true;
+		return 0;
+	case FMD_PROBE_TRANSIENT:
+		fmd_warn(ctx, "%s: Identify PBR Switch failed for now (%d): "
+			 "discovered later", sw->base.id, rc);
+		return -EAGAIN;
+	case FMD_PROBE_ABSENT:
+		break;
+	}
+
+	/*
+	 * 5700h is "MPSW = Mandatory for PBR Switches" (Table 8-397), and
+	 * the switch says it has it not. 5100h, mandatory for every switch
+	 * with an FM API CCI, tells why: refused too, the switch treats
+	 * this FM as one that is not its primary, whatever 0700h says;
+	 * answered, the PBR Switch command set is not there.
+	 */
+	memset(&pbr->ident, 0, sizeof(pbr->ident));
+	pbr->incomplete = true;
+	pbr->last_error.opcode = 0x5700;
+	pbr->last_error.rc = rc;
+
+	switch (probe_sw_identify(sw, &rc, swid)) {
+	case FMD_PROBE_OK:
+		pbr->sw_identify_read = true;
+		snprintf(pbr->last_error.msg, sizeof(pbr->last_error.msg),
+			 "PBR switch commands (57xxh, MPSW) not implemented");
+		fmd_warn(ctx, "%s: %s: read as a switch that is not a PBR "
+			 "switch, and no switch is reached through it",
+			 sw->base.id, pbr->last_error.msg);
+		return 0;
+	case FMD_PROBE_TRANSIENT:
+		fmd_warn(ctx, "%s: Identify Switch Device failed for now (%d): "
+			 "discovered later", sw->base.id, rc);
+		return -EAGAIN;
+	case FMD_PROBE_ABSENT:
+		break;
+	}
+	pbr->refused = true;
+	snprintf(pbr->last_error.msg, sizeof(pbr->last_error.msg),
+		 "lists this FM as primary but refuses it");
+	fmd_warn(ctx, "%s: %s (5700h and 5100h Unsupported): nothing more is "
+		 "sent to it", sw->base.id, pbr->last_error.msg);
+	return 1;
+}
+
+int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	struct cxlmi_cmd_fmapi_identify_sw_device_rsp swid = sw->sw_identify;
+	bool known = sw->pbr.owner != FMD_PBR_NOT;
+	struct fmd_pbr_switch pbr = { 0 };
+	struct cxlmi_tunnel_info tbuf;
+	char uuid[FMD_UUID_STR_LEN];
+	int rc, ret = 1;
+
+	errno = 0;	/* see fmd_probe_result() */
+	rc = cxlmi_cmd_identify_pbr_component(sw->base.ep,
+					      fmd_switch_tunnel(sw, &tbuf),
+					      &pbr.id);
+	switch (fmd_probe_result(rc)) {
+	case FMD_PROBE_OK:
+		break;
+	case FMD_PROBE_TRANSIENT:
+		fmd_warn(ctx, "%s: Identify PBR Component failed for now (%d): "
+			 "%s", sw->base.id, rc, known ? "asked again later" :
+			 "discovered later");
+		return -EAGAIN;
+	case FMD_PROBE_ABSENT:
+		/* "MP = Mandatory for PBR Components" (Table 8-215) */
+		if (known) {
+			fmd_warn(ctx, "%s: a PBR switch no longer answers "
+				 "Identify PBR Component (%d): kept as it was",
+				 sw->base.id, rc);
+			return 1;
+		}
+		return 0;
+	}
+
+	if (pbr.id.primary_fm_pid != FMD_PID_NONE) {
+		/* FFFh "indicates no primary FM is registered" (Table 8-303) */
+		pbr.owner = ctx->pbr.fm_uuid_valid &&
+			    !memcmp(pbr.id.primary_fm_uuid, ctx->pbr.fm_uuid,
+				    sizeof(ctx->pbr.fm_uuid)) ?
+			    FMD_PBR_SELF : FMD_PBR_OTHER;
+	} else if (pbr.id.pid != FMD_PID_NONE) {
+		pbr.owner = FMD_PBR_UNOWNED;
+		if (!known)
+			fmd_info(ctx, "%s: it has the PID %03xh and no primary "
+				 "FM: taken as a PBR switch for its PID, as one "
+				 "initialized statically has", sw->base.id,
+				 pbr.id.pid);
+	} else if (known) {
+		pbr.owner = FMD_PBR_UNOWNED;
+	} else {
+		/*
+		 * No PID in any field: a PBR switch nobody has claimed, or
+		 * a component that is no PBR component and answers 0700h
+		 * all the same (nothing prohibits it to one, Table 8-215).
+		 * Only a PBR switch refuses 5100h, which is "MSW" (Table
+		 * 8-397), to an FM that is not its primary: "All other
+		 * commands shall fail" (Section 7.7.12.2). A refusal that
+		 * is not the device's Unsupported says nothing of that, and
+		 * is left to the discovery of the switch to report.
+		 */
+		switch (probe_sw_identify(sw, &rc, &swid)) {
+		case FMD_PROBE_OK:
+			sw->sw_identify = swid;
+			sw->pbr.sw_identify_read = true;
+			return 0;
+		case FMD_PROBE_TRANSIENT:
+			fmd_warn(ctx, "%s: Identify Switch Device failed for "
+				 "now (%d): discovered later", sw->base.id, rc);
+			return -EAGAIN;
+		case FMD_PROBE_ABSENT:
+			if (rc != CXLMI_RET_UNSUPPORTED)
+				return 0;
+			break;
+		}
+		pbr.owner = FMD_PBR_UNOWNED;
+	}
+
+	switch (pbr.owner) {
+	case FMD_PBR_SELF:
+		ret = probe_own(ctx, sw, &pbr, &swid);
+		if (ret < 0)
+			return ret;
+		fmd_info(ctx, "%s: PBR switch with the PID %03xh, this FM its "
+			 "primary", sw->base.id, pbr.id.pid);
+		break;
+	case FMD_PBR_OTHER:
+		pbr.state = FMD_PBR_STATE_IDENTIFIED;
+		fmd_uuid_format(pbr.id.primary_fm_uuid, uuid, sizeof(uuid));
+		if (!known || sw->pbr.owner != FMD_PBR_OTHER)
+			fmd_warn(ctx, "%s: PBR switch whose primary FM is "
+				 "another (PID %03xh, UUID %s): only observed",
+				 sw->base.id, pbr.id.primary_fm_pid, uuid);
+		break;
+	default:
+		pbr.state = FMD_PBR_STATE_IDENTIFIED;
+		if (!known)
+			fmd_warn(ctx, "%s: PBR switch with no primary FM: only "
+				 "observed", sw->base.id);
+		break;
+	}
+
+	sw->sw_identify = swid;
+	sw->pbr = pbr;
+	return ret;
 }
