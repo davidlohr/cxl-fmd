@@ -772,6 +772,22 @@ an Identify there, and reached out the port again if another component
 answers.
 A switch that is not there any more is left as it was last read and sent
 nothing, until a port receives its Link Partner ID again.
+The event logs of a switch behind another are read, and cleared, along its
+path when the
+.B \-\-event\-poll
+timer is due, at the start, and after a re-scan that found something new: it
+is not asked for MCTP Event Notifications, the endpoint being the first
+switch's.
+A switch that is reached out a port of the one it is behind is asked who it
+is (Identify) each time, before its logs: the link may have another switch
+on it since the last re-scan, and clearing a log would take that one's
+records.
+If another component answers, nothing more is sent along the path until a
+re-scan finds the switch again.
+A bind or unbind under way on it is followed along the path as well.
+Neither is done for a switch that is not there any more: its logs are not
+read, and a task on it is Interrupted until the switch is found and read
+again.
 A switch that was found behind another and is later found on an endpoint of
 its own is reached there from then on.
 .PP

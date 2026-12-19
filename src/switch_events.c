@@ -29,6 +29,16 @@
  * Such a removal is found when the ports are read again: after a log
  * overflowed, or on the --rescan timer.
  *
+ * A switch behind another, in a PBR fabric, is reached through the endpoint
+ * of the first one along a path (fmd_switch.path), and every command here
+ * goes along it: the logs are those of the switch the path leads to, and a
+ * record's handle is of one log of one switch. Such a switch is asked for
+ * no MCTP Event Notification (fmd_switch_events_enable()), and one from
+ * the endpoint is of the first switch (fmd_component_on_ep()), so its logs
+ * are read when the --event-poll timer is due, at the start, and after a
+ * re-scan that found something new. How a PBR switch with no MCTP endpoint
+ * of its own notifies the FM is not relied on (cxl-fmd's choice).
+ *
  * A record that is read is cleared: "event records shall be cleared from the
  * device for the device to recycle those entries for a future event". A
  * switch whose logs are never read fills them and loses what comes after.
@@ -152,9 +162,24 @@ static void switch_events(struct fmd_ctx *ctx, struct fmd_switch *sw)
 
 	/* Informational, Warning, Failure, Fatal: a switch has no fifth */
 	for (int log = EVENT_LOG_INFO; log <= EVENT_LOG_FATAL; log++) {
+		int rc = drain_log(ctx, sw, log, &ev);
+
 		/* a log the switch cannot be asked for is none of ours */
-		if (drain_log(ctx, sw, log, &ev))
+		if (rc)
 			fmd_dbg(ctx, "%s: event log %d not read", sw->base.id, log);
+		/*
+		 * No answer at all, along a path: the path may lead there
+		 * no more, which the next re-scan finds
+		 * (fmd_pbr_path_check()). Its other logs would each be
+		 * waited for as long, with every request held off the
+		 * fabric meanwhile: they are left for the next time
+		 * (cxl-fmd's choice).
+		 */
+		if (rc < 0 && fmd_path_len(&sw->path)) {
+			fmd_dbg(ctx, "%s: no answer along its path: its other "
+				"event logs are not asked for now", sw->base.id);
+			break;
+		}
 	}
 
 	/* records were lost: what they said is only in the switch itself */
@@ -209,17 +234,31 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 		/*
 		 * a log that is the host's is not drained, nor is one of a
 		 * PBR switch whose primary FM cxl-fmd is not: Get Event
-		 * Records is not a command it accepts from another
+		 * Records is not a command it accepts from another. Nor
+		 * one of a switch that is not where its path leads
+		 * (fmd_pbr_path_check()): what answers there is another
+		 * component, and Clear Event Records would take its
+		 * records, not this one's.
 		 */
 		if (likely(comp->ep) && fmd_endpoint_owns_events(ctx, comp->ep) &&
 		    fmd_component_on_ep(comp, ep) &&
 		    !fmd_pbr_observe_only(fmd_to_switch(comp)) &&
+		    !fmd_to_switch(comp)->pbr.unreachable &&
 		    n < ctx->topology.root->switch_count)
 			switches[n++] = fmd_to_switch(comp);
 	}
 
-	for (int i = 0; i < n; i++)
-		switch_events(ctx, switches[i]);
+	/*
+	 * Out a port, the switch is whatever the port has on it now: the
+	 * last re-scan saw to it that it was this one, and the link may have
+	 * another on it since. What is there is asked who it is before a log
+	 * is read and cleared, so that no record of another switch is taken
+	 * for this one's (fmd_pbr_path_answers()).
+	 */
+	for (int i = 0; i < n; i++) {
+		if (fmd_pbr_path_answers(ctx, switches[i]))
+			switch_events(ctx, switches[i]);
+	}
 	free(switches);
 
 	/* and the logs of the memory devices, which are kept the same way */

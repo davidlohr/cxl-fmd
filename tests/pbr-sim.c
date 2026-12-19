@@ -54,6 +54,14 @@
  *   Nothing in the text has a reply go by that PID: it is for a test of
  *   the entries an FM writes for its own PID, which nothing else here
  *   would miss.
+ * - A switch has the four event logs 00h to 03h and no Dynamic Capacity
+ *   Event Log: Get Event Records and Clear Event Records of any other fail
+ *   with Invalid Input. A log holds SIM_MAX_EVENTS records and a Get Event
+ *   Records returns SIM_EVENTS_PAGE of them at most, whatever would fit.
+ *   The handles of each log of each switch count up from 1, so two
+ *   switches give the same handles. A Clear Event Records with no handle
+ *   and without Clear All Events, or with a reserved flag, fails with
+ *   Invalid Input. A record has no timestamp (0).
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -67,6 +75,7 @@
 #define RC_SUCCESS		0x0000
 #define RC_INVALID_INPUT	0x0002
 #define RC_UNSUPPORTED		0x0003
+#define RC_INVALID_HANDLE	0x000e
 #define RC_INVALID_PAYLOAD_LEN	0x0016
 #define RC_INVALID_LOG		0x0017
 
@@ -100,6 +109,8 @@ static const uint16_t sim_opcodes[] = {
 	0x5200,		/* Get Virtual CXL Switch Info */
 	0x5708,		/* Get DRT */
 	0x5709,		/* Set DRT */
+	0x0100,		/* Get Event Records */
+	0x0101,		/* Clear Event Records */
 };
 #define SIM_NOPCODES (sizeof(sim_opcodes) / sizeof(sim_opcodes[0]))
 
@@ -489,8 +500,8 @@ static uint16_t cmd_supported_logs(bool primary, uint8_t *out,
 
 /*
  * Get Log (0401h): Tables 8-251 and 8-252, of the CEL, whose entries are
- * an Opcode and a Command Effect of 2 bytes each (Table 8-254). None of
- * the commands here has an effect bit.
+ * an Opcode and a Command Effect of 2 bytes each (Table 8-254). No command
+ * is given an effect bit here.
  */
 static uint16_t cmd_get_log(bool primary, const uint8_t *in, size_t in_size,
 			    uint8_t *out, size_t *out_size)
@@ -856,6 +867,92 @@ static uint16_t cmd_set_drt(struct sim_fabric *sim, struct sim_switch *s,
 	return RC_SUCCESS;
 }
 
+/*
+ * Get Event Records (0100h): Tables 8-231 and 8-232, with each record in
+ * the Common Event Record Format (Table 8-221), 80h bytes. The records
+ * stay in the log until they are cleared: the same ones are returned
+ * again, the oldest first.
+ */
+static uint16_t cmd_get_events(struct sim_switch *s, const uint8_t *in,
+			       size_t in_size, uint8_t *out, size_t *out_size)
+{
+	const struct sim_event_log *l;
+	int n;
+
+	if (in_size != 0x1)
+		return RC_INVALID_PAYLOAD_LEN;
+	if (in[0x0] >= SIM_EVENT_LOGS)		/* Event Log */
+		return RC_INVALID_INPUT;
+	l = &s->elog[in[0x0]];
+	n = l->n < SIM_EVENTS_PAGE ? l->n : SIM_EVENTS_PAGE;
+	/* Flags: Bit[0] Overflow, Bit[1] More Event Records */
+	out[0x00] = (l->overflow ? 0x01 : 0x00) | (l->n > n ? 0x02 : 0x00);
+	if (l->overflow) {
+		put16(out + 0x02, l->lost);	/* Overflow Error Count */
+		/* First and Last Overflow Event Timestamp at 04h and 0Ch:
+		 * "If the device does not have a valid timestamp, return 0" */
+	}
+	put16(out + 0x14, n);			/* Event Record Count */
+	for (int i = 0; i < n; i++)		/* Event Records */
+		memcpy(out + 0x20 + i * 0x80, l->ev[i].rec, 0x80);
+	*out_size = 0x20 + n * 0x80;
+	s->event_reads++;
+	return RC_SUCCESS;
+}
+
+/*
+ * Clear Event Records (0101h): Table 8-233, with no output payload.
+ * "Events shall be cleared in temporal order. ... If the device detects an
+ * older event record that will not be cleared when Clear Event Records is
+ * executed, the device shall return the Invalid Handle return code and
+ * shall not clear any of the specified event records": the handles have to
+ * be those of the oldest records, in their order. Overflow "shall remain
+ * set until the host has consumed one or more events and returned the
+ * event handles to the device or cleared all the events".
+ */
+static uint16_t cmd_clear_events(struct sim_switch *s, const uint8_t *in,
+				 size_t in_size)
+{
+	struct sim_event_log *l;
+	unsigned int n;
+
+	if (in_size < 0x6)
+		return RC_INVALID_PAYLOAD_LEN;
+	n = in[0x2];			/* Number of Event Record Handles */
+	if (in_size != 0x6 + 2 * (size_t)n)
+		return RC_INVALID_PAYLOAD_LEN;
+	if (in[0x0] >= SIM_EVENT_LOGS)		/* Event Log */
+		return RC_INVALID_INPUT;
+	l = &s->elog[in[0x0]];
+	if (in[0x1] & ~0x01)			/* Clear Event Flags */
+		return RC_INVALID_INPUT;
+	if (in[0x1] & 0x01) {
+		/* "Clear All Events is only allowed when the Event Log has
+		 * overflowed; otherwise, the device shall return Invalid
+		 * Input", and "If Clear All Events is set, this shall be 0" */
+		if (!l->overflow || n)
+			return RC_INVALID_INPUT;
+		n = l->n;
+	} else {
+		if (!n)
+			return RC_INVALID_INPUT;
+		if (n > (unsigned int)l->n)
+			return RC_INVALID_HANDLE;
+		/* "A value of 0 shall be treated by the device as an invalid
+		 * handle": no record has it */
+		for (unsigned int i = 0; i < n; i++)
+			if (get16(in + 0x6 + 2 * i) != l->ev[i].handle)
+				return RC_INVALID_HANDLE;
+	}
+	memmove(&l->ev[0], &l->ev[n], (l->n - n) * sizeof(l->ev[0]));
+	l->n -= n;
+	l->overflow = false;
+	l->lost = 0;
+	s->event_clears++;
+	s->events_cleared += n;
+	return RC_SUCCESS;
+}
+
 /* carry out a command that passed the gate, at @s */
 static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 			    bool primary, uint16_t opcode, const uint8_t *in,
@@ -898,6 +995,10 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_get_drt(s, in, in_size, out, out_size);
 	case 0x5709:
 		return cmd_set_drt(sim, s, in, in_size);
+	case 0x0100:
+		return cmd_get_events(s, in, in_size, out, out_size);
+	case 0x0101:
+		return cmd_clear_events(s, in, in_size);
 	}
 	/* 5701h too: a Fabric Crawl Out of its own is not unwrapped */
 	sim->unmodelled++;
@@ -1317,6 +1418,45 @@ int sim_drt_set(struct sim_fabric *sim, int sw, int drt, uint16_t dpid,
 	/* a PID that was routed once stays one that is looked for */
 	sim->routed[dpid / 64] |= 1ULL << (dpid % 64);
 	return 0;
+}
+
+uint16_t sim_event(struct sim_fabric *sim, int sw, int log,
+		   const uint8_t uuid[16], const uint8_t *data, size_t len)
+{
+	struct sim_switch *s = sim_sw(sim, sw);
+	struct sim_event_log *l;
+	struct sim_event *e;
+
+	if (!s || log < 0 || log >= SIM_EVENT_LOGS || len > 0x50)
+		return 0;
+	l = &s->elog[log];
+	if (l->n == SIM_MAX_EVENTS) {
+		/* "the device shall retain all event records ... that
+		 * occurred before the overflow event" */
+		l->overflow = true;
+		if (l->lost < 0xffff)
+			l->lost++;
+		return 0;
+	}
+	e = &l->ev[l->n++];
+	memset(e, 0, sizeof(*e));
+	e->handle = ++l->handles;
+	memcpy(e->rec + 0x00, uuid, 0x10);	/* Event Record Identifier */
+	e->rec[0x10] = 0x80;			/* Event Record Length */
+	/* Event Record Flags, Bits[1:0]: Event Record Severity, which is
+	 * what the four logs are of */
+	e->rec[0x11] = log;
+	put16(e->rec + 0x14, e->handle);	/* Event Record Handle */
+	if (len)
+		memcpy(e->rec + 0x30, data, len);
+	return e->handle;
+}
+
+int sim_events(const struct sim_fabric *sim, int sw, int log)
+{
+	if (sw < 0 || sw >= sim->nsw || log < 0 || log >= SIM_EVENT_LOGS)
+		return -1;
+	return sim->sw[sw].elog[log].n;
 }
 
 int sim_fault(struct sim_fabric *sim, int sw, uint16_t opcode,

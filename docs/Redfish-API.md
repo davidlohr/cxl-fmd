@@ -450,6 +450,30 @@ does allow one under each `CXLLogicalDevice`, and this is cxl-fmd's mapping:
   (Section 8.2.10.2.7), with the reserved bits cleared. A memory device
   behind a switch is not: no route is defined for its notifications to reach
   the FM, and its logs are read on the `--event-poll` timer.
+- A switch behind another, in a PBR fabric, is reached through the endpoint
+  of the first one along a path, and its four logs are read and cleared
+  along that path (Get Event Records, Clear Event Records). It is not asked
+  for notifications, since the endpoint is the first switch's and a
+  notification from it is taken as that switch's: its logs are read on the
+  `--event-poll` timer, at the start, and after a re-scan that found
+  something new, and with `--event-poll 0` only then. That a PBR switch with
+  no MCTP endpoint of its own is polled is cxl-fmd's choice. Only the logs
+  of a `Self` switch are read (Get Event Records is not one of the commands
+  a PBR switch accepts from an FM that is not its primary, Section 7.7.12.2).
+  A switch that does not answer a Get Event Records sent along its path
+  is not asked for its other logs until the next time. A switch that is
+  no longer where it was found is not asked at all: its path may lead to
+  another component, whose records a Clear Event Records would take. A
+  re-scan finds that; between two of them, a switch that is reached out a
+  port of the one it is behind is sent Identify along its path before its
+  logs are read, each time, and is asked for no log if another component
+  answers there (it is then not where it was found, until a re-scan finds
+  it again) or if nothing does. A switch reached by its PID is not asked:
+  that path leads to what has the PID. A
+  bind or unbind under way on a switch behind another is followed along
+  the path too (Background Operation Status, 0002h), and not on one that
+  is no longer where it was found: its `Task` is `Interrupted` (see "Binds
+  and unbinds in the background").
 - A notification says only which logs have records; the MCTP address it came
   from says who sent it. The logs read are those of the switch or memory
   device on that endpoint, and every component's when the address is none of
@@ -2341,6 +2365,11 @@ are then read:
   Connection is that read too. With `--rescan 0`, on a switch whose
   event logs are the host's, only a request makes that read. If the
   switch goes, the task ends in `Exception`.
+- The switch is behind another, in a PBR fabric, and is no longer where
+  it was found (a re-scan found so): the task is `Interrupted` in the same
+  way, without the switch being asked how it went or its vPPB read, as
+  what answers along its path may be another component. It ends on the
+  first read of the switch's VCSs once it is found again.
 
 A bind or unbind the switch answered with Success at once has a task too
 when the read of the VCSs after it does not show it done: that VCS could
@@ -2961,7 +2990,8 @@ In summary:
     there, and is reached out the port again if another component
     answers. One that is not there any more is served as it was last
     read, and is sent nothing until a port receives its Link Partner ID
-    again. A switch found this way
+    again: its event logs are not read, and a `Task` on it is
+    `Interrupted` (see "Where cxl-fmd puts CXL event records"). A switch found this way
     that is later on an endpoint of its own is reached there from then
     on.
     A switch that answers

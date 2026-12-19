@@ -1612,6 +1612,42 @@ static bool crawl_link(const struct fmd_port *port)
 	       get_le64(port->lp.id + 8);
 }
 
+bool fmd_pbr_path_answers(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	int len = fmd_path_len(&sw->path), rc;
+	struct cxlmi_cmd_identify_rsp ident;
+	struct cxlmi_tunnel_info tbuf;
+	uint8_t id[16], got[16];
+	char text[64];
+
+	if (!len || sw->path.hop[len - 1].type != CXLMI_TUNNEL_HOP_PBR_PORT)
+		return true;
+	fmd_path_format(&sw->path, text, sizeof(text));
+	memset(&ident, 0, sizeof(ident));
+	rc = cxlmi_cmd_identify(sw->base.ep, fmd_path_tunnel(&sw->path, &tbuf),
+				&ident);
+	if (rc) {
+		fmd_dbg(ctx, "%s: no answer to Identify along %s (%d): nothing "
+			"else is sent along it for now", sw->base.id, text, rc);
+		return false;
+	}
+	fmd_switch_link_id(sw, id);
+	identify_link_id(&ident, got);
+	if (ident.component_type == CXL_COMPONENT_SWITCH &&
+	    !memcmp(got, id, sizeof(got)))
+		return true;
+	/* said once: by fmd_pbr_path_check() if it found it so first */
+	if (!sw->pbr.unreachable)
+		fmd_warn(ctx, "%s: it is not where it was found, behind port %d "
+			 "of %s along %s (another component answers Identify "
+			 "there, serial %016llx): nothing is sent to it before "
+			 "it is found again", sw->base.id, sw->pbr.parent_port,
+			 sw->pbr.parent, text,
+			 (unsigned long long)ident.serial_num);
+	sw->pbr.unreachable = true;
+	return false;
+}
+
 /*
  * The routes of a switch behind another: written under --pbr-manage, so
  * that the switch is reached by its PID. See fmd_pbr_sync().

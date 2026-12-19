@@ -214,6 +214,11 @@ What the simulator models, each from the CXL r4.0 text it names:
   Device (5100h), Get Physical Port State (5101h), where a Fabric Port
   whose link is up has a PBR component on it, and Get Virtual CXL Switch
   Info (5200h) of a switch that has no VCS.
+- **The event logs of a switch**: Get Event Records (0100h, Table 8-232)
+  and Clear Event Records (0101h, Table 8-233) of its four logs. A test puts
+  a record in one with `sim_event()`; the handles of each log of each switch
+  count up from 1, so two switches give the same handle, and a log that is
+  full reports Overflow.
 
 Where the specification leaves something open the simulator takes a choice of
 its own, listed at the top of `tests/pbr-sim.c`. The ones a test of cxl-fmd
@@ -234,6 +239,8 @@ A test can ask for one thing more than the text does (`fm_route`): that the
 switch that answers a hop by PID routes the PID of the FM back to the first
 switch too, so that the entries cxl-fmd writes for its own PID are needed
 for an answer.
+A switch has no Dynamic Capacity Event Log, holds 8 records in a log and
+returns 3 of them at a time.
 
 `sim_check_invariants()` says what has to hold of a fabric whatever its FM
 did to it, and counts what does not: every request came along a path the
@@ -248,8 +255,9 @@ one switch.
 
 Not modelled yet: RGTs, Configure PID Assignment (5704h), PID bindings
 (5705h, 5706h), VCSs and what is bound to them, devices, Get Response
-Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h) and the
-event logs, GFDs, and hops made with the Tunnel Management Command (5300h).
+Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h),
+background operations (0002h), GFDs, and hops made with the Tunnel
+Management Command (5300h).
 A command the simulator does not have is answered Unsupported and counted,
 and so is a request whose tunnel is no path it looks for.
 
@@ -301,6 +309,21 @@ written and not adopted, the latter before a command is sent round the loop;
 each Get DRT and Set DRT counts against what a pass may spend; and a switch
 with no PID is not given one that a DRT of a switch cxl-fmd reads has a
 valid entry for, which stays as it was.
+The
+event logs of the switches behind its own (`test_events_path`) are read and
+cleared along the path of each, by its PID or out the ports it was found
+behind: the Clear Event Records checked byte by byte against Table 8-233,
+with a record of the same handle left in the log of the first switch when
+that one could not be read; the port a record names is read again along the
+path; a notification of the endpoint has only the first switch read; a
+switch that does not answer is not asked for its other logs; one whose log
+overflowed is read again along its path; and nothing is sent along the path
+of a switch that is no longer where it was found. Out a port, what is there
+is asked who it is before a log is read (`test_events_moved`): with the
+links of two switches swapped and no re-scan since, no record of the one is
+cleared or kept as the other's. And only no answer along a path keeps the
+other logs of a switch from being asked for (`test_events_other_logs`): not
+Busy, and not a switch on its own endpoint.
 
 ## Mock Topologies
 

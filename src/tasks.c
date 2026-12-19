@@ -26,6 +26,13 @@
  * stops answering, while its vPPB reads 01h, is Interrupted and keeps its
  * op, until a read of the VCSs sees the vPPB settled (task_lost(),
  * fmd_tasks_reconcile()).
+ *
+ * A switch behind another, in a PBR fabric, is asked along its path
+ * (fmd_switch_bg_status(), fmd_switch.path): Background Operation Status
+ * is of "the interface from which this command was received" (Section
+ * 8.2.10.1.2), which is the CCI of the switch the path leads to. A task
+ * whose switch is no longer where its path leads is Interrupted with
+ * nothing sent (fmd_tasks_poll()).
  */
 
 #include <stdio.h>
@@ -856,6 +863,20 @@ void fmd_tasks_poll(struct fmd_ctx *ctx)
 		/* one that is Interrupted waits for a read of the VCSs */
 		if (task->state == FMD_TASK_INTERRUPTED)
 			continue;
+		/*
+		 * A switch behind another that is not where its path leads
+		 * (fmd_pbr_path_check()) is not asked: what answers there is
+		 * another component, and its background operation, if it has
+		 * one, is not this task's. Nor is the vPPB read, as
+		 * task_lost() would. The task waits as one that is lost does,
+		 * for the switch to be found and its VCSs read again.
+		 */
+		if (sw->pbr.unreachable) {
+			fmd_task_interrupt(ctx, task, "The switch is not where "
+					   "it was found; the vPPB is read "
+					   "again when the switch is found");
+			continue;
+		}
 
 		status = fmd_switch_bg_status(ctx, sw, task_opcode(task),
 					      &percent, &rc);

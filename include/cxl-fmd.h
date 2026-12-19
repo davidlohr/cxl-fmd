@@ -3190,6 +3190,25 @@ bool fmd_port_isl(struct fmd_topology *topo, const struct fmd_port *port);
 int fmd_pbr_sync(struct fmd_ctx *ctx);
 
 /*
+ * Whether @sw is what answers along its path now, for a command that is
+ * sent between two re-scans and that another component is not to get: a
+ * Clear Event Records takes the records of whatever it reaches. A path
+ * that ends with a hop out a port leads to whatever is on that port, which
+ * may be another switch since fmd_pbr_path_check() last looked: Identify
+ * is sent along it, and the first 16 bytes compared with those of @sw, as
+ * when it was found. One command. A switch on an endpoint of its own, and
+ * one reached by its PID, which leads to what has that PID, are not asked.
+ *
+ * Returns true if it is @sw, or was not asked. False if Identify got no
+ * answer, or a return code: nothing is known, and the caller sends nothing
+ * for now. False as well if another component answered, and @sw is then
+ * marked as fmd_pbr_path_check() marks it (pbr.unreachable), with a
+ * warning when that is new: nothing is sent to it until a re-scan finds it
+ * again. The caller holds the topology lock for writing.
+ */
+bool fmd_pbr_path_answers(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
  * Get DRT (5708h, CXL r4.0 Tables 7-131 to 7-133) of @sw, along its path:
  * the @n entries from @start of its DPID Routing Table @drt, into @entries,
  * in as many commands as the switch's Message Payload limit asks for.

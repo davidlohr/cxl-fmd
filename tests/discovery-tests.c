@@ -10018,6 +10018,224 @@ static void test_switch_path(void)
 }
 
 /*
+ * A switch with the path [PBR_PID 020h], two ports and a VCS, read: see
+ * answer_remote_switch()
+ */
+static struct fmd_switch *remote_switch(struct fmd_ctx *ctx,
+					struct cxlmi_endpoint *ep)
+{
+	struct fmd_switch *sw = fmd_switch_create("sw_remote");
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	sw->base.ep = ep;
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	answer_remote_switch(ep, true);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	if (fmd_switch_rediscover(ctx, sw)) {
+		printf("FAIL  cannot read a switch along a path\n");
+		exit(1);
+	}
+	cxlmi_mock_clear_responses(ep);
+	return sw;
+}
+
+/*
+ * The event logs of a switch reached along a path, with a record in one:
+ * the record is read (Get Event Records, 0100h) and returned to the switch
+ * (Clear Event Records, 0101h, Table 8-233) along the path, as it is the
+ * log of that switch the handle is of, and the port it names is read again
+ * along the path too. Nothing of it is sent to a switch that is no longer
+ * where its path leads (fmd_pbr_path_check()): what answers there is
+ * another component, and a Clear Event Records would take its records.
+ */
+static void test_switch_path_events(void)
+{
+	static const uint8_t other_event[16] = { 0x5a, 0x01 };
+	DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_switch *sw = remote_switch(ctx, ep);
+	uint8_t pl[16] = { 0 };
+	int before = failures;
+	uint16_t opcode = 0;
+	unsigned int sent;
+	size_t size;
+
+	/*
+	 * A record in the Fatal log, the last one read, whose Clear Event
+	 * Records fails: that is then the last command, and the record is
+	 * kept all the same, as it was read
+	 */
+	for (int i = 0; i < 3; i++)
+		answer_no_events(ep, false);
+	{
+		uint8_t page[0x20 + 0x80] = { 0 };
+
+		put16(page + 0x14, 1);		/* Event Record Count */
+		memcpy(page + 0x20, other_event, 16);
+		page[0x20 + 0x10] = 0x80;	/* Event Record Length */
+		put16(page + 0x20 + 0x14, 0x0031); /* Event Record Handle */
+		answer(ep, 0x0100, page, sizeof(page));
+	}
+	answer_rc(ep, 0x0101, CXLMI_RET_INTERNAL);
+	sent = commands_sent(ep);
+	fmd_switch_events_poll(ctx);
+	size = last_payload(ep, &opcode, pl, sizeof(pl));
+	CHECK(commands_sent(ep) == sent + 5 && opcode == 0x0101,
+	      "%u commands, the last %04xh: not 0100h of four logs and 0101h",
+	      commands_sent(ep) - sent, opcode);
+	CHECK(last_tunnel_is(ep, &want), "0101h not sent along the path");
+	/* Table 8-233: the log, no flag, one handle at 6h */
+	CHECK(size == 8 && pl[0] == 0x03 && pl[1] == 0 && pl[2] == 1 &&
+	      pl[6] == 0x31 && pl[7] == 0x00,
+	      "Clear Event Records of %zu bytes: log %u, flags %02xh, %u "
+	      "handle(s), the first %02x%02xh", size, pl[0], pl[1], pl[2],
+	      pl[7], pl[6]);
+	CHECK(log_count(&sw->base) == 1, "%d record(s) kept of the switch",
+	      log_count(&sw->base));
+
+	/*
+	 * A Physical Switch Event Record (Table 7-79) of port 1 in the
+	 * Informational log, cleared: the log is read once more, then the
+	 * three others, then the port and the VCSs
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_event(ep, physical_switch_event, 0x0011,
+		     (uint8_t[2]){ 1, 0x00 }, 2);
+	for (int i = 0; i < 4; i++)
+		answer_no_events(ep, false);
+	answer_one_port(ep, 1, 0x00, 0x00);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	sent = commands_sent(ep);
+	fmd_switch_events_poll(ctx);
+	CHECK(commands_sent(ep) == sent + 8 && last_opcode(ep) == 0x5200,
+	      "%u commands, the last %04xh: not 0100h, 0101h, 0100h of four "
+	      "logs, 5101h and 5200h", commands_sent(ep) - sent,
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5200h after a port's event not sent "
+	      "along the path");
+	CHECK(log_count(&sw->base) == 2, "%d record(s) kept of the switch",
+	      log_count(&sw->base));
+
+	/* no longer where its path leads: nothing is sent along it */
+	cxlmi_mock_clear_responses(ep);
+	sw->pbr.unreachable = true;
+	answer_event(ep, physical_switch_event, 0x0012,
+		     (uint8_t[2]){ 1, 0x00 }, 2);
+	sent = commands_sent(ep);
+	fmd_switch_events_poll(ctx);
+	CHECK(commands_sent(ep) == sent && log_count(&sw->base) == 2,
+	      "%u command(s) to a switch that is not where its path leads, "
+	      "the last %04xh; %d record(s)", commands_sent(ep) - sent,
+	      last_opcode(ep), log_count(&sw->base));
+
+	/* found again: its logs are read again */
+	sw->pbr.unreachable = false;
+	cxlmi_mock_clear_responses(ep);
+	for (int i = 0; i < 4; i++)
+		answer_no_events(ep, false);
+	fmd_switch_events_poll(ctx);
+	CHECK(commands_sent(ep) == sent + 4 && last_tunnel_is(ep, &want),
+	      "%u command(s) to the switch once it is found again",
+	      commands_sent(ep) - sent);
+
+	fmd_ctx_free(ctx);
+	report("switch_path: the event logs of a switch are read and cleared "
+	       "along its path", before);
+}
+
+/*
+ * A bind in the background on a switch reached along a path: the task asks
+ * that switch how it is doing (Background Operation Status, 0002h), along
+ * the path. Once the switch is no longer where its path leads, what
+ * answers there is another component, with another background operation
+ * or none: the task is Interrupted with nothing sent, and ends on the vPPB
+ * as it reads when the switch is found and read again.
+ */
+static void test_switch_path_task(void)
+{
+	DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_switch *sw = remote_switch(ctx, ep);
+	struct fmd_bind_key key = bind_key("sw_remote", 0, 1, 1, FMD_LD_NONE);
+	int before = failures, rc;
+	struct fmd_task *task;
+	unsigned int sent;
+
+	/* the VCSs are read first, as a POST does */
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	fmd_vcs_refresh(ctx, sw);
+	task = fmd_task_alloc(ctx, FMD_TASK_BIND, sw, &key);
+	CHECK(task && task->before.read &&
+	      task->before.status == FMD_VPPB_UNBOUND, "no task, or the vPPB "
+	      "not read unbound before the bind");
+	if (!task)
+		goto out;
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_rc(ep, 0x5201, CXLMI_RET_BACKGROUND);
+	rc = fmd_vppb_bind(ctx, sw, 0, 1, 1, 0xFFFF);
+	CHECK(rc == FMD_OP_STARTED && last_tunnel_is(ep, &want),
+	      "bind along the path: %d", rc);
+	task = fmd_task_activate(ctx, task, 0);
+	CHECK(task && task->state == FMD_TASK_RUNNING, "no running task");
+	if (!task)
+		goto out;
+
+	/* in progress, 40% */
+	answer_bg_status(ep, true, 40, 0x5201, 0);
+	sent = commands_sent(ep);
+	fmd_tasks_poll(ctx);
+	CHECK(commands_sent(ep) == sent + 1 && last_opcode(ep) == 0x0002 &&
+	      task->state == FMD_TASK_RUNNING && task->percent == 40,
+	      "%u command(s), the last %04xh: state %d at %d%%",
+	      commands_sent(ep) - sent, last_opcode(ep), task->state,
+	      task->percent);
+	CHECK(last_tunnel_is(ep, &want), "0002h of a task not sent along the "
+	      "path");
+
+	/* the switch is not where its path leads any more */
+	sw->pbr.unreachable = true;
+	answer_bg_status(ep, false, 100, 0x5201, CXLMI_RET_SUCCESS);
+	answer_vcs(ep, 0, 0, (uint8_t[3]){ 0x02, 1, 0xff }, unbound);
+	sent = commands_sent(ep);
+	fmd_tasks_poll(ctx);
+	CHECK(commands_sent(ep) == sent, "%u command(s) to a switch that is "
+	      "not where its path leads, the last %04xh",
+	      commands_sent(ep) - sent, last_opcode(ep));
+	CHECK(task->state == FMD_TASK_INTERRUPTED && ops_count(ctx) == 1,
+	      "state %d, %d op(s): %s", task->state, ops_count(ctx),
+	      task->message);
+	/* and it is not asked while it waits */
+	for (int i = 0; i < 8; i++)
+		fmd_tasks_poll(ctx);
+	CHECK(commands_sent(ep) == sent &&
+	      task->state == FMD_TASK_INTERRUPTED,
+	      "%u command(s) while it waits, state %d",
+	      commands_sent(ep) - sent, task->state);
+
+	/* found again, and its VCSs read: the vPPB is bound to port 1 */
+	sw->pbr.unreachable = false;
+	cxlmi_mock_clear_responses(ep);
+	answer_vcs(ep, 0, 0, (uint8_t[3]){ 0x02, 1, 0xff }, unbound);
+	rc = fmd_vcs_refresh(ctx, sw);
+	CHECK(rc == 0 && last_opcode(ep) == 0x5200 && last_tunnel_is(ep, &want),
+	      "the VCSs read along the path: %d, last command %04xh", rc,
+	      last_opcode(ep));
+	CHECK(task->state == FMD_TASK_COMPLETED && !ops_count(ctx),
+	      "state %d, %d op(s): %s", task->state, ops_count(ctx),
+	      task->message);
+out:
+	fmd_ctx_free(ctx);
+	report("switch_path: a task asks its switch along the path, and not "
+	       "one that is not where it was found", before);
+}
+
+/*
  * An MLD on a port of a switch that is reached along a path: the switch
  * tunnels a command "to the FM-owned LD of the MLD on the specified port"
  * (Tunnel Management Command, 5300h, CXL r4.0 Section 7.6.7.3.1), so the
@@ -28846,6 +29064,703 @@ static void test_drt_pid_routed(void)
 	       "switch", before);
 }
 
+/*
+ * The event logs of a simulated switch: Get Event Records (0100h, Tables
+ * 8-231 and 8-232) and Clear Event Records (0101h, Table 8-233), sent with
+ * libcxlmi to the second of two switches, out a port of the first. The
+ * records of a log are returned the oldest first, a few at a time, until
+ * they are cleared, in that order; the first switch, which has a record
+ * with the same handle, keeps it.
+ */
+static void test_sim_events(void)
+{
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	struct cxlmi_cmd_get_event_records_req req = { .event_log = 0 };
+	struct cxlmi_cmd_get_event_records_rsp *rsp;
+	struct cxlmi_cmd_clear_event_records_req *clr;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sim_fabric *sim = sim_line(ep, 2);
+	int before = failures, rc, n;
+	uint16_t cel[64], h[5];
+
+	rsp = calloc(1, sizeof(*rsp) + CXLMI_MAX_SUPPORTED_EVENT_RECORDS *
+		     sizeof(rsp->records[0]));
+	clr = calloc(1, sizeof(*clr) + 8 * sizeof(clr->handles[0]));
+	if (!rsp || !clr) {
+		printf("FAIL  no memory\n");
+		exit(1);
+	}
+	sim_own_all(sim);
+
+	/* the handles of a log count up from 1, on each switch */
+	h[0] = sim_event(sim, 0, 0, physical_switch_event,
+			 (uint8_t[2]){ 4, 0x00 }, 2);
+	for (int i = 1; i < 5; i++)
+		h[i] = sim_event(sim, 1, 0, i == 1 ? physical_switch_event :
+				 virtual_switch_event,
+				 (uint8_t[2]){ 8, i }, 2);
+	CHECK(h[0] == 1 && h[1] == 1 && h[2] == 2 && h[3] == 3 && h[4] == 4 &&
+	      sim_events(sim, 0, 0) == 1 && sim_events(sim, 1, 0) == 4 &&
+	      sim_events(sim, 1, 4) == -1 &&
+	      !sim_event(sim, 1, 4, physical_switch_event, NULL, 0),
+	      "handles %u, %u, %u, %u and %u; %d and %d record(s)", h[0],
+	      h[1], h[2], h[3], h[4], sim_events(sim, 0, 0),
+	      sim_events(sim, 1, 0));
+
+	/* a page: the oldest first, and More Event Records (Bit[1]) */
+	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp);
+	CHECK(rc == 0 && rsp->flags == 0x02 &&
+	      rsp->record_count == SIM_EVENTS_PAGE &&
+	      rsp->records[0].handle == 1 && rsp->records[1].handle == 2 &&
+	      rsp->records[2].handle == 3 && rsp->records[0].length == 0x80 &&
+	      !memcmp(rsp->records[0].uuid, physical_switch_event, 16) &&
+	      !memcmp(rsp->records[1].uuid, virtual_switch_event, 16) &&
+	      rsp->records[0].data[0] == 8 && rsp->records[2].data[1] == 3,
+	      "Get Event Records %d: flags %02xh, %u record(s), the first "
+	      "with handle %u for port %u", rc, rsp->flags, rsp->record_count,
+	      rsp->records[0].handle, rsp->records[0].data[0]);
+	/* read is not cleared: the same again */
+	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp);
+	CHECK(rc == 0 && rsp->record_count == SIM_EVENTS_PAGE &&
+	      rsp->records[0].handle == 1 && sim->sw[1].event_reads == 2,
+	      "the log read again %d: %u record(s), the first with handle %u",
+	      rc, rsp->record_count, rsp->records[0].handle);
+
+	/* "Events shall be cleared in temporal order": or Invalid Handle */
+	clr->event_log = 0;
+	clr->nr_recs = 2;
+	clr->handles[0] = 2;
+	clr->handles[1] = 1;
+	rc = cxlmi_cmd_clear_event_records(ep, &to1, clr);
+	CHECK(rc == CXLMI_RET_HANDLE && sim_events(sim, 1, 0) == 4,
+	      "handles out of order: %d, %d record(s) left", rc,
+	      sim_events(sim, 1, 0));
+	clr->nr_recs = 1;
+	clr->handles[0] = 2;
+	rc = cxlmi_cmd_clear_event_records(ep, &to1, clr);
+	CHECK(rc == CXLMI_RET_HANDLE && sim_events(sim, 1, 0) == 4,
+	      "an older record left: %d, %d record(s) left", rc,
+	      sim_events(sim, 1, 0));
+	clr->handles[0] = 0;
+	rc = cxlmi_cmd_clear_event_records(ep, &to1, clr);
+	CHECK(rc == CXLMI_RET_HANDLE, "the handle 0: %d", rc);
+	/* Clear All Events, of a log that has not overflowed */
+	clr->nr_recs = 0;
+	clr->clear_flags = 0x01;
+	rc = cxlmi_cmd_clear_event_records(ep, &to1, clr);
+	CHECK(rc == CXLMI_RET_INPUT && sim_events(sim, 1, 0) == 4 &&
+	      !sim->sw[1].event_clears,
+	      "Clear All Events with no overflow: %d, %d record(s) left", rc,
+	      sim_events(sim, 1, 0));
+
+	clr->clear_flags = 0;
+	clr->nr_recs = 3;
+	for (int i = 0; i < 3; i++)
+		clr->handles[i] = i + 1;
+	rc = cxlmi_cmd_clear_event_records(ep, &to1, clr);
+	CHECK(rc == 0 && sim_events(sim, 1, 0) == 1 &&
+	      sim->sw[1].event_clears == 1 && sim->sw[1].events_cleared == 3,
+	      "three records cleared: %d, %d record(s) left", rc,
+	      sim_events(sim, 1, 0));
+	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp);
+	CHECK(rc == 0 && rsp->flags == 0 && rsp->record_count == 1 &&
+	      rsp->records[0].handle == 4,
+	      "what is left %d: flags %02xh, %u record(s), handle %u", rc,
+	      rsp->flags, rsp->record_count, rsp->records[0].handle);
+
+	/* the first switch has its record, with the handle 1, and was not asked */
+	CHECK(sim_events(sim, 0, 0) == 1 && !sim->sw[0].event_reads &&
+	      !sim->sw[0].event_clears,
+	      "the first switch: %d record(s), %u read(s), %u clear(s)",
+	      sim_events(sim, 0, 0), sim->sw[0].event_reads,
+	      sim->sw[0].event_clears);
+	rc = cxlmi_cmd_get_event_records(ep, CXLMI_NO_TUNNEL, &req, rsp);
+	CHECK(rc == 0 && rsp->record_count == 1 &&
+	      rsp->records[0].handle == 1 && rsp->records[0].data[0] == 4,
+	      "the first switch's log %d: %u record(s)", rc,
+	      rsp->record_count);
+
+	/* a switch has no fifth log */
+	req.event_log = 4;
+	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp);
+	CHECK(rc == CXLMI_RET_INPUT, "the Dynamic Capacity Event Log: %d", rc);
+
+	/*
+	 * A log that is full loses what comes after: Overflow (Bit[0]) and
+	 * the Overflow Error Count, until records are cleared. Clear All
+	 * Events is allowed then.
+	 */
+	for (n = 0; sim_event(sim, 1, 3, virtual_switch_event, NULL, 0); n++)
+		;
+	sim_event(sim, 1, 3, virtual_switch_event, NULL, 0);
+	req.event_log = 3;
+	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp);
+	CHECK(n == SIM_MAX_EVENTS && rc == 0 && rsp->flags == 0x03 &&
+	      rsp->overflow_err_count == 2 &&
+	      rsp->record_count == SIM_EVENTS_PAGE &&
+	      (rsp->records[0].flags[0] & 0x03) == 0x03,
+	      "a full log of %d records %d: flags %02xh, %u lost, %u "
+	      "record(s)", n, rc, rsp->flags, rsp->overflow_err_count,
+	      rsp->record_count);
+	clr->event_log = 3;
+	clr->clear_flags = 0x01;
+	clr->nr_recs = 0;
+	rc = cxlmi_cmd_clear_event_records(ep, &to1, clr);
+	CHECK(rc == 0 && sim_events(sim, 1, 3) == 0,
+	      "Clear All Events: %d, %d record(s) left", rc,
+	      sim_events(sim, 1, 3));
+	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp);
+	CHECK(rc == 0 && rsp->flags == 0 && rsp->record_count == 0,
+	      "the log after it %d: flags %02xh, %u record(s)", rc,
+	      rsp->flags, rsp->record_count);
+
+	/* its primary FM has both commands in the CEL; another has neither */
+	n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(sim_cel_has(cel, n, 0x0100) && sim_cel_has(cel, n, 0x0101),
+	      "the CEL of %d commands lacks one", n);
+	sim_set_fm(sim, pbr_other_uuid);
+	req.event_log = 0;
+	rc = cxlmi_cmd_get_event_records(ep, CXLMI_NO_TUNNEL, &req, rsp);
+	clr->event_log = 0;
+	clr->clear_flags = 0;
+	clr->nr_recs = 1;
+	clr->handles[0] = 1;
+	n = cxlmi_cmd_clear_event_records(ep, CXLMI_NO_TUNNEL, clr);
+	CHECK(rc == CXLMI_RET_UNSUPPORTED && n == CXLMI_RET_UNSUPPORTED &&
+	      sim->sw[0].refused == 2 && sim_events(sim, 0, 0) == 1,
+	      "another FM: %d and %d, %u refused, %d record(s)", rc, n,
+	      sim->sw[0].refused, sim_events(sim, 0, 0));
+	CHECK(!sim->unmatched && !sim->unmodelled && !sim->lost,
+	      "%u unmatched, %u unmodelled, %u lost", sim->unmatched,
+	      sim->unmodelled, sim->lost);
+
+	free(rsp);
+	free(clr);
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR sim: the event logs of a switch", before);
+}
+
+/* the oldest record kept of @comp, NULL if it has none */
+static const struct cxlmi_event_record *events_first(struct fmd_component *comp)
+{
+	if (!comp->log || !comp->log->count)
+		return NULL;
+	return &comp->log->entries[comp->log->first].record;
+}
+
+/*
+ * Whether @e is a Clear Event Records of the one record with @handle of
+ * event log @log: the 8 bytes of Table 8-233, with the Event Log at 0h,
+ * the Clear Event Flags at 1h, the Number of Event Record Handles at 2h,
+ * three reserved bytes and the handle at 6h
+ */
+static bool events_clear_is(const struct sim_log_entry *e, uint8_t log,
+			    uint16_t handle)
+{
+	return e && e->opcode == 0x0101 && e->payload_size == 8 &&
+	       e->payload[0] == log && e->payload[1] == 0 &&
+	       e->payload[2] == 1 && e->payload[3] == 0 &&
+	       e->payload[4] == 0 && e->payload[5] == 0 &&
+	       e->payload[6] == (handle & 0xff) && e->payload[7] == handle >> 8;
+}
+
+/*
+ * cxl-fmd reads the event logs of the switches behind its own: three
+ * switches in a line, the second and the third reached by their PID, with
+ * the routes cxl-fmd wrote under --pbr-manage (mode 0), or out the ports
+ * they were found behind, one and two layers of tunnelling (1). There is
+ * no MCTP Event Notification from them, so they are read when the timer is
+ * due (fmd_switch_events_poll()), each log with Get Event Records (0100h)
+ * and Clear Event Records (0101h) along the path of its switch: a handle
+ * is of one log of one switch, and the first switch has a record with the
+ * same handle in the same log.
+ */
+static void test_events_path(void)
+{
+	static const uint8_t other_event[16] = { 0x5a, 0x02 };
+	const struct fmd_path none = FMD_PATH({ 0 });
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		const struct cxlmi_event_record *rec[3];
+		const struct sim_log_entry *e;
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[3];
+		struct fmd_path path[3];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64] = "", why[128] = "";
+		unsigned int n0, sent[3], unmodelled, invalid;
+		bool ok = true;
+		int rc, n, broken;
+
+		ctx = mode ? new_pbr_ctx() : claim_ctx(dir, sizeof(dir));
+		ep = new_device(ctx);
+		sim = sim_line(ep, 3);
+		if (mode) {
+			sim_own_all(sim);
+		} else {
+			ctx->pbr.budget = 1000;
+			for (int i = 0; i < 3; i++)
+				sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+		}
+		fmd_discover(ctx);
+		for (int i = 0; i < 3; i++) {
+			s[i] = crawl_switch(ctx, i);
+			ok &= s[i] && s[i]->pbr.owner == FMD_PBR_SELF &&
+			      s[i]->pbr.state == FMD_PBR_STATE_READ;
+			if (s[i])
+				path[i] = s[i]->path;
+		}
+		CHECK(ok && !fmd_path_len(&path[0]) &&
+		      (mode ? fmd_path_len(&path[1]) == 1 &&
+			      fmd_path_len(&path[2]) == 2 &&
+			      path[2].hop[1].type == CXLMI_TUNNEL_HOP_PBR_PORT :
+			      route_by_pid(s[1], SIM_PID + 1) &&
+			      route_by_pid(s[2], SIM_PID + 2)),
+		      "mode %d: three switches of this FM are not read, or not "
+		      "along the paths expected", mode);
+		if (!ok)
+			goto next;
+		/*
+		 * What discovery left: commands of a switch's own endpoint
+		 * that the simulator has not (0003h, 0104h) and, where the
+		 * FM writes no route, a switch asked by a PID that is not
+		 * routed. Reading the logs adds to none of it.
+		 */
+		unmodelled = sim->unmodelled;
+		invalid = sim->invalid;
+		broken = sim_check_invariants(sim, NULL, 0);
+		CHECK(unmodelled == 2 && (mode || (!invalid && !broken)),
+		      "mode %d: after discovery, %u unmodelled, %u invalid, %d "
+		      "invariant(s) broken", mode, unmodelled, invalid, broken);
+
+		/*
+		 * A record with the handle 1 in the Informational log of the
+		 * first and of the second, each a Physical Switch Event Record
+		 * (Table 7-79) of a port of its own, and one in the Warning log
+		 * of the third
+		 */
+		sim_event(sim, 0, 0, physical_switch_event,
+			  (uint8_t[2]){ 4, 0x00 }, 2);
+		sim_event(sim, 1, 0, physical_switch_event,
+			  (uint8_t[2]){ 8, 0x00 }, 2);
+		sim_event(sim, 2, 1, other_event, (uint8_t[1]){ 0x77 }, 1);
+		n0 = sim->nlog;
+		fmd_switch_events_poll(ctx);
+
+		ok = true;
+		for (int i = 0; i < 3; i++) {
+			rec[i] = events_first(&s[i]->base);
+			ok &= sim_events(sim, i, i == 2) == 0 &&
+			      sim->sw[i].event_clears == 1 &&
+			      sim->sw[i].events_cleared == 1 &&
+			      log_count(&s[i]->base) == 1 && rec[i] &&
+			      rec[i]->handle == 1;
+		}
+		CHECK(ok && rec[0]->data[0] == 4 && rec[1]->data[0] == 8 &&
+		      rec[2]->data[0] == 0x77 &&
+		      !memcmp(rec[2]->uuid, other_event, 16),
+		      "mode %d: the records were not all read and cleared, each "
+		      "from its switch: %d, %d and %d left, %d, %d and %d kept",
+		      mode, sim_events(sim, 0, 0), sim_events(sim, 1, 0),
+		      sim_events(sim, 2, 1), log_count(&s[0]->base),
+		      log_count(&s[1]->base), log_count(&s[2]->base));
+		/* 0100h: each of four logs, and one more of the log cleared */
+		for (int i = 0; i < 3; i++) {
+			e = claim_entry(sim, n0, i, 0x0101, 1);
+			CHECK(crawl_count(sim, n0, i, 0x0100, NULL) == 5 &&
+			      crawl_count(sim, n0, i, 0x0100, &path[i]) == 5 &&
+			      crawl_count(sim, n0, i, 0x0101, NULL) == 1 &&
+			      e && fmd_path_equal(&e->path, &path[i]) &&
+			      events_clear_is(e, i == 2, 1),
+			      "mode %d: switch %d: %u of %u Get Event Records "
+			      "along its path, %u Clear Event Records", mode, i,
+			      crawl_count(sim, n0, i, 0x0100, &path[i]),
+			      crawl_count(sim, n0, i, 0x0100, NULL),
+			      crawl_count(sim, n0, i, 0x0101, NULL));
+		}
+		CHECK(crawl_count(sim, n0, SIM_ANY, 0x0100, NULL) == 15 &&
+		      crawl_count(sim, n0, SIM_ANY, 0x0101, NULL) == 3,
+		      "mode %d: %u Get and %u Clear Event Records in all", mode,
+		      crawl_count(sim, n0, SIM_ANY, 0x0100, NULL),
+		      crawl_count(sim, n0, SIM_ANY, 0x0101, NULL));
+		/* the port the second one's record names: read again, there */
+		e = claim_entry(sim, n0, 1, 0x5101, 1);
+		CHECK(crawl_count(sim, n0, 1, 0x5101, NULL) == 1 && e &&
+		      fmd_path_equal(&e->path, &path[1]) &&
+		      e->payload_size == 2 && e->payload[0] == 1 &&
+		      e->payload[1] == 8 &&
+		      crawl_count(sim, n0, 2, 0x5101, NULL) == 0,
+		      "mode %d: %u Get Physical Port State to the second "
+		      "switch, %u to the third", mode,
+		      crawl_count(sim, n0, 1, 0x5101, NULL),
+		      crawl_count(sim, n0, 2, 0x5101, NULL));
+
+		/*
+		 * The handle 2 in the Informational log of both again, and
+		 * the first switch does not answer for that log: its record is
+		 * where it was when the second one's, with the same handle,
+		 * has been cleared.
+		 */
+		sim_event(sim, 0, 0, physical_switch_event,
+			  (uint8_t[2]){ 4, 0x00 }, 2);
+		sim_event(sim, 1, 0, physical_switch_event,
+			  (uint8_t[2]){ 8, 0x00 }, 2);
+		sim_fault(sim, 0, 0x0100, 1, SIM_FAULT_RC, CXLMI_RET_BUSY);
+		n0 = sim->nlog;
+		fmd_switch_events_poll(ctx);
+		e = claim_entry(sim, n0, 1, 0x0101, 1);
+		CHECK(sim_events(sim, 0, 0) == 1 &&
+		      sim->sw[0].event_clears == 1 &&
+		      log_count(&s[0]->base) == 1 &&
+		      crawl_count(sim, n0, 0, 0x0101, NULL) == 0,
+		      "mode %d: the log of the first switch, not read: %d "
+		      "record(s) in it, %u Clear Event Records to it, %d kept",
+		      mode, sim_events(sim, 0, 0),
+		      crawl_count(sim, n0, 0, 0x0101, NULL),
+		      log_count(&s[0]->base));
+		CHECK(sim_events(sim, 1, 0) == 0 &&
+		      sim->sw[1].event_clears == 2 &&
+		      log_count(&s[1]->base) == 2 && events_clear_is(e, 0, 2) &&
+		      fmd_path_equal(&e->path, &path[1]) &&
+		      crawl_count(sim, n0, SIM_ANY, 0x0101, NULL) == 1,
+		      "mode %d: the log of the second: %d record(s) in it, %d "
+		      "kept, %u Clear Event Records in all", mode,
+		      sim_events(sim, 1, 0), log_count(&s[1]->base),
+		      crawl_count(sim, n0, SIM_ANY, 0x0101, NULL));
+
+		/*
+		 * An Event Notification of the endpoint is of the first
+		 * switch, whose endpoint it is: the others are not read for it
+		 */
+		sim_event(sim, 2, 0, other_event, NULL, 0);
+		for (int i = 0; i < 3; i++)
+			sent[i] = sim->sw[i].requests;
+		n0 = sim->nlog;
+		rc = fmd_switch_events_poll_ep(ctx, ep);
+		CHECK(rc == 1 && sim_events(sim, 0, 0) == 0 &&
+		      log_count(&s[0]->base) == 2 &&
+		      sim->sw[1].requests == sent[1] &&
+		      sim->sw[2].requests == sent[2] &&
+		      sim_events(sim, 2, 0) == 1 &&
+		      crawl_count(sim, n0, SIM_ANY, 0, NULL) ==
+		      crawl_count(sim, n0, 0, 0, &none),
+		      "mode %d: a notification of the endpoint: %d component(s) "
+		      "read, %u and %u command(s) to the switches behind", mode,
+		      rc, sim->sw[1].requests - sent[1],
+		      sim->sw[2].requests - sent[2]);
+
+		/*
+		 * A Get Event Records to the second that is lost on the way:
+		 * its other logs are not asked for, each to wait for an
+		 * answer that would not come, and the third switch is read
+		 * all the same. The next time, the record is read.
+		 */
+		sim_event(sim, 1, 3, other_event, NULL, 0);
+		sim_fault(sim, 1, 0x0100, 1, SIM_FAULT_DROP, 0);
+		n0 = sim->nlog;
+		fmd_switch_events_poll(ctx);
+		/* out a port (mode 1), Identify first: who is there now */
+		CHECK(crawl_count(sim, n0, 1, 0, NULL) == 1 + (unsigned int)mode &&
+		      crawl_count(sim, n0, 1, 0x0001, &path[1]) ==
+		      (unsigned int)mode &&
+		      crawl_count(sim, n0, 1, 0x0100, &path[1]) == 1 &&
+		      sim_events(sim, 1, 3) == 1 &&
+		      crawl_count(sim, n0, 0, 0x0100, NULL) == 4 &&
+		      crawl_count(sim, n0, 2, 0x0100, &path[2]) == 5 &&
+		      sim_events(sim, 2, 0) == 0,
+		      "mode %d: a Get Event Records with no answer: %u "
+		      "command(s) to that switch, %u Get Event Records to the "
+		      "one behind it", mode, crawl_count(sim, n0, 1, 0, NULL),
+		      crawl_count(sim, n0, 2, 0x0100, &path[2]));
+		n0 = sim->nlog;
+		fmd_switch_events_poll(ctx);
+		CHECK(sim_events(sim, 1, 3) == 0 &&
+		      log_count(&s[1]->base) == 3 &&
+		      crawl_count(sim, n0, 1, 0x0100, &path[1]) == 5,
+		      "mode %d: the next time: %d record(s) in the log, %d "
+		      "kept", mode, sim_events(sim, 1, 3),
+		      log_count(&s[1]->base));
+
+		/*
+		 * The Fatal log of the third has lost records: all it says of
+		 * itself is read again, along its path, and its log is emptied
+		 */
+		while (sim_event(sim, 2, 3, other_event, NULL, 0))
+			;
+		n0 = sim->nlog;
+		fmd_switch_events_poll(ctx);
+		n = log_count(&s[2]->base);
+		CHECK(sim_events(sim, 2, 3) == 0 && n == 2 + SIM_MAX_EVENTS &&
+		      s[2]->base.log && s[2]->base.log->overflow &&
+		      crawl_count(sim, n0, 2, 0x5100, &path[2]) +
+		      crawl_count(sim, n0, 2, 0x5101, &path[2]) >= 2 &&
+		      crawl_count(sim, n0, 2, 0, NULL) ==
+		      crawl_count(sim, n0, 2, 0, &path[2]) &&
+		      crawl_count(sim, n0, 1, 0x5101, NULL) == 0,
+		      "mode %d: a log that overflowed: %d record(s) in it, %d "
+		      "kept, %u of %u command(s) to the switch along its path, "
+		      "%u of them Get Physical Port State", mode,
+		      sim_events(sim, 2, 3), n,
+		      crawl_count(sim, n0, 2, 0, &path[2]),
+		      crawl_count(sim, n0, 2, 0, NULL),
+		      crawl_count(sim, n0, 2, 0x5101, &path[2]));
+
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(n == broken && !sim->unmatched &&
+		      sim->unmodelled == unmodelled && !sim->over_limit &&
+		      !sim->gated && sim->invalid == invalid &&
+		      sim->lost == 1 && sim->nlog <= SIM_LOG_MAX,
+		      "mode %d: %d invariant(s) broken: %s; %u unmatched, %u "
+		      "unmodelled, %u over the limit, %u gated, %u invalid, %u "
+		      "lost, %u request(s)", mode, n, why, sim->unmatched,
+		      sim->unmodelled, sim->over_limit, sim->gated,
+		      sim->invalid, sim->lost, sim->nlog);
+
+		/*
+		 * The third is no longer behind the second: found so at a
+		 * re-scan, and from then on nothing is sent along the path
+		 * it had, which leads nowhere, or to whatever is there now
+		 */
+		sim_unlink(sim, 1, 5);
+		fmd_rescan(ctx);
+		path[2] = s[2]->path;
+		for (int i = 0; i < 3; i++)
+			sent[i] = sim->sw[i].requests;
+		n0 = sim->nlog;
+		rc = sim->lost + sim->invalid;
+		fmd_switch_events_poll(ctx);
+		CHECK(crawl_switch(ctx, 2) == s[2] && s[2]->pbr.unreachable &&
+		      crawl_count(sim, n0, SIM_ANY, 0, &path[2]) == 0 &&
+		      sim->sw[2].requests == sent[2] &&
+		      (int)(sim->lost + sim->invalid) == rc &&
+		      sim->sw[0].requests == sent[0] + 4 &&
+		      sim->sw[1].requests == sent[1] + 4 + (unsigned int)mode &&
+		      sim->nlog == n0 + 8 + (unsigned int)mode,
+		      "mode %d: a switch that is %s: %u command(s) along the "
+		      "path it had, %u in all, %u with no answer or refused on "
+		      "the way", mode, s[2]->pbr.unreachable ?
+		      "not where it was found" : "where it was found",
+		      crawl_count(sim, n0, SIM_ANY, 0, &path[2]),
+		      sim->nlog - n0, sim->lost + sim->invalid - rc);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		if (!mode)
+			journal_rmdir(dir);
+	}
+	report("PBR events: the logs of the switches behind its own are read "
+	       "and cleared along their paths", before);
+}
+
+/*
+ * Who answers along a path out a port is asked before a log is read and
+ * cleared there: a star, where no route is written, so that each switch
+ * behind the first is reached out a port of it. The links of two of them
+ * are swapped, and the logs are read before any re-scan has seen it. What
+ * answers Identify out each port is not the switch that was found there:
+ * neither is asked for a log, the record the one holds stays in its log and
+ * is not kept as the other's, and both are marked as not where they were
+ * found. A re-scan finds each behind the other port, and the record is then
+ * read from the switch that has it. A path that gives no answer to Identify
+ * has nothing else sent along it, and marks nothing.
+ */
+static void test_events_moved(void)
+{
+	static const uint8_t other_event[16] = { 0x5a, 0x03 };
+	const struct fmd_path out[4] = {
+		FMD_PATH({ 0 }),
+		FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 }),
+		FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 }),
+		FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 6 }),
+	};
+	const struct cxlmi_event_record *rec;
+	struct cxlmi_endpoint *ep;
+	struct fmd_switch *s[4];
+	struct sim_fabric *sim;
+	int before = failures;
+	struct fmd_ctx *ctx;
+	unsigned int n0;
+	bool ok = true;
+
+	ctx = new_pbr_ctx();
+	ep = new_device(ctx);
+	sim = sim_star(ep);
+	fmd_discover(ctx);
+	for (int i = 0; i < 4; i++) {
+		s[i] = crawl_switch(ctx, i);
+		ok &= s[i] && fmd_path_equal(&s[i]->path, &out[i]) &&
+		      s[i]->pbr.state == FMD_PBR_STATE_READ;
+	}
+	CHECK(ok, "four switches of this FM are not read, each out its port");
+	if (!ok)
+		goto out;
+
+	/* as they are found: Identify out the port, and then the four logs */
+	n0 = sim->nlog;
+	fmd_switch_events_poll(ctx);
+	for (int i = 1; i < 4; i++)
+		ok &= crawl_count(sim, n0, i, 0x0001, &out[i]) == 1 &&
+		      crawl_count(sim, n0, i, 0x0100, &out[i]) == 4 &&
+		      claim_entry(sim, n0, i, 0x0001, 1)->seq <
+		      claim_entry(sim, n0, i, 0x0100, 1)->seq;
+	CHECK(ok && !crawl_count(sim, n0, 0, 0x0001, NULL) &&
+	      crawl_count(sim, n0, 0, 0x0100, &out[0]) == 4,
+	      "%u Identify and %u Get Event Records out port 4, %u Identify "
+	      "to the first switch",
+	      crawl_count(sim, n0, 1, 0x0001, &out[1]),
+	      crawl_count(sim, n0, 1, 0x0100, &out[1]),
+	      crawl_count(sim, n0, 0, 0x0001, NULL));
+
+	/* the second and the third change places, and the third has a record */
+	sim_unlink(sim, 0, 4);
+	sim_unlink(sim, 0, 5);
+	if (sim_link(sim, 0, 4, 2, 4) || sim_link(sim, 0, 5, 1, 4)) {
+		printf("FAIL  cannot link the simulated switches again\n");
+		exit(1);
+	}
+	sim_event(sim, 2, 0, other_event, (uint8_t[1]){ 0x42 }, 1);
+	n0 = sim->nlog;
+	fmd_switch_events_poll(ctx);
+	CHECK(sim_events(sim, 2, 0) == 1 && !sim->sw[2].event_clears &&
+	      !sim->sw[1].event_clears && !log_count(&s[1]->base) &&
+	      !log_count(&s[2]->base),
+	      "a record of the switch that is behind port 4 now: %d left in "
+	      "its log after %u Clear Event Records, %d kept as the second "
+	      "switch's and %d as the third's", sim_events(sim, 2, 0),
+	      sim->sw[2].event_clears, log_count(&s[1]->base),
+	      log_count(&s[2]->base));
+	CHECK(s[1]->pbr.unreachable && s[2]->pbr.unreachable &&
+	      !s[3]->pbr.unreachable &&
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[1]) == 1 &&
+	      crawl_count(sim, n0, SIM_ANY, 0x0001, &out[1]) == 1 &&
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[2]) == 1 &&
+	      crawl_count(sim, n0, SIM_ANY, 0x0001, &out[2]) == 1 &&
+	      crawl_count(sim, n0, 3, 0x0100, &out[3]) == 4,
+	      "the second %s and the third %s; %u and %u command(s) out ports "
+	      "4 and 5, %u Get Event Records to the fourth",
+	      s[1]->pbr.unreachable ? "marked" : "not marked",
+	      s[2]->pbr.unreachable ? "marked" : "not marked",
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[1]),
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[2]),
+	      crawl_count(sim, n0, 3, 0x0100, &out[3]));
+	/* nothing at all the next time: as after a re-scan that found it so */
+	n0 = sim->nlog;
+	fmd_switch_events_poll(ctx);
+	CHECK(!crawl_count(sim, n0, SIM_ANY, 0, &out[1]) &&
+	      !crawl_count(sim, n0, SIM_ANY, 0, &out[2]) &&
+	      sim_events(sim, 2, 0) == 1,
+	      "the next time: %u and %u command(s) out ports 4 and 5",
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[1]),
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[2]));
+
+	/* found again, each behind the other port: read where it is */
+	fmd_rescan(ctx);
+	fmd_rescan(ctx);
+	n0 = sim->nlog;
+	fmd_switch_events_poll(ctx);
+	rec = events_first(&s[2]->base);
+	CHECK(crawl_switch(ctx, 1) == s[1] && crawl_switch(ctx, 2) == s[2] &&
+	      fmd_path_equal(&s[1]->path, &out[2]) &&
+	      fmd_path_equal(&s[2]->path, &out[1]) &&
+	      !s[1]->pbr.unreachable && !s[2]->pbr.unreachable &&
+	      sim_events(sim, 2, 0) == 0 && sim->sw[2].event_clears == 1 &&
+	      !sim->sw[1].event_clears && log_count(&s[2]->base) == 1 &&
+	      !log_count(&s[1]->base) && rec && rec->data[0] == 0x42 &&
+	      !memcmp(rec->uuid, other_event, 16),
+	      "found again: %d record(s) left in the log, %d kept as the "
+	      "third switch's and %d as the second's", sim_events(sim, 2, 0),
+	      log_count(&s[2]->base), log_count(&s[1]->base));
+
+	/* a path that does not answer Identify: nothing more, and no mark */
+	sim_event(sim, 3, 0, other_event, NULL, 0);
+	sim_link_set(sim, 0, 6, false);
+	n0 = sim->nlog;
+	fmd_switch_events_poll(ctx);
+	CHECK(!s[3]->pbr.unreachable && sim_events(sim, 3, 0) == 1 &&
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[3]) == 1 &&
+	      crawl_count(sim, n0, SIM_ANY, 0x0001, &out[3]) == 1,
+	      "a link that is down: the fourth %s, %u command(s) out port 6",
+	      s[3]->pbr.unreachable ? "marked" : "not marked",
+	      crawl_count(sim, n0, SIM_ANY, 0, &out[3]));
+	sim_link_set(sim, 0, 6, true);
+	fmd_switch_events_poll(ctx);
+	CHECK(sim_events(sim, 3, 0) == 0 && log_count(&s[3]->base) == 1,
+	      "the link up again: %d record(s) left in the log, %d kept",
+	      sim_events(sim, 3, 0), log_count(&s[3]->base));
+	CHECK(!sim->unmatched && !sim->gated && !sim->over_limit && !sim->lost,
+	      "%u unmatched, %u gated, %u over the limit, %u lost",
+	      sim->unmatched, sim->gated, sim->over_limit, sim->lost);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR events: no log is read out a port before what is there "
+	       "says it is the switch", before);
+}
+
+/*
+ * What keeps the other logs of a switch from being asked for: no answer at
+ * all, of a switch along a path, and nothing else. Two switches in a line.
+ * The second answers its first Get Event Records Busy: its three other
+ * logs are read. The first, on its own endpoint, gives no answer to its
+ * first: its three other logs are asked for all the same, as before there
+ * were paths.
+ */
+static void test_events_other_logs(void)
+{
+	static const uint8_t other_event[16] = { 0x5a, 0x04 };
+	const struct fmd_path out5 = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	const struct fmd_path none = FMD_PATH({ 0 });
+	struct cxlmi_endpoint *ep;
+	struct fmd_switch *s0, *s1;
+	struct sim_fabric *sim;
+	int before = failures;
+	struct fmd_ctx *ctx;
+	unsigned int n0;
+
+	ctx = new_pbr_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 2);
+	sim_own_all(sim);
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	CHECK(s0 && s1 && fmd_path_equal(&s1->path, &out5),
+	      "two switches of this FM are not read");
+	if (!s0 || !s1)
+		goto out;
+
+	/* a record in the last log of each: read though the first log is not */
+	sim_event(sim, 0, 3, other_event, NULL, 0);
+	sim_event(sim, 1, 3, other_event, NULL, 0);
+	sim_fault(sim, 1, 0x0100, 1, SIM_FAULT_RC, CXLMI_RET_BUSY);
+	sim_fault(sim, 0, 0x0100, 1, SIM_FAULT_DROP, 0);
+	n0 = sim->nlog;
+	fmd_switch_events_poll(ctx);
+	CHECK(sim->faults == 2 &&
+	      crawl_count(sim, n0, 1, 0x0100, &out5) == 1 + 3 + 1 &&
+	      sim_events(sim, 1, 3) == 0 && log_count(&s1->base) == 1,
+	      "a switch along a path that answers Busy for a log: %u Get Event "
+	      "Records to it, %d record(s) left in its last log, %d kept",
+	      crawl_count(sim, n0, 1, 0x0100, &out5), sim_events(sim, 1, 3),
+	      log_count(&s1->base));
+	CHECK(crawl_count(sim, n0, 0, 0x0100, &none) == 1 + 3 + 1 &&
+	      sim_events(sim, 0, 3) == 0 && log_count(&s0->base) == 1 &&
+	      sim->lost == 1,
+	      "a switch on its own endpoint that gives no answer for a log: %u "
+	      "Get Event Records to it, %d record(s) left in its last log, %d "
+	      "kept", crawl_count(sim, n0, 0, 0x0100, &none),
+	      sim_events(sim, 0, 3), log_count(&s0->base));
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("PBR events: only no answer along a path keeps the other logs of "
+	       "a switch from being asked for", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -28859,6 +29774,7 @@ static void test_pbr_sim(void)
 	test_sim_drt();
 	test_sim_invariants();
 	test_sim_knobs();
+	test_sim_events();
 	test_crawl_observe();
 	test_crawl_read();
 	test_crawl_depth();
@@ -28888,6 +29804,9 @@ static void test_pbr_sim(void)
 	test_drt_adopt();
 	test_drt_budget();
 	test_drt_pid_routed();
+	test_events_path();
+	test_events_moved();
+	test_events_other_logs();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 
@@ -29904,6 +30823,8 @@ int main(int argc, char **argv)
 	test_validate_usp_id();
 	test_vcs_link_fabric_usp();
 	test_switch_path();
+	test_switch_path_events();
+	test_switch_path_task();
 	test_mld_on_remote_switch();
 	test_bound_ld_sentinel();
 	test_bound_pid_decode();

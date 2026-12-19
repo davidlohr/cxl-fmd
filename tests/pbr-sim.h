@@ -36,12 +36,14 @@
  *   Maximum Supported Message Size, at the switch it is for or at one that
  *   is to tunnel it, and a response over its Response Message Limit, are
  *   refused.
+ * - The four event logs of a switch (Get Event Records, 0100h, and Clear
+ *   Event Records, 0101h): a test puts a record in one with sim_event().
  *
  * What it does not: RGTs (a switch has none), Configure PID Assignment
  * and PID bindings (the commits that send those commands add them), VCSs
  * and what is bound in them, devices on Edge Ports, the other
- * commands of a switch (Get Response Message Limit, the event logs and
- * their MCTP notifications, background operations), GFDs, and hops made
+ * commands of a switch (Get Response Message Limit, the MCTP
+ * notifications of its event logs, background operations), GFDs, and hops made
  * with the Tunnel Management Command (5300h). A Fabric Crawl Out (5701h)
  * sent as a command of its own, not as a hop of a tunnel, is not unwrapped
  * either.
@@ -69,6 +71,10 @@
 #define SIM_MAX_FAULTS   8
 #define SIM_LOG_MAX      512
 #define SIM_LOG_PAYLOAD  32
+
+#define SIM_EVENT_LOGS   4	/* Informational, Warning, Failure, Fatal */
+#define SIM_MAX_EVENTS   8	/* records one log holds */
+#define SIM_EVENTS_PAGE  3	/* records one Get Event Records returns */
 
 #define SIM_PID_NONE     0x0FFF
 #define SIM_ANY          (-1)
@@ -122,6 +128,21 @@ struct sim_port {
 	struct sim_link_partner lp;
 };
 
+/* An event record: the Common Event Record Format, Table 8-221 */
+struct sim_event {
+	uint16_t handle;	/* nonzero, and its own in its log */
+	uint8_t rec[0x80];
+};
+
+/* One event log of a switch: its records, the oldest first */
+struct sim_event_log {
+	int n;
+	struct sim_event ev[SIM_MAX_EVENTS];
+	uint16_t handles;	/* the handle given last */
+	bool overflow;		/* a record was lost for want of room */
+	uint16_t lost;		/* how many: Overflow Error Count */
+};
+
 struct sim_switch {
 	/* Identify (0001h) */
 	uint16_t vendor, device, subsys_vendor, subsys;
@@ -161,6 +182,11 @@ struct sim_switch {
 	unsigned int refused;	/* commands it answered Unsupported as it is not
 				 * the sender's */
 	unsigned int drt_writes; /* Set DRT commands it carried out */
+
+	struct sim_event_log elog[SIM_EVENT_LOGS];
+	unsigned int event_reads;  /* Get Event Records it answered Success */
+	unsigned int event_clears; /* Clear Event Records it carried out */
+	unsigned int events_cleared; /* records those took from its logs */
 };
 
 /* What sim_fault() does to a request */
@@ -345,6 +371,19 @@ int sim_port_drt(struct sim_fabric *sim, int sw, uint8_t num, int drt);
  */
 int sim_drt_set(struct sim_fabric *sim, int sw, int drt, uint16_t dpid,
 		uint8_t type, uint8_t target);
+
+/*
+ * A record in event log @log (0 Informational to 3 Fatal) of switch @sw,
+ * with the Event Record Identifier @uuid and the @len bytes at @data from
+ * 30h on, where the fields of its kind start. Returns its handle, which no
+ * other record of that log of that switch has had; 0 if the log is full,
+ * which then has overflowed, or if there is no such log.
+ */
+uint16_t sim_event(struct sim_fabric *sim, int sw, int log,
+		   const uint8_t uuid[16], const uint8_t *data, size_t len);
+
+/* How many records event log @log of switch @sw holds, -1 if none such */
+int sim_events(const struct sim_fabric *sim, int sw, int log);
 
 /*
  * The next @nth-th request (from 1) with @opcode that reaches switch @sw
