@@ -584,6 +584,264 @@ def reached_through_each_other(t):
         id="pbr_sw3", serial_number="0x5042525357303033"))
 
 
+# pbr-fabric.json: three switches of this FM's in a line. pbr_sw0 has the
+# USP 0 (Host Edge PID 100h), the Fabric Ports 4 and 5 (PID 020h, shared) and
+# the DSP 8 (PID 030h); pbr_sw1 the Fabric Ports 4 and 5 (040h) and 6 (041h);
+# pbr_sw2 the Fabric Port 4 (060h) and the DSPs 2 (050h) and 3 (no PID).
+# Links: sw0:4 to sw1:4, sw0:5 to sw1:5, sw1:6 to sw2:4. vPPB 2 of VCS 0 of
+# pbr_sw0 is bound to the PID 060h.
+def fab_port(t, sw, number):
+    return next(p for p in t["switches"][sw]["ports"]
+                if p["port_number"] == number)
+
+
+def fabric_port_of(t, sw, number, **more):
+    t["switches"][sw]["ports"].append(dict(
+        {"port_number": number, "type": "fabric", "link_status": "up",
+         "conn_dev_type": "pbr"}, **more))
+
+
+def end(sw, number):
+    return {"switch": f"pbr_sw{sw}", "port": number}
+
+
+def link_end_is_a_downstream_port(t):
+    t["links"][2]["b"]["port"] = 2
+
+
+def port_in_two_links(t):
+    fabric_port_of(t, 1, 7)
+    t["links"].append({"a": end(0, 4), "b": end(1, 7)})
+
+
+def link_inside_one_switch(t):
+    fabric_port_of(t, 1, 7)
+    fabric_port_of(t, 1, 9)
+    t["links"].append({"a": end(1, 7), "b": end(1, 9)})
+
+
+def link_to_a_missing_switch(t):
+    t["links"][0]["b"]["switch"] = "pbr_sw9"
+
+
+def link_to_a_switch_that_is_not_pbr(t):
+    t["switches"].append({"id": "hbr_sw", "serial_number": "0x4842525357",
+                          "ports": [{"port_number": 4, "type": "downstream"}]})
+    t["links"][0]["b"] = {"switch": "hbr_sw", "port": 4}
+
+
+def link_to_a_missing_port(t):
+    t["links"][0]["b"]["port"] = 9
+
+
+def link_without_an_end(t):
+    del t["links"][0]["b"]
+
+
+def link_end_without_a_port(t):
+    del t["links"][0]["a"]["port"]
+
+
+def link_is_not_an_object(t):
+    t["links"][0] = ["pbr_sw0", 4, "pbr_sw1", 4]
+
+
+def links_is_not_an_array(t):
+    t["links"] = {"a": end(0, 4), "b": end(1, 4)}
+
+
+# the Link Partner ID of a switch with no serial number names no switch
+def link_to_a_switch_with_no_serial(t):
+    del t["switches"][1]["serial_number"]
+
+
+def link_end_pid_of_a_port_that_is_read(t):
+    t["links"][0]["a"]["pid"] = "0x021"
+
+
+def link_end_pid_fffh(t):
+    t["links"] = [{"a": end(0, 4), "b": {"switch": "pbr_sw1", "port": 2,
+                                         "pid": "0xfff"}}]
+
+
+# pbr-foreign.json: a second switch that is not this FM's, and a link between
+# the two: no port this FM reads has received anything on it
+def link_between_two_switches_that_are_not_read(t):
+    t["switches"].append(
+        {"id": "pbr_sw2", "serial_number": "0x5042525357303032",
+         "pbr": {"owner": "none"}})
+    t["links"] = [{"a": {"switch": "pbr_sw1", "port": 1},
+                   "b": {"switch": "pbr_sw2", "port": 1}}]
+
+
+def port_pid_fffh(t):
+    fab_port(t, 0, 4)["pids"] = ["0xfff"]
+
+
+def port_pid_of_13_bits(t):
+    fab_port(t, 0, 8)["pids"] = [0x1000]
+
+
+def port_pids_is_not_an_array(t):
+    fab_port(t, 0, 4)["pids"] = "0x020"
+
+
+# Instance ID is one byte (Table 7-122)
+def port_with_257_pids(t):
+    fab_port(t, 0, 0)["pids"] = [0x200 + i for i in range(257)]
+
+
+# multi-host-vcs.json: a switch that is not a PBR switch
+def pids_of_a_port_of_a_switch_that_is_not_pbr(t):
+    port(t, 2)["pids"] = ["0x030"]
+
+
+def fabric_pid_of_two_switches(t):
+    fab_port(t, 1, 4)["pids"] = ["0x020"]
+    fab_port(t, 1, 5)["pids"] = ["0x020"]
+
+
+def fabric_pid_twice_on_a_port(t):
+    fab_port(t, 2, 4)["pids"] = ["0x060", "0x060"]
+
+
+def two_equal_host_edge_pids(t):
+    fab_port(t, 0, 0)["pids"] = ["0x100", "0x101", "0x100"]
+
+
+# a second USP, with the PID of the first
+def host_edge_pid_of_two_ports(t):
+    t["switches"][0]["ports"].append(
+        {"port_number": 1, "type": "upstream", "link_status": "up",
+         "pids": ["0x100"]})
+
+
+def downstream_edge_pid_of_two_ports(t):
+    fab_port(t, 2, 2)["pids"] = ["0x030"]
+
+
+def downstream_edge_pid_is_a_host_edge_pid(t):
+    fab_port(t, 0, 8)["pids"] = ["0x100"]
+
+
+def downstream_edge_pid_is_a_fabric_pid(t):
+    fab_port(t, 0, 8)["pids"] = ["0x020"]
+
+
+def port_pid_is_a_switch_pid(t):
+    fab_port(t, 0, 8)["pids"] = ["0x011"]
+
+
+def port_pid_is_the_fm_pid(t):
+    fab_port(t, 2, 2)["pids"] = ["0x001"]
+
+
+def two_switches_with_one_pid(t):
+    pbr(t, 1)["pid"] = "0x010"
+
+
+# pbr-unmanaged.json: no switch names the FM of the file, which has a PID
+# all the same
+def switch_pid_is_the_pid_of_the_fm(t):
+    pbr(t)["pid"] = "0x010"
+    t["fm"] = {"uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31", "pid": "0x010",
+               "switch": "pbr_sw0"}
+
+
+# pbr-foreign.json
+def switch_pid_is_the_pid_of_another_fm(t):
+    pbr(t)["pid"] = "0x002"
+
+
+def two_fms_with_one_pid(t):
+    pbr(t, 1)["primary_fm"]["pid"] = "0x001"
+
+
+def vppb_with_a_pid(t):
+    t["switches"][0]["vcs"][0]["vppbs"][1]["pid"] = "0x070"
+
+
+def vdsp(t):
+    return t["switches"][0]["vcs"][0]["vppbs"][2]
+
+
+def bound_to_a_pid_nothing_has(t):
+    vdsp(t)["bound_pbr_id"] = "0x061"
+
+
+def bound_to_a_fabric_pid_of_its_own_switch(t):
+    vdsp(t)["bound_pbr_id"] = "0x020"
+
+
+def bound_to_a_downstream_edge_pid(t):
+    vdsp(t)["bound_pbr_id"] = "0x050"
+
+
+def bound_to_the_pid_of_a_switch(t):
+    vdsp(t)["bound_pbr_id"] = "0x012"
+
+
+def bound_to_no_pid(t):
+    del vdsp(t)["bound_pbr_id"]
+
+
+def bound_to_pid_fffh(t):
+    vdsp(t)["bound_pbr_id"] = "0xfff"
+
+
+# vPPB 0 of pbr_sw2's VCS 0, a Downstream ES VCS: its vUSP. "A binding command
+# is sent to the Downstream ES, assigning the PID of the Host edge port to a
+# Downstream ES VCS" (Section 7.7.12.3), which Get VCS Info may report as the
+# Bound PID of its vUSP (Table 7-34): a Host Edge PID, not a Fabric Port's
+def vusp(t):
+    return t["switches"][2]["vcs"][0]["vppbs"][0]
+
+
+def vusp_bound_to_a_fabric_pid(t):
+    vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x020")
+
+
+def vusp_bound_to_a_downstream_edge_pid(t):
+    vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x030")
+
+
+# vPPB 0 of pbr_sw0's VCS 0, a Host ES VCS, is its USP vPPB (Section 7.1.4):
+# bound to the PID of a Fabric Port of another switch, as a vDSP is. Only a
+# vDSP of a Host ES and the vUSP of a Downstream ES VCS are bound to a PID
+# (Section 7.7.12.3)
+def usp_vppb_of_a_host_es_vcs_bound_to_a_pid(t):
+    t["switches"][0]["vcs"][0]["vppbs"][0] = {
+        "vppb_id": 0, "binding_status": "bound_pbr", "bound_pbr_id": "0x060"}
+
+
+# pbr_sw2's VCS 0 disabled, its vUSP still bound to a PID. The USP ID is
+# "Valid only when the VCS is enabled" (Table 7-34), so whether it is a
+# Downstream ES VCS is not known; its Binding Status is still read. vPPB 0 is
+# its USP vPPB whatever its state (Section 7.1.4), never a vDSP, and the only
+# binding that gives a USP vPPB a PID is that of a Downstream ES VCS, to "the
+# PID of the Host edge port" (Section 7.7.12.3)
+def disabled_vcs(t):
+    vcs = t["switches"][2]["vcs"][0]
+    vcs["state"] = 0
+    vcs.pop("pid_binding", None)
+    return vcs
+
+
+def usp_vppb_of_a_disabled_vcs_bound_to_a_fabric_pid(t):
+    disabled_vcs(t)
+    vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x020")
+
+
+# pbr_sw2's VCS 0 on a USP ID that names no port of the switch: whether it is
+# a Downstream ES VCS is not known, so its vPPB 0 is not said to be the USP
+# vPPB of a VCS that is not one (the USP ID is refused for itself)
+def usp_vppb_of_a_vcs_on_no_port_bound_to_a_pid(t):
+    vcs = t["switches"][2]["vcs"][0]
+    vcs["upstream_port_id"] = 9
+    vcs.pop("pid_binding", None)
+    vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x100")
+
+
 BROKEN = [
     # (base topology, what to break, part of the message that names the rule)
     ("multi-host-vcs.json", port_bound_twice, "is bound to vPPB"),
@@ -738,6 +996,101 @@ BROKEN = [
      "pbr_sw0 is reached from pbr_sw2, not from pbr_sw0, the switch the FM is on"),
     ("pbr-foreign.json", reached_through_each_other,
      "pbr_sw2 is reached through itself"),
+    ("pbr-fabric.json", link_end_is_a_downstream_port,
+     "link 2: port 2 of pbr_sw2 is not a Fabric Port"),
+    ("pbr-fabric.json", port_in_two_links,
+     "link 3: port 4 of pbr_sw0 is an end of link 0 as well"),
+    ("pbr-fabric.json", link_inside_one_switch,
+     "link 3: both ends are ports of pbr_sw1"),
+    ("pbr-fabric.json", link_to_a_missing_switch,
+     "link 0: switch pbr_sw9 is not a PBR switch of the topology"),
+    ("pbr-fabric.json", link_to_a_switch_that_is_not_pbr,
+     "link 0: switch hbr_sw is not a PBR switch of the topology"),
+    ("pbr-fabric.json", link_to_a_missing_port,
+     "link 0: pbr_sw1 has no port 9"),
+    ("pbr-fabric.json", link_without_an_end, "link 0: no b"),
+    ("pbr-fabric.json", link_end_without_a_port,
+     "link 0: a names no switch or no port"),
+    ("pbr-fabric.json", link_is_not_an_object, "link 0 is not an object"),
+    ("pbr-fabric.json", links_is_not_an_array, "links is not an array"),
+    ("pbr-fabric.json", link_to_a_switch_with_no_serial,
+     "link 0: pbr_sw1 has no serial_number"),
+    ("pbr-fabric.json", link_end_pid_of_a_port_that_is_read,
+     "link 0: a gives a pid, and pbr_sw0 is this FM's"),
+    ("pbr-foreign.json", link_end_pid_fffh,
+     "link 0 b: pid 0xfff is not a PID, 000h to FFEh"),
+    ("pbr-foreign.json", link_between_two_switches_that_are_not_read,
+     "link 0: neither end is a port of a switch of this FM's"),
+    ("pbr-fabric.json", port_pid_fffh,
+     "pbr_sw0 port 4: pid 0xfff is not a PID, 000h to FFEh"),
+    ("pbr-fabric.json", port_pid_of_13_bits,
+     "pbr_sw0 port 8: pid 0x1000 is not a PID, 000h to FFEh"),
+    ("pbr-fabric.json", port_pids_is_not_an_array,
+     "pbr_sw0 port 4: pids is not an array"),
+    ("pbr-fabric.json", port_with_257_pids,
+     "pbr_sw0 port 0: more than 256 pids"),
+    ("multi-host-vcs.json", pids_of_a_port_of_a_switch_that_is_not_pbr,
+     "port 2: pids are of a port of a PBR switch"),
+    ("pbr-fabric.json", fabric_pid_of_two_switches,
+     "PID 020h is used by Fabric Port 4 of pbr_sw0 and by Fabric Port 4 of pbr_sw1"),
+    ("pbr-fabric.json", fabric_pid_twice_on_a_port,
+     "PID 060h is assigned twice to Fabric Port 4 of pbr_sw2"),
+    ("pbr-fabric.json", two_equal_host_edge_pids,
+     "PID 100h is assigned twice to Host Edge Port 0 of pbr_sw0"),
+    ("pbr-fabric.json", host_edge_pid_of_two_ports,
+     "PID 100h is used by Host Edge Port 0 of pbr_sw0 and by Host Edge Port 1 of pbr_sw0"),
+    ("pbr-fabric.json", downstream_edge_pid_of_two_ports,
+     "PID 030h is used by Downstream Edge Port 8 of pbr_sw0 and by "
+     "Downstream Edge Port 2 of pbr_sw2"),
+    ("pbr-fabric.json", downstream_edge_pid_is_a_host_edge_pid,
+     "PID 100h is used by Host Edge Port 0 of pbr_sw0 and by "
+     "Downstream Edge Port 8 of pbr_sw0"),
+    ("pbr-fabric.json", downstream_edge_pid_is_a_fabric_pid,
+     "PID 020h is used by Fabric Port 4 of pbr_sw0 and by "
+     "Downstream Edge Port 8 of pbr_sw0"),
+    ("pbr-fabric.json", port_pid_is_a_switch_pid,
+     "PID 011h is used by Downstream Edge Port 8 of pbr_sw0 and by switch pbr_sw1"),
+    ("pbr-fabric.json", port_pid_is_the_fm_pid,
+     "PID 001h is used by the primary FM of pbr_sw0 and by "
+     "Downstream Edge Port 2 of pbr_sw2"),
+    ("pbr-fabric.json", two_switches_with_one_pid,
+     "PID 010h is used by switch pbr_sw0 and by switch pbr_sw1"),
+    ("pbr-unmanaged.json", switch_pid_is_the_pid_of_the_fm,
+     "PID 010h is used by this Fabric Manager and by switch pbr_sw0"),
+    ("pbr-foreign.json", switch_pid_is_the_pid_of_another_fm,
+     "PID 002h is used by switch pbr_sw0 and by the primary FM of pbr_sw1"),
+    ("pbr-foreign.json", two_fms_with_one_pid,
+     "PID 001h is used by the primary FM of pbr_sw0 and by the primary FM of pbr_sw1"),
+    ("pbr-fabric.json", vppb_with_a_pid,
+     "pbr_sw0 VCS 0 vPPB 1: a vPPB has no pid"),
+    ("pbr-fabric.json", bound_to_a_pid_nothing_has,
+     "pbr_sw0: vPPB 2 of VCS 0 is bound to the PID 061h, which is not the PID "
+     "of a Fabric Port of another switch"),
+    ("pbr-fabric.json", bound_to_a_fabric_pid_of_its_own_switch,
+     "pbr_sw0: vPPB 2 of VCS 0 is bound to the PID 020h, which is not the PID "
+     "of a Fabric Port of another switch"),
+    ("pbr-fabric.json", bound_to_a_downstream_edge_pid,
+     "pbr_sw0: vPPB 2 of VCS 0 is bound to the PID 050h, which is not the PID "
+     "of a Fabric Port of another switch"),
+    ("pbr-fabric.json", bound_to_the_pid_of_a_switch,
+     "pbr_sw0: vPPB 2 of VCS 0 is bound to the PID 012h, which is not the PID "
+     "of a Fabric Port of another switch"),
+    ("pbr-fabric.json", bound_to_no_pid,
+     "pbr_sw0 VCS 0 vPPB 2: bound_pbr, and no bound_pbr_id"),
+    ("pbr-fabric.json", bound_to_pid_fffh,
+     "pbr_sw0 VCS 0 vPPB 2: bound_pbr_id 0xfff is not a PID, 000h to FFEh"),
+    ("pbr-fabric.json", vusp_bound_to_a_fabric_pid,
+     "pbr_sw2: vPPB 0 of VCS 0, the vUSP of a Downstream ES VCS, is bound to "
+     "the PID 020h, which is not the PID of a Host Edge Port of another switch"),
+    ("pbr-fabric.json", vusp_bound_to_a_downstream_edge_pid,
+     "pbr_sw2: vPPB 0 of VCS 0, the vUSP of a Downstream ES VCS, is bound to "
+     "the PID 030h, which is not the PID of a Host Edge Port of another switch"),
+    ("pbr-fabric.json", usp_vppb_of_a_host_es_vcs_bound_to_a_pid,
+     "pbr_sw0: vPPB 0 of VCS 0, the USP vPPB of a VCS that is not a "
+     "Downstream ES VCS, is bound to the PID 060h"),
+    ("pbr-fabric.json", usp_vppb_of_a_disabled_vcs_bound_to_a_fabric_pid,
+     "pbr_sw2: vPPB 0 of VCS 0, a USP vPPB, is bound to the PID 020h, which "
+     "is not the PID of a Host Edge Port of another switch"),
 ]
 
 
@@ -848,6 +1201,71 @@ def fm_and_no_pbr_switch(t):
     t["fm"] = {"uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31", "pid": 1}
 
 
+# pbr-fabric.json: "A fabric port may be assigned one PID that can be shared
+# among multiple fabric ports" (Get PID Target List, Section 7.7.13.4): the
+# three Fabric Ports of pbr_sw1 with one PID
+def fabric_pid_shared_by_three_ports(t):
+    fab_port(t, 1, 6)["pids"] = ["0x040"]
+
+
+# "A Host Edge Port may be assigned more than one PID, each of which must be
+# unique" (Section 7.7.13.4)
+def host_edge_port_with_two_pids(t):
+    fab_port(t, 0, 0)["pids"] = ["0x100", "0x101"]
+
+
+# "The Downstream ES FPorts may have one or more PIDs assigned" (Section
+# 7.7.6.5)
+def fabric_port_with_two_pids(t):
+    fab_port(t, 2, 4)["pids"] = ["0x060", "0x061"]
+
+
+def port_with_no_pid(t):
+    del fab_port(t, 0, 8)["pids"]
+
+
+# a link partner is what a port received last, whatever its link is now
+def link_of_a_port_that_is_down(t):
+    fab_port(t, 0, 5)["link_status"] = "down"
+
+
+# pbr-foreign.json: a fabric that was initialized statically (Section
+# 7.7.12.1.1), as far as an FM that claimed only its own switch is told:
+# pbr_sw1 has a PID and no primary FM, so nothing of its ports and tables
+# but the port, and the PID of the port, that pbr_sw0 received from it
+def static_switch_behind_an_own_one(t):
+    t["switches"][1]["pbr"] = {"owner": "none", "pid": "0x011",
+                               "reached_through":
+                               {"switch": "pbr_sw0", "port": 4}}
+    t["links"] = [{"a": {"switch": "pbr_sw0", "port": 4},
+                   "b": {"switch": "pbr_sw1", "port": 2, "pid": "0x031"}}]
+
+
+# a link to a port of a switch of another FM's: the port is only a number
+def link_to_a_switch_of_another_fm(t):
+    t["links"] = [{"a": {"switch": "pbr_sw1", "port": 7},
+                   "b": {"switch": "pbr_sw0", "port": 4}}]
+
+
+# a vDSP bound to a PID that no port this FM reads has: pbr_sw1 is not read
+def bound_to_a_pid_of_a_switch_that_is_not_read(t):
+    t["switches"][0]["vcs"][0]["vppbs"][2] = {
+        "vppb_id": 2, "binding_status": "bound_pbr", "bound_pbr_id": "0x0aa"}
+
+
+# the vUSP of pbr_sw2's Downstream ES VCS bound to the PID of the Host Edge
+# Port of pbr_sw0, as QEMU reports a Downstream ES VCS that is bound
+def vusp_bound_to_a_host_edge_pid(t):
+    vusp(t).update(binding_status="bound_pbr", bound_pbr_id="0x100")
+
+
+# the same, in a disabled VCS: a USP vPPB bound to a Host Edge PID is what a
+# vUSP of a Downstream ES VCS has, and is not judged as a vDSP
+def usp_vppb_of_a_disabled_vcs_bound_to_a_host_edge_pid(t):
+    disabled_vcs(t)
+    vusp_bound_to_a_host_edge_pid(t)
+
+
 ACCEPTED = [
     # (base topology, what to change)
     ("multi-host-vcs.json", disabled_vcs_with_a_stale_usp),
@@ -862,6 +1280,16 @@ ACCEPTED = [
     ("pbr-foreign.json", own_switch_with_no_counts),
     ("pbr-foreign.json", own_switches_in_a_line),
     ("multi-host-vcs.json", fm_and_no_pbr_switch),
+    ("pbr-fabric.json", fabric_pid_shared_by_three_ports),
+    ("pbr-fabric.json", host_edge_port_with_two_pids),
+    ("pbr-fabric.json", fabric_port_with_two_pids),
+    ("pbr-fabric.json", port_with_no_pid),
+    ("pbr-fabric.json", link_of_a_port_that_is_down),
+    ("pbr-foreign.json", static_switch_behind_an_own_one),
+    ("pbr-foreign.json", link_to_a_switch_of_another_fm),
+    ("pbr-foreign.json", bound_to_a_pid_of_a_switch_that_is_not_read),
+    ("pbr-fabric.json", vusp_bound_to_a_host_edge_pid),
+    ("pbr-fabric.json", usp_vppb_of_a_disabled_vcs_bound_to_a_host_edge_pid),
 ]
 
 
@@ -878,6 +1306,23 @@ def test_valid_topology_is_accepted(cxl_fmd_executable, tmp_path, base, change):
 
     rc, output = check(cxl_fmd_executable, path)
     assert rc == 0, f"refused a topology with {change.__name__}\n{output}"
+
+
+def test_usp_vppb_of_a_vcs_whose_role_is_not_known(cxl_fmd_executable, tmp_path):
+    """A VCS whose USP ID names no port of the switch, as on a switch whose
+    ports were not read, may be a Downstream ES VCS: its vPPB 0 bound to a
+    Host Edge PID is not refused as the USP vPPB of a VCS that is not one,
+    and only the USP ID is."""
+    changed = json.loads((ROOT / "mock" / "pbr-fabric.json").read_text())
+    usp_vppb_of_a_vcs_on_no_port_bound_to_a_pid(changed)
+    path = tmp_path / "changed.json"
+    path.write_text(json.dumps(changed))
+
+    rc, output = check(cxl_fmd_executable, path)
+    assert rc != 0, output
+    assert "pbr_sw2: VCS 0: USP ID 9 is not an upstream port" in output, output
+    assert "not a Downstream ES VCS" not in output, output
+    assert "1 error(s)" in output, output
 
 
 def test_broken_topology_does_not_serve(cxl_fmd_executable, tmp_path):
@@ -925,6 +1370,19 @@ def head_on_no_port_and_no_host(t):
     t["devices"][0]["heads"][1].pop("attached_host")
 
 
+# pbr-fabric.json: "A Downstream Edge Port may be assigned one PID that must
+# be unique" (Get PID Target List, Section 7.7.13.4), and "A DSP usually has
+# one PID but may be assigned multiple PIDs when needed for CacheID or BI-ID
+# translation" (Section 7.7.6.5)
+def downstream_edge_port_with_two_pids(t):
+    fab_port(t, 0, 8)["pids"] = ["0x030", "0x031"]
+
+
+# "MLDs are not supported by PBR switches" (Section 14.7.4.1)
+def mld_on_a_pbr_switch(t):
+    fab_port(t, 2, 3)["conn_dev_type"] = "mld"
+
+
 DOUBTFUL = [
     ("multi-host-vcs.json", bound_vppb_of_a_disabled_vcs,
      "vPPB 1 of VCS 1 is bound, and the VCS is not enabled: it gives no Connection"),
@@ -934,6 +1392,10 @@ DOUBTFUL = [
      "in Sharable region 2 has no tag"),
     ("dcd-shared-perhost.json", shared_sequence_of_two_lengths,
      "and Shared Extent Sequence 0, and lengths 0x20000000 and 0x10000000"),
+    ("pbr-fabric.json", downstream_edge_port_with_two_pids,
+     "Downstream Edge Port 8 of pbr_sw0 has 2 PIDs"),
+    ("pbr-fabric.json", mld_on_a_pbr_switch,
+     "pbr_sw2: port 3 has an MLD, and it is a PBR switch"),
 ]
 
 

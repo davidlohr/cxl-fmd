@@ -350,8 +350,8 @@ The pytest test suite provides comprehensive API testing against mock topologies
 
 | File | Description | Tests |
 |------|-------------|-------|
-| `test_redfish_validator.py` | Basic endpoint accessibility, and the DMTF validator runs | 34 |
-| `test_topology_inventory.py` | Device/switch/host/MHD discovery | 101 |
+| `test_redfish_validator.py` | Basic endpoint accessibility, and the DMTF validator runs | 35 |
+| `test_topology_inventory.py` | Device/switch/host/MHD discovery | 102 |
 | `test_orchestration.py` | Provisioning on the larger mock topologies | 15 |
 | `test_tasks.py` | Binds and unbinds in the background | 10 |
 | `test_hot_removal.py` | Devices pulled out of a switch port | 3 |
@@ -364,7 +364,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_fuzzing.py` | Input fuzzing and boundary tests | 28 |
 | `test_adversarial.py` | Security and adversarial tests | 59 |
 | `test_dcd.py` | Dynamic capacity, the tasks of an add or a release, and when each DC read was made | 111 |
-| `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 150 |
+| `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 207 |
 | `test_manpage.py` | The man page against `--help` | 5 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
 | `test_journal.py` | The operation journal: a bind under way served again under its Task Id after a restart, one daemon per state directory, a journal of another version refused | 5 |
@@ -372,9 +372,9 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
 | `test_conditions.py` | `Status.Conditions` from Get Health Info, and the `CxlHealth` registry | 20 |
-| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; no link partner and no PID target served where none was read, their shapes against `Port.v1_20_0` and `Switch.v1_11_0`, and the two ends of a PBR link naming each other | 16 |
-| `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch and of a port of one, from the mock topologies and as the discovery harness has it served | 11 |
-| `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 26 |
+| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; their shapes against `Port.v1_20_0` and `Switch.v1_11_0` | 22 |
+| `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch and of a port of one, from the mock topologies and as the discovery harness has it served | 12 |
+| `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 27 |
 | `test_protocol.py` | Query parameters, methods a resource does not take (`405`, `Allow`), conditional requests, and the request and response headers the Protocol Validator checks | 95 |
 | `test_ld_security.py` | The security actions of a `CXLLogicalDevice` | 15 |
 | `test_health.py` | Status from Get Health Info, the same in every view of a device | 14 |
@@ -383,7 +383,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu (skipped without a guest) | 7 |
-| **Total** | | **1168** |
+| **Total** | | **1235** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

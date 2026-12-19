@@ -30,6 +30,7 @@ From the simplest to the largest. "Bound" is what the hosts already have;
 | `switch-dcd.json` | One switch, two hosts: an MLD and an SLD with dynamic capacity | Dynamic capacity through a switch, an extent shared by two hosts |
 | `pbr-unmanaged.json` | One PBR switch with no primary Fabric Manager: no ports, no VCSs | A PBR switch that is only observed (`Unowned`) |
 | `pbr-foreign.json` | Two PBR switches: one of this Fabric Manager's with a host, an SLD and a Fabric Port, and behind that port one of another Fabric Manager's | Whose a PBR switch is (`Self`, `OtherFM`), and what is served of each |
+| `pbr-fabric.json` | Three PBR switches of this Fabric Manager's in a line, the first two on two parallel links: a host and an SLD on the first, an SLD and a Downstream ES VCS on the last, every port with its PID | The PID targets of a switch, the link partner of each end of an Inter-Switch Link, a vPPB bound to a PID |
 | `large-fabric.json` | Two switches, six hosts: six SLDs, MLDs of 4, 8 and 16 LDs; bound and unbound capacity; links down and training | Scale, more than one switch, partly provisioned pools |
 | `unit/unit-direct-*.json`, `unit/unit-switch-{sld,mld}.json` | One device each | One device type at a time |
 | `unit/unit-switch-mhsld.json` | One switch, two hosts: an MH-SLD with each head on a port of its own | A Multi-Headed device through a switch |
@@ -71,6 +72,27 @@ or reading, not the specification's, says so.
   behind a Fabric Port of a switch of this FM's, as only the primary FM of a
   switch is told what is on its ports and sends through them, and is reached
   from the switch the FM is on (cxl-fmd's reading and model).
+- **PIDs and links of a PBR fabric.** Each port of a switch of this FM's is
+  a PID target (Get PID Target List, Table 7-122), with the `pids` the file
+  gives it. A PID is a destination, so no two things have one: a switch, an
+  FM, a port. Section 7.7.13.4 has the exceptions and the limits: "A fabric
+  port may be assigned one PID that can be shared among multiple fabric
+  ports" (cxl-fmd reads: of one switch), "A Downstream Edge Port may be
+  assigned one PID that must be unique", "A Host Edge Port may be assigned
+  more than one PID, each of which must be unique". A Downstream Edge Port
+  with several PIDs is only warned of, as Section 7.7.6.5 has "A DSP usually
+  has one PID but may be assigned multiple PIDs when needed for CacheID or
+  BI-ID translation". A vPPB has no PID of its own ("vDSPs and vUSPs are
+  never assigned PIDs", Section 7.7.6.4); one that is bound to a PID is
+  bound to "the PID of the desired Downstream ES FPort" (Section 7.7.12.3),
+  a Fabric Port of another switch, but for vPPB 0, the USP vPPB whatever
+  the state of its VCS, which is bound to a PID only as the vUSP of a
+  Downstream ES VCS, to "the PID of the Host edge port", a Host Edge Port
+  of another switch. A link (`links`) joins a Fabric Port to
+  one of another switch: "PBR FPort may be connected only to a PBR FPort of
+  a different PBR switch" (Section 7.7.5), and a port is one end of one
+  link. An MLD on a port of a PBR switch is warned of: "MLDs are not
+  supported by PBR switches" (Section 14.7.4.1).
 - **Dynamic capacity.** The Host ID of an LD-FAM device is the LD-ID of the
   host interface (Table 7-66). On a Multi-Headed device cxl-fmd takes it to be
   the pool LD index; the specification does not say (see
@@ -98,9 +120,10 @@ or reading, not the specification's, says so.
   head as the device sees it, not the switch port it is plugged into, so on
   hardware a head is not placed on a port.
 - **A PBR fabric as cxl-fmd would bring it up.** A topology says whose each
-  PBR switch is (`fm`, and `pbr` of a switch) and through which switch it is
-  reached, and that is all: no PIDs of ports, no links between Fabric Ports,
-  no routing tables, no PID bindings. Nothing is claimed in a mock, with
+  PBR switch is (`fm`, and `pbr` of a switch), through which switch it is
+  reached, the PIDs of its ports (`pids`) and the links between Fabric Ports
+  (`links`), and that is all: no routing tables, no PID bindings of a
+  Downstream ES VCS. Nothing is claimed, assigned or routed in a mock, with
   `--pbr-manage` or without.
 - **G-FAM devices.**
 - **Cascaded switches.**

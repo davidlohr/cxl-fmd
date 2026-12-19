@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cxl-fmd.h"
@@ -938,6 +939,47 @@ static void check_hosts(struct validation *v)
 	}
 }
 
+/*
+ * What Section 7.7.6.5 and the commands say differently of the ports of a
+ * PBR switch, or say only in passing: reported, and valid.
+ */
+static void check_pbr_ports(struct validation *v, const struct fmd_switch *sw)
+{
+	const struct fmd_pbr_switch *pbr = &sw->pbr;
+	struct fmd_component *child;
+
+	fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT) {
+		const struct fmd_port *port = fmd_to_port(child);
+		int npids = 0;
+
+		for (int i = 0; pbr->targets_valid && i < pbr->ntargets; i++) {
+			const struct fmd_pid_target *t = &pbr->targets[i];
+
+			if (t->port == port->port_number &&
+			    t->type == FMD_PID_TARGET_DS_EDGE &&
+			    t->pid != FMD_PID_NONE)
+				npids++;
+		}
+		/*
+		 * "A DSP usually has one PID but may be assigned multiple
+		 * PIDs when needed for CacheID or BI-ID translation"
+		 * (Section 7.7.6.5), so it is not refused
+		 */
+		if (npids > 1)
+			doubtful(v, "Get PID Target List, Section 7.7.13.4: \"A "
+				 "Downstream Edge Port may be assigned one PID "
+				 "that must be unique\"", "Downstream Edge Port "
+				 "%d of %s has %d PIDs", port->port_number,
+				 sw->base.id, npids);
+
+		if (port->conn_dev_type == FMD_CONN_MLD)
+			doubtful(v, "Section 14.7.4.1: \"MLDs are not supported "
+				 "by PBR switches\"", "%s: port %d has an MLD, "
+				 "and it is a PBR switch", sw->base.id,
+				 port->port_number);
+	}
+}
+
 /* The switch @sw is behind (pbr.parent), NULL if the topology has none */
 static struct fmd_switch *pbr_parent(struct validation *v, struct fmd_switch *sw)
 {
@@ -990,6 +1032,8 @@ static void check_pbr(struct validation *v)
 			invalid(v, gate_rule, "%s has %d port(s) and %d VCS(s), "
 				"and this FM is not its primary FM", comp->id,
 				nports, sw->num_vcs);
+
+		check_pbr_ports(v, sw);
 
 		if (pbr->ident_valid && !pbr->ident.num_drts)
 			invalid(v, "Identify PBR Switch, Table 7-114", "%s has 0 "
@@ -1079,6 +1123,308 @@ static void check_pbr(struct validation *v)
 	}
 }
 
+/* What has a PID */
+enum pid_kind {
+	PID_OF_SWITCH,		/* Identify PBR Component: the switch's own */
+	PID_OF_PRIMARY_FM,
+	PID_OF_SECONDARY_FM,
+	PID_OF_THIS_FM,		/* --fm-pid, or the "fm" of a mock topology */
+	PID_OF_FABRIC_PORT,	/* Get PID Target List: Target Type 0 */
+	PID_OF_HOST_EDGE,	/* Target Type 1 */
+	PID_OF_DS_EDGE,		/* Target Type 2 */
+	PID_OF_TARGET,		/* a Target Type that is reserved */
+};
+
+struct pid_use {
+	uint16_t pid;
+	enum pid_kind kind;
+	const struct fmd_switch *sw;	/* NULL for PID_OF_THIS_FM */
+	uint8_t port;			/* of a PID target */
+	const uint8_t *uuid;		/* of an FM; NULL if it has none */
+};
+
+static bool pid_of_fm(const struct pid_use *u)
+{
+	return u->kind == PID_OF_PRIMARY_FM || u->kind == PID_OF_SECONDARY_FM ||
+	       u->kind == PID_OF_THIS_FM;
+}
+
+static const char *pid_user(const struct pid_use *u, char *buf, size_t len)
+{
+	static const char *const what[] = {
+		[PID_OF_PRIMARY_FM] = "the primary FM of",
+		[PID_OF_SECONDARY_FM] = "the secondary FM of",
+		[PID_OF_FABRIC_PORT] = "Fabric Port",
+		[PID_OF_HOST_EDGE] = "Host Edge Port",
+		[PID_OF_DS_EDGE] = "Downstream Edge Port",
+		[PID_OF_TARGET] = "PID target",
+	};
+
+	if (u->kind == PID_OF_THIS_FM)
+		snprintf(buf, len, "this Fabric Manager");
+	else if (u->kind == PID_OF_SWITCH)
+		snprintf(buf, len, "switch %.60s", u->sw->base.id);
+	else if (pid_of_fm(u))
+		snprintf(buf, len, "%s %.60s", what[u->kind], u->sw->base.id);
+	else
+		snprintf(buf, len, "%s %d of %.60s", what[u->kind], u->port,
+			 u->sw->base.id);
+	return buf;
+}
+
+/* The PIDs @sw has and names, into @use if there is one; how many */
+static int pid_uses(const struct fmd_switch *sw, struct pid_use *use)
+{
+	const struct fmd_pbr_switch *pbr = &sw->pbr;
+	struct pid_use u[3] = {
+		{ pbr->id.pid, PID_OF_SWITCH, sw, 0, NULL },
+		{ pbr->id.primary_fm_pid, PID_OF_PRIMARY_FM, sw, 0,
+		  pbr->id.primary_fm_uuid },
+		{ pbr->id.secondary_fm_pid, PID_OF_SECONDARY_FM, sw, 0,
+		  pbr->id.secondary_fm_uuid },
+	};
+	int n = 0;
+
+	for (size_t i = 0; i < ARRAY_SIZE(u); i++) {
+		if ((u[i].pid & FMD_PID_MASK) == FMD_PID_NONE)
+			continue;
+		if (use)
+			use[n] = u[i];
+		n++;
+	}
+	for (int i = 0; pbr->targets_valid && i < pbr->ntargets; i++) {
+		const struct fmd_pid_target *t = &pbr->targets[i];
+
+		/* "FFFh if unassigned" (Table 7-122) */
+		if (t->pid == FMD_PID_NONE)
+			continue;
+		if (use) {
+			use[n].pid = t->pid;
+			use[n].kind = t->type == FMD_PID_TARGET_FABRIC ?
+					PID_OF_FABRIC_PORT :
+				      t->type == FMD_PID_TARGET_HOST_EDGE ?
+					PID_OF_HOST_EDGE :
+				      t->type == FMD_PID_TARGET_DS_EDGE ?
+					PID_OF_DS_EDGE : PID_OF_TARGET;
+			use[n].sw = sw;
+			use[n].port = t->port;
+			use[n].uuid = NULL;
+		}
+		n++;
+	}
+	return n;
+}
+
+/*
+ * The PIDs of a PBR fabric: those of its switches and of the FMs they name
+ * (Identify PBR Component, Table 8-303), and those assigned to the PID
+ * targets of the switches that were read (Get PID Target List, Table
+ * 7-122). A PID is a destination: a message is routed by its DPID alone
+ * (Section 7.7.6.5), so no two of them have one, with what Section
+ * 7.7.13.4 says of the targets:
+ *  - "A fabric port may be assigned one PID that can be shared among
+ *    multiple fabric ports", which cxl-fmd reads as the Fabric Ports of
+ *    one switch (the set of FPorts of Section 7.7.6.5);
+ *  - "A Downstream Edge Port may be assigned one PID that must be unique";
+ *  - "A Host Edge Port may be assigned more than one PID, each of which
+ *    must be unique".
+ * An FM is one whatever switch names it: by its PID and its UUID. This
+ * FM has a PID whether a switch names it or not, that of --fm-pid or of
+ * the "fm" of a mock topology: "FMs connected to a PBR switch via an
+ * MCTP-based CCI also consume a PID" (Section 7.7.6.5).
+ */
+static void check_pids(struct validation *v)
+{
+	static const char rule[] = "PID Use Models and Assignments, Section "
+		"7.7.6.5, and Get PID Target List, Section 7.7.13.4, as cxl-fmd "
+		"reads them";
+	struct fmd_component *comp;
+	struct pid_use *use;
+	char a[96], b[96];
+	int n = 0, k = 0;
+
+	fmd_for_each_type(&v->ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (fmd_to_switch(comp)->pbr.owner != FMD_PBR_NOT)
+			n += pid_uses(fmd_to_switch(comp), NULL);
+	}
+	if (!n)
+		return;
+	/* and this FM's */
+	use = calloc(n + 1, sizeof(*use));
+	if (!use) {
+		invalid(v, "cxl-fmd limit", "no memory to check %d PIDs", n);
+		return;
+	}
+	if (v->ctx->config.fm_pid != FMD_PID_NONE) {
+		use[k].pid = v->ctx->config.fm_pid;
+		use[k].kind = PID_OF_THIS_FM;
+		use[k].uuid = v->ctx->pbr.fm_uuid_valid ? v->ctx->pbr.fm_uuid :
+							  NULL;
+		k++;
+		n++;
+	}
+	fmd_for_each_type(&v->ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		if (fmd_to_switch(comp)->pbr.owner != FMD_PBR_NOT)
+			k += pid_uses(fmd_to_switch(comp), &use[k]);
+	}
+
+	for (int i = 0; i < n; i++) {
+		for (int j = i + 1; j < n; j++) {
+			const struct pid_use *x = &use[i], *y = &use[j];
+
+			if (x->pid != y->pid)
+				continue;
+			/* one FM, registered with two switches or as both */
+			if (pid_of_fm(x) && pid_of_fm(y) && x->uuid && y->uuid &&
+			    !memcmp(x->uuid, y->uuid, 16))
+				continue;
+			/* said of the switch, in check_pbr() */
+			if (x->sw == y->sw && pid_of_fm(x) != pid_of_fm(y) &&
+			    (x->kind == PID_OF_SWITCH || y->kind == PID_OF_SWITCH))
+				continue;
+			if (x->kind == y->kind && x->sw == y->sw &&
+			    x->kind >= PID_OF_FABRIC_PORT) {
+				/* the Fabric Ports of a switch may share one */
+				if (x->port != y->port &&
+				    x->kind == PID_OF_FABRIC_PORT)
+					continue;
+				if (x->port == y->port) {
+					invalid(v, rule, "PID %03xh is assigned "
+						"twice to %s", x->pid,
+						pid_user(x, a, sizeof(a)));
+					continue;
+				}
+			}
+			invalid(v, rule, "PID %03xh is used by %s and by %s",
+				x->pid, pid_user(x, a, sizeof(a)),
+				pid_user(y, b, sizeof(b)));
+		}
+	}
+
+	/*
+	 * A binding has two halves (Section 7.7.12.3). "A binding command is
+	 * also sent to the Host ES, assigning the PID of the desired
+	 * Downstream ES FPort and associating the binding with a specified
+	 * vDSP": a vPPB bound to a PID is a vDSP of a Host ES, bound to a
+	 * Fabric Port's PID. And "a binding command is sent to the Downstream
+	 * ES, assigning the PID of the Host edge port to a Downstream ES VCS",
+	 * which binds "Downstream ES VCS vUSPs to Host ES vDSPs": Get VCS Info
+	 * may report it as the Bound PID, "PID of the bound vPPB, as defined
+	 * in Section 7.7.12.3" (Table 7-34), of the vUSP, vPPB 0 ("the USP
+	 * vPPB, then the DSP vPPBs", Section 7.1.4), and that is a Host Edge
+	 * Port's PID. A Downstream ES VCS is an enabled one whose USP ID is
+	 * "the current VCS's fabric physical Port ID" (Table 7-34). A PID
+	 * that nothing read has may be that of a switch that was not read; in
+	 * a mock topology, which is all of a fabric, only while a PBR switch
+	 * of it is not this FM's to read.
+	 */
+	fmd_for_each_type(&v->ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(comp);
+		struct fmd_component *other;
+		bool all_read = v->ctx->mock_fabric != NULL;
+
+		if (sw->pbr.owner == FMD_PBR_NOT)
+			continue;
+		fmd_for_each_type(&v->ctx->topology, other, FMD_COMPONENT_SWITCH) {
+			if (fmd_to_switch(other)->pbr.owner != FMD_PBR_NOT &&
+			    !fmd_to_switch(other)->pbr.targets_valid)
+				all_read = false;
+		}
+		for (int c = 0; c < sw->num_vcs; c++) {
+			const struct fmd_vcs *vcs = &sw->vcs[c];
+			const struct fmd_port *usp =
+				fmd_switch_find_port(sw, vcs->upstream_port_id);
+			bool enabled = vcs->state == VCS_ENABLED;
+			bool ds_es = enabled && usp &&
+				     usp->state == FMD_PORT_FABRIC;
+			/*
+			 * Known not to be one: enabled, as its USP ID is "Valid
+			 * only when the VCS is enabled" (Table 7-34), and on a
+			 * port that was read as a USP or a DSP (Table 7-21). A
+			 * port Disabled, in a bind or an unbind, or reserved,
+			 * says nothing of what the VCS is.
+			 */
+			bool not_ds_es = enabled && usp &&
+					 (usp->state == FMD_PORT_USP ||
+					  usp->state == FMD_PORT_DSP);
+
+			for (int p = 0; p < vcs->num_vppbs; p++) {
+				const struct fmd_vppb *vppb = &vcs->vppbs[p];
+				bool usp_vppb = vppb->vppb_id == 0;
+				bool vusp = ds_es && usp_vppb;
+				bool known = false, right = false;
+
+				if (vppb->binding_status != FMD_VPPB_BOUND_PBR)
+					continue;
+				/*
+				 * vPPB 0 is the USP vPPB (Section 7.1.4),
+				 * whatever the state of its VCS: never a vDSP of
+				 * a Host ES. The one binding that gives a USP
+				 * vPPB a PID is that of the vUSP of a Downstream
+				 * ES VCS, to a Host Edge PID (Section 7.7.12.3).
+				 * Of a VCS known not to be one, it is refused
+				 * whatever its PID. Of one that may be (not
+				 * enabled, so its USP ID is not valid, or on a
+				 * USP ID that names no port read as a USP or a
+				 * DSP), it is checked as a vUSP is, without
+				 * saying that the VCS is a Downstream ES VCS:
+				 * Binding Status is valid whatever the VCS
+				 * State.
+				 */
+				if (usp_vppb && not_ds_es) {
+					invalid(v, "Assigning and Binding PIDs, "
+						"Section 7.7.12.3, and vPPB Ordering, "
+						"Section 7.1.4", "%s: vPPB 0 of VCS %d, "
+						"the USP vPPB of a VCS that is not a "
+						"Downstream ES VCS, is bound to the PID "
+						"%03xh: only a vDSP of a Host ES and the "
+						"vUSP of a Downstream ES VCS are bound to "
+						"a PID", sw->base.id, vcs->vcs_id,
+						vppb->bound_pbr_id);
+					continue;
+				}
+				for (int i = 0; i < n; i++) {
+					if (use[i].pid != vppb->bound_pbr_id)
+						continue;
+					known = true;
+					if (use[i].kind == (usp_vppb ? PID_OF_HOST_EDGE :
+							    PID_OF_FABRIC_PORT) &&
+					    use[i].sw != sw)
+						right = true;
+				}
+				if (right || (!known && !all_read))
+					continue;
+				if (vusp)
+					invalid(v, "Assigning and Binding PIDs, "
+						"Section 7.7.12.3", "%s: vPPB 0 of VCS "
+						"%d, the vUSP of a Downstream ES VCS, is "
+						"bound to the PID %03xh, which is not the "
+						"PID of a Host Edge Port of another switch",
+						sw->base.id, vcs->vcs_id,
+						vppb->bound_pbr_id);
+				else if (usp_vppb)
+					invalid(v, "Assigning and Binding PIDs, "
+						"Section 7.7.12.3, and vPPB Ordering, "
+						"Section 7.1.4", "%s: vPPB 0 of VCS %d, a "
+						"USP vPPB, is bound to the PID %03xh, which "
+						"is not the PID of a Host Edge Port of "
+						"another switch: a USP vPPB is bound to a "
+						"PID only as the vUSP of a Downstream ES "
+						"VCS, to a Host Edge PID", sw->base.id,
+						vcs->vcs_id, vppb->bound_pbr_id);
+				else
+					invalid(v, "Assigning and Binding PIDs, "
+						"Section 7.7.12.3", "%s: vPPB %d of VCS "
+						"%d is bound to the PID %03xh, which is "
+						"not the PID of a Fabric Port of another "
+						"switch", sw->base.id, vppb->vppb_id,
+						vcs->vcs_id, vppb->bound_pbr_id);
+			}
+		}
+	}
+	free(use);
+}
+
 /* Returns the number of ways the topology is not a valid CXL fabric. */
 int fmd_topology_validate(struct fmd_ctx *ctx)
 {
@@ -1091,6 +1437,7 @@ int fmd_topology_validate(struct fmd_ctx *ctx)
 	check_serials(&v);
 	check_hosts(&v);
 	check_pbr(&v);
+	check_pids(&v);
 
 	return v.errors;
 }

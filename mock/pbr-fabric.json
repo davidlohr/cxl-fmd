@@ -1,0 +1,241 @@
+{
+    "_comment": [
+        "A PBR fabric of three switches in a line, all of this FM's (CXL r4.0",
+        "Section 7.7.12.2), with the PIDs of their ports assigned (Section",
+        "7.7.6.5) and the Inter-Switch Links between their Fabric Ports",
+        "",
+        "The FM is on pbr_sw0, the Host ES. pbr_sw1 is behind it, on two",
+        "parallel ISLs: one more than a tree has. pbr_sw2, the Downstream ES,",
+        "is behind pbr_sw1.",
+        "",
+        "  pbr_sw0   PID 010h",
+        "    USP (port 0)          host, VCS 0             Host Edge PID 100h",
+        "    Fabric Port (port 4)  pbr_sw1 port 4          FPort PID 020h",
+        "    Fabric Port (port 5)  pbr_sw1 port 5          FPort PID 020h",
+        "    DSP (port 8)          SLD pbr_sw0_dev0        Downstream Edge PID 030h",
+        "  pbr_sw1   PID 011h, behind port 4 of pbr_sw0",
+        "    Fabric Port (port 4)  pbr_sw0 port 4          FPort PID 040h",
+        "    Fabric Port (port 5)  pbr_sw0 port 5          FPort PID 040h",
+        "    Fabric Port (port 6)  pbr_sw2 port 4          FPort PID 041h",
+        "  pbr_sw2   PID 012h, behind port 6 of pbr_sw1",
+        "    Fabric Port (port 4)  pbr_sw1 port 6          FPort PID 060h",
+        "    DSP (port 2)          SLD pbr_sw2_dev0        Downstream Edge PID 050h",
+        "    DSP (port 3)          nothing                 no PID",
+        "",
+        "The two Fabric Ports of a switch that go to the same switch share one",
+        "PID: \"A fabric port may be assigned one PID that can be shared among",
+        "multiple fabric ports\" (Get PID Target List, Section 7.7.13.4).",
+        "",
+        "VCS 0 of pbr_sw2 is a Downstream ES VCS: its USP ID is its Fabric",
+        "Port (Table 7-34). vPPB 2 of VCS 0 of pbr_sw0 is a vDSP bound to the",
+        "PID of that Fabric Port, 060h (Binding Status 04h, Bound PID)."
+    ],
+    "version": 1,
+    "id": "pbr_fabric",
+    "description": "Three PBR switches of this FM in a line, with port PIDs and ISLs",
+
+    "fm": {
+        "uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31",
+        "pid": "0x001",
+        "switch": "pbr_sw0"
+    },
+
+    "switches": [
+        {
+            "id": "pbr_sw0",
+            "vendor_id": "0x8086",
+            "device_id": "0x0e10",
+            "serial_number": "0x5042524642303030",
+            "max_vcs": 4,
+            "pbr": {
+                "owner": "self",
+                "pid": "0x010",
+                "drts": 1,
+                "rgts": 0,
+                "routing_modes": ["random"]
+            },
+
+            "ports": [
+                {
+                    "port_number": 0,
+                    "type": "upstream",
+                    "link_status": "up",
+                    "pids": ["0x100"]
+                },
+                {
+                    "port_number": 4,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr",
+                    "pids": ["0x020"]
+                },
+                {
+                    "port_number": 5,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr",
+                    "pids": ["0x020"]
+                },
+                {
+                    "port_number": 8,
+                    "type": "downstream",
+                    "link_status": "up",
+                    "conn_dev_type": "sld",
+                    "supported_ld_count": 1,
+                    "pids": ["0x030"]
+                }
+            ],
+
+            "vcs": [
+                {
+                    "vcs_id": 0,
+                    "state": 1,
+                    "upstream_port_id": 0,
+                    "vppbs": [
+                        {"vppb_id": 0, "binding_status": "bound_physical_port", "bound_port_id": 0},
+                        {"vppb_id": 1, "binding_status": "bound_physical_port", "bound_port_id": 8},
+                        {"vppb_id": 2, "binding_status": "bound_pbr", "bound_pbr_id": "0x060"},
+                        {"vppb_id": 3, "binding_status": "unbound"}
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "pbr_sw1",
+            "vendor_id": "0x8086",
+            "device_id": "0x0e10",
+            "serial_number": "0x5042524642303031",
+            "max_vcs": 0,
+            "pbr": {
+                "owner": "self",
+                "pid": "0x011",
+                "reached_through": {"switch": "pbr_sw0", "port": 4}
+            },
+
+            "ports": [
+                {
+                    "port_number": 4,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr",
+                    "pids": ["0x040"]
+                },
+                {
+                    "port_number": 5,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr",
+                    "pids": ["0x040"]
+                },
+                {
+                    "port_number": 6,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr",
+                    "pids": ["0x041"]
+                }
+            ]
+        },
+        {
+            "id": "pbr_sw2",
+            "vendor_id": "0x8086",
+            "device_id": "0x0e10",
+            "serial_number": "0x5042524642303032",
+            "max_vcs": 4,
+            "pbr": {
+                "owner": "self",
+                "pid": "0x012",
+                "reached_through": {"switch": "pbr_sw1", "port": 6}
+            },
+
+            "ports": [
+                {
+                    "port_number": 4,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr",
+                    "pids": ["0x060"]
+                },
+                {
+                    "port_number": 2,
+                    "type": "downstream",
+                    "link_status": "up",
+                    "conn_dev_type": "sld",
+                    "supported_ld_count": 1,
+                    "pids": ["0x050"]
+                },
+                {
+                    "port_number": 3,
+                    "type": "downstream",
+                    "link_status": "down"
+                }
+            ],
+
+            "vcs": [
+                {
+                    "vcs_id": 0,
+                    "state": 1,
+                    "upstream_port_id": 4,
+                    "vppbs": [
+                        {"vppb_id": 0, "binding_status": "unbound"},
+                        {"vppb_id": 1, "binding_status": "bound_physical_port", "bound_port_id": 2},
+                        {"vppb_id": 2, "binding_status": "unbound"}
+                    ]
+                }
+            ]
+        }
+    ],
+
+    "links": [
+        {"a": {"switch": "pbr_sw0", "port": 4}, "b": {"switch": "pbr_sw1", "port": 4}},
+        {"a": {"switch": "pbr_sw0", "port": 5}, "b": {"switch": "pbr_sw1", "port": 5}},
+        {"a": {"switch": "pbr_sw1", "port": 6}, "b": {"switch": "pbr_sw2", "port": 4}}
+    ],
+
+    "devices": [
+        {
+            "id": "pbr_sw0_dev0",
+            "vendor_id": "0x144d",
+            "device_id": "0xa80a",
+            "serial_number": "0x5042524630443030",
+            "component_type": 3,
+            "parent_switch": "pbr_sw0",
+            "parent_port": 8,
+
+            "identify_memory_device": {
+                "fw_revision": "2.1.0",
+                "total_capacity_mb": 32768,
+                "persistent_capacity_mb": 32768
+            },
+
+            "health_info": {
+                "health_status": 0,
+                "media_status": 0,
+                "life_used": 2,
+                "temperature": 38
+            }
+        },
+        {
+            "id": "pbr_sw2_dev0",
+            "vendor_id": "0x144d",
+            "device_id": "0xa80a",
+            "serial_number": "0x5042524632443030",
+            "component_type": 3,
+            "parent_switch": "pbr_sw2",
+            "parent_port": 2,
+
+            "identify_memory_device": {
+                "fw_revision": "2.1.0",
+                "total_capacity_mb": 32768,
+                "persistent_capacity_mb": 32768
+            },
+
+            "health_info": {
+                "health_status": 0,
+                "media_status": 0,
+                "life_used": 3,
+                "temperature": 40
+            }
+        }
+    ]
+}

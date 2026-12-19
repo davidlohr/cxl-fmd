@@ -37,6 +37,7 @@ The project includes pre-built mock topologies for testing:
 | `dcd-device.json` | Dynamic Capacity Devices (SLD DCD and two-host MLD DCD with a shared region) |
 | `pbr-unmanaged.json` | A PBR switch with no primary Fabric Manager |
 | `pbr-foreign.json` | A PBR switch of this Fabric Manager's, and behind it one of another's |
+| `pbr-fabric.json` | Three PBR switches of this Fabric Manager's in a line, with the PIDs of their ports and the links between them |
 
 ### Unit Test Topologies (`mock/unit/`)
 
@@ -799,6 +800,7 @@ Each port in the `ports` array defines a physical switch port.
 | `conn_dev_cxl_ver` | integer | 2 for a Type 1, Type 2, SLD or MLD device on a port whose link is up, 0 otherwise | Connected Device Mode (Table 7-21): 0 "Connection is not CXL or is disconnected", 2 CXL 68B Flit and VH mode. The default is the mock's choice. DSPs only |
 | `port_cxl_ver_bitmask` | integer | 0x06 | Supported CXL Modes bitmask (68B Flit and VH, 256B Flit). USPs and DSPs |
 | `supported_link_speeds` | integer | 0x1F | Supported Link Speeds Vector (2.5 to 32 GT/s). USPs and DSPs |
+| `pids` | array | [] | The PIDs assigned to the port, each 0x000 to 0xFFE, of a port of a PBR switch whose `owner` is `self` only: see *PIDs of Ports* |
 
 #### Connected Device Types
 
@@ -857,7 +859,7 @@ Virtual PCI-to-PCI Bridges (vPPBs) bind physical ports/LDs to a VCS.
 | `binding_status` | string | "unbound" | Binding status (see below) |
 | `bound_port_id` | integer | - | Physical port number being bound |
 | `bound_ld_id` | integer | 255 | LD-ID for `bound_ld`. Bound LD ID is "Valid only when vPPB[Start vPPB] Binding Status is 03h; otherwise, the value is FFh" (Table 7-34): any other value on a vPPB that is not `bound_ld` is warned of and loaded as 255 |
-| `bound_pbr_id` | integer | - | PBR route ID for PBR bindings |
+| `bound_pbr_id` | string/int | - | Bound PID of a `bound_pbr` vPPB, 0x000 to 0xFFE (Table 7-34), where it is required: the PID the vPPB is bound to: that of a Fabric Port of another switch, or for vPPB 0, the USP vPPB, bound to a PID only as the vUSP of a Downstream ES VCS, that of a Host Edge Port of another switch (see *PBR Switches*) |
 
 #### Binding Status Values
 
@@ -866,7 +868,7 @@ Virtual PCI-to-PCI Bridges (vPPBs) bind physical ports/LDs to a VCS.
 | `"unbound"` | vPPB not bound (available for dynamic binding) |
 | `"bound_physical_port"` | vPPB bound to entire port (SLD, PCIe, or USP) |
 | `"bound_ld"` | vPPB bound to specific LD within MLD |
-| `"bound_pbr"` | vPPB bound to PBR route (future PBR fabric support) |
+| `"bound_pbr"` | vPPB bound to a PID, Binding Status 04h (Table 7-34): a vDSP of a PBR switch |
 | `"busy"` | vPPB binding/unbinding operation in progress |
 
 Any other value is an error.
@@ -966,6 +968,82 @@ Nothing is claimed in a mock: with `--pbr-manage` too, which needs no
 `--fm-pid` here, a switch stays whose the file says it is. `reached_through`
 is checked and kept; nothing is served from it yet.
 
+### PIDs of Ports
+
+A port of a switch whose `owner` is `self` gives the PIDs assigned to it in
+`pids`, as numbers or strings:
+
+```json
+"ports": [
+    {"port_number": 0, "type": "upstream", "link_status": "up",
+     "pids": ["0x100", "0x101"]},
+    {"port_number": 4, "type": "fabric", "link_status": "up",
+     "conn_dev_type": "pbr", "pids": ["0x020"]},
+    {"port_number": 8, "type": "downstream", "pids": ["0x030"]},
+    {"port_number": 9, "type": "downstream"}
+]
+```
+
+From them the switch is loaded with what Get PID Target List (5703h, Table
+7-122) would have answered its primary FM, served as `CXL.PIDTargetList` of
+the Switch and in `Oem.Cxl.PBR.PIDs` of each Port. Every port of the switch
+is a PID target, in the order of the port numbers, whether it has `pids` or
+not:
+
+| Port `type` | Target Type | VCS ID |
+|-------------|-------------|--------|
+| `"fabric"` | Fabric Port | - |
+| `"upstream"` | Host Edge Port | The `vcs_id` of the first VCS whose `upstream_port_id` is the port; 0 if it is that of none |
+| `"downstream"` | Downstream Edge Port | - |
+
+The Target ID and the Physical Port ID are the port number (for the Target
+ID that is the mock's choice: the specification leaves it to the switch). A
+port has one entry for each of its PIDs, with Instance IDs from 0 (at most
+256: the Instance ID is one byte), and a port with no `pids` has one entry
+whose PID is FFFh, "FFFh if unassigned". The PID of the switch itself is
+`pid` of its `pbr`, and is no target.
+
+### Links
+
+`links`, at the top level, are the Inter-Switch Links of the fabric. Each
+joins a Fabric Port of one PBR switch to a Fabric Port of another:
+
+```json
+"links": [
+    {"a": {"switch": "pbr_sw0", "port": 4},
+     "b": {"switch": "pbr_sw1", "port": 4}},
+    {"a": {"switch": "pbr_sw1", "port": 7},
+     "b": {"switch": "pbr_sw9", "port": 2, "pid": "0x031"}}
+]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `a`, `b` | object | **Required** | The two ends |
+| `switch` | string | **Required** | The `id` of a PBR switch of the file, which has a `serial_number` |
+| `port` | integer | **Required** | The port number. Of a switch whose `owner` is `self`, a port of it whose `type` is `"fabric"`. Of another switch, which has no ports in the file, any number |
+| `pid` | string/int | - | Of an end on a switch whose `owner` is not `self` only: the PID that port sends as its own. Not given: FFFh, "un-initialized" |
+
+`links` is the only thing that gives a port a link partner. Each end that is
+a port of a switch of this FM's is loaded with what Get PBR Link Partner
+Info (5702h, Table 7-119) would have answered for it, which is what the
+other end sends in its Link Partner Info VDM (Section 7.7.11.5.1):
+
+| 5702h field | Value |
+|-------------|-------|
+| Far End Port ID | `port` of the other end |
+| PID | The first of the `pids` of the other end's port (the `pid` of an end on a switch that is not read); FFFh if it has none |
+| Device Type | 0, PBR switch |
+| Link Partner ID | The first 16 bytes of the Identify of the other end's switch: its `vendor_id`, `device_id`, two subsystem IDs of 0 and its `serial_number`, each little-endian |
+| Standard FC VC List, UIO FC VC List | 0: the file says nothing of them |
+| Primary FM UUID | The UUID of the primary FM of the other end's switch (`fm` for `"owner": "self"`, its `primary_fm` for `"other"`); all 0s for `"none"` |
+| Secondary FM UUID | All 0s |
+
+It is served as `LinkPartnerReceived` of the Port, and the far port in its
+`Links` while the `link_status` of the port is `"up"`. A link partner is what
+a port received last, so it is loaded whatever the `link_status` of the two
+ports is. `reached_through` and `links` are not checked against each other.
+
 ### What the Checker Refuses
 
 - A switch whose owner is not `self` with ports, VCSs or devices on it
@@ -985,8 +1063,63 @@ is checked and kept; nothing is served from it yet.
   the `fm`'s `switch`. These are cxl-fmd's reading of Section 7.7.12.2 and
   its own model.
 
-Not in the language yet: the PIDs of ports, links between Fabric Ports,
-routing tables and PID bindings.
+- `pids` of a port of a switch that is not this FM's or is no PBR switch
+  (5703h fails for another FM), `pids` that is not an array or has more than
+  256 entries, and a PID that is not 0x000 to 0xFFE, in `pids`, in a link
+  end or as a `bound_pbr_id`.
+- A PID with two users (Sections 7.7.6.5 and 7.7.13.4, as cxl-fmd reads
+  them): two switches; a switch and an FM, also of another switch; two FMs
+  with different UUIDs; a port and a switch or an FM; two ports, unless they
+  are Fabric Ports of the same switch ("A fabric port may be assigned one
+  PID that can be shared among multiple fabric ports"); and the same PID
+  twice in the `pids` of one port. The FM the fabric is described to (the
+  `pid` of `fm`, or `--fm-pid`) is one of these FMs whether a switch names
+  it or not: "FMs connected to a PBR switch via an MCTP-based CCI also
+  consume a PID".
+- A vPPB with a `pid` or `pids`: "vDSPs and vUSPs are never assigned PIDs"
+  (Section 7.7.6.4).
+- A `bound_pbr` vPPB of a PBR switch with no `bound_pbr_id`, or with one
+  that is the PID of something else than a Fabric Port of another switch
+  ("assigning the PID of the desired Downstream ES FPort", Section
+  7.7.12.3). vPPB 0 of a Downstream ES VCS, an enabled VCS whose
+  `upstream_port_id` is a Fabric Port, is its vUSP: Get VCS Info may
+  report the VCS's binding ("assigning the PID of the Host edge port to a
+  Downstream ES VCS", Section 7.7.12.3) as its Bound PID, and that is the
+  PID of a Host Edge Port of another switch. vPPB 0 of any other enabled
+  VCS on a port of the switch, its USP vPPB ("the USP vPPB, then the DSP
+  vPPBs", Section 7.1.4), is neither a vDSP of a Host ES nor the vUSP of a
+  Downstream ES VCS, and is refused as `bound_pbr` whatever its PID. vPPB 0
+  of a VCS that is not enabled is its USP vPPB too, never a vDSP, but
+  whether the VCS is a Downstream ES VCS is not known: its USP ID is "Valid
+  only when the VCS is enabled" (Table 7-34), and its Binding Status is
+  read whatever its state. So it is checked as a vUSP is: refused unless
+  its PID is that of a Host Edge Port of another switch. So is vPPB 0 of
+  an enabled VCS whose `upstream_port_id` names no port of the switch
+  (refused for itself), as on a discovered switch whose ports were not
+  read, or one that was read Disabled, in a bind or an unbind (Table
+  7-21). A PID that nothing in the
+  file has is refused too, unless the file has a PBR switch that is not
+  this FM's, whose ports are not known.
+- A link whose end names a switch that is not a PBR switch of the file, a
+  switch with no `serial_number` (its Link Partner ID would name no
+  switch), a port a switch of this FM's does not have, or one that is not
+  a Fabric Port; a link whose two ends are ports of one switch ("PBR FPort
+  may be connected only to a PBR FPort of a different PBR switch", Section
+  7.7.5); a port that is an end of two links; a `pid` in an end on a switch
+  of this FM's; and a link between two switches that are not this FM's,
+  which no port it reads would have told it of.
+
+Accepted with a warning:
+
+- A Downstream Edge Port with more than one PID. "A Downstream Edge Port
+  may be assigned one PID that must be unique" (Section 7.7.13.4), and "A
+  DSP usually has one PID but may be assigned multiple PIDs when needed for
+  CacheID or BI-ID translation" (Section 7.7.6.5).
+- An MLD on a port of a PBR switch: "MLDs are not supported by PBR switches"
+  (Section 14.7.4.1).
+
+Not in the language yet: routing tables, and the PID binding of a Downstream
+ES VCS.
 
 ## Multi-Headed Devices and Switches
 

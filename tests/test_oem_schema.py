@@ -164,6 +164,9 @@ def crawl(base):
     # and another's
     ("mock/pbr-unmanaged.json", {"Cxl.v1_0_0.Switch"}),
     ("mock/pbr-foreign.json", {"Cxl.v1_0_0.Switch", "Cxl.v1_0_0.Connection"}),
+    # and Oem.Cxl.PBR of the ports of one: their PIDs
+    ("mock/pbr-fabric.json", {"Cxl.v1_0_0.Switch", "Cxl.v1_0_0.Port",
+                              "Cxl.v1_0_0.Connection"}),
 ])
 def test_every_oem_object_has_its_schema(cxl_fmd_executable, topology, expected):
     from conftest import _find_free_port, _wait_for_service

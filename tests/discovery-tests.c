@@ -10435,6 +10435,287 @@ static void test_mock_fm_identity(void)
 }
 
 /*
+ * The "links" and the port "pids" of a mock topology are loaded as what its
+ * switches would have answered. Each end of a link gets, as from Get PBR
+ * Link Partner Info (5702h, CXL r4.0 Table 7-119), what the far end sends
+ * (Section 7.7.11.5.1): its port number, the first PID of that port (FFFh,
+ * "un-initialized", if it has none), Device Type 0, "PBR switch", the Link
+ * Partner ID, "the first 16 bytes of the Identify Output Payload" of the far
+ * switch, and the UUID of its primary FM, all 0s for a secondary FM it
+ * does not have. Each port of a switch of this FM's is a PID target, as
+ * from Get PID Target List (5703h, Table 7-122): Target ID and Physical
+ * Port ID its number, an Instance ID for each of its PIDs, the VCS ID of a
+ * Host Edge Port, and FFFh, "unassigned", for a port with no PID.
+ *
+ * And two rules of the validator on what a file cannot say or a discovery
+ * need not know: a vPPB bound to a PID that no PID target has is refused
+ * in a mock topology, which is all of a fabric, and not in a discovered
+ * one, where the switch that has it may not have been found; and a PID
+ * target of a reserved type shares its PID with no other.
+ */
+static void test_mock_pbr_links(void)
+{
+	static const char topology[] =
+		"{\"fm\": {\"uuid\": \"6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31\","
+		" \"pid\": \"0x001\", \"switch\": \"sw_a\"},"
+		" \"switches\": ["
+		"{\"id\": \"sw_a\", \"vendor_id\": \"0x8086\","
+		" \"device_id\": \"0x0d93\", \"serial_number\": \"0x7f20\","
+		" \"pbr\": {\"owner\": \"self\", \"pid\": \"0x010\"}, \"ports\": ["
+		"{\"port_number\": 9, \"type\": \"downstream\"},"
+		"{\"port_number\": 1, \"type\": \"upstream\", \"link_status\": \"up\","
+		" \"pids\": [\"0x100\", \"0x101\"]},"
+		"{\"port_number\": 4, \"type\": \"fabric\", \"link_status\": \"up\","
+		" \"pids\": [\"0x020\"]}],"
+		" \"vcs\": [{\"vcs_id\": 3, \"upstream_port_id\": 1, \"vppbs\": ["
+		"{\"vppb_id\": 0, \"binding_status\": \"bound_physical_port\","
+		" \"bound_port_id\": 1},"
+		"{\"vppb_id\": 1, \"binding_status\": \"bound_pbr\","
+		" \"bound_pbr_id\": \"0x021\"}]}]},"
+		"{\"id\": \"sw_b\", \"vendor_id\": \"0x8086\","
+		" \"device_id\": \"0x0d93\", \"serial_number\": \"0x7f21\","
+		" \"pbr\": {\"owner\": \"self\", \"pid\": \"0x011\","
+		" \"reached_through\": {\"switch\": \"sw_a\", \"port\": 4}},"
+		" \"max_vcs\": 0, \"ports\": ["
+		"{\"port_number\": 6, \"type\": \"fabric\", \"link_status\": \"up\","
+		" \"pids\": [\"0x021\", \"0x022\"]},"
+		"{\"port_number\": 7, \"type\": \"fabric\"}]},"
+		"{\"id\": \"sw_c\", \"vendor_id\": \"0x8086\","
+		" \"device_id\": \"0x0d93\", \"serial_number\": \"0x7f22\","
+		" \"pbr\": {\"owner\": \"other\", \"pid\": \"0x012\", \"primary_fm\":"
+		" {\"pid\": \"0x002\","
+		" \"uuid\": \"d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e\"},"
+		" \"reached_through\": {\"switch\": \"sw_b\", \"port\": 7}}}],"
+		" \"links\": ["
+		"{\"a\": {\"switch\": \"sw_a\", \"port\": 4},"
+		" \"b\": {\"switch\": \"sw_b\", \"port\": 6}},"
+		"{\"a\": {\"switch\": \"sw_c\", \"port\": 2, \"pid\": \"0x031\"},"
+		" \"b\": {\"switch\": \"sw_b\", \"port\": 7}}]}";
+	/* vendor 8086h, device 0d93h, no subsystem IDs, serial 7f2xh */
+	static const uint8_t id_a[16] = { 0x86, 0x80, 0x93, 0x0d, 0, 0, 0, 0,
+					  0x20, 0x7f };
+	static const uint8_t id_b[16] = { 0x86, 0x80, 0x93, 0x0d, 0, 0, 0, 0,
+					  0x21, 0x7f };
+	static const uint8_t id_c[16] = { 0x86, 0x80, 0x93, 0x0d, 0, 0, 0, 0,
+					  0x22, 0x7f };
+	static const uint8_t fm[16] = {
+		0x6c, 0x1f, 0x0a, 0x4e, 0x93, 0xd2, 0x4b, 0x7a,
+		0x8e, 0x15, 0x2f, 0x6d, 0x0c, 0x9b, 0x7a, 0x31
+	};
+	static const uint8_t other[16] = {
+		0xd2, 0xa8, 0xc5, 0xf0, 0x1b, 0x3e, 0x4c, 0x6d,
+		0x9f, 0x47, 0x5e, 0x8a, 0x0b, 0x1c, 0x2d, 0x3e
+	};
+	static const uint8_t zeros[16];
+	static const struct fmd_pid_target want_a[] = {
+		{ 1, FMD_PID_TARGET_HOST_EDGE, 0, 3, 1, 0x100 },
+		{ 1, FMD_PID_TARGET_HOST_EDGE, 1, 3, 1, 0x101 },
+		{ 4, FMD_PID_TARGET_FABRIC, 0, 0, 4, 0x020 },
+		{ 9, FMD_PID_TARGET_DS_EDGE, 0, 0, 9, FMD_PID_NONE },
+	};
+	char path[] = "/tmp/cxl-fmd-mock-XXXXXX", log[4096];
+	struct fmd_ctx *ctx = new_ctx();
+	struct fmd_mock_fabric *fabric;
+	struct fmd_switch *a, *b, *c;
+	struct fmd_port *a4, *a9, *b6, *b7;
+	int before = failures, invalid, fd = mkstemp(path), rc;
+
+	if (fd < 0 || write(fd, topology, strlen(topology)) !=
+		      (ssize_t)strlen(topology)) {
+		printf("FAIL  cannot write a mock topology\n");
+		exit(1);
+	}
+	close(fd);
+	ctx->config.mock_topology_path = strdup(path);
+	rc = ctx->config.mock_topology_path ? fmd_mock_load(ctx, path) : -1;
+	unlink(path);
+	CHECK(rc == 0, "the topology is not loaded: %d", rc);
+
+	a = fmd_topology_find_switch(&ctx->topology, "sw_a");
+	b = fmd_topology_find_switch(&ctx->topology, "sw_b");
+	c = fmd_topology_find_switch(&ctx->topology, "sw_c");
+	if (rc || !a || !b || !c) {
+		CHECK(false, "no switches");
+		fmd_ctx_free(ctx);
+		report("mock: links and port PIDs, as the switches would "
+		       "have answered", before);
+		return;
+	}
+	a4 = fmd_switch_find_port(a, 4);
+	a9 = fmd_switch_find_port(a, 9);
+	b6 = fmd_switch_find_port(b, 6);
+	b7 = fmd_switch_find_port(b, 7);
+
+	/* what each end received */
+	CHECK(a4 && a4->lp.valid && a4->lp.far_port == 6 &&
+	      a4->lp.pid == 0x021 && a4->lp.dev_type == FMD_LINK_PARTNER_SWITCH &&
+	      !memcmp(a4->lp.id, id_b, 16) &&
+	      !memcmp(a4->lp.primary_fm_uuid, fm, 16) &&
+	      !memcmp(a4->lp.secondary_fm_uuid, zeros, 16),
+	      "port 4 of sw_a: valid %d, far port %d, PID %03xh, type %d",
+	      a4 ? a4->lp.valid : -1, a4 ? a4->lp.far_port : 0,
+	      a4 ? a4->lp.pid : 0, a4 ? a4->lp.dev_type : 0);
+	CHECK(b6 && b6->lp.valid && b6->lp.far_port == 4 &&
+	      b6->lp.pid == 0x020 && !memcmp(b6->lp.id, id_a, 16) &&
+	      !memcmp(b6->lp.primary_fm_uuid, fm, 16),
+	      "port 6 of sw_b: valid %d, far port %d, PID %03xh",
+	      b6 ? b6->lp.valid : -1, b6 ? b6->lp.far_port : 0,
+	      b6 ? b6->lp.pid : 0);
+	/* from a port of a switch that is not read: as the link end says */
+	CHECK(b7 && b7->lp.valid && b7->lp.far_port == 2 &&
+	      b7->lp.pid == 0x031 && !memcmp(b7->lp.id, id_c, 16) &&
+	      !memcmp(b7->lp.primary_fm_uuid, other, 16),
+	      "port 7 of sw_b: valid %d, far port %d, PID %03xh",
+	      b7 ? b7->lp.valid : -1, b7 ? b7->lp.far_port : 0,
+	      b7 ? b7->lp.pid : 0);
+	CHECK(a9 && !a9->lp.valid, "port 9 of sw_a, on no link, received "
+	      "something");
+	if (a4 && b6 && b7) {
+		CHECK(fmd_port_peer(&ctx->topology, a4) == b6 &&
+		      fmd_port_peer(&ctx->topology, b6) == a4 &&
+		      fmd_port_isl(&ctx->topology, a4) &&
+		      fmd_port_isl(&ctx->topology, b6),
+		      "the two ends of the link do not name each other");
+		/* sw_c has no ports: it is named, and its port is not found */
+		CHECK(!fmd_port_peer(&ctx->topology, b7) &&
+		      !fmd_port_isl(&ctx->topology, b7),
+		      "port 7 of sw_b has a peer in a switch with no ports");
+	}
+
+	/* the PID targets, in the order of the port numbers */
+	CHECK(a->pbr.targets_valid && a->pbr.ntargets == 4 &&
+	      a->pbr.total_targets == 4, "sw_a: valid %d, %d of %d targets",
+	      a->pbr.targets_valid, a->pbr.ntargets, a->pbr.total_targets);
+	for (int i = 0; a->pbr.targets_valid && i < a->pbr.ntargets && i < 4;
+	     i++) {
+		const struct fmd_pid_target *t = &a->pbr.targets[i];
+		const struct fmd_pid_target *w = &want_a[i];
+
+		CHECK(t->target_id == w->target_id && t->type == w->type &&
+		      t->instance == w->instance && t->vcs_id == w->vcs_id &&
+		      t->port == w->port && t->pid == w->pid,
+		      "sw_a target %d: ID %d type %d instance %d VCS %d port "
+		      "%d PID %03xh", i, t->target_id, t->type, t->instance,
+		      t->vcs_id, t->port, t->pid);
+	}
+	CHECK(b->pbr.targets_valid && b->pbr.ntargets == 3 &&
+	      b->pbr.targets[1].instance == 1 && b->pbr.targets[1].pid == 0x022 &&
+	      b->pbr.targets[2].port == 7 &&
+	      b->pbr.targets[2].pid == FMD_PID_NONE,
+	      "sw_b: valid %d, %d targets", b->pbr.targets_valid,
+	      b->pbr.ntargets);
+	/* 5703h fails for an FM that is not the primary (Section 7.7.12.2) */
+	CHECK(!c->pbr.targets_valid && !c->pbr.targets,
+	      "sw_c, another FM's, has PID targets");
+
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 0, "%d error(s): %s", invalid, log);
+
+	/*
+	 * A vPPB bound to a PID that nothing read has: sw_c is not read,
+	 * so it may be a Fabric Port's of it
+	 */
+	a->vcs[0].vppbs[1].bound_pbr_id = 0x0aa;
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 0, "bound to a PID a switch that is not read may "
+	      "have: %d error(s): %s", invalid, log);
+	/* every PBR switch is read, in a mock topology: no port has it */
+	c->pbr.owner = FMD_PBR_NOT;
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 1 && strstr(log, "sw_a: vPPB 1 of VCS 3 is bound to "
+	      "the PID 0aah, which is not the PID of a Fabric Port of another "
+	      "switch"), "bound to a PID no port has: %d error(s): %s",
+	      invalid, log);
+	/* and in a discovered one, which need not be all of the fabric */
+	fabric = ctx->mock_fabric;
+	ctx->mock_fabric = NULL;
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 0, "discovered, bound to a PID no port has: %d "
+	      "error(s): %s", invalid, log);
+	/* one that is known, and is not a Fabric Port's, is refused there too */
+	a->vcs[0].vppbs[1].bound_pbr_id = 0x011;
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 1 && strstr(log, "is bound to the PID 011h, which is "
+	      "not the PID of a Fabric Port of another switch"),
+	      "discovered, bound to the PID of a switch: %d error(s): %s",
+	      invalid, log);
+	a->vcs[0].vppbs[1].bound_pbr_id = 0x021;
+	ctx->mock_fabric = fabric;
+	c->pbr.owner = FMD_PBR_OTHER;
+
+	/*
+	 * vPPB 0 of VCS 3, its USP vPPB (Section 7.1.4), bound to a PID. The
+	 * USP ID names port 1, a USP: the VCS is known to be no Downstream
+	 * ES VCS, and that is said. A port whose Current Port Configuration
+	 * State is Disabled (Table 7-21) tells nothing of the VCS's role:
+	 * vPPB 0 is then checked as a vUSP is, and the VCS is not said to be
+	 * no Downstream ES VCS (only its USP ID is refused)
+	 */
+	{
+		struct fmd_port *a1 = fmd_switch_find_port(a, 1);
+		struct fmd_vppb usp_vppb = a->vcs[0].vppbs[0];
+		uint8_t state = a->vcs[0].state;
+
+		a->vcs[0].vppbs[0].binding_status = FMD_VPPB_BOUND_PBR;
+		a->vcs[0].vppbs[0].bound_pbr_id = 0x020;
+		invalid = validate_logged(ctx, log, sizeof(log));
+		CHECK(invalid == 1 && strstr(log, "sw_a: vPPB 0 of VCS 3, the USP "
+		      "vPPB of a VCS that is not a Downstream ES VCS, is bound to "
+		      "the PID 020h"), "vPPB 0 of a VCS on a USP bound to a PID: "
+		      "%d error(s): %s", invalid, log);
+		if (a1) {
+			a1->state = FMD_PORT_DISABLED;
+			invalid = validate_logged(ctx, log, sizeof(log));
+			CHECK(invalid == 2 && !strstr(log, "not a Downstream ES "
+			      "VCS") && strstr(log, "sw_a: vPPB 0 of VCS 3, a USP "
+			      "vPPB, is bound to the PID 020h, which is not the PID "
+			      "of a Host Edge Port of another switch") &&
+			      strstr(log, "sw_a: VCS 3: USP ID 1 is not an "
+			      "upstream port"), "vPPB 0 of a VCS on a Disabled port "
+			      "bound to a PID: %d error(s): %s", invalid, log);
+			/* a DSP tells the VCS is no Downstream ES VCS too */
+			a1->state = FMD_PORT_DSP;
+			invalid = validate_logged(ctx, log, sizeof(log));
+			CHECK(strstr(log, "sw_a: vPPB 0 of VCS 3, the USP vPPB of "
+			      "a VCS that is not a Downstream ES VCS, is bound to "
+			      "the PID 020h"), "vPPB 0 of a VCS on a DSP bound to a "
+			      "PID: %d error(s): %s", invalid, log);
+			a1->state = FMD_PORT_USP;
+		}
+		CHECK(a1, "sw_a has no port 1");
+		/*
+		 * Not enabled, its USP ID is "Valid only when the VCS is
+		 * enabled" (Table 7-34): that it names a USP tells nothing of
+		 * the VCS's role, and vPPB 0 is checked as a vUSP is
+		 */
+		a->vcs[0].state = 0x00;
+		invalid = validate_logged(ctx, log, sizeof(log));
+		CHECK(!strstr(log, "not a Downstream ES VCS") && strstr(log,
+		      "sw_a: vPPB 0 of VCS 3, a USP vPPB, is bound to the PID "
+		      "020h, which is not the PID of a Host Edge Port of another "
+		      "switch"), "vPPB 0 of a disabled VCS on a USP bound to a "
+		      "PID: %d error(s): %s", invalid, log);
+		a->vcs[0].state = state;
+		a->vcs[0].vppbs[0] = usp_vppb;
+	}
+
+	/* a target of a type that is reserved (Table 7-122) shares no PID */
+	if (b->pbr.targets_valid && b->pbr.ntargets == 3) {
+		b->pbr.targets[2].type = 5;
+		b->pbr.targets[2].pid = 0x021;
+	}
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 1 && strstr(log, "PID 021h is used by Fabric Port 6 "
+	      "of sw_b and by PID target 7 of sw_b"),
+	      "a reserved target type with a Fabric Port's PID: %d error(s): "
+	      "%s", invalid, log);
+
+	fmd_ctx_free(ctx);
+	report("mock: links and port PIDs, as the switches would have answered",
+	       before);
+}
+
+/*
  * The validator's rules on bindings a real switch may report, which the mock
  * loader cannot load: a vPPB bound to an LD of a head of a Multi-Headed
  * device that presents an MLD is valid, and warned of: "The MH-MLD maps the
@@ -23145,6 +23426,7 @@ int main(void)
 	test_log_ring();
 	test_mock_fabric_port();
 	test_mock_fm_identity();
+	test_mock_pbr_links();
 	test_overcount_switch();
 	test_overcount_mld();
 	test_mld_ld_counts();

@@ -816,7 +816,9 @@ struct fmd_switch {
 		bool pid_conflict;
 		/*
 		 * What fmd_pbr_switch_read() read last, of a switch whose
-		 * primary FM is this one; none of it otherwise. The targets
+		 * primary FM is this one; none of it otherwise. (Of such a
+		 * switch of a mock topology, the targets are made of its
+		 * ports and their "pids", and it has no tables.) The targets
 		 * of Get PID Target List (5703h), if targets_valid:
 		 * total_targets is its Total Number of Targets, and ntargets,
 		 * how many of them were read, is less if the switch stopped
@@ -962,7 +964,9 @@ struct fmd_port {
 	/*
 	 * The far end of the PBR link the port is one end of
 	 * (fmd_port_pbr_link()), if lp.valid: see fmd_port_peer(). Read
-	 * with the port's state, of a switch whose primary FM is this one.
+	 * with the port's state, of a switch whose primary FM is this one;
+	 * in a mock topology, what the other end of a link of its "links"
+	 * sends.
 	 */
 	struct fmd_link_partner lp;
 };

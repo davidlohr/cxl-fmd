@@ -20,11 +20,13 @@ What a port of its own switch received from the far end of a PBR link (Get
 PBR Link Partner Info, 5702h, Table 7-119) is the Port's
 LinkPartnerReceived, the switch port it names is in the Port's Links, and
 the PID targets of the switch (Get PID Target List, 5703h, Table 7-122) are
-its CXL.PIDTargetList. No mock topology gives a port a link partner or a
-switch a PID target yet, so here those are checked to be absent, and their
-shapes, as tests/discovery-tests.c has the handler serve them, against the
-DMTF schemas and against each other: the two ends of a link name each
-other.
+its CXL.PIDTargetList. A mock topology gives both, as the switch would
+have: a PID target for each port of a switch of its own, with the "pids"
+of the port, and a link partner to each end of a link of its "links"
+(mock/pbr-fabric.json: three switches in a line). They are checked as
+served from it, their shapes, as tests/discovery-tests.c has the handler
+serve them, against the DMTF schemas, and against each other: the two ends
+of a link name each other.
 
 tests/discovery-tests.c has the discovery itself (test_pbr_probe*) and the
 handlers byte for byte (test_pbr_redfish, test_pbr_redfish_links).
@@ -296,9 +298,20 @@ class TestForeign:
         return {uri: get(api_client, uri) for uri in
                 members(api_client, f"{SWITCHES}/pbr_sw0/Ports")}
 
-    def test_no_link_partner_and_no_pid_target_unless_read(self, api_client):
-        """The topology says nothing of what its ports received and of its
-        PID targets: none is served, not an empty one."""
+    # each port of pbr_sw0 is a PID target, and the file assigns no PID
+    NO_PIDS = [
+        {"TargetID": 0, "TargetType": "HostEdgePort", "InstanceID": 0,
+         "VcsID": 0, "PortID": 0, "PID": 4095},
+        {"TargetID": 4, "TargetType": "FabricPort", "InstanceID": 0,
+         "PortID": 4, "PID": 4095},
+        {"TargetID": 8, "TargetType": "DownstreamEdgePort", "InstanceID": 0,
+         "PortID": 8, "PID": 4095},
+    ]
+
+    def test_no_link_partner_without_a_link_and_no_pid_without_pids(
+            self, api_client):
+        """The topology has no link and gives its ports no PID: no port
+        received anything, and every PID target is unassigned, FFFh."""
         ports = self.ports(api_client)
         fabric = ports[f"{SWITCHES}/pbr_sw0/Ports/pbr_sw0_dsp4"]
         assert fabric["PortType"] == "InterswitchPort"
@@ -307,8 +320,10 @@ class TestForeign:
             assert "LinkPartnerTransmit" not in port
             assert "ConnectedSwitches" not in port.get("Links", {})
             assert "ConnectedSwitchPorts" not in port.get("Links", {})
-            assert "Oem" not in port
-        assert "PIDTargetList" not in switch(api_client, "pbr_sw0")["CXL"]
+            assert port["Oem"] == {"Cxl": {"@odata.type": "#Cxl.v1_0_0.Port",
+                                           "PBR": {"PIDs": []}}}
+        assert switch(api_client, "pbr_sw0")["CXL"]["PIDTargetList"] == \
+            self.NO_PIDS
         assert link_problems(ports) == []
 
     def test_pid_of_a_target_is_not_written(self, api_client):
@@ -318,7 +333,8 @@ class TestForeign:
             f"{SWITCHES}/pbr_sw0",
             {"CXL": {"PIDTargetList": [{"PID": 0x030}]}})
         assert status == 405
-        assert "PIDTargetList" not in switch(api_client, "pbr_sw0")["CXL"]
+        assert switch(api_client, "pbr_sw0")["CXL"]["PIDTargetList"] == \
+            self.NO_PIDS
 
     def test_pbr_properties_fit_port_and_switch(self, api_client):
         """The PBR properties of a Port and of a Switch, as the handlers
@@ -407,6 +423,129 @@ class TestForeign:
     @pytest.mark.daemon_args("--fm-pid", "0x001")
     def test_fm_pid_that_is_the_one_registered(self, api_client):
         assert switch(api_client, "pbr_sw0")["Oem"]["Cxl"]["PBR"] == SELF
+
+
+def fabric_target(port, pid):
+    return {"TargetID": port, "TargetType": "FabricPort", "InstanceID": 0,
+            "PortID": port, "PID": pid}
+
+
+def edge_target(port, pid):
+    return {"TargetID": port, "TargetType": "DownstreamEdgePort",
+            "InstanceID": 0, "PortID": port, "PID": pid}
+
+
+def fabric_port(sw, port):
+    return f"{SWITCHES}/pbr_sw{sw}/Ports/pbr_sw{sw}_dsp{port}"
+
+
+def received(sw, port, pid):
+    """What a port received from port @port of pbr_sw@sw, whose PID is
+    @pid: the Link Partner ID is the first 16 bytes of that switch's
+    Identify (vendor 8086h, device 0e10h, no subsystem IDs, its serial
+    number), each field little-endian."""
+    return {"DeviceType": "Switch", "PortId": str(port), "PBRId": pid,
+            "LinkPartnerId": "8680100e00000000" + f"3{sw}30304246524250",
+            "PrimaryFMId": FM_UUID, "SecondaryFMId": None}
+
+
+@pytest.mark.mock_topology("mock/pbr-fabric.json")
+class TestFabric:
+    """Three switches of this FM's in a line: pbr_sw0 and pbr_sw1 on two
+    parallel links (ports 4 and 5 of each), pbr_sw1 port 6 and pbr_sw2 port
+    4 on a third."""
+
+    # (switch, port, its PID), and the same of the far end
+    LINKS = [((0, 4, 0x020), (1, 4, 0x040)),
+             ((0, 5, 0x020), (1, 5, 0x040)),
+             ((1, 6, 0x041), (2, 4, 0x060))]
+
+    def ports(self, api_client):
+        return {uri: get(api_client, uri) for n in range(3) for uri in
+                members(api_client, f"{SWITCHES}/pbr_sw{n}/Ports")}
+
+    def test_switches_are_this_fms(self, api_client):
+        for n, pid in enumerate((0x010, 0x011, 0x012)):
+            pbr = switch(api_client, f"pbr_sw{n}")["Oem"]["Cxl"]["PBR"]
+            assert (pbr["Ownership"], pbr["PID"], pbr["State"]) == \
+                ("Self", pid, "Owned")
+
+    def test_pid_targets_are_the_ports_with_their_pids(self, api_client):
+        """A target for each port, in the order of the port numbers; the
+        Target ID is the port number. A Host Edge Port has the VCS it is
+        the USP of. A port given no PID is unassigned, FFFh (Table
+        7-122)."""
+        assert switch(api_client, "pbr_sw0")["CXL"]["PIDTargetList"] == [
+            {"TargetID": 0, "TargetType": "HostEdgePort", "InstanceID": 0,
+             "VcsID": 0, "PortID": 0, "PID": 0x100},
+            fabric_target(4, 0x020), fabric_target(5, 0x020),
+            edge_target(8, 0x030)]
+        assert switch(api_client, "pbr_sw1")["CXL"]["PIDTargetList"] == [
+            fabric_target(4, 0x040), fabric_target(5, 0x040),
+            fabric_target(6, 0x041)]
+        assert switch(api_client, "pbr_sw2")["CXL"]["PIDTargetList"] == [
+            edge_target(2, 0x050), edge_target(3, 4095),
+            fabric_target(4, 0x060)]
+
+    def test_port_has_its_pids(self, api_client):
+        ports = self.ports(api_client)
+
+        def pbr(uri):
+            oem = ports[uri]["Oem"]["Cxl"]
+            assert oem["@odata.type"] == "#Cxl.v1_0_0.Port"
+            return oem["PBR"]
+
+        assert pbr(fabric_port(0, 4)) == {"Asymmetric": False, "PIDs": [
+            {"PID": 0x020, "InstanceID": 0, "TargetType": "FabricPort"}]}
+        assert pbr(f"{SWITCHES}/pbr_sw0/Ports/pbr_sw0_usp0") == {"PIDs": [
+            {"PID": 0x100, "InstanceID": 0, "TargetType": "HostEdgePort"}]}
+        assert pbr(fabric_port(2, 2)) == {"PIDs": [
+            {"PID": 0x050, "InstanceID": 0,
+             "TargetType": "DownstreamEdgePort"}]}
+        # no PID, and nothing received: it is the end of no link
+        assert pbr(fabric_port(2, 3)) == {"PIDs": []}
+
+    def test_each_end_received_the_other(self, api_client):
+        """Each end of a link received the number of the far port, the
+        first PID of that port, the Link Partner ID of its switch and the
+        UUID of the primary FM of that switch (Table 7-119), and is
+        connected to that port; what it sends is what the far end
+        received."""
+        ports = self.ports(api_client)
+        for a, b in self.LINKS:
+            for (sw, port, pid), (far_sw, far_port, far_pid) in ((a, b),
+                                                                 (b, a)):
+                end = ports[fabric_port(sw, port)]
+                assert end["LinkPartnerReceived"] == received(
+                    far_sw, far_port, far_pid)
+                assert end["LinkPartnerTransmit"] == received(sw, port, pid)
+                assert end["Links"]["ConnectedSwitches"] == [
+                    {"@odata.id": f"{SWITCHES}/pbr_sw{far_sw}"}]
+                assert end["Links"]["ConnectedSwitchPorts"] == [
+                    {"@odata.id": fabric_port(far_sw, far_port)}]
+                assert end["Oem"]["Cxl"]["PBR"]["Asymmetric"] is False
+
+    def test_links_are_symmetric(self, api_client):
+        """Every port of the three switches: the six ends of the three
+        links name each other, and no other port is connected."""
+        ports = self.ports(api_client)
+        assert len(ports) == 10
+        assert link_problems(ports) == []
+        ends = {fabric_port(sw, port) for link in self.LINKS
+                for sw, port, _ in link}
+        assert {uri for uri, port in ports.items()
+                if "LinkPartnerReceived" in port} == ends
+        assert {uri for uri, port in ports.items()
+                if "LinkPartnerTransmit" in port} == ends
+
+    def test_vdsp_is_bound_to_the_fabric_pid_of_the_downstream_es(
+            self, api_client):
+        """vPPB 2 of the Host ES is bound to a PID, that of the Fabric
+        Port of pbr_sw2 (Binding Status 04h, Table 7-34)."""
+        targets = switch(api_client, "pbr_sw2")["CXL"]["PIDTargetList"]
+        assert fabric_target(4, 0x060) in targets
+        vppb = get(api_client, f"{SWITCHES}/pbr_sw0/VCSs/0/VPPBs/2")
+        assert vppb["BoundPBRId"] == 0x060
 
 
 def test_state_directory_uuid_is_not_the_mock_fm(cxl_fmd_executable, tmp_path):

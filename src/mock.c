@@ -2004,6 +2004,27 @@ static enum fmd_vppb_binding_status parse_binding_status(const char *str)
 }
 
 /*
+ * A PID, @val, named @what: 000h to FFEh. "PID FFFh is reserved" (CXL r4.0
+ * Section 7.7.6.5), and is what a PID field holds when no PID is assigned
+ * (Tables 8-303 and 7-122). FMD_PID_NONE, with a load error, for what is
+ * none.
+ */
+static uint16_t pid_value(json_t *val, const char *what)
+{
+	uint64_t n;
+
+	if (!json_number(val, what, false, UINT64_MAX, &n))
+		return FMD_PID_NONE;
+	if (n >= FMD_PID_NONE) {
+		load_error("%s %#llx is not a PID, 000h to FFEh: \"PID FFFh is "
+			   "reserved\" (CXL r4.0 Section 7.7.6.5)", what,
+			   (unsigned long long)n);
+		return FMD_PID_NONE;
+	}
+	return (uint16_t)n;
+}
+
+/*
  * Parse VCS configuration for a switch.
  * Resolves vPPB bindings to physical port and LD pointers.
  */
@@ -2067,7 +2088,33 @@ static void parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
 						 vppb->bound_ld_id);
 					vppb->bound_ld_id = FMD_VPPB_NO_LD;
 				}
-				vppb->bound_pbr_id = (uint16_t)json_int_or(jvppb, "bound_pbr_id", 0);
+				/*
+				 * Bound PID, "PID of the bound vPPB", of one
+				 * whose Binding Status is 04h (Table 7-34):
+				 * the PID it sends to, not one of its own
+				 */
+				if (vppb->binding_status == FMD_VPPB_BOUND_PBR) {
+					json_t *jpid = json_object_get(jvppb, "bound_pbr_id");
+					char what[FMD_MAX_ID_LEN + 64];
+
+					snprintf(what, sizeof(what), "%s VCS %d vPPB %d: "
+						 "bound_pbr_id", sw->base.id, vcs->vcs_id,
+						 vppb->vppb_id);
+					if (jpid)
+						vppb->bound_pbr_id = pid_value(jpid, what);
+					else
+						load_error("%s VCS %d vPPB %d: bound_pbr, "
+							   "and no bound_pbr_id", sw->base.id,
+							   vcs->vcs_id, vppb->vppb_id);
+				} else {
+					vppb->bound_pbr_id = (uint16_t)json_int_or(jvppb, "bound_pbr_id", 0);
+				}
+				if (json_object_get(jvppb, "pid") ||
+				    json_object_get(jvppb, "pids"))
+					load_error("%s VCS %d vPPB %d: a vPPB has no pid: "
+						   "\"vDSPs and vUSPs are never assigned "
+						   "PIDs\" (CXL r4.0 Section 7.7.6.4)",
+						   sw->base.id, vcs->vcs_id, vppb->vppb_id);
 
 				vcs->num_vppbs++;
 			}
@@ -2107,7 +2154,6 @@ static uint16_t parse_pid(json_t *obj, const char *what, bool required)
 {
 	json_t *val = json_object_get(obj, "pid");
 	char name[FMD_MAX_ID_LEN + 32];
-	uint64_t n;
 
 	if (!val) {
 		if (required)
@@ -2115,15 +2161,7 @@ static uint16_t parse_pid(json_t *obj, const char *what, bool required)
 		return FMD_PID_NONE;
 	}
 	snprintf(name, sizeof(name), "%s: pid", what);
-	if (!json_number(val, name, false, UINT64_MAX, &n))
-		return FMD_PID_NONE;
-	if (n >= FMD_PID_NONE) {
-		load_error("%s %#llx is not a PID, 000h to FFEh: \"PID FFFh is "
-			   "reserved\" (CXL r4.0 Section 7.7.6.5)", name,
-			   (unsigned long long)n);
-		return FMD_PID_NONE;
-	}
-	return (uint16_t)n;
+	return pid_value(val, name);
 }
 
 /* "uuid" of @obj, which has to have one, as RFC 4122 writes a UUID */
@@ -2357,6 +2395,324 @@ static bool parse_pbr(struct fmd_ctx *ctx, json_t *jsw, struct fmd_switch *sw)
 	return fmd_pbr_observe_only(sw);
 }
 
+/* The entry of @ports, the "ports" of a switch, for port @number */
+static json_t *port_json(json_t *ports, uint8_t number)
+{
+	size_t idx;
+	json_t *jport;
+
+	json_array_foreach(ports, idx, jport) {
+		if ((uint8_t)json_int_or(jport, "port_number", idx) == number)
+			return jport;
+	}
+	return NULL;
+}
+
+/* Instance ID is one byte (Table 7-122) */
+#define MOCK_MAX_PORT_PIDS	256
+
+/*
+ * The PID targets of a switch whose primary FM is this one, as Get PID
+ * Target List (5703h, CXL r4.0 Table 7-122) would have answered, from its
+ * ports in the order of their numbers. Each port is a target: a Fabric
+ * Port, a Host Edge Port for a USP, with the first VCS whose USP it is (0
+ * if it is that of none), and a Downstream Edge Port for any other. The
+ * Target ID and the Physical Port ID are the port number, which is the
+ * mock's choice for the Target ID. A port has an entry, with an Instance
+ * ID, for each PID of its "pids":
+ *
+ *   { "port_number": 0, "type": "upstream", "pids": ["0x100", "0x101"] }
+ *
+ * and one that is given none has one entry with FFFh, "FFFh if
+ * unassigned". Another FM is answered nothing ("pids" of a port of a
+ * switch that is not this FM's, or is no PBR switch, are refused where the
+ * port is loaded).
+ */
+static void mock_pid_targets(json_t *jsw, struct fmd_switch *sw)
+{
+	json_t *ports = json_object_get(jsw, "ports");
+	struct fmd_pbr_switch *pbr = &sw->pbr;
+	struct fmd_pid_target *t;
+	int n = 0;
+
+	if (pbr->owner != FMD_PBR_SELF || fmd_pbr_observe_only(sw))
+		return;
+
+	for (int number = 0; number <= UINT8_MAX; number++) {
+		size_t npids;
+
+		if (!fmd_switch_find_port(sw, number))
+			continue;
+		npids = json_array_size(json_object_get(
+				port_json(ports, (uint8_t)number), "pids"));
+		if (npids > MOCK_MAX_PORT_PIDS)
+			npids = MOCK_MAX_PORT_PIDS;	/* said below */
+		n += npids ? (int)npids : 1;
+	}
+	t = calloc(n ? n : 1, sizeof(*t));
+	if (!t) {
+		load_error("%s: no memory for its PID targets", sw->base.id);
+		return;
+	}
+	pbr->targets = t;
+
+	for (int number = 0; number <= UINT8_MAX; number++) {
+		const struct fmd_port *port = fmd_switch_find_port(sw, number);
+		json_t *pids = json_object_get(port_json(ports, (uint8_t)number),
+					       "pids");
+		size_t npids = json_array_size(pids);
+		char what[FMD_MAX_ID_LEN + 32];
+		uint8_t type, vcs_id = 0;
+
+		if (!port)
+			continue;
+		if (pids && !json_is_array(pids))
+			load_error("%s port %d: pids is not an array", sw->base.id,
+				   number);
+		if (npids > MOCK_MAX_PORT_PIDS) {
+			load_error("%s port %d: more than %d pids: Instance ID is "
+				   "one byte (CXL r4.0 Table 7-122)", sw->base.id,
+				   number, MOCK_MAX_PORT_PIDS);
+			npids = MOCK_MAX_PORT_PIDS;
+		}
+
+		if (port->state == FMD_PORT_FABRIC) {
+			type = FMD_PID_TARGET_FABRIC;
+		} else if (port->state == FMD_PORT_USP) {
+			type = FMD_PID_TARGET_HOST_EDGE;
+			for (int v = 0; v < sw->num_vcs; v++) {
+				if (sw->vcs[v].upstream_port_id == number) {
+					vcs_id = sw->vcs[v].vcs_id;
+					break;
+				}
+			}
+		} else {
+			type = FMD_PID_TARGET_DS_EDGE;
+		}
+
+		snprintf(what, sizeof(what), "%s port %d: pid", sw->base.id,
+			 number);
+		for (size_t i = 0; i < (npids ? npids : 1); i++, t++) {
+			t->target_id = (uint16_t)number;
+			t->type = type;
+			t->instance = (uint8_t)i;
+			t->vcs_id = vcs_id;
+			t->port = (uint8_t)number;
+			t->pid = npids ? pid_value(json_array_get(pids, i), what) :
+					 FMD_PID_NONE;
+		}
+	}
+	pbr->ntargets = n;
+	pbr->total_targets = (uint16_t)n;
+	pbr->targets_valid = true;
+}
+
+/* One end of a link of "links" */
+struct mock_link_end {
+	struct fmd_switch *sw;
+	struct fmd_port *port;	/* of a switch this FM reads; NULL otherwise */
+	uint8_t number;
+	uint16_t pid;		/* what that port sends as its PID */
+};
+
+/*
+ * End @key ("a" or "b") of link @n, @jlink, into @end. A switch this FM is
+ * the primary FM of has the port, a Fabric Port, and what the port sends
+ * as its PID is the first of its "pids". Of another PBR switch no port is
+ * known: the end is a port number, and may give the PID that port sends,
+ * "pid". Returns false, with a load error, if it is no end of a link.
+ */
+static bool parse_link_end(size_t n, json_t *jlink, const char *key,
+			   struct mock_link_end *end)
+{
+	json_t *jend = json_object_get(jlink, key);
+	json_t *jport = json_object_get(jend, "port");
+	json_t *jpid = json_object_get(jend, "pid");
+	const char *id = json_string_value(json_object_get(jend, "switch"));
+	struct fmd_component *comp;
+	char what[48];
+	uint64_t number;
+
+	memset(end, 0, sizeof(*end));
+	end->pid = FMD_PID_NONE;
+	if (!jend) {
+		load_error("link %zu: no %s", n, key);
+		return false;
+	}
+	if (!id || !id[0] || !jport) {
+		load_error("link %zu: %s names no switch or no port", n, key);
+		return false;
+	}
+	snprintf(what, sizeof(what), "link %zu %s: port", n, key);
+	if (!json_number(jport, what, false, UINT8_MAX, &number))
+		return false;
+	end->number = (uint8_t)number;
+
+	comp = fmd_topology_find(&load_ctx->topology, id);
+	if (!comp || comp->type != FMD_COMPONENT_SWITCH ||
+	    fmd_to_switch(comp)->pbr.owner == FMD_PBR_NOT) {
+		load_error("link %zu: switch %s is not a PBR switch of the "
+			   "topology", n, id);
+		return false;
+	}
+	end->sw = fmd_to_switch(comp);
+	/*
+	 * The Link Partner ID is "the first 16 bytes of the Identify Output
+	 * Payload" (Section 7.7.11.5.1), of which the serial number is what
+	 * tells two switches of a kind apart: see fmd_port_peer()
+	 */
+	if (!end->sw->identify.serial_num) {
+		load_error("link %zu: %s has no serial_number: its Link Partner "
+			   "ID would name no switch", n, id);
+		return false;
+	}
+
+	if (fmd_pbr_observe_only(end->sw)) {
+		if (jpid) {
+			snprintf(what, sizeof(what), "link %zu %s: pid", n, key);
+			end->pid = pid_value(jpid, what);
+		}
+		return true;
+	}
+	if (jpid) {
+		load_error("link %zu: %s gives a pid, and %s is this FM's: what "
+			   "its port sends is the first of the pids of the port",
+			   n, key, id);
+		return false;
+	}
+	end->port = fmd_switch_find_port(end->sw, end->number);
+	if (!end->port) {
+		load_error("link %zu: %s has no port %d", n, id, end->number);
+		return false;
+	}
+	if (end->port->state != FMD_PORT_FABRIC) {
+		load_error("link %zu: port %d of %s is not a Fabric Port: \"PBR "
+			   "FPort may be connected only to a PBR FPort of a "
+			   "different PBR switch\" (CXL r4.0 Section 7.7.5)", n,
+			   end->number, id);
+		return false;
+	}
+	/* Instance 0 of the port: "FFFh if unassigned" */
+	for (int i = 0; i < end->sw->pbr.ntargets; i++) {
+		const struct fmd_pid_target *t = &end->sw->pbr.targets[i];
+
+		if (t->port == end->number && t->instance == 0)
+			end->pid = t->pid;
+	}
+	return true;
+}
+
+/*
+ * What the port at @end received from the port at @far: the Link Partner
+ * Info VDM "includes the following details about the sender" (Section
+ * 7.7.11.5.1), as Get PBR Link Partner Info (5702h, Table 7-119) gives
+ * them. The FC VC lists are left 0: the file says nothing of them.
+ */
+static void mock_link_partner(const struct mock_link_end *end,
+			      const struct mock_link_end *far)
+{
+	struct fmd_link_partner *lp;
+
+	if (!end->port)
+		return;		/* of a switch that is not read */
+	lp = &end->port->lp;
+	memset(lp, 0, sizeof(*lp));
+	lp->valid = true;
+	lp->far_port = far->number;
+	lp->pid = far->pid;
+	lp->dev_type = FMD_LINK_PARTNER_SWITCH;
+	fmd_switch_link_id(far->sw, lp->id);
+	/* "If this value has not been initialized, this value shall read all 0s" */
+	if (far->sw->pbr.id.primary_fm_pid != FMD_PID_NONE)
+		memcpy(lp->primary_fm_uuid, far->sw->pbr.id.primary_fm_uuid,
+		       sizeof(lp->primary_fm_uuid));
+}
+
+/*
+ * The Inter-Switch Links of a PBR fabric, the "links" of the file: each
+ * joins a Fabric Port of one PBR switch to one of another.
+ *
+ *   "links": [ { "a": { "switch": "sw0", "port": 4 },
+ *                "b": { "switch": "sw1", "port": 4 } } ]
+ *
+ * It is the only thing that gives a port a link partner: each end that is
+ * a port of a switch of this FM's is loaded with what Get PBR Link Partner
+ * Info (5702h) would have answered for it, which is what the other end
+ * sends (mock_link_partner()). The file is the result of a discovery, so a
+ * link is known by a port that received something: one between two
+ * switches this FM reads no port of is refused.
+ */
+static void parse_links(json_t *root)
+{
+	json_t *links = json_object_get(root, "links");
+	struct mock_link_end (*ends)[2];
+	size_t nlinks, n;
+	json_t *jlink;
+
+	if (!links)
+		return;
+	if (!json_is_array(links)) {
+		load_error("links is not an array");
+		return;
+	}
+	nlinks = json_array_size(links);
+	ends = calloc(nlinks ? nlinks : 1, sizeof(*ends));
+	if (!ends) {
+		load_error("links: no memory");
+		return;
+	}
+
+	json_array_foreach(links, n, jlink) {
+		struct mock_link_end *a = &ends[n][0], *b = &ends[n][1];
+		bool ok, twice = false;
+
+		if (!json_is_object(jlink)) {
+			load_error("link %zu is not an object", n);
+			continue;
+		}
+		ok = parse_link_end(n, jlink, "a", a);
+		ok = parse_link_end(n, jlink, "b", b) && ok;
+		if (!ok) {
+			a->sw = b->sw = NULL;	/* the end of no link */
+			continue;
+		}
+		if (a->sw == b->sw) {
+			load_error("link %zu: both ends are ports of %s: \"PBR "
+				   "FPort may be connected only to a PBR FPort of "
+				   "a different PBR switch\" (CXL r4.0 Section "
+				   "7.7.5)", n, a->sw->base.id);
+			a->sw = b->sw = NULL;
+			continue;
+		}
+		if (!a->port && !b->port) {
+			load_error("link %zu: neither end is a port of a switch "
+				   "of this FM's: no port it reads has received "
+				   "anything on it", n);
+			a->sw = b->sw = NULL;
+			continue;
+		}
+		/* a port is one end of one link */
+		for (size_t m = 0; m < n; m++) {
+			for (int e = 0; e < 4; e++) {
+				const struct mock_link_end *end = &ends[n][e / 2];
+				const struct mock_link_end *old = &ends[m][e % 2];
+
+				if (old->sw != end->sw || old->number != end->number)
+					continue;
+				load_error("link %zu: port %d of %s is an end of "
+					   "link %zu as well", n, end->number,
+					   end->sw->base.id, m);
+				twice = true;
+			}
+		}
+		if (twice)
+			continue;
+		mock_link_partner(a, b);
+		mock_link_partner(b, a);
+	}
+	free(ends);
+}
+
 /*
  * What a mock switch port has when the file does not say (Get Physical
  * Port State, Table 7-21): Supported CXL Modes, Supported Link Speeds
@@ -2425,6 +2781,14 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 			if (!is_upstream && !is_fabric && strcmp(type_str, "downstream") != 0)
 				load_error("port %d: type \"%s\" is not upstream, "
 					   "downstream or fabric", port_num, type_str);
+			/* see mock_pid_targets() */
+			if (json_object_get(jport, "pids") &&
+			    (sw->pbr.owner != FMD_PBR_SELF || observed))
+				load_error("port %d: pids are of a port of a PBR "
+					   "switch this FM is the primary FM of: Get "
+					   "PID Target List (5703h) is of the PBR "
+					   "Switch command set, and fails for another "
+					   "FM (CXL r4.0 Section 7.7.12.2)", port_num);
 
 			/* a port that is not a USP is named as discovery names it */
 			char port_id[FMD_MAX_ID_LEN];
@@ -2633,6 +2997,9 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 	}
 
 	parse_event_records(ctx, jsw, &sw->base);
+
+	/* after the VCSs: a Host Edge Port has the VCS it is the USP of */
+	mock_pid_targets(jsw, sw);
 
 	/*
 	 * Populate sw_identify (Identify Switch Device response) per DSP0288.
@@ -2886,6 +3253,9 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 		snprintf(fabric->fm_switch, sizeof(fabric->fm_switch), "%s",
 			 mock_fm.sw);
 	}
+
+	/* The links between the switches, when all of them are there */
+	parse_links(root);
 
 	/* Parse direct-attached devices (no parent_switch) */
 	if (devices && json_is_array(devices)) {

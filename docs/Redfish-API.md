@@ -617,8 +617,11 @@ is not changed by any of this.
 
 What cxl-fmd read of a `Self` switch with Get PBR Link Partner Info
 (5702h) and Get PID Target List (5703h) is served from what discovery and
-the last re-scan read: a `GET` sends nothing. A mock topology gives
-neither, so its ports and switches have none of these properties.
+the last re-scan read: a `GET` sends nothing. A mock topology is loaded
+with what the two commands would have answered: a PID target for each port
+of a `Self` switch, with the `pids` the file gives the port, and a link
+partner for each end of a link of its `links` (see
+[mock-topology.md](mock-topology.md), *PBR Switches*).
 
 A `Port` that received a Link Partner Info VDM (Section 7.7.11.5.1) has
 `LinkPartnerReceived`, from the block of Table 7-119 the switch returned
