@@ -13,6 +13,12 @@
  * identifier that the device would report back (Tables 7-35, 7-36, 7-72,
  * 7-73), so the record has to be the FM's own.
  *
+ * A Claim Ownership (0701h) has a record as well, though the switch does
+ * report back the UUID it was claimed with (Identify PBR Component, 0700h,
+ * Table 8-303): no operation of Table 8-304 gives a registration up, so
+ * that one was asked for, of which switch and with which PID, is kept
+ * where an operator can read it, whatever became of it.
+ *
  * With --state-dir (src/main.c), each such command has a record written to
  * DIR/journal.jsonl, one JSON object a line, and synced (fdatasync) before
  * it is sent: an "op" record with the Task's Id (or an Id of the same form
@@ -45,6 +51,11 @@
  *    host and Tag: what the host's lists show ends it, or FMD_DC_QUIET_READS
  *    reads that show nothing, or a DELETE of its monitor (5603h and 5608h
  *    cannot tell an add not sent from one not yet answered).
+ *  - a Claim Ownership: the switch is asked who its primary FM is
+ *    (Identify PBR Component, 0700h), and the record ends on the answer:
+ *    this FM ("done"), another ("lost"), or none ("failed"). It holds
+ *    nothing, and is never sent again from its record: Table 8-304 has no
+ *    operation that gives a registration up.
  * A task made again is served Interrupted, with Oem.Cxl.OperatorDecision
  * "Required", until it ends, and a DELETE of its monitor ends it. One whose
  * switch or device is not found keeps its hold until it is, or until that
@@ -787,6 +798,30 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task)
 	return journal_intent(ctx, task->id, rec);
 }
 
+/*
+ * Who claims and what it gives the switch are the request of Table 8-304
+ * (FM PID, UUID, Assigned PID); the baseline is the PID the switch had,
+ * FFFh for none. The path is how the switch was reached then, as text for
+ * the operator: after a restart it is reached as discovery finds it.
+ */
+int fmd_journal_pbr_claim(struct fmd_ctx *ctx, const char *id,
+			  const struct fmd_switch *sw, uint16_t assigned_pid)
+{
+	char uuid[FMD_UUID_STR_LEN], path[128];
+
+	if (!ctx->journal)
+		return 0;
+	fmd_uuid_format(ctx->pbr.fm_uuid, uuid, sizeof(uuid));
+	fmd_path_format(&sw->path, path, sizeof(path));
+	return journal_intent(ctx, id, json_pack(
+		"{s:s, s:o, s:{s:s, s:i, s:s, s:i}, s:{s:i}}",
+		"kind", "pbr_claim",
+		"dev", dev_json(&sw->base),
+		"scope", "path", path, "fm_pid", ctx->config.fm_pid,
+			 "fm_uuid", uuid, "assigned_pid", assigned_pid,
+		"baseline", "pid", sw->pbr.id.pid));
+}
+
 /* ---- start-up ---- */
 
 static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
@@ -954,6 +989,80 @@ nomem:
 		id);
 }
 
+/*
+ * A Claim Ownership whose record has no end: sent or not, taken or not.
+ * The switch says which: Identify PBR Component (0700h) gives the PID and
+ * UUID of its primary FM, FFFh for none (CXL r4.0 Table 8-303), and any
+ * FM is answered it (Section 7.7.12.2). It is asked once, along its path
+ * as discovery found it, and the record ends on the answer, judged
+ * against the UUID the record claimed with. The claim is not sent from
+ * the record: what a switch with no primary FM is sent is decided as for
+ * any other such switch. The switch as discovery left it is not changed.
+ * A mock's switch is what its file says.
+ */
+static void recover_pbr_claim(struct fmd_ctx *ctx, const char *id,
+			      const json_t *rec)
+{
+	const char *text = get_str(json_object_get(rec, "scope"), "fm_uuid");
+	struct cxlmi_cmd_identify_pbr_component_rsp now = { 0 };
+	struct fmd_component *c = find_dev(ctx, rec);
+	uint8_t uuid[16] = { 0 };
+	struct cxlmi_tunnel_info tbuf;
+	char other[FMD_UUID_STR_LEN];
+	struct fmd_switch *sw;
+	bool ours;
+	int rc;
+
+	if (!c || c->type != FMD_COMPONENT_SWITCH) {
+		fmd_warn(ctx, "journal: %s: Claim Ownership of a switch not "
+			 "found: kept for the next start", id);
+		return;
+	}
+	sw = fmd_to_switch(c);
+	if (!c->ep) {
+		now = sw->pbr.id;
+		if (sw->pbr.owner == FMD_PBR_NOT)
+			now.primary_fm_pid = FMD_PID_NONE;
+	} else if (!ctx->config.pbr_probe) {
+		fmd_warn(ctx, "journal: %s: Claim Ownership of %s: with --no-pbr "
+			 "it is not asked who its primary FM is: kept for the "
+			 "next start", id, c->id);
+		return;
+	} else {
+		rc = cxlmi_cmd_identify_pbr_component(c->ep,
+						      fmd_switch_tunnel(sw, &tbuf),
+						      &now);
+		if (rc) {
+			fmd_warn(ctx, "journal: %s: Claim Ownership of %s: "
+				 "Identify PBR Component failed (%d): kept for "
+				 "the next start", id, c->id, rc);
+			return;
+		}
+	}
+
+	if (now.primary_fm_pid == FMD_PID_NONE) {
+		fmd_warn(ctx, "journal: %s: Claim Ownership of %s: it has no "
+			 "primary FM: " FMD_CLAIM_FAILED, id, c->id);
+		fmd_journal_end(ctx, id, FMD_CLAIM_FAILED);
+		return;
+	}
+	ours = fmd_uuid_parse(text, strlen(text), uuid) &&
+	       !memcmp(now.primary_fm_uuid, uuid, sizeof(uuid));
+	if (!ours) {
+		fmd_uuid_format(now.primary_fm_uuid, other, sizeof(other));
+		fmd_warn(ctx, "journal: %s: Claim Ownership of %s: its primary "
+			 "FM is another (PID %03xh, UUID %s), not %s: "
+			 FMD_CLAIM_LOST, id, c->id, now.primary_fm_pid, other,
+			 text);
+		fmd_journal_end(ctx, id, FMD_CLAIM_LOST);
+		return;
+	}
+	fmd_info(ctx, "journal: %s: Claim Ownership of %s: its primary FM is "
+		 "this one (PID %03xh), and its PID is %03xh: " FMD_CLAIM_DONE,
+		 id, c->id, now.primary_fm_pid, now.pid);
+	fmd_journal_end(ctx, id, FMD_CLAIM_DONE);
+}
+
 void fmd_journal_recover(struct fmd_ctx *ctx)
 {
 	struct fmd_journal *j = ctx->journal;
@@ -977,6 +1086,8 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 			recover_partition(ctx, id, rec);
 		else if (!strcmp(kind, "dc_add") || !strcmp(kind, "dc_release"))
 			recover_dc(ctx, id, rec, !strcmp(kind, "dc_add"));
+		else if (!strcmp(kind, "pbr_claim"))
+			recover_pbr_claim(ctx, id, rec);
 		else
 			fmd_err(ctx, "journal: %s: an operation of kind \"%s\" "
 				"is not known: kept", id, kind);

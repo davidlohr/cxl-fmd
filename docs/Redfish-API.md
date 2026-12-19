@@ -2324,7 +2324,16 @@ require a task to outlive a restart.
     no chunk that changes its partition is made or deleted. A chunk
     `POST`ed is made again, staged, under its Id, if the device has the
     Next Volatile Capacity it asked for; a chunk `DELETE`d is deleted if
-    the device has the decrease.
+    the device has the decrease;
+  - a Claim Ownership (0701h; a record of kind `pbr_claim`, with the
+    switch, its path, the FM PID and UUID claimed with and the PID
+    assigned, which cxl-fmd does not write yet: see item 15 of "Known
+    Gaps") holds nothing. Its switch is asked who its primary FM is
+    (Identify PBR Component, 0700h), and the record ends on the answer:
+    `done` if it is the FM UUID of the record, `lost` if it is another,
+    `failed` if the switch has no primary FM. The claim is never sent
+    again from its record. The record is kept for the next start if the
+    switch is not found, does not answer, or is not asked (`--no-pbr`).
 - A `DELETE` of the monitor of a task taken up again ends it while no read
   has (`204`; its monitor `GET` has `Allow: GET, DELETE`), and frees what
   it held: nothing is sent. A task whose switch or device is not found at

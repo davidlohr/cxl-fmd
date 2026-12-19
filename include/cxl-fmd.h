@@ -2479,12 +2479,13 @@ void fmd_tasks_reconcile(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * The operation journal (src/journal.c): with --state-dir, each command
  * that changes the fabric (Bind vPPB 5201h, Unbind vPPB 5202h, Set LD
  * Allocations 5402h, Set Partition Info 4101h, Initiate Dynamic Capacity
- * Add 5604h and Release 5605h) has a record written, and on the disk
- * (fdatasync), before it is sent, and another when its operation is over.
- * What a restart finds without the second is made again from the first:
- * the task under its Id, Interrupted, with its hold, or the fence of the
- * LD or SLD, and settled on what the device shows. The format and every
- * rule of it are cxl-fmd's.
+ * Add 5604h and Release 5605h, Claim Ownership 0701h) has a record
+ * written, and on the disk (fdatasync), before it is sent, and another
+ * when its operation is over. What a restart finds without the second is
+ * made again from the first: the task under its Id, Interrupted, with its
+ * hold, or the fence of the LD or SLD, and settled on what the device
+ * shows; a claim holds nothing, and ends on whom the switch names as its
+ * primary FM. The format and every rule of it are cxl-fmd's.
  *
  * Each fmd_journal_*() that writes a record before a command returns 0, or
  * -EIO when it could not be written and synced: then nothing is to be
@@ -2535,6 +2536,18 @@ int fmd_journal_partition(struct fmd_ctx *ctx, const char *id,
 			  const struct cxlmi_cmd_memdev_get_partition_info_rsp *before);
 /* a DC add or release of @task: its request, baseline and hold */
 int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task);
+/*
+ * Claim Ownership (0701h) of @sw, Operation 00h, with this FM's PID and
+ * UUID (config.fm_pid, pbr.fm_uuid) and @assigned_pid for the switch,
+ * about to be sent along the switch's path. It ends (fmd_journal_end())
+ * FMD_CLAIM_DONE, FMD_CLAIM_LOST or FMD_CLAIM_FAILED, as Identify PBR
+ * Component (0700h) read after it shows.
+ */
+#define FMD_CLAIM_DONE   "done"		/* its primary FM is this one */
+#define FMD_CLAIM_LOST   "lost"		/* its primary FM is another */
+#define FMD_CLAIM_FAILED "failed"	/* it has no primary FM */
+int fmd_journal_pbr_claim(struct fmd_ctx *ctx, const char *id,
+			  const struct fmd_switch *sw, uint16_t assigned_pid);
 /*
  * The operation of record @id is over, @result saying how: written, not
  * synced (a record lost only has a restart look again). Nothing for an @id

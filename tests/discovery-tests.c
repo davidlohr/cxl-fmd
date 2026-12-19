@@ -19695,6 +19695,399 @@ static void test_pbr_redfish(void)
 	       before);
 }
 
+/* fmd_journal_recover(), with what it logs at info level and above in @buf */
+static void recover_logged(struct fmd_ctx *ctx, char *buf, size_t len)
+{
+	enum fmd_log_level level = ctx->log_level;
+	FILE *tmp = tmpfile();
+	int saved;
+	size_t n;
+
+	if (!tmp) {
+		printf("FAIL  cannot make a temporary file\n");
+		exit(1);
+	}
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	dup2(fileno(tmp), STDERR_FILENO);
+	ctx->log_level = FMD_LOG_INFO;
+	fmd_journal_recover(ctx);
+	ctx->log_level = level;
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+	rewind(tmp);
+	n = fread(buf, 1, len - 1, tmp);
+	buf[n] = '\0';
+	fclose(tmp);
+}
+
+/* a context with the journal of @dir whose FM has the PID 001h and pbr_our_uuid */
+static struct fmd_ctx *pbr_journal_ctx(const char *dir)
+{
+	struct fmd_ctx *ctx = journal_ctx(dir);
+
+	memcpy(ctx->pbr.fm_uuid, pbr_our_uuid, sizeof(ctx->pbr.fm_uuid));
+	ctx->pbr.fm_uuid_valid = true;
+	ctx->config.fm_pid = 0x001;
+	return ctx;
+}
+
+/*
+ * A PBR switch with the PID 020h and no primary FM, on an endpoint of its
+ * own, discovered: only observed
+ */
+static struct fmd_switch *pbr_unowned_switch(struct fmd_ctx *ctx,
+					     struct cxlmi_endpoint **ep,
+					     uint64_t serial)
+{
+	char id[FMD_MAX_ID_LEN];
+
+	*ep = new_device(ctx);
+	answer_identify(*ep, serial, 0x00);
+	answer_pbr_identify(*ep, 0x020, 0xfff, NULL, 0xfff, NULL);
+	fmd_discover(ctx);
+	cxlmi_mock_clear_responses(*ep);
+	device_id(id, sizeof(id), serial);
+	return fmd_topology_find_switch(&ctx->topology, id);
+}
+
+/* what the switch of a claim under way shows a restart */
+enum claim_shows {
+	CLAIM_OURS,		/* its primary FM has the UUID of the record */
+	CLAIM_OURS_THEN,	/* the same, and the FM has another UUID now */
+	CLAIM_ANOTHER,		/* its primary FM is another */
+	CLAIM_NONE,		/* it has no primary FM */
+	CLAIM_UNREAD,		/* Identify PBR Component fails */
+	CLAIM_NO_PBR,		/* --no-pbr: it is not asked */
+	CLAIM_NO_SWITCH,	/* the switch is not found */
+};
+
+/*
+ * A Claim Ownership (0701h) whose record is written and whose operation is
+ * not over when cxl-fmd stops, and a restart. The record alone says a
+ * claim may have been sent; the switch says whether it took: "Primary FM
+ * PID ... A value of FFFh indicates no primary FM is registered" and
+ * "Primary FM UUID" (Identify PBR Component, 0700h, CXL r4.0 Table 8-303).
+ * So the switch is asked once more, with 0700h alone, and the record ends
+ * on what it answers. The claim is never sent again from the record:
+ * Operation 00h "shall fail with Invalid Input if a device already has a
+ * primary FM registered" (Section 8.2.10.8.2), and Table 8-304 has no
+ * operation that gives a registration up.
+ */
+static void journal_pbr_claim(uint64_t serial, enum claim_shows shows)
+{
+	char dir[64], id[FMD_TASK_ID_LEN], text[8192], log[4096];
+	struct cxlmi_endpoint *ep = NULL;
+	struct fmd_switch *sw;
+	struct fmd_ctx *ctx;
+	const char *want = NULL;
+	unsigned int s0;
+	int rc, open;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	sw = pbr_unowned_switch(ctx, &ep, serial);
+	if (!sw) {
+		CHECK(0, "shows %d: no switch", shows);
+		goto out;
+	}
+	fmd_op_id(ctx, id, sizeof(id));
+	rc = fmd_journal_pbr_claim(ctx, id, sw, 0x020);
+	CHECK(rc == 0 && fmd_journal_open_ops(ctx) == 1,
+	      "shows %d: the claim's record: %d, %d open", shows, rc,
+	      fmd_journal_open_ops(ctx));
+	/* cxl-fmd stops: the claim was sent, or it was not */
+	fmd_ctx_free(ctx);
+
+	ctx = pbr_journal_ctx(dir);
+	ep = NULL;
+	sw = NULL;
+	if (shows != CLAIM_NO_SWITCH) {
+		sw = pbr_unowned_switch(ctx, &ep, serial);
+		if (!sw) {
+			CHECK(0, "shows %d: no switch after the restart", shows);
+			goto out;
+		}
+	}
+	CHECK(fmd_journal_open_ops(ctx) == 1, "shows %d: %d open after the restart",
+	      shows, fmd_journal_open_ops(ctx));
+	switch (shows) {
+	case CLAIM_OURS_THEN:
+		/*
+		 * the claim is judged against the UUID it was sent with,
+		 * which is the record's, not the one the FM has now
+		 */
+		memcpy(ctx->pbr.fm_uuid, pbr_other_uuid,
+		       sizeof(ctx->pbr.fm_uuid));
+		answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+		want = ": done";
+		break;
+	case CLAIM_OURS:
+		answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+		want = ": done";
+		break;
+	case CLAIM_ANOTHER:
+		answer_pbr_identify(ep, 0x020, 0x003, pbr_other_uuid, 0xfff, NULL);
+		want = ": lost";
+		break;
+	case CLAIM_NONE:
+		answer_pbr_identify(ep, 0x020, 0xfff, NULL, 0xfff, NULL);
+		want = ": failed";
+		break;
+	case CLAIM_UNREAD:
+		answer_rc(ep, 0x0700, CXLMI_RET_INTERNAL);
+		break;
+	case CLAIM_NO_PBR:
+		ctx->config.pbr_probe = false;
+		answer_pbr_identify(ep, 0x020, 0x001, pbr_our_uuid, 0xfff, NULL);
+		break;
+	case CLAIM_NO_SWITCH:
+		break;
+	}
+	/* a Claim Ownership sent again would be answered Success */
+	if (ep)
+		answer_rc(ep, 0x0701, CXLMI_RET_SUCCESS);
+	s0 = ep ? commands_sent(ep) : 0;
+	recover_logged(ctx, log, sizeof(log));
+	open = fmd_journal_open_ops(ctx);
+	journal_size(dir, text, sizeof(text));
+
+	if (want) {
+		CHECK(commands_sent(ep) - s0 == 1 && last_opcode(ep) == 0x0700 &&
+		      last_tunnel_is(ep, CXLMI_NO_TUNNEL),
+		      "shows %d: %u command(s), the last %04xh: not one 0700h",
+		      shows, commands_sent(ep) - s0, last_opcode(ep));
+		CHECK(open == 0 && !strstr(text, "pbr_claim"),
+		      "shows %d: %d open, and the journal is %s", shows, open, text);
+		CHECK(strstr(log, want), "shows %d: no \"%s\" in what is logged: %s",
+		      shows, want, log);
+		/* the switch is as discovery left it: recovery only reads */
+		CHECK(sw->pbr.owner == FMD_PBR_UNOWNED, "shows %d: owner %d",
+		      shows, sw->pbr.owner);
+	} else {
+		unsigned int sent = shows == CLAIM_UNREAD ? 1 : 0;
+
+		CHECK(!ep || (commands_sent(ep) - s0 == sent &&
+			      (!sent || last_opcode(ep) == 0x0700)),
+		      "shows %d: %u command(s), the last %04xh", shows,
+		      ep ? commands_sent(ep) - s0 : 0, ep ? last_opcode(ep) : 0);
+		/* kept, and still there after the compaction */
+		CHECK(open == 1 && strstr(text, "\"kind\":\"pbr_claim\"") &&
+		      strstr(text, id),
+		      "shows %d: %d open, and the journal is %s", shows, open, text);
+		CHECK(strstr(log, "kept for the next start") &&
+		      !strstr(log, "is not known"),
+		      "shows %d: not said to be kept: %s", shows, log);
+	}
+out:
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
+/*
+ * The record of a claim: who claims (the FM's PID and UUID), which switch
+ * (its Id, serial number and path) and with which PID, on the disk before
+ * anything is sent; and its end. Then a switch behind another: the record
+ * names its path, and the restart asks it along that path. And a mock
+ * topology, whose switch is what its file says.
+ */
+static void test_journal_pbr_claim(void)
+{
+	DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	char dir[64], id[FMD_TASK_ID_LEN], text[8192], log[4096];
+	char sw_id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_switch *sw;
+	struct fmd_ctx *ctx;
+	int before = failures, rc;
+	unsigned int s0;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = pbr_journal_ctx(dir);
+	sw = pbr_unowned_switch(ctx, &ep, 0x7a00);
+	if (!sw) {
+		CHECK(0, "no switch");
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+		goto restarts;
+	}
+	device_id(sw_id, sizeof(sw_id), 0x7a00);
+	s0 = commands_sent(ep);
+	fmd_journal_sync = j_sync_counts;
+	j_sync_calls = 0;
+	fmd_op_id(ctx, id, sizeof(id));
+	rc = fmd_journal_pbr_claim(ctx, id, sw, 0x020);
+	fmd_journal_sync = fdatasync;
+	journal_size(dir, text, sizeof(text));
+	CHECK(rc == 0 && j_sync_calls >= 1 && fmd_journal_open_ops(ctx) == 1 &&
+	      commands_sent(ep) == s0,
+	      "the record: %d, %d sync(s), %d open, %u command(s)", rc,
+	      j_sync_calls, fmd_journal_open_ops(ctx), commands_sent(ep) - s0);
+	CHECK(strstr(text, "\"t\":\"op\"") && strstr(text, id) &&
+	      strstr(text, "\"kind\":\"pbr_claim\"") &&
+	      strstr(text, "\"type\":\"switch\"") && strstr(text, sw_id) &&
+	      strstr(text, "\"serial\":\"0x7a00\"") &&
+	      strstr(text, "\"path\":\"\"") &&
+	      strstr(text, "\"fm_pid\":1,") &&
+	      strstr(text, "\"fm_uuid\":\"4f1d0b52-8c1e-4a7b-9d35-6e0211c85a90\"") &&
+	      strstr(text, "\"assigned_pid\":32}") &&
+	      strstr(text, "\"baseline\":{\"pid\":32}"),
+	      "the record of a claim: %s", text);
+	fmd_journal_end(ctx, id, "done");
+	journal_size(dir, text, sizeof(text));
+	CHECK(!fmd_journal_open_ops(ctx) && strstr(text, "\"t\":\"end\"") &&
+	      strstr(text, "\"result\":\"done\""), "its end: %d open, %s",
+	      fmd_journal_open_ops(ctx), text);
+
+	/* a record that is not synced: -EIO, and the claim is not to be sent */
+	fmd_journal_sync = j_sync_fails;
+	fmd_op_id(ctx, id, sizeof(id));
+	rc = fmd_journal_pbr_claim(ctx, id, sw, 0x020);
+	fmd_journal_sync = fdatasync;
+	CHECK(rc == -EIO && !fmd_journal_open_ops(ctx),
+	      "a record not synced: %d, %d open", rc, fmd_journal_open_ops(ctx));
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+
+	/* with no journal there is nothing to write, as for every record */
+	ctx = new_pbr_ctx();
+	sw = pbr_unowned_switch(ctx, &ep, 0x7a01);
+	rc = sw ? fmd_journal_pbr_claim(ctx, "x-1", sw, 0x020) : -1;
+	CHECK(rc == 0, "no journal: %d", rc);
+	fmd_ctx_free(ctx);
+
+restarts:
+	journal_pbr_claim(0x7a10, CLAIM_OURS);
+	journal_pbr_claim(0x7a11, CLAIM_ANOTHER);
+	journal_pbr_claim(0x7a12, CLAIM_NONE);
+	journal_pbr_claim(0x7a13, CLAIM_UNREAD);
+	journal_pbr_claim(0x7a14, CLAIM_NO_PBR);
+	journal_pbr_claim(0x7a15, CLAIM_NO_SWITCH);
+	journal_pbr_claim(0x7a16, CLAIM_OURS_THEN);
+
+	/*
+	 * A switch behind another, reached by its PID, which has no PID of
+	 * its own yet: the claim assigns it 021h
+	 */
+	journal_tmpdir(dir, sizeof(dir));
+	device_id(sw_id, sizeof(sw_id), 0x7a20);
+	for (int run = 0; run < 2; run++) {
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sw = fmd_switch_create(sw_id);
+		if (!sw) {
+			printf("FAIL  cannot create a switch\n");
+			exit(1);
+		}
+		sw->base.ep = ep;
+		sw->identify.serial_num = 0x7a20;
+		sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+		sw->pbr.owner = FMD_PBR_UNOWNED;
+		sw->pbr.state = FMD_PBR_STATE_IDENTIFIED;
+		sw->pbr.id.pid = sw->pbr.id.primary_fm_pid = 0xfff;
+		sw->pbr.id.secondary_fm_pid = 0xfff;
+		fmd_topology_add(&ctx->topology, &sw->base, NULL);
+		if (run == 0) {
+			fmd_op_id(ctx, id, sizeof(id));
+			rc = fmd_journal_pbr_claim(ctx, id, sw, 0x021);
+			journal_size(dir, text, sizeof(text));
+			CHECK(rc == 0 && strstr(text, "\"path\":\"PBR_PID 020h\"") &&
+			      strstr(text, "\"assigned_pid\":33}") &&
+			      strstr(text, "\"baseline\":{\"pid\":4095}"),
+			      "the record of a claim along a path: %d, %s", rc, text);
+		} else {
+			answer_pbr_identify(ep, 0x021, 0x001, pbr_our_uuid, 0xfff,
+					    NULL);
+			s0 = commands_sent(ep);
+			recover_logged(ctx, log, sizeof(log));
+			CHECK(commands_sent(ep) - s0 == 1 &&
+			      last_opcode(ep) == 0x0700 && last_tunnel_is(ep, &want),
+			      "0700h not sent once along the path: %u command(s), "
+			      "the last %04xh", commands_sent(ep) - s0,
+			      last_opcode(ep));
+			CHECK(!fmd_journal_open_ops(ctx) && strstr(log, ": done"),
+			      "a claim along a path: %d open, %s",
+			      fmd_journal_open_ops(ctx), log);
+		}
+		fmd_ctx_free(ctx);
+	}
+	journal_rmdir(dir);
+
+	/* a mock's switch (no endpoint) is what its file says: this FM's */
+	journal_tmpdir(dir, sizeof(dir));
+	device_id(sw_id, sizeof(sw_id), 0x7a21);
+	for (int run = 0; run < 2; run++) {
+		ctx = pbr_journal_ctx(dir);
+		sw = fmd_switch_create(sw_id);
+		if (!sw) {
+			printf("FAIL  cannot create a switch\n");
+			exit(1);
+		}
+		sw->identify.serial_num = 0x7a21;
+		sw->pbr.owner = run ? FMD_PBR_SELF : FMD_PBR_UNOWNED;
+		sw->pbr.id.pid = 0x020;
+		sw->pbr.id.primary_fm_pid = run ? 0x001 : 0xfff;
+		sw->pbr.id.secondary_fm_pid = 0xfff;
+		if (run)
+			memcpy(sw->pbr.id.primary_fm_uuid, pbr_our_uuid, 16);
+		fmd_topology_add(&ctx->topology, &sw->base, NULL);
+		if (run == 0) {
+			fmd_op_id(ctx, id, sizeof(id));
+			rc = fmd_journal_pbr_claim(ctx, id, sw, 0x020);
+			CHECK(rc == 0, "the record of a mock's claim: %d", rc);
+		} else {
+			recover_logged(ctx, log, sizeof(log));
+			CHECK(!fmd_journal_open_ops(ctx) && strstr(log, ": done"),
+			      "a mock's claim: %d open, %s",
+			      fmd_journal_open_ops(ctx), log);
+		}
+		fmd_ctx_free(ctx);
+	}
+	journal_rmdir(dir);
+
+	/*
+	 * And a mock's switch that the file of the restart does not make a
+	 * PBR switch: Identify PBR Component of it is all zeros, which names
+	 * no primary FM, PID 000h or other
+	 */
+	journal_tmpdir(dir, sizeof(dir));
+	device_id(sw_id, sizeof(sw_id), 0x7a22);
+	for (int run = 0; run < 2; run++) {
+		ctx = pbr_journal_ctx(dir);
+		sw = fmd_switch_create(sw_id);
+		if (!sw) {
+			printf("FAIL  cannot create a switch\n");
+			exit(1);
+		}
+		sw->identify.serial_num = 0x7a22;
+		if (run == 0) {
+			sw->pbr.owner = FMD_PBR_UNOWNED;
+			sw->pbr.id.pid = 0x020;
+			sw->pbr.id.primary_fm_pid = 0xfff;
+			sw->pbr.id.secondary_fm_pid = 0xfff;
+		}
+		fmd_topology_add(&ctx->topology, &sw->base, NULL);
+		if (run == 0) {
+			fmd_op_id(ctx, id, sizeof(id));
+			rc = fmd_journal_pbr_claim(ctx, id, sw, 0x020);
+			CHECK(rc == 0, "the record of a mock's claim: %d", rc);
+		} else {
+			recover_logged(ctx, log, sizeof(log));
+			CHECK(!fmd_journal_open_ops(ctx) &&
+			      strstr(log, ": failed") && !strstr(log, ": lost"),
+			      "a mock's claim of a switch that is no PBR "
+			      "switch: %d open, %s", fmd_journal_open_ops(ctx),
+			      log);
+		}
+		fmd_ctx_free(ctx);
+	}
+	journal_rmdir(dir);
+
+	report("a claim under way ends, after a restart, on what the switch shows",
+	       before);
+}
+
 int main(void)
 {
 	unsigned int hbr;
@@ -19875,6 +20268,7 @@ int main(void)
 	test_journal_file();
 	test_journal_fail_closed();
 	test_journal_boot_id();
+	test_journal_pbr_claim();
 	test_ioctl_memdev_no_identify();
 	test_ioctl_memdev_payload_max();
 	test_ioctl_memdev_serial_zero();

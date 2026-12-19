@@ -497,6 +497,10 @@ The logical device of a Set LD Allocations, and the SLD of a Set Partition
 Info, are read again, and no memory chunk of them changes until they are;
 a chunk whose Set Partition Info the SLD shows staged is made again under
 its ID.
+The record of a Claim Ownership holds nothing: its switch is asked who its
+primary Fabric Manager is (Identify PBR Component), and the record ends on
+the answer.
+A claim is never sent again from its record.
 A DELETE of the task monitor ends a task taken up again whose outcome no
 read has shown, and frees what it holds; one whose switch or device is not
 found waits for it, or for that DELETE.
