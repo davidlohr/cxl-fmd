@@ -54,6 +54,7 @@ src = files(
     'src/tasks.c',
     'src/journal.c',
     'src/pbr.c',
+    'src/route.c',
     'src/switch_events.c',
     'src/event_log.c',
     'src/cci_redfish_map.c',

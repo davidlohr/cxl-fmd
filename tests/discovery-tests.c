@@ -26987,6 +26987,876 @@ static void test_pbr_sim(void)
  * status 77, which meson reports as SKIP) when cxl-fmd was built with one
  * that has not.
  */
+/*
+ * The routes of a PBR fabric (src/route.c): fabrics built by hand, of
+ * switches rs0, rs1, ... that are all this FM's. Switch i has the PID
+ * 010h + i, a Downstream Edge Port 8 with the PID 200h + i, and for each
+ * Inter-Switch Link a Fabric Port, whose PID is 100h + 16 * i + its number
+ * unless the test says another. rs0 is on the endpoint, with the FM (PID
+ * 001h), and has a Host Edge Port 0 with the PID 300h.
+ */
+#define RT_MAX 6
+
+struct rt {
+	struct fmd_ctx *ctx;
+	struct fmd_switch *sw[RT_MAX];
+	int n;
+	struct fmd_route_set set;
+};
+
+#define RT_SW_PID(i)		((uint16_t)(0x010 + (i)))
+#define RT_EDGE_PID(i)		((uint16_t)(0x200 + (i)))
+#define RT_FPORT_PID(i, port)	((uint16_t)(0x100 + 16 * (i) + (port)))
+#define RT_HOST_PID		0x300
+#define RT_FM_PID		0x001
+
+static void rt_target(struct fmd_switch *sw, enum fmd_pid_target_type type,
+		      uint8_t port, uint16_t pid)
+{
+	struct fmd_pid_target *t;
+
+	t = realloc(sw->pbr.targets, (sw->pbr.ntargets + 1) * sizeof(*t));
+	if (!t) {
+		printf("FAIL  cannot add a PID target\n");
+		exit(1);
+	}
+	sw->pbr.targets = t;
+	t += sw->pbr.ntargets++;
+	memset(t, 0, sizeof(*t));
+	t->target_id = port;
+	t->type = type;
+	t->port = port;
+	t->pid = pid;
+	sw->pbr.total_targets = (uint16_t)sw->pbr.ntargets;
+	sw->pbr.targets_valid = true;
+}
+
+static void rt_fabric(struct rt *rt, int n)
+{
+	memset(rt, 0, sizeof(*rt));
+	rt->ctx = new_pbr_ctx();
+	rt->n = n;
+	for (int i = 0; i < n; i++) {
+		struct fmd_switch *sw;
+		char id[8];
+
+		snprintf(id, sizeof(id), "rs%d", i);
+		sw = pid_switch(rt->ctx, id, FMD_PBR_SELF, RT_SW_PID(i),
+				RT_FM_PID, 0xfff);
+		sw->pbr.state = FMD_PBR_STATE_READ;
+		sw->identify.vendor_id = 0x8086;
+		sw->identify.serial_num = 0x9000 + i;
+		if (i)
+			snprintf(sw->pbr.parent, sizeof(sw->pbr.parent), "rs0");
+		add_port(rt->ctx, sw, 8, FMD_PORT_DSP);
+		rt_target(sw, FMD_PID_TARGET_DS_EDGE, 8, RT_EDGE_PID(i));
+		rt->sw[i] = sw;
+	}
+	add_port(rt->ctx, rt->sw[0], 0, FMD_PORT_USP);
+	rt_target(rt->sw[0], FMD_PID_TARGET_HOST_EDGE, 0, RT_HOST_PID);
+}
+
+/* one end of a link: a Fabric Port that received what the far end sends */
+static struct fmd_port *rt_end(struct rt *rt, int i, uint8_t port, int far,
+			       uint8_t far_port, uint16_t pid, uint16_t far_pid)
+{
+	struct fmd_port *p = add_port(rt->ctx, rt->sw[i], port, FMD_PORT_FABRIC);
+
+	p->link_status = FMD_LINK_UP;
+	p->conn_dev_type = FMD_CONN_PBR;
+	p->lp.valid = true;
+	p->lp.far_port = far_port;
+	p->lp.pid = far_pid;
+	p->lp.dev_type = FMD_LINK_PARTNER_SWITCH;
+	fmd_switch_link_id(rt->sw[far], p->lp.id);
+	rt_target(rt->sw[i], FMD_PID_TARGET_FABRIC, port, pid);
+	return p;
+}
+
+/* port @pa of switch @a and port @pb of switch @b, with those PIDs */
+static void rt_link_pids(struct rt *rt, int a, uint8_t pa, uint16_t pida,
+			 int b, uint8_t pb, uint16_t pidb)
+{
+	rt_end(rt, a, pa, b, pb, pida, pidb);
+	rt_end(rt, b, pb, a, pa, pidb, pida);
+}
+
+static void rt_link(struct rt *rt, int a, uint8_t pa, int b, uint8_t pb)
+{
+	rt_link_pids(rt, a, pa, RT_FPORT_PID(a, pa), b, pb, RT_FPORT_PID(b, pb));
+}
+
+/* the port switch @i sends @pid out, -1 if it has no route for it */
+static int rt_port(const struct rt *rt, int i, uint16_t pid)
+{
+	const struct fmd_pid_route *r = fmd_route_find(&rt->set, rt->sw[i], pid);
+
+	return r ? r->port : -1;
+}
+
+/* how many routes of switch @i are out @port */
+static int rt_uses(const struct rt *rt, int i, uint8_t port)
+{
+	int n = 0;
+
+	for (int k = 0; k < rt->set.nroutes; k++)
+		n += rt->set.routes[k].sw == rt->sw[i] &&
+		     rt->set.routes[k].port == port;
+	return n;
+}
+
+static void rt_del(struct rt *rt, int i, uint16_t pid)
+{
+	for (int k = 0; k < rt->set.nroutes; k++) {
+		if (rt->set.routes[k].sw != rt->sw[i] ||
+		    rt->set.routes[k].pid != pid)
+			continue;
+		rt->set.routes[k] = rt->set.routes[--rt->set.nroutes];
+		return;
+	}
+	CHECK(false, "no route of rs%d for %03xh to take away", i, pid);
+}
+
+static int rt_compute(struct rt *rt)
+{
+	return fmd_route_compute(&rt->ctx->topology, RT_FM_PID, &rt->set);
+}
+
+static int rt_check(struct rt *rt, struct fmd_route_result *res)
+{
+	memset(res, 0xa5, sizeof(*res));
+	return fmd_route_check(&rt->ctx->topology, RT_FM_PID, &rt->set, res);
+}
+
+/* computed, and the checker has nothing against it */
+static void rt_sound(struct rt *rt, const char *what)
+{
+	struct fmd_route_result res;
+	int rc = rt_compute(rt), chk;
+
+	CHECK(rc == 0, "%s: not computed: %d", what, rc);
+	chk = rt_check(rt, &res);
+	CHECK(chk == 0 && res.fault == FMD_ROUTE_OK,
+	      "%s: check %d, fault %d at %s for %03xh port %d", what, chk,
+	      res.fault, chk > 0 && res.sw ? res.sw->base.id : "-",
+	      chk > 0 ? res.pid : 0, chk > 0 ? res.port : 0);
+	CHECK(rt->set.conflicts == 0, "%s: %d PIDs in conflict", what,
+	      rt->set.conflicts);
+}
+
+/*
+ * What every tree gives: each switch reaches each other switch, each edge
+ * port and (but the root) the FM, a switch has no route for its own PID and
+ * the root none for the FM's, and an edge PID is routed out its port.
+ * Returns how many such routes that is.
+ */
+static int rt_common(const struct rt *rt, const char *what)
+{
+	int n = 0;
+
+	for (int i = 0; i < rt->n; i++) {
+		CHECK(rt_port(rt, i, RT_SW_PID(i)) == -1,
+		      "%s: rs%d routes its own PID out port %d", what, i,
+		      rt_port(rt, i, RT_SW_PID(i)));
+		CHECK(rt_port(rt, i, RT_EDGE_PID(i)) == 8,
+		      "%s: rs%d routes its edge PID out port %d, not 8", what,
+		      i, rt_port(rt, i, RT_EDGE_PID(i)));
+		CHECK((rt_port(rt, i, RT_FM_PID) == -1) == !i,
+		      "%s: rs%d routes the FM's PID out port %d", what, i,
+		      rt_port(rt, i, RT_FM_PID));
+		CHECK(rt_port(rt, i, RT_HOST_PID) == (i ? rt_port(rt, i, RT_SW_PID(0)) : 0),
+		      "%s: rs%d routes the host's PID out port %d", what, i,
+		      rt_port(rt, i, RT_HOST_PID));
+		n += 2 + !!i;
+		for (int j = 0; j < rt->n; j++) {
+			if (j == i)
+				continue;
+			CHECK(rt_port(rt, i, RT_SW_PID(j)) >= 0 &&
+			      rt_port(rt, i, RT_EDGE_PID(j)) ==
+			      rt_port(rt, i, RT_SW_PID(j)),
+			      "%s: rs%d routes rs%d out port %d and its edge "
+			      "port out %d", what, i, j,
+			      rt_port(rt, i, RT_SW_PID(j)),
+			      rt_port(rt, i, RT_EDGE_PID(j)));
+			n += 2;
+		}
+		/* the FM is the way to the root */
+		if (i)
+			CHECK(rt_port(rt, i, RT_FM_PID) ==
+			      rt_port(rt, i, RT_SW_PID(0)),
+			      "%s: rs%d routes the FM out port %d, the root "
+			      "out %d", what, i, rt_port(rt, i, RT_FM_PID),
+			      rt_port(rt, i, RT_SW_PID(0)));
+	}
+	return n;
+}
+
+static void rt_done(struct rt *rt)
+{
+	fmd_route_set_free(&rt->set);
+	CHECK(!rt->set.routes && !rt->set.nroutes && !rt->set.tree &&
+	      !rt->set.nnodes, "a freed set is not empty");
+	fmd_ctx_free(rt->ctx);
+}
+
+/* rs0 - rs1 - rs2 - rs3: port 2 of each to port 1 of the next */
+static void rt_line(struct rt *rt, int n)
+{
+	rt_fabric(rt, n);
+	for (int i = 0; i + 1 < n; i++)
+		rt_link(rt, i, 2, i + 1, 1);
+}
+
+/* the node of switch @i in the tree, with its parent */
+static bool rt_behind(const struct rt *rt, int i, int parent, uint8_t port,
+		      uint8_t parent_port, unsigned int depth)
+{
+	const struct fmd_route_node *n = fmd_route_node(&rt->set, rt->sw[i]);
+
+	return n && n->sw == rt->sw[i] &&
+	       n->parent == (parent < 0 ? NULL : rt->sw[parent]) &&
+	       n->depth == depth &&
+	       (parent < 0 || (n->port == port && n->parent_port == parent_port));
+}
+
+/*
+ * A line of four. The PID of a Fabric Port is routed only on the far side
+ * of its link, from where a message comes in by that port ("is received by
+ * an FPort that is bound to the Downstream ES vUSP", CXL r4.0 Section
+ * 7.7.6.4): on the port's own side it would have to go out the port and
+ * come back.
+ */
+static void test_route_line(void)
+{
+	int before = failures, n;
+	struct rt rt;
+
+	rt_line(&rt, 4);
+	rt_sound(&rt, "line");
+	n = rt_common(&rt, "line");
+	CHECK(rt.set.nnodes == 4 && rt_behind(&rt, 0, -1, 0, 0, 0) &&
+	      rt_behind(&rt, 1, 0, 1, 2, 1) && rt_behind(&rt, 2, 1, 1, 2, 2) &&
+	      rt_behind(&rt, 3, 2, 1, 2, 3), "the tree is not the line: %d",
+	      rt.set.nnodes);
+	CHECK(rt_port(&rt, 0, RT_SW_PID(3)) == 2 &&
+	      rt_port(&rt, 1, RT_SW_PID(3)) == 2 &&
+	      rt_port(&rt, 3, RT_SW_PID(0)) == 1 &&
+	      rt_port(&rt, 2, RT_SW_PID(0)) == 1 &&
+	      rt_port(&rt, 3, RT_FM_PID) == 1,
+	      "along the line: %d %d %d %d %d", rt_port(&rt, 0, RT_SW_PID(3)),
+	      rt_port(&rt, 1, RT_SW_PID(3)), rt_port(&rt, 3, RT_SW_PID(0)),
+	      rt_port(&rt, 2, RT_SW_PID(0)), rt_port(&rt, 3, RT_FM_PID));
+	/* port 2 of rs1 (to rs2): from rs2 and rs3 only */
+	CHECK(rt_port(&rt, 2, RT_FPORT_PID(1, 2)) == 1 &&
+	      rt_port(&rt, 3, RT_FPORT_PID(1, 2)) == 1 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(1, 2)) == -1 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(1, 2)) == -1,
+	      "the PID of port 2 of rs1: rs0 %d, rs1 %d, rs2 %d, rs3 %d",
+	      rt_port(&rt, 0, RT_FPORT_PID(1, 2)),
+	      rt_port(&rt, 1, RT_FPORT_PID(1, 2)),
+	      rt_port(&rt, 2, RT_FPORT_PID(1, 2)),
+	      rt_port(&rt, 3, RT_FPORT_PID(1, 2)));
+	/* port 1 of rs2 (to rs1): from rs1 and rs0 only */
+	CHECK(rt_port(&rt, 1, RT_FPORT_PID(2, 1)) == 2 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(2, 1)) == 2 &&
+	      rt_port(&rt, 2, RT_FPORT_PID(2, 1)) == -1 &&
+	      rt_port(&rt, 3, RT_FPORT_PID(2, 1)) == -1,
+	      "the PID of port 1 of rs2: rs0 %d, rs1 %d, rs2 %d, rs3 %d",
+	      rt_port(&rt, 0, RT_FPORT_PID(2, 1)),
+	      rt_port(&rt, 1, RT_FPORT_PID(2, 1)),
+	      rt_port(&rt, 2, RT_FPORT_PID(2, 1)),
+	      rt_port(&rt, 3, RT_FPORT_PID(2, 1)));
+	/*
+	 * and nothing else: of the link from rs(i) to rs(i+1), the PID of
+	 * the near end on the 3 - i switches beyond, that of the far end on
+	 * the i + 1 before: 12 for the three links
+	 */
+	CHECK(rt.set.nroutes == n + 12, "%d routes, not %d", rt.set.nroutes,
+	      n + 12);
+	/* by switch Id, then by PID */
+	for (int k = 1; k < rt.set.nroutes; k++) {
+		const struct fmd_pid_route *a = &rt.set.routes[k - 1];
+		const struct fmd_pid_route *b = &rt.set.routes[k];
+		int c = strcmp(a->sw->base.id, b->sw->base.id);
+
+		if (c < 0 || (!c && a->pid < b->pid))
+			continue;
+		CHECK(false, "route %d is not after route %d", k, k - 1);
+		break;
+	}
+	rt_done(&rt);
+	report("routes: a line, and the PID of a Fabric Port from its far "
+	       "side only", before);
+}
+
+/* rs0 in the middle: port i of rs0 to port 1 of rs(i) */
+static void test_route_star(void)
+{
+	int before = failures, n;
+	struct rt rt;
+
+	rt_fabric(&rt, 4);
+	for (int i = 1; i < 4; i++)
+		rt_link(&rt, 0, (uint8_t)i, i, 1);
+	rt_sound(&rt, "star");
+	n = rt_common(&rt, "star");
+	for (int i = 1; i < 4; i++) {
+		CHECK(rt_behind(&rt, i, 0, 1, (uint8_t)i, 1) &&
+		      rt_port(&rt, 0, RT_SW_PID(i)) == i,
+		      "rs%d is not behind port %d of rs0", i, i);
+		/* the PID of the port of rs0 to rs(i): from rs(i) alone */
+		for (int j = 0; j < 4; j++)
+			CHECK(rt_port(&rt, j, RT_FPORT_PID(0, i)) ==
+			      (j == i ? 1 : -1),
+			      "the PID of port %d of rs0 on rs%d: %d", i, j,
+			      rt_port(&rt, j, RT_FPORT_PID(0, i)));
+		/* that of the port of rs(i): from every switch but rs(i) */
+		for (int j = 0; j < 4; j++)
+			CHECK(rt_port(&rt, j, RT_FPORT_PID(i, 1)) ==
+			      (j == i ? -1 : j ? 1 : i),
+			      "the PID of port 1 of rs%d on rs%d: %d", i, j,
+			      rt_port(&rt, j, RT_FPORT_PID(i, 1)));
+	}
+	CHECK(rt.set.nroutes == n + 3 * 4, "%d routes, not %d",
+	      rt.set.nroutes, n + 12);
+	rt_done(&rt);
+	report("routes: a star", before);
+}
+
+/*
+ * A ring of four: rs0 - rs1 - rs2 - rs3 - rs0, port 2 of each to port 1 of
+ * the next. The tree leaves the link of rs2 and rs3 out (rs2 is behind rs1,
+ * the lower Id of the two it is one link from), and that link carries
+ * nothing but the PIDs of its own two Fabric Ports, each from the far end,
+ * where the message is taken: "The dependencies must not be allowed to form
+ * a closed loop" (Section 7.7.5.1).
+ */
+static void test_route_ring(void)
+{
+	int before = failures, n;
+	struct rt rt;
+
+	rt_line(&rt, 4);
+	rt_link(&rt, 3, 2, 0, 1);
+	rt_sound(&rt, "ring");
+	n = rt_common(&rt, "ring");
+	CHECK(rt.set.nnodes == 4 && rt_behind(&rt, 1, 0, 1, 2, 1) &&
+	      rt_behind(&rt, 3, 0, 2, 1, 1) && rt_behind(&rt, 2, 1, 1, 2, 2),
+	      "the tree of the ring");
+	CHECK(rt_port(&rt, 2, RT_SW_PID(3)) == 1 &&
+	      rt_port(&rt, 3, RT_SW_PID(2)) == 2 &&
+	      rt_port(&rt, 0, RT_SW_PID(2)) == 2,
+	      "rs2 and rs3 reach each other out ports %d and %d",
+	      rt_port(&rt, 2, RT_SW_PID(3)), rt_port(&rt, 3, RT_SW_PID(2)));
+	/* port 2 of rs2 and port 1 of rs3: the link that is left out */
+	CHECK(rt_uses(&rt, 2, 2) == 1 && rt_port(&rt, 2, RT_FPORT_PID(3, 1)) == 2 &&
+	      rt_uses(&rt, 3, 1) == 1 && rt_port(&rt, 3, RT_FPORT_PID(2, 2)) == 1,
+	      "the link left out: %d routes out port 2 of rs2, %d out port 1 "
+	      "of rs3", rt_uses(&rt, 2, 2), rt_uses(&rt, 3, 1));
+	/* its PIDs from everywhere, their own switch too, round the tree */
+	CHECK(rt_port(&rt, 3, RT_FPORT_PID(3, 1)) == 2 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(3, 1)) == 2 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(3, 1)) == 2,
+	      "the PID of port 1 of rs3: rs3 %d, rs0 %d, rs1 %d",
+	      rt_port(&rt, 3, RT_FPORT_PID(3, 1)),
+	      rt_port(&rt, 0, RT_FPORT_PID(3, 1)),
+	      rt_port(&rt, 1, RT_FPORT_PID(3, 1)));
+	CHECK(rt_port(&rt, 2, RT_FPORT_PID(2, 2)) == 1 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(2, 2)) == 1 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(2, 2)) == 1,
+	      "the PID of port 2 of rs2: rs2 %d, rs1 %d, rs0 %d",
+	      rt_port(&rt, 2, RT_FPORT_PID(2, 2)),
+	      rt_port(&rt, 1, RT_FPORT_PID(2, 2)),
+	      rt_port(&rt, 0, RT_FPORT_PID(2, 2)));
+	/*
+	 * 8 for the two PIDs of the link left out; of the three of the
+	 * tree, rs0-rs1 (2 and 2 switches on its sides), rs1-rs2 (3 and 1)
+	 * and rs3-rs0 (1 and 3): 4 each
+	 */
+	CHECK(rt.set.nroutes == n + 8 + 12, "%d routes, not %d",
+	      rt.set.nroutes, n + 20);
+	rt_done(&rt);
+
+	/*
+	 * A ring of five, and one PID, 1f0h, for both Fabric Ports of rs2:
+	 * port 1, to rs1, of the tree, and port 2, to rs3, the link left
+	 * out. rs1 and rs3 each send it over their link, and rs0 and rs4
+	 * toward the nearer of the two. rs2 itself has no way that does not
+	 * leave by port 1, which has that PID.
+	 */
+	rt_fabric(&rt, 5);
+	rt_link(&rt, 0, 2, 1, 1);
+	rt_link_pids(&rt, 1, 2, RT_FPORT_PID(1, 2), 2, 1, 0x1f0);
+	rt_link_pids(&rt, 2, 2, 0x1f0, 3, 1, RT_FPORT_PID(3, 1));
+	rt_link(&rt, 3, 2, 4, 1);
+	rt_link(&rt, 4, 2, 0, 1);
+	rt_sound(&rt, "ring of five");
+	rt_common(&rt, "ring of five");
+	CHECK(rt_behind(&rt, 2, 1, 1, 2, 2) && rt_behind(&rt, 3, 4, 2, 1, 2),
+	      "the tree of the ring of five");
+	CHECK(rt_port(&rt, 0, 0x1f0) == 2 && rt_port(&rt, 1, 0x1f0) == 2 &&
+	      rt_port(&rt, 2, 0x1f0) == -1 && rt_port(&rt, 3, 0x1f0) == 1 &&
+	      rt_port(&rt, 4, 0x1f0) == 1,
+	      "a PID of two ports, toward the nearer far end: %d %d %d %d %d",
+	      rt_port(&rt, 0, 0x1f0), rt_port(&rt, 1, 0x1f0),
+	      rt_port(&rt, 2, 0x1f0), rt_port(&rt, 3, 0x1f0),
+	      rt_port(&rt, 4, 0x1f0));
+	rt_done(&rt);
+	report("routes: a ring, one link of it left out", before);
+}
+
+/*
+ * Four switches, each linked to each: port j of rs(i) is to rs(j), port 4
+ * to rs0. The tree is the star of rs0, and each of the three links between
+ * the others carries the PIDs of its two ends only.
+ */
+static void test_route_k4(void)
+{
+	int before = failures, n, out = 0;
+	struct rt rt;
+
+	rt_fabric(&rt, 4);
+	for (int i = 0; i < 4; i++)
+		for (int j = i + 1; j < 4; j++)
+			rt_link(&rt, i, (uint8_t)j, j, (uint8_t)(i ? i : 4));
+	rt_sound(&rt, "K4");
+	n = rt_common(&rt, "K4");
+	for (int i = 1; i < 4; i++) {
+		CHECK(rt_behind(&rt, i, 0, 4, (uint8_t)i, 1),
+		      "rs%d is not behind rs0", i);
+		for (int j = 1; j < 4; j++) {
+			if (j == i)
+				continue;
+			out += rt_uses(&rt, i, (uint8_t)j);
+			CHECK(rt_uses(&rt, i, (uint8_t)j) == 1 &&
+			      rt_port(&rt, i, RT_FPORT_PID(j, i)) == j &&
+			      rt_port(&rt, j, RT_FPORT_PID(j, i)) == 4 &&
+			      rt_port(&rt, 0, RT_FPORT_PID(j, i)) == i,
+			      "the PID of port %d of rs%d: rs%d %d, rs%d %d, "
+			      "rs0 %d", i, j, i,
+			      rt_port(&rt, i, RT_FPORT_PID(j, i)), j,
+			      rt_port(&rt, j, RT_FPORT_PID(j, i)),
+			      rt_port(&rt, 0, RT_FPORT_PID(j, i)));
+		}
+	}
+	/* 6 PIDs off the tree on 4 switches each; 6 of it, 4 routes a link */
+	CHECK(out == 6 && rt.set.nroutes == n + 24 + 12,
+	      "%d routes over the links left out, %d routes in all, not 6 "
+	      "and %d", out, rt.set.nroutes, n + 36);
+	rt_done(&rt);
+
+	/*
+	 * Ports 1 and 2 of rs3, to rs1 and rs2, share the PID 1f0h: each of
+	 * the two sends it over its link, and rs0, as near to the one as to
+	 * the other, to that of the lower Id, as rs3 itself does through rs0
+	 */
+	rt_fabric(&rt, 4);
+	for (int i = 0; i < 4; i++)
+		for (int j = i + 1; j < 4; j++)
+			rt_link_pids(&rt, i, (uint8_t)j, RT_FPORT_PID(i, j), j,
+				     (uint8_t)(i ? i : 4),
+				     j == 3 && i ? 0x1f0 : RT_FPORT_PID(j, i));
+	rt_sound(&rt, "K4, shared");
+	n = rt_common(&rt, "K4, shared");
+	CHECK(rt_port(&rt, 1, 0x1f0) == 3 && rt_port(&rt, 2, 0x1f0) == 3 &&
+	      rt_port(&rt, 0, 0x1f0) == 1 && rt_port(&rt, 3, 0x1f0) == 4 &&
+	      rt.set.nroutes == n + 20 + 12,
+	      "a PID of two ports to two switches: rs0 %d, rs1 %d, rs2 %d, "
+	      "rs3 %d; %d routes, not %d", rt_port(&rt, 0, 0x1f0),
+	      rt_port(&rt, 1, 0x1f0), rt_port(&rt, 2, 0x1f0),
+	      rt_port(&rt, 3, 0x1f0), rt.set.nroutes, n + 32);
+	rt_done(&rt);
+	report("routes: four switches each linked to each", before);
+}
+
+/*
+ * Two links between rs0 and rs1: ports 2 and 4 of rs0 to ports 1 and 3 of
+ * rs1. The tree has the first. With a PID each, that of a port of the
+ * second link is reached from its own switch too, over the first; with one
+ * PID for both ports of a switch ("can be shared among multiple fabric
+ * ports", Section 7.7.13.4) it is not: the way there would leave by a port
+ * that has it.
+ */
+static void test_route_parallel(void)
+{
+	int before = failures, n;
+	struct rt rt;
+
+	rt_fabric(&rt, 2);
+	rt_link(&rt, 0, 2, 1, 1);
+	rt_link(&rt, 0, 4, 1, 3);
+	rt_sound(&rt, "parallel");
+	n = rt_common(&rt, "parallel");
+	CHECK(rt_behind(&rt, 1, 0, 1, 2, 1) &&
+	      rt_port(&rt, 0, RT_SW_PID(1)) == 2 &&
+	      rt_port(&rt, 1, RT_SW_PID(0)) == 1, "the tree has the first link");
+	CHECK(rt_port(&rt, 1, RT_FPORT_PID(0, 2)) == 1 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(0, 2)) == -1 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(1, 1)) == 2 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(1, 1)) == -1,
+	      "the PIDs of the link of the tree");
+	CHECK(rt_port(&rt, 1, RT_FPORT_PID(0, 4)) == 3 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(0, 4)) == 2 &&
+	      rt_port(&rt, 0, RT_FPORT_PID(1, 3)) == 4 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(1, 3)) == 1,
+	      "the PIDs of the other link: %d %d %d %d",
+	      rt_port(&rt, 1, RT_FPORT_PID(0, 4)),
+	      rt_port(&rt, 0, RT_FPORT_PID(0, 4)),
+	      rt_port(&rt, 0, RT_FPORT_PID(1, 3)),
+	      rt_port(&rt, 1, RT_FPORT_PID(1, 3)));
+	CHECK(rt_uses(&rt, 0, 4) == 1 && rt_uses(&rt, 1, 3) == 1 &&
+	      rt.set.nroutes == n + 6, "%d routes, not %d", rt.set.nroutes,
+	      n + 6);
+	rt_done(&rt);
+
+	/* one PID for both ports of rs0, 120h, and one for those of rs1 */
+	rt_fabric(&rt, 2);
+	rt_link_pids(&rt, 0, 2, 0x120, 1, 1, 0x121);
+	rt_link_pids(&rt, 0, 4, 0x120, 1, 3, 0x121);
+	rt_sound(&rt, "parallel, shared");
+	n = rt_common(&rt, "parallel, shared");
+	CHECK(rt_port(&rt, 1, 0x120) == 1 && rt_port(&rt, 0, 0x120) == -1 &&
+	      rt_port(&rt, 0, 0x121) == 2 && rt_port(&rt, 1, 0x121) == -1 &&
+	      rt.set.nroutes == n + 2,
+	      "a PID two ports share: 120h on rs1 %d, rs0 %d; 121h on rs0 %d, "
+	      "rs1 %d; %d routes", rt_port(&rt, 1, 0x120),
+	      rt_port(&rt, 0, 0x120), rt_port(&rt, 0, 0x121),
+	      rt_port(&rt, 1, 0x121), rt.set.nroutes);
+	rt_done(&rt);
+	report("routes: two links between two switches", before);
+}
+
+/*
+ * What is no part of the fabric that is routed: a link that is down or
+ * that one end does not agree on, and a switch that is not this FM's, is
+ * incomplete, has no PID or that no tree reaches. Two switches that are
+ * each on an endpoint and are linked are in one tree, that of the lower Id.
+ */
+static void test_route_graph(void)
+{
+	int before = failures;
+	struct fmd_route_result res;
+	struct fmd_port *p;
+	struct rt rt;
+
+	for (int how = 0; how < 5; how++) {
+		static const char *const what[] = {
+			"a link down", "a link one end does not agree on",
+			"a switch of another FM", "an incomplete switch",
+			"a switch with no PID",
+		};
+
+		rt_line(&rt, 3);
+		p = fmd_switch_find_port(rt.sw[2], 1);
+		switch (how) {
+		case 0:
+			p->link_status = FMD_LINK_DOWN;
+			break;
+		case 1:
+			p->lp.far_port = 3;
+			break;
+		case 2:
+			rt.sw[2]->pbr.owner = FMD_PBR_OTHER;
+			break;
+		case 3:
+			rt.sw[2]->pbr.incomplete = true;
+			break;
+		case 4:
+			rt.sw[2]->pbr.id.pid = FMD_PID_NONE;
+			break;
+		}
+		rt_sound(&rt, what[how]);
+		CHECK(rt.set.nnodes == 2 && !fmd_route_node(&rt.set, rt.sw[2]) &&
+		      rt_port(&rt, 0, RT_SW_PID(2)) == -1 &&
+		      rt_port(&rt, 1, RT_EDGE_PID(2)) == -1 &&
+		      rt_port(&rt, 1, RT_FPORT_PID(2, 1)) == -1 &&
+		      rt_port(&rt, 2, RT_FPORT_PID(1, 2)) == -1 &&
+		      rt_port(&rt, 2, RT_SW_PID(0)) == -1 &&
+		      rt_port(&rt, 2, RT_EDGE_PID(2)) == -1 &&
+		      rt_uses(&rt, 1, 2) == 0 &&
+		      rt_port(&rt, 0, RT_SW_PID(1)) == 2 &&
+		      rt_port(&rt, 1, RT_FM_PID) == 1,
+		      "%s: %d switches routed, %d routes out port 2 of rs1",
+		      what[how], rt.set.nnodes, rt_uses(&rt, 1, 2));
+		/* a route of a switch that is not routed is not looked at */
+		CHECK(!fmd_route_put(&rt.set, rt.sw[2], RT_SW_PID(0), 9) &&
+		      rt_check(&rt, &res) == 0, "%s: a route of rs2 is checked",
+		      what[how]);
+		rt_done(&rt);
+	}
+
+	/* rs1 on an endpoint as well: still behind rs0 */
+	rt_line(&rt, 3);
+	rt.sw[1]->pbr.parent[0] = '\0';
+	rt_sound(&rt, "two switches on endpoints");
+	rt_common(&rt, "two switches on endpoints");
+	CHECK(rt.set.nnodes == 3 && rt_behind(&rt, 1, 0, 1, 2, 1) &&
+	      rt_port(&rt, 1, RT_FM_PID) == 1, "two switches on endpoints");
+	rt_done(&rt);
+
+	/* no switch on an endpoint: nothing to start a tree from */
+	rt_line(&rt, 2);
+	snprintf(rt.sw[0]->pbr.parent, sizeof(rt.sw[0]->pbr.parent), "rs9");
+	CHECK(rt_compute(&rt) == 0 && rt.set.nnodes == 0 &&
+	      rt.set.nroutes == 0 && rt_check(&rt, &res) == 0,
+	      "no switch on an endpoint: %d switches, %d routes",
+	      rt.set.nnodes, rt.set.nroutes);
+	rt_done(&rt);
+
+	/* a fabric of one switch: its edge ports */
+	rt_fabric(&rt, 1);
+	rt_sound(&rt, "one switch");
+	CHECK(rt.set.nnodes == 1 && rt.set.nroutes == 2 &&
+	      rt_port(&rt, 0, RT_EDGE_PID(0)) == 8 &&
+	      rt_port(&rt, 0, RT_HOST_PID) == 0, "one switch: %d routes",
+	      rt.set.nroutes);
+	/* which it has to send out, with no other switch to ask it to */
+	rt_del(&rt, 0, RT_EDGE_PID(0));
+	CHECK(rt_check(&rt, &res) == FMD_ROUTE_UNREACHABLE &&
+	      res.sw == rt.sw[0] && res.pid == RT_EDGE_PID(0),
+	      "one switch with no route for its edge PID: fault %d for %03xh",
+	      res.fault, res.pid);
+	rt_done(&rt);
+
+	/*
+	 * Two switches, each on an endpoint of its own, and no link between
+	 * them: two trees. Neither has a route for what is in the other.
+	 */
+	rt_fabric(&rt, 2);
+	rt.sw[1]->pbr.parent[0] = '\0';
+	rt_sound(&rt, "two trees");
+	CHECK(rt.set.nnodes == 2 && rt.set.nroutes == 3 &&
+	      fmd_route_node(&rt.set, rt.sw[1]) &&
+	      !fmd_route_node(&rt.set, rt.sw[1])->parent &&
+	      rt_port(&rt, 0, RT_SW_PID(1)) == -1 &&
+	      rt_port(&rt, 0, RT_EDGE_PID(1)) == -1 &&
+	      rt_port(&rt, 1, RT_SW_PID(0)) == -1 &&
+	      rt_port(&rt, 1, RT_EDGE_PID(0)) == -1 &&
+	      rt_port(&rt, 1, RT_HOST_PID) == -1 &&
+	      rt_port(&rt, 1, RT_FM_PID) == -1 &&
+	      rt_port(&rt, 0, RT_EDGE_PID(0)) == 8 &&
+	      rt_port(&rt, 0, RT_HOST_PID) == 0 &&
+	      rt_port(&rt, 1, RT_EDGE_PID(1)) == 8,
+	      "two trees: %d switches, %d routes; rs0 routes rs1 out %d, rs1 "
+	      "rs0 out %d and its host out %d", rt.set.nnodes, rt.set.nroutes,
+	      rt_port(&rt, 0, RT_SW_PID(1)), rt_port(&rt, 1, RT_SW_PID(0)),
+	      rt_port(&rt, 1, RT_HOST_PID));
+	rt_done(&rt);
+
+	/* an FM with no PID has no routes to it */
+	rt_line(&rt, 2);
+	CHECK(fmd_route_compute(&rt.ctx->topology, FMD_PID_NONE, &rt.set) == 0 &&
+	      rt_port(&rt, 1, RT_FM_PID) == -1 &&
+	      rt_port(&rt, 1, FMD_PID_NONE) == -1 &&
+	      fmd_route_check(&rt.ctx->topology, FMD_PID_NONE, &rt.set,
+			      NULL) == 0, "an FM with no PID");
+	rt_done(&rt);
+
+	/*
+	 * one PID for two switches: neither is routed to, the rest is; and
+	 * one for an edge port and a Fabric Port
+	 */
+	rt_line(&rt, 3);
+	rt.sw[2]->pbr.id.pid = RT_SW_PID(1);
+	rt.sw[2]->pbr.targets[0].pid = RT_FPORT_PID(0, 2);
+	CHECK(rt_compute(&rt) == 0 && rt.set.conflicts == 2 &&
+	      rt_port(&rt, 0, RT_SW_PID(1)) == -1 &&
+	      rt_port(&rt, 2, RT_SW_PID(1)) == -1 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(0, 2)) == -1 &&
+	      rt_port(&rt, 2, RT_FPORT_PID(0, 2)) == -1 &&
+	      rt_port(&rt, 2, RT_SW_PID(0)) == 1 &&
+	      rt_port(&rt, 0, RT_EDGE_PID(1)) == 2 &&
+	      rt_check(&rt, &res) == 0,
+	      "PIDs in conflict: %d, routes %d %d %d %d", rt.set.conflicts,
+	      rt_port(&rt, 0, RT_SW_PID(1)), rt_port(&rt, 2, RT_SW_PID(1)),
+	      rt_port(&rt, 1, RT_FPORT_PID(0, 2)),
+	      rt_port(&rt, 2, RT_FPORT_PID(0, 2)));
+	rt_done(&rt);
+
+	report("routes: the switches and links that are routed", before);
+}
+
+/*
+ * The checker on sets it did not make: each of its findings, on a set that
+ * is sound but for that.
+ */
+static void test_route_check(void)
+{
+	int before = failures, rc;
+	struct fmd_route_result res;
+	struct rt rt;
+
+	/* put, find, change; and two routes of one switch for one PID */
+	rt_fabric(&rt, 2);
+	CHECK(!fmd_route_find(&rt.set, rt.sw[0], 0x123) &&
+	      !fmd_route_put(&rt.set, rt.sw[0], 0x123, 7) &&
+	      !fmd_route_put(&rt.set, rt.sw[1], 0x123, 9) &&
+	      rt_port(&rt, 0, 0x123) == 7 && rt_port(&rt, 1, 0x123) == 9 &&
+	      !fmd_route_put(&rt.set, rt.sw[0], 0x123, 5) &&
+	      rt_port(&rt, 0, 0x123) == 5 && rt.set.nroutes == 2 &&
+	      rt_port(&rt, 0, 0x124) == -1, "put and find: %d routes",
+	      rt.set.nroutes);
+	rt.set.routes[1].sw = rt.sw[0];
+	CHECK(rt_check(&rt, &res) == -EINVAL && res.fault == FMD_ROUTE_OK,
+	      "two routes of a switch for a PID are checked");
+	rt_done(&rt);
+
+	/* a switch is not reached: rs1 has no route for rs3 */
+	rt_line(&rt, 4);
+	rt_compute(&rt);
+	rt_del(&rt, 1, RT_SW_PID(3));
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.fault == FMD_ROUTE_UNREACHABLE &&
+	      res.pid == RT_SW_PID(3) &&
+	      (res.sw == rt.sw[0] || res.sw == rt.sw[1]),
+	      "no route on the way: %d, %03xh from %s", rc, res.pid,
+	      rc > 0 && res.sw ? res.sw->base.id : "-");
+	/* out a port that is an end of no link */
+	CHECK(!fmd_route_put(&rt.set, rt.sw[1], RT_SW_PID(3), 8) &&
+	      rt_check(&rt, &res) == FMD_ROUTE_UNREACHABLE &&
+	      res.pid == RT_SW_PID(3), "a route out an edge port");
+	CHECK(!fmd_route_put(&rt.set, rt.sw[1], RT_SW_PID(3), 2) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/* an edge PID that its switch does not send out its port */
+	rt_del(&rt, 3, RT_EDGE_PID(3));
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.pid == RT_EDGE_PID(3),
+	      "an edge PID with no route on its switch: %d", rc);
+	CHECK(!fmd_route_put(&rt.set, rt.sw[3], RT_EDGE_PID(3), 8) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/* nor does rs0, which no other switch reaches it through */
+	rt_del(&rt, 0, RT_EDGE_PID(3));
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.pid == RT_EDGE_PID(3) &&
+	      res.sw == rt.sw[0], "an edge PID with no route on rs0: %d", rc);
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], RT_EDGE_PID(3), 2) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/* the FM: rs3, which nothing is behind, does not know the way back */
+	rt_del(&rt, 3, RT_FM_PID);
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.pid == RT_FM_PID &&
+	      res.sw == rt.sw[3], "the FM not reached: %d", rc);
+	CHECK(!fmd_route_put(&rt.set, rt.sw[3], RT_FM_PID, 1) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/* the PID of a Fabric Port that the far end does not send it */
+	rt_del(&rt, 2, RT_FPORT_PID(1, 2));
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.pid == RT_FPORT_PID(1, 2),
+	      "a Fabric Port not reached from its far end: %d", rc);
+	CHECK(!fmd_route_put(&rt.set, rt.sw[2], RT_FPORT_PID(1, 2), 1) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/*
+	 * That one rs3 sends through rs2 as well. The PID of port 2 of rs2
+	 * is routed by the far end of that port alone, rs3: it is that
+	 * switch which has to reach it
+	 */
+	CHECK(rt_port(&rt, 0, RT_FPORT_PID(2, 2)) == -1 &&
+	      rt_port(&rt, 1, RT_FPORT_PID(2, 2)) == -1 &&
+	      rt_port(&rt, 2, RT_FPORT_PID(2, 2)) == -1 &&
+	      rt_port(&rt, 3, RT_FPORT_PID(2, 2)) == 1,
+	      "the PID of port 2 of rs2 is routed out ports %d, %d, %d and %d",
+	      rt_port(&rt, 0, RT_FPORT_PID(2, 2)),
+	      rt_port(&rt, 1, RT_FPORT_PID(2, 2)),
+	      rt_port(&rt, 2, RT_FPORT_PID(2, 2)),
+	      rt_port(&rt, 3, RT_FPORT_PID(2, 2)));
+	rt_del(&rt, 3, RT_FPORT_PID(2, 2));
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.fault == FMD_ROUTE_UNREACHABLE &&
+	      res.pid == RT_FPORT_PID(2, 2) && res.sw == rt.sw[3],
+	      "a Fabric Port with no route at its far end: %d, %03xh from %s",
+	      rc, res.pid, rc > 0 && res.sw ? res.sw->base.id : "-");
+	CHECK(!fmd_route_put(&rt.set, rt.sw[3], RT_FPORT_PID(2, 2), 1) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/* a route for FFFh, which is no PID to route */
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], FMD_PID_NONE, 2), "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == -EINVAL && res.fault == FMD_ROUTE_OK,
+	      "a route for FFFh: %d, fault %d", rc, res.fault);
+	rt_del(&rt, 0, FMD_PID_NONE);
+	CHECK(rt_check(&rt, &res) == 0, "the route taken away");
+
+	/* a loop: rs1 sends rs3's PID back to rs0 */
+	CHECK(!fmd_route_put(&rt.set, rt.sw[1], RT_SW_PID(3), 1), "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_LOOP && res.fault == FMD_ROUTE_LOOP &&
+	      res.pid == RT_SW_PID(3) &&
+	      (res.sw == rt.sw[0] || res.sw == rt.sw[1]),
+	      "a loop: %d, %03xh", rc, res.pid);
+	CHECK(!fmd_route_put(&rt.set, rt.sw[1], RT_SW_PID(3), 2) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+
+	/*
+	 * The Fabric Port rule. rs1 sends the PID of its port 2 out that
+	 * port: it would come back in by it
+	 */
+	CHECK(!fmd_route_put(&rt.set, rt.sw[1], RT_FPORT_PID(1, 2), 2), "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_FPORT && res.fault == FMD_ROUTE_FPORT &&
+	      res.sw == rt.sw[1] && res.pid == RT_FPORT_PID(1, 2) &&
+	      res.port == 2, "a Fabric Port's PID out that port: %d", rc);
+	rt_del(&rt, 1, RT_FPORT_PID(1, 2));
+	CHECK(rt_check(&rt, &res) == 0, "the route taken away");
+	/* a NULL result is not written to */
+	rt_del(&rt, 0, RT_SW_PID(1));
+	CHECK(fmd_route_check(&rt.ctx->topology, RT_FM_PID, &rt.set, NULL) ==
+	      FMD_ROUTE_UNREACHABLE, "no result asked for");
+	rt_done(&rt);
+
+	/*
+	 * In the ring, rs0 sends the PID of port 1 of rs3 (the end of the
+	 * link to rs2) straight to rs3, where it comes in by port 2
+	 */
+	rt_line(&rt, 4);
+	rt_link(&rt, 3, 2, 0, 1);
+	rt_compute(&rt);
+	rt_del(&rt, 3, RT_FPORT_PID(3, 1));
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], RT_FPORT_PID(3, 1), 1), "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_FPORT && res.sw == rt.sw[3] &&
+	      res.pid == RT_FPORT_PID(3, 1),
+	      "a Fabric Port's PID in by another port: %d at %s", rc,
+	      rc > 0 && res.sw ? res.sw->base.id : "-");
+	rt_done(&rt);
+
+	/*
+	 * A closed loop of dependencies with no loop of any one PID: three
+	 * switches in a ring, port 2 of each to port 1 of the next, and each
+	 * reaches the one before it the long way round. What comes in from
+	 * rs0 waits for the link to rs2, that for the link to rs0, that for
+	 * the link to rs1 (Section 7.7.5.1).
+	 */
+	rt_fabric(&rt, 3);
+	for (int i = 0; i < 3; i++)
+		rt_link(&rt, i, 2, (i + 1) % 3, 1);
+	for (int i = 0; i < 3; i++) {
+		int next = (i + 1) % 3, prev = (i + 2) % 3;
+
+		rc = fmd_route_put(&rt.set, rt.sw[i], RT_SW_PID(next), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_SW_PID(prev), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_EDGE_PID(next), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_EDGE_PID(prev), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_EDGE_PID(i), 8) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_HOST_PID, i ? 2 : 0) ||
+		     (i && fmd_route_put(&rt.set, rt.sw[i], RT_FM_PID, 2)) ||
+		     /* the Fabric Ports, each from its far end */
+		     fmd_route_put(&rt.set, rt.sw[i], RT_FPORT_PID(next, 1), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_FPORT_PID(prev, 2), 1);
+		CHECK(!rc, "put");
+	}
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_CYCLE && res.fault == FMD_ROUTE_CYCLE &&
+	      res.sw && res.port == 2, "a closed loop of dependencies: %d, "
+	      "port %d", rc, res.port);
+	/* rs0 reaches rs2 directly, and rs2 rs0's side out port 2: no loop */
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], RT_SW_PID(2), 1) &&
+	      !fmd_route_put(&rt.set, rt.sw[0], RT_EDGE_PID(2), 1) &&
+	      rt_check(&rt, &res) == 0, "the loop opened: fault %d for %03xh",
+	      res.fault, res.pid);
+	rt_done(&rt);
+
+	report("routes: what the checker refuses", before);
+}
+
 int main(int argc, char **argv)
 {
 	unsigned int hbr;
@@ -27192,6 +28062,13 @@ int main(int argc, char **argv)
 	test_pbr_claim_unfound();
 	test_pid_map();
 	test_pbr_pid_map();
+	test_route_line();
+	test_route_star();
+	test_route_ring();
+	test_route_k4();
+	test_route_parallel();
+	test_route_graph();
+	test_route_check();
 	test_pbr_claim_pid();
 	test_pbr_pid_conflict();
 	test_pbr_pid_map_read();
