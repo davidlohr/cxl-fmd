@@ -455,6 +455,31 @@ time, with no loop on the way. A link that is up and being taken back holds
 binds as one that is down does: a bind is refused, and nothing is sent
 (`test_pid_bind_isl_down`).
 
+A switch of its own is asked whose it is at each re-scan. In a line of
+three under `--pbr-manage`, the simulator makes another FM the primary FM
+of the second (`test_rescan_lost`): the next re-scan sends it 0700h before
+anything else, and from then on, counting every command sent, it gets
+nothing but 0001h and 0700h through six re-scans, event polls and task
+polls, a bind on it fails with nothing sent, nothing reaches the switch
+behind it, and no journal record of it is added; a PID binding under way
+on it is sent no 0002h (`test_rescan_lost_task`). On a switch reached
+along a path (`test_switch_path_task_other`), a bind task under way when
+another FM takes it is Interrupted with nothing sent, and a bind or unbind
+of another of its vPPBs sends nothing. The simulator resets the
+second (`test_rescan_reset`, `sim_reset()`): it is claimed again out the
+port with the PID it had, or with a new one when that PID is a port's by
+then, and the routes are written again; without `--pbr-manage` it is only
+observed. The one request lost is the Identify along the PID it had,
+before anything says it was reset. Two switches of its own with one PID
+(`test_rescan_pid`): the second is given another with Claim Ownership,
+Operation 02h, recorded as `pbr_update_pid`, and the DRTs are then the
+routes; with a switch of another FM's no Claim Ownership is sent, whether
+it is the second or a third that shares the PID of the two. A PID
+the simulator changes on a switch of its own is routed, and the entries for
+the PID it had made Invalid. A re-scan asks each switch after the one it
+was found behind, though each is reached by its PID along one hop and the
+topology lists it first (`test_rescan_order`).
+
 PID bindings are read and resolved, and made with Configure PID Binding.
 The simulator's own test is `test_sim_bindings`: the VCSs in Identify Switch Device and Get
 Virtual CXL Switch Info, and Get PID Binding byte by byte against Table

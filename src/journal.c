@@ -17,7 +17,9 @@
  * report back the UUID it was claimed with (Identify PBR Component, 0700h,
  * Table 8-303): no operation of Table 8-304 gives a registration up, so
  * that one was asked for, of which switch and with which PID, is kept
- * where an operator can read it, whatever became of it. So has a Set DRT
+ * where an operator can read it, whatever became of it. So has an Update
+ * PID (Claim Ownership, Operation 02h), with the PID the switch had and the
+ * one it is given. So has a Set DRT
  * (5709h), with the entries it writes and those it writes over: Get DRT
  * (5708h) gives a table back as it is, not who wrote what in it, nor what
  * an entry was before.
@@ -59,6 +61,10 @@
  *    this FM ("done"), another ("lost"), or none ("failed"). It holds
  *    nothing, and is never sent again from its record: Table 8-304 has no
  *    operation that gives a registration up.
+ *  - an Update PID (Claim Ownership, Operation 02h): the switch is asked
+ *    which PID it has (0700h), and the record ends on whether that is the
+ *    one it was to have ("done") or not ("failed"). It is never sent
+ *    again from its record.
  *  - a Set DRT: the entries it was to write are read (Get DRT, 5708h), and
  *    the record ends on whether the table has them ("done") or not
  *    ("failed"). It is never sent again from its record: what a table is
@@ -829,6 +835,29 @@ int fmd_journal_pbr_claim(struct fmd_ctx *ctx, const char *id,
 		"baseline", "pid", sw->pbr.id.pid));
 }
 
+/*
+ * Update PID is Claim Ownership as well (Table 8-304, Operation 02h): the
+ * switch is to have @assigned_pid; the baseline is the PID it had. The
+ * FM PID and UUID are not of this operation, and not recorded.
+ */
+int fmd_journal_pbr_update_pid(struct fmd_ctx *ctx, const char *id,
+			       const struct fmd_switch *sw,
+			       uint16_t assigned_pid)
+{
+	char path[128];
+
+	if (!ctx->journal)
+		return 0;
+	fmd_path_format(&sw->path, path, sizeof(path));
+	return journal_intent(ctx, id, json_pack(
+		"{s:s, s:o, s:{s:s, s:i, s:i}, s:{s:i}}",
+		"kind", "pbr_update_pid",
+		"dev", dev_json(&sw->base),
+		"scope", "path", path, "operation", 2,
+			 "assigned_pid", assigned_pid,
+		"baseline", "pid", sw->pbr.id.pid));
+}
+
 /* The entries of a DPID Routing Table: [Entry Type, Routing Target] each */
 static json_t *drt_json(const struct cxlmi_cmd_fmapi_drt_entry *e,
 			unsigned int n)
@@ -1195,6 +1224,67 @@ static void recover_pbr_claim(struct fmd_ctx *ctx, const char *id,
 }
 
 /*
+ * An Update PID whose record has no end: the switch is asked which PID it
+ * has (0700h), and the record ends on whether that is the one it was to
+ * have ("done") or not ("failed"). It is never sent again from its
+ * record: a PID that two of this FM's have is found again by discovery
+ * (fmd_pbr_pid_update()). One that is not found, or cannot be asked, is
+ * kept for the next start.
+ */
+static void recover_pbr_update_pid(struct fmd_ctx *ctx, const char *id,
+				   const json_t *rec)
+{
+	int want = get_int(json_object_get(rec, "scope"), "assigned_pid", -1);
+	struct cxlmi_cmd_identify_pbr_component_rsp now = { 0 };
+	struct fmd_component *c = find_dev(ctx, rec);
+	struct cxlmi_tunnel_info tbuf;
+	struct fmd_switch *sw;
+	int rc;
+
+	if (!c || c->type != FMD_COMPONENT_SWITCH) {
+		fmd_warn(ctx, "journal: %s: Update PID of a switch not found: "
+			 "kept for the next start", id);
+		return;
+	}
+	sw = fmd_to_switch(c);
+	/* one another FM has taken is not asked: its records are kept */
+	if (c->ep && (sw->pbr.owner != FMD_PBR_SELF || sw->pbr.unreachable)) {
+		fmd_warn(ctx, "journal: %s: Update PID of %s: it is not read "
+			 "as a PBR switch of this FM: kept for the next start",
+			 id, c->id);
+		return;
+	}
+	if (!c->ep) {
+		now = sw->pbr.id;
+	} else if (!ctx->config.pbr_probe) {
+		fmd_warn(ctx, "journal: %s: Update PID of %s: with --no-pbr it "
+			 "is not asked which PID it has: kept for the next "
+			 "start", id, c->id);
+		return;
+	} else {
+		rc = cxlmi_cmd_identify_pbr_component(c->ep,
+						      fmd_switch_tunnel(sw, &tbuf),
+						      &now);
+		if (rc) {
+			fmd_warn(ctx, "journal: %s: Update PID of %s: Identify "
+				 "PBR Component failed (%d): kept for the next "
+				 "start", id, c->id, rc);
+			return;
+		}
+	}
+	if (now.pid != want) {
+		fmd_warn(ctx, "journal: %s: Update PID of %s: it has the PID "
+			 "%03xh, not %03xh: " FMD_UPDATE_PID_FAILED, id, c->id,
+			 now.pid, want);
+		fmd_journal_end(ctx, id, FMD_UPDATE_PID_FAILED);
+		return;
+	}
+	fmd_info(ctx, "journal: %s: Update PID of %s: it has the PID %03xh: "
+		 FMD_UPDATE_PID_DONE, id, c->id, now.pid);
+	fmd_journal_end(ctx, id, FMD_UPDATE_PID_DONE);
+}
+
+/*
  * A Set DRT whose record has no end: sent or not, carried out or not. The
  * table says which: the entries are read once (Get DRT, 5708h), along the
  * switch's path as discovery found it, and the record ends on whether they
@@ -1466,6 +1556,8 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 			recover_dc(ctx, id, rec, !strcmp(kind, "dc_add"));
 		else if (!strcmp(kind, "pbr_claim"))
 			recover_pbr_claim(ctx, id, rec);
+		else if (!strcmp(kind, "pbr_update_pid"))
+			recover_pbr_update_pid(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_drt"))
 			recover_pbr_drt(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_pids"))

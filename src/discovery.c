@@ -3457,7 +3457,7 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	char (*lds)[FMD_MAX_ID_LEN] = NULL, (*devs)[FMD_MAX_ID_LEN] = NULL;
 	struct fmd_fabric *root;
 	unsigned int added, removed;
-	int n = 0, nlds, ndevs;
+	int n = 0, nlds, ndevs, *depth;
 
 	if (!ctx || !ctx->cxlmi)
 		return -1;
@@ -3470,12 +3470,15 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	/* the switches there are now: new ones are discovered whole below */
 	switches = calloc(root->switch_count ? root->switch_count : 1,
 			  sizeof(*switches));
+	depth = calloc(root->switch_count ? root->switch_count : 1,
+		       sizeof(*depth));
 	/* the MLDs and MHDs there are now: new ones are read whole below */
 	nlds = ld_devices(ctx, &lds);
 	/* the memory devices there are now: new ones' health is just read */
 	ndevs = memdevs(ctx, &devs);
-	if (!switches || nlds < 0 || ndevs < 0) {
+	if (!switches || !depth || nlds < 0 || ndevs < 0) {
 		free(switches);
+		free(depth);
 		free(lds);
 		free(devs);
 		pthread_rwlock_unlock(&ctx->fabric_lock);
@@ -3493,17 +3496,27 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	fmd_dcd_retry_pending(ctx);
 
 	/*
-	 * A switch behind another after those its path goes through, which
-	 * say whether it is still there
+	 * A switch behind another after those it was found behind, one
+	 * behind the other, which its path goes through and which say
+	 * whether it is still there and whose they are now
+	 * (fmd_pbr_recheck()): one reached by its PID alone is reached
+	 * through them all the same. Then after those of shorter paths.
 	 */
+	for (int i = 0; i < n; i++)
+		depth[i] = fmd_pbr_switch_depth(ctx, switches[i]);
 	for (int i = 1; i < n; i++) {
 		struct fmd_switch *sw = switches[i];
-		int j = i;
+		int d = depth[i], j = i;
 
-		for (; j && fmd_path_len(&switches[j - 1]->path) >
-			    fmd_path_len(&sw->path); j--)
+		for (; j && (depth[j - 1] > d ||
+			     (depth[j - 1] == d &&
+			      fmd_path_len(&switches[j - 1]->path) >
+			      fmd_path_len(&sw->path))); j--) {
 			switches[j] = switches[j - 1];
+			depth[j] = depth[j - 1];
+		}
 		switches[j] = sw;
+		depth[j] = d;
 	}
 
 	for (int i = 0; i < n; i++) {
@@ -3512,6 +3525,21 @@ int fmd_rescan(struct fmd_ctx *ctx)
 		/* nothing along a path that no longer leads to it */
 		if (!fmd_pbr_path_check(ctx, sw))
 			continue;
+		/*
+		 * A switch of this FM's says first whose it is now, and
+		 * which PID it has: nothing more to one another FM has
+		 * taken, nor to one that was reset, before it is claimed
+		 * again
+		 */
+		switch (fmd_pbr_recheck(ctx, sw)) {
+		case 0:
+			break;
+		case 2:
+			fmd_switch_set_up(ctx, sw);
+			continue;
+		default:
+			continue;
+		}
 		if (!fmd_pbr_observe_only(sw)) {
 			discover_switch(ctx, sw);
 			continue;
@@ -3525,6 +3553,7 @@ int fmd_rescan(struct fmd_ctx *ctx)
 			fmd_switch_set_up(ctx, sw);
 	}
 	free(switches);
+	free(depth);
 
 	scan_endpoints(ctx);
 	discover_new_endpoints(ctx);
@@ -3555,6 +3584,8 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	fmd_pbr_sync(ctx);
 	assign_remote_pids(ctx);
 	fmd_pbr_pid_conflicts(ctx);
+	/* and one that two of this FM's have, the one's alone */
+	fmd_pbr_pid_update(ctx);
 
 	added = ctx->topology.added - added;
 	removed = ctx->topology.removed - removed;
@@ -3876,6 +3907,16 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 
 	if (!ctx || !sw)
 		return -EINVAL;
+	/*
+	 * A PBR switch whose primary FM is not this one, or that has none:
+	 * Bind vPPB is not a command it accepts from this FM, and what it
+	 * has is not this FM's to bind (fmd_pbr_recheck())
+	 */
+	if (fmd_pbr_observe_only(sw)) {
+		fmd_warn(ctx, "%s: not this FM's PBR switch now: nothing is "
+			 "bound", sw->base.id);
+		return -ESTALE;
+	}
 
 	/* decide on what the switch has now, not on what discovery found */
 	fmd_vcs_refresh(ctx, sw);
@@ -4075,6 +4116,12 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	default:
 		/* all other encodings are reserved */
 		return -EINVAL;
+	}
+	/* nor Unbind vPPB: see fmd_vppb_bind() */
+	if (fmd_pbr_observe_only(sw)) {
+		fmd_warn(ctx, "%s: not this FM's PBR switch now: vPPB %d is "
+			 "not unbound", sw->base.id, vppb_id);
+		return -ESTALE;
 	}
 
 	/* the last read before the command */

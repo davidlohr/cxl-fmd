@@ -916,6 +916,19 @@ void fmd_tasks_poll(struct fmd_ctx *ctx)
 					   "again when the switch is found");
 			continue;
 		}
+		/*
+		 * Nor a PBR switch that is not this FM's now (another FM
+		 * has taken it, or it was reset: fmd_pbr_recheck()):
+		 * Background Operation Status is not a command it accepts
+		 * from this FM. Interrupted, as one on a switch no longer
+		 * reached is.
+		 */
+		if (fmd_pbr_observe_only(sw)) {
+			fmd_task_interrupt(ctx, task, "The switch is not this "
+					   "Fabric Manager's now; the vPPB is "
+					   "read again if it is");
+			continue;
+		}
 
 		status = fmd_switch_bg_status(ctx, sw, task_opcode(task),
 					      &percent, &rc);

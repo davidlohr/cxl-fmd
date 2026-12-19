@@ -517,6 +517,10 @@ nothing: its switch is asked who its
 primary Fabric Manager is (Identify PBR Component), and the record ends on
 the answer.
 A claim is never sent again from its record.
+An Update PID is recorded before it is sent too; for a record left open by
+a stop the switch is asked which PID it has (Identify PBR Component), and
+the record ends on whether it is the one it was to have.
+It is never sent again from its record either.
 A Set DRT is recorded before it is sent as well, with the entry or entries
 it writes and those they replace; for a record left open by a stop the entries are
 read (Get DRT), and the record ends on whether they are those it was to
@@ -735,7 +739,46 @@ It is then not claimed until its PID is another, or
 .B cxl-fmd
 is restarted.
 Any PBR switch whose PID is found in use elsewhere, at discovery or at a
-re-scan, is named in a warning; its PID is not changed.
+re-scan, is named in a warning.
+Its PID is changed only when every other component that has it is this
+Fabric Manager's (another of its switches, a PID target of one, or the
+Fabric Manager itself), with
+.B \-\-pbr\-manage
+and an operation journal: the switch that is reached by that PID, or found
+first, keeps it, and each other switch that has it is given a free PID of
+.B \-\-pbr\-pids
+with Claim Ownership, operation Update PID ("valid only when received from
+the primary FM", Table 8-304), recorded before it is sent.
+Not the switch on an endpoint, nor one reached by that PID: the update
+would cut the path it is sent along.
+A PID shared with a component of another Fabric Manager is not changed.
+.PP
+At each re-scan a PBR switch of this Fabric Manager's is asked first who
+its primary is and which PID it has (Identify PBR Component), after the
+path to it is checked and before anything else is sent to it.
+Nothing in the specification tells a Fabric Manager that another has taken
+one of its switches, or that one was reset.
+One whose primary is another Fabric Manager now is only observed from then
+on: nothing more is written to it or sent through it (no task step, route,
+PID assignment, binding, unbind or event log clear), a bind or unbind of
+one of its vPPBs fails, a bind or unbind task on it is Interrupted, a PID
+binding step on it is not followed, and the journal records of it are kept
+as they are.
+One that has no primary Fabric Manager now, as after a reset, is claimed
+again under
+.BR \-\-pbr\-manage ,
+with the PID it had if it has none and nothing else has that PID, and is
+then read as a switch found anew; a switch behind it is reached out the
+ports until it is routed by its PID again.
+Its ports are assigned PIDs anew; the entries the routing tables have for
+the PIDs they had are left as they are.
+Without
+.B \-\-pbr\-manage
+it is only observed.
+A switch whose PID is another, while still this Fabric Manager's, is
+routed by the PID it has now, and the entries the routing tables have for
+the PID it had, where they are still the routes to it, are made Invalid
+while nothing else has that PID.
 .PP
 The PBR switches behind a switch that
 .B cxl-fmd

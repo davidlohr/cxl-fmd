@@ -657,6 +657,17 @@ int fmd_pbr_claim(struct fmd_ctx *ctx, struct fmd_switch *sw, char *id,
 				 sw->base.id, pid);
 			return 1;
 		}
+	} else if (sw->pbr.reclaim && sw->pbr.reclaim_pid != FMD_PID_NONE &&
+		   sw->pbr.reclaim_pid != ctx->config.fm_pid &&
+		   !fmd_pid_used(&map, sw->pbr.reclaim_pid)) {
+		/*
+		 * The PID it had as this FM's, which nothing else has: the
+		 * entries the DRTs have for it lead to this switch, as
+		 * cxl-fmd wrote them, and are not taken as those of another
+		 * component (pid_alloc_unrouted())
+		 */
+		pid = sw->pbr.reclaim_pid;
+		fmd_pid_use(&map, pid);
 	} else {
 		int n = pid_alloc_unrouted(ctx, &map, &pid, 1);
 
@@ -817,9 +828,12 @@ static void bindings_unread(struct fmd_switch *sw);
 /*
  * fmd_pbr_probe(), or with @assign fmd_pbr_assign(): no Identify PBR
  * Component before the claim then, of a switch that said in this pass
- * that it has no PID and no primary FM
+ * that it has no PID and no primary FM. With @first, the answer to
+ * Identify PBR Component that was just read (fmd_pbr_recheck()), which is
+ * not asked for again.
  */
-static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
+static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign,
+		     const struct cxlmi_cmd_identify_pbr_component_rsp *first)
 {
 	struct cxlmi_cmd_fmapi_identify_sw_device_rsp swid = sw->sw_identify;
 	bool known = sw->pbr.owner != FMD_PBR_NOT;
@@ -827,6 +841,13 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 	struct fmd_pbr_switch pbr = {
 		.claim_retry = sw->pbr.claim_retry,
 		.pid_conflict = sw->pbr.pid_conflict,
+		/* the PID it had as this FM's, until it is claimed again */
+		.reclaim_pid = sw->pbr.reclaim_pid,
+		.reclaim = sw->pbr.reclaim,
+		.reset = sw->pbr.reset,
+		.pid_was = sw->pbr.pid_was,
+		.pid_moved = sw->pbr.pid_moved,
+		.update_retry = sw->pbr.update_retry,
 		/* where it was found (fmd_pbr_sync()) */
 		.parent_port = sw->pbr.parent_port,
 		.reach_retry = sw->pbr.reach_retry,
@@ -872,9 +893,16 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign)
 
 again:
 	errno = 0;	/* see fmd_probe_result() */
-	rc = cxlmi_cmd_identify_pbr_component(sw->base.ep,
-					      fmd_switch_tunnel(sw, &tbuf),
-					      &pbr.id);
+	if (first) {
+		pbr.id = *first;
+		first = NULL;
+		rc = 0;
+	} else {
+		rc = cxlmi_cmd_identify_pbr_component(sw->base.ep,
+						      fmd_switch_tunnel(sw,
+									&tbuf),
+						      &pbr.id);
+	}
 	switch (fmd_probe_result(rc)) {
 	case FMD_PROBE_OK:
 		break;
@@ -1035,6 +1063,9 @@ claim:
 		break;
 	}
 
+	/* claimed again, or another's: the PID it had is nothing to it now */
+	if (pbr.owner != FMD_PBR_UNOWNED)
+		pbr.reclaim = false;
 	/* nothing that was read of it as its primary FM is of it now */
 	if (pbr.owner != FMD_PBR_SELF || pbr.incomplete) {
 		fmd_pbr_switch_unread(&pbr);
@@ -1048,14 +1079,14 @@ claim:
 
 int fmd_pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
-	return pbr_probe(ctx, sw, false);
+	return pbr_probe(ctx, sw, false, NULL);
 }
 
 int fmd_pbr_assign(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	if (!sw->pbr.assign_due)
 		return 1;
-	return pbr_probe(ctx, sw, true);
+	return pbr_probe(ctx, sw, true, NULL);
 }
 
 /* The first 16 bytes of the Identify Output Payload @ident was read from */
@@ -1845,6 +1876,8 @@ static void crawl_by_pid(struct fmd_ctx *ctx, struct fmd_switch *x)
 	}
 	fmd_retry_reset(&x->pbr.reach_retry);
 	fmd_switch_reached(ctx, x, x->base.ep, &path, 0);
+	/* routed to by its PID again, after a reset: fmd_pbr_recheck() */
+	x->pbr.reset = false;
 	if (x->pbr.state < FMD_PBR_STATE_ROUTED)
 		x->pbr.state = FMD_PBR_STATE_ROUTED;
 	fmd_path_format(&path, text, sizeof(text));
@@ -3526,6 +3559,21 @@ static bool sync_stale_ours(struct fmd_ctx *ctx, uint16_t pid)
 }
 
 /*
+ * Whether @pid, which a switch of this FM's had before it was given
+ * another, is had by nothing now: no switch, port, FM, binding or claim
+ * that is known (fmd_pbr_pid_map())
+ */
+static bool pid_left(struct fmd_ctx *ctx, uint16_t pid)
+{
+	struct fmd_pid_map map;
+
+	if (pid == FMD_PID_NONE || pid == ctx->config.fm_pid)
+		return false;
+	fmd_pbr_pid_map(ctx, &map, NULL);
+	return !fmd_pid_used(&map, pid);
+}
+
+/*
  * Whether an answer of @sw along its path takes its entry for @pid: the
  * PID of the FM, or of the switch on the FM's endpoint, which carries out
  * the hop by PID to @sw (a response goes back to where the request came
@@ -3614,7 +3662,8 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	struct fmd_drt_wrote *wrote = NULL;
 	struct sync_entry *ent = NULL;
 	struct fmd_route_result res;
-	int nent = 0, ndrt = 0, ret = 1, rc, cmd_rc;
+	int nent = 0, nmax, ndrt = 0, ret = 1, rc, cmd_rc;
+	struct fmd_component *comp;
 	uint8_t *drt = NULL;
 	bool kept = false, mute = false;
 
@@ -3622,6 +3671,9 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		nent += pass->want.routes[i].sw == sw;
 	for (int i = 0; i < pass->linked.nroutes; i++)
 		nent += pass->linked.routes[i].sw == sw;
+	/* and one for the PID each switch had (pid_was) */
+	nent += (int)ctx->topology.root->switch_count;
+	nmax = nent;
 	ent = calloc((size_t)nent + 1, sizeof(*ent));
 	drt = calloc((size_t)sw->pbr.ntables + 1, sizeof(*drt));
 	/* as many as a DRT has: "A DRT has 4096 entries" (Section 7.7.6.3) */
@@ -3661,6 +3713,27 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		     !(pass->breaking && sync_answers(ctx, sw, r->pid))))
 			continue;
 		ent[nent].pid = r->pid;
+		ent[nent].want = r->port;
+		ent[nent].ours = true;
+		ent[nent++].clear = true;
+	}
+	/*
+	 * And the PID that a switch of this FM's had before it was given
+	 * another (pid_was): its entry, where it is still the route to that
+	 * switch, leads to no one now. Made Invalid as well while nothing
+	 * else has that PID.
+	 */
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *x = fmd_to_switch(comp);
+		const struct fmd_pid_route *r;
+
+		if (!x->pbr.pid_moved || x->pbr.owner != FMD_PBR_SELF ||
+		    nent >= nmax || !pid_left(ctx, x->pbr.pid_was))
+			continue;
+		r = fmd_route_find(&pass->want, sw, x->pbr.id.pid);
+		if (!r || fmd_route_find(&pass->want, sw, x->pbr.pid_was))
+			continue;
+		ent[nent].pid = x->pbr.pid_was;
 		ent[nent].want = r->port;
 		ent[nent].ours = true;
 		ent[nent++].clear = true;
@@ -4111,6 +4184,13 @@ static void drt_sync_all(struct fmd_ctx *ctx)
 	 */
 	ctx->pbr.drt_quiet = k == n && done && n == pass->want.nnodes &&
 			     ctx->pbr.drt_sets == sets && !pass->breaking;
+	/* nothing left of a PID a switch had: see drt_sync() */
+	if (ctx->pbr.drt_quiet) {
+		struct fmd_component *comp;
+
+		fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH)
+			fmd_to_switch(comp)->pbr.pid_moved = false;
+	}
 	/* of a break, each switch reached has nothing left to make Invalid */
 	ctx->pbr.isl_broken = pass->breaking && k == n && done &&
 			      ctx->pbr.drt_sets == sets;
@@ -4142,9 +4222,14 @@ static void crawl_reach(struct fmd_ctx *ctx, struct fmd_switch *x)
 		crawl_by_pid(ctx, x);
 }
 
-bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw)
+/*
+ * fmd_pbr_path_check(); with @by_pid false the path of the PID of @sw is
+ * not asked, and the switch is reached out the port it was found behind
+ * if it is not on an endpoint of its own
+ */
+static bool path_check(struct fmd_ctx *ctx, struct fmd_switch *sw, bool by_pid)
 {
-	const struct fmd_switch *root = NULL, *via;
+	const struct fmd_switch *root = NULL, *via, *up;
 	struct cxlmi_cmd_identify_rsp ident;
 	const struct fmd_port *port = NULL;
 	struct fmd_component *comp;
@@ -4152,7 +4237,7 @@ bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	char text[64], was[64];
 	const char *why;
 	uint8_t id[16];
-	int cmd_rc;
+	int cmd_rc, n = 0;
 
 	if (!fmd_path_len(&sw->path))
 		return true;
@@ -4175,11 +4260,42 @@ bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		goto unreachable;
 	}
 	/*
+	 * Nothing through a switch that is not this FM's, which the switches
+	 * it was found behind, one behind the other, are each said to be
+	 * before it at a re-scan (fmd_pbr_recheck()): "All other commands
+	 * shall fail" there (Section 7.7.12.2 step 1), and its DRTs are its
+	 * primary FM's to write
+	 */
+	/*
+	 * One that was reset routes nothing it is known to: what is behind
+	 * it is reached out the ports, until it is routed by its PID again
+	 * (crawl_by_pid())
+	 */
+	for (up = via; up && n < ctx->topology.root->switch_count; n++) {
+		sw->pbr.reset |= up->pbr.reset;
+		up = up->pbr.parent[0] ?
+		     fmd_topology_find_switch(&ctx->topology,
+					      up->pbr.parent) : NULL;
+	}
+	if (sw->pbr.reset)
+		by_pid = false;
+	for (up = via, n = 0; up && n < ctx->topology.root->switch_count;
+	     n++) {
+		if (up->pbr.owner != FMD_PBR_SELF) {
+			why = "it is reached through a switch that is not this "
+			      "FM's";
+			goto unreachable;
+		}
+		up = up->pbr.parent[0] ?
+		     fmd_topology_find_switch(&ctx->topology,
+					      up->pbr.parent) : NULL;
+	}
+	/*
 	 * By its PID, wherever the DRTs lead that PID now: what answers
 	 * there is asked who it is, as when the path was taken
 	 * (crawl_by_pid()). If it is not this switch, out the port again.
 	 */
-	if (sw->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
+	if (by_pid && sw->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
 	    fmd_path_len(&sw->path) == 1) {
 		if (!crawl_identify(ctx, sw->base.ep, &sw->path, id, &ident,
 				    &cmd_rc))
@@ -4224,6 +4340,105 @@ unreachable:
 			 sw->pbr.parent, was, why);
 	sw->pbr.unreachable = true;
 	return false;
+}
+
+bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	return path_check(ctx, sw, true);
+}
+
+int fmd_pbr_switch_depth(struct fmd_ctx *ctx, const struct fmd_switch *sw)
+{
+	return switch_depth(ctx, sw);
+}
+
+/* @sw, this FM's, had the PID @was before the one it has: see pid_was */
+static void pid_moved(struct fmd_switch *sw, uint16_t was)
+{
+	if (was == FMD_PID_NONE || was == sw->pbr.id.pid)
+		return;
+	sw->pbr.pid_was = was;
+	sw->pbr.pid_moved = true;
+}
+
+/* Whether @sw is this FM's by the answer @id to Identify PBR Component */
+static bool pbr_id_ours(const struct fmd_ctx *ctx,
+			const struct cxlmi_cmd_identify_pbr_component_rsp *id)
+{
+	/* FFFh "indicates no primary FM is registered" (Table 8-303) */
+	return id->primary_fm_pid != FMD_PID_NONE && ctx->pbr.fm_uuid_valid &&
+	       !memcmp(id->primary_fm_uuid, ctx->pbr.fm_uuid,
+		       sizeof(ctx->pbr.fm_uuid));
+}
+
+int fmd_pbr_recheck(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	struct cxlmi_cmd_identify_pbr_component_rsp id = { 0 };
+	uint16_t was = sw->pbr.id.pid;
+	struct cxlmi_tunnel_info tbuf;
+	int rc;
+
+	if (!ctx->config.pbr_probe || !sw->base.ep ||
+	    sw->pbr.owner != FMD_PBR_SELF || sw->pbr.refused)
+		return 0;
+	errno = 0;	/* see fmd_probe_result() */
+	rc = cxlmi_cmd_identify_pbr_component(sw->base.ep,
+					      fmd_switch_tunnel(sw, &tbuf),
+					      &id);
+	switch (fmd_probe_result(rc)) {
+	case FMD_PROBE_OK:
+		break;
+	case FMD_PROBE_TRANSIENT:
+		fmd_warn(ctx, "%s: Identify PBR Component failed for now (%d): "
+			 "it is not read again in this re-scan", sw->base.id,
+			 rc);
+		return -EAGAIN;
+	case FMD_PROBE_ABSENT:
+		/* "MP = Mandatory for PBR Components" (Table 8-215) */
+		fmd_dbg(ctx, "%s: a PBR switch does not answer Identify PBR "
+			"Component (%d): kept as it was", sw->base.id, rc);
+		return 0;
+	}
+
+	if (pbr_id_ours(ctx, &id)) {
+		sw->pbr.id = id;
+		/* what it says now is what it has, a PID an update gave too */
+		sw->pbr.claim_made = false;
+		if (id.pid == was)
+			return 0;
+		fmd_info(ctx, "%s: its PID is %03xh now, not %03xh: it is "
+			 "routed by that PID", sw->base.id, id.pid, was);
+		fmd_retry_reset(&sw->pbr.reach_retry);
+		pid_moved(sw, was);
+		/* not by the PID it had, which leads elsewhere or nowhere */
+		if (fmd_path_len(&sw->path) == 1 &&
+		    sw->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
+		    sw->path.hop[0].id == was && !path_check(ctx, sw, false))
+			return 1;
+		return 0;
+	}
+	/*
+	 * Nothing tells an FM that a switch of its own was reset, or taken
+	 * by another FM: what the switch says now is what it is. One with
+	 * no primary FM was reset, as far as cxl-fmd can tell, and is
+	 * claimed again with the PID it had if that is free: the routes the
+	 * fabric has for that PID lead to it.
+	 */
+	if (id.primary_fm_pid == FMD_PID_NONE) {
+		fmd_warn(ctx, "%s: it was this FM's, and has no primary FM now "
+			 "(PID %03xh), as after a reset: %s", sw->base.id,
+			 id.pid, ctx->config.pbr_manage ?
+			 "claimed again, with the PID it had if that is free" :
+			 "only observed");
+		sw->pbr.reclaim = true;
+		sw->pbr.reclaim_pid = was;
+		sw->pbr.reset = true;
+	}
+	/* another FM's: said by fmd_pbr_probe(), which takes it as such */
+	rc = pbr_probe(ctx, sw, false, &id);
+	if (rc < 0)
+		return rc;
+	return rc ? 1 : 2;
 }
 
 /* The switches the path of the other goes through first */
@@ -4598,3 +4813,258 @@ out:
 	return ctx->pbr.pass_added;
 }
 
+
+/*
+ * A PID two of this FM's have: fmd_pbr_pid_update()
+ */
+
+/* Whether @pid is that of a PID target of a switch of this FM's */
+static bool pid_of_own_target(struct fmd_ctx *ctx, uint16_t pid)
+{
+	struct fmd_component *comp;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (sw->pbr.owner != FMD_PBR_SELF || !sw->pbr.targets_valid)
+			continue;
+		for (int i = 0; i < sw->pbr.ntargets; i++) {
+			if (sw->pbr.targets[i].pid == pid)
+				return true;
+		}
+	}
+	return false;
+}
+
+/* Whether the Link Partner ID @id names a switch of this FM's */
+static bool link_id_ours(struct fmd_ctx *ctx, const uint8_t id[16])
+{
+	const struct fmd_switch *sw = switch_by_link_id(ctx, id);
+
+	return sw && sw->pbr.owner == FMD_PBR_SELF;
+}
+
+/*
+ * The PIDs that something has that is not known to be this FM's, @x but:
+ * a switch that is not this FM's, and the FMs it names; the secondary FM
+ * of a switch of this FM's; what a port received from a link partner that
+ * is not a switch of this FM's; and a claim whose switch is not in the
+ * topology. Not what a vPPB is bound to, which is the PID of what it is
+ * bound to.
+ */
+static void pid_map_foreign(struct fmd_ctx *ctx, struct fmd_pid_map *map,
+			    const struct fmd_switch *x)
+{
+	struct fmd_component *comp, *child;
+
+	memset(map, 0, sizeof(*map));
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (sw->pbr.owner == FMD_PBR_NOT)
+			continue;
+		if (sw->pbr.owner != FMD_PBR_SELF) {
+			pid_map_switch(map, sw, true, false, x);
+			continue;
+		}
+		fmd_pid_use(map, sw->pbr.id.secondary_fm_pid);
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
+			const struct fmd_link_partner *lp =
+				&fmd_to_port(child)->lp;
+
+			if (lp->valid && !link_id_names(lp->id, x) &&
+			    !link_id_ours(ctx, lp->id))
+				fmd_pid_use(map, lp->pid);
+		}
+	}
+	for (int i = 0; i < ctx->pbr.npending; i++)
+		fmd_pid_use(map, ctx->pbr.pending[i].pid);
+	/* FFFh is no PID */
+	map->used[FMD_PID_NONE / 64] &= ~(1ULL << (FMD_PID_NONE % 64));
+}
+
+/*
+ * Which of two switches of this FM's with one PID keeps it: 0 for one on
+ * an endpoint of its own, 1 for one reached by that PID, 2 for another
+ */
+static int pid_keep_rank(const struct fmd_switch *sw)
+{
+	if (!fmd_path_len(&sw->path))
+		return 0;
+	if (fmd_path_len(&sw->path) == 1 &&
+	    sw->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
+	    sw->path.hop[0].id == sw->pbr.id.pid)
+		return 1;
+	return 2;
+}
+
+/* Whether @a keeps a PID it has with @b, rather than @b */
+static bool pid_keeps(struct fmd_ctx *ctx, const struct fmd_switch *a,
+		      const struct fmd_switch *b)
+{
+	int ra = pid_keep_rank(a), rb = pid_keep_rank(b), da, db;
+
+	if (ra != rb)
+		return ra < rb;
+	da = switch_depth(ctx, a);
+	db = switch_depth(ctx, b);
+	if (da != db)
+		return da < db;
+	return strcmp(a->base.id, b->base.id) < 0;
+}
+
+/*
+ * Whether @x is to be given another PID: every other thing that has its
+ * PID is this FM's (the FM, a target of a switch of its own, or such a
+ * switch, which keeps it rather than @x), and one does
+ */
+static bool pid_update_due(struct fmd_ctx *ctx, const struct fmd_switch *x)
+{
+	uint16_t pid = x->pbr.id.pid;
+	struct fmd_component *comp;
+	struct fmd_pid_map foreign;
+	bool shared = pid == ctx->config.fm_pid || pid_of_own_target(ctx, pid);
+
+	pid_map_foreign(ctx, &foreign, x);
+	if (fmd_pid_used(&foreign, pid))
+		return false;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (sw == x || sw->pbr.owner != FMD_PBR_SELF ||
+		    sw->pbr.id.pid != pid)
+			continue;
+		if (pid_keeps(ctx, x, sw))
+			return false;
+		shared = true;
+	}
+	return shared;
+}
+
+/*
+ * Update PID of @x: its record, Claim Ownership Operation 02h, and
+ * Identify PBR Component after it. Returns 1 if it has @pid now, 0 if not.
+ */
+static int pid_update(struct fmd_ctx *ctx, struct fmd_switch *x, uint16_t pid)
+{
+	struct cxlmi_cmd_identify_pbr_component_rsp id = { 0 };
+	struct cxlmi_cmd_claim_ownership_req req = { 0 };
+	struct cxlmi_cmd_claim_ownership_rsp rsp;
+	uint16_t was = x->pbr.id.pid;
+	struct cxlmi_tunnel_info tbuf;
+	char op[FMD_TASK_ID_LEN];
+	int cmd_rc, rc;
+
+	fmd_op_id(ctx, op, sizeof(op));
+	if (fmd_journal_pbr_update_pid(ctx, op, x, pid) < 0)
+		return 0;
+	/*
+	 * Table 8-304: Operation 02h, Update PID, and the Assigned PID,
+	 * "Valid only if Operation is 00h or 02h"; the FM PID and UUID are
+	 * "Valid only if Operation is cleared to 00h or set to 01h", and
+	 * sent as zeros
+	 */
+	req.operation = 0x02;
+	req.assigned_pid = pid;
+	fmd_info(ctx, "%s: Update PID: its PID %03xh is another's of this "
+		 "FM's as well; it is given %03xh (%s)", x->base.id, was, pid,
+		 op);
+	cmd_rc = cxlmi_cmd_claim_ownership(x->base.ep,
+					   fmd_switch_tunnel(x, &tbuf), &req,
+					   &rsp);
+	/* whatever it returned: no response is no word on what it did */
+	errno = 0;
+	rc = cxlmi_cmd_identify_pbr_component(x->base.ep,
+					      fmd_switch_tunnel(x, &tbuf), &id);
+	if (rc) {
+		fmd_warn(ctx, "%s: Update PID returned %d, and Identify PBR "
+			 "Component after it %d: which PID it has is read at "
+			 "the next re-scan (%s)", x->base.id, cmd_rc, rc, op);
+		fmd_journal_end(ctx, op, FMD_UPDATE_PID_UNKNOWN);
+		/* the PID it may have now is in use until it says */
+		x->pbr.claim_pid = pid;
+		x->pbr.claim_made = true;
+		fmd_retry_failed(&x->pbr.update_retry);
+		return 0;
+	}
+	/* another FM's by now: fmd_pbr_recheck() takes it so at the next */
+	if (pbr_id_ours(ctx, &id))
+		x->pbr.id = id;
+	if (!pbr_id_ours(ctx, &id) || id.pid != pid) {
+		fmd_warn(ctx, "%s: Update PID returned %d, and it has the PID "
+			 "%03xh (%s)", x->base.id, cmd_rc, id.pid, op);
+		fmd_journal_end(ctx, op, FMD_UPDATE_PID_FAILED);
+		fmd_retry_failed(&x->pbr.update_retry);
+		return 0;
+	}
+	fmd_info(ctx, "%s: it has the PID %03xh: routed by it from now on "
+		 "(%s)", x->base.id, pid, op);
+	fmd_journal_end(ctx, op, FMD_UPDATE_PID_DONE);
+	fmd_retry_reset(&x->pbr.update_retry);
+	pid_moved(x, was);
+	/* routed by it at the next pass, whatever kept it from the last */
+	fmd_retry_reset(&x->pbr.reach_retry);
+	x->pbr.route_cond = FMD_ROUTE_COND_NONE;
+	return 1;
+}
+
+int fmd_pbr_pid_update(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp;
+	int n = 0;
+
+	/*
+	 * Not before a pass has found what it finds: the PID of a switch
+	 * not found yet is not known to be in use (assign_remote_pids())
+	 */
+	if (!ctx->config.pbr_manage || !ctx->journal || ctx->pbr.cursor.sw[0])
+		return 0;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *x = fmd_to_switch(comp);
+		struct fmd_pid_map map;
+		uint16_t pid;
+		int got;
+
+		if (!x->pbr.pid_conflict || !pbr_readable(x) ||
+		    x->pbr.id.pid == FMD_PID_NONE || claim_held(x) ||
+		    !pid_update_due(ctx, x))
+			continue;
+		/*
+		 * Not the switch on the endpoint, which every route back
+		 * uses, nor one reached by the PID: the Update would cut the
+		 * path it is sent along
+		 */
+		if (pid_keep_rank(x) < 2) {
+			if (fmd_retry_due(&x->pbr.update_retry)) {
+				fmd_warn(ctx, "%s: its PID %03xh is another's "
+					 "of this FM's as well, and it is %s: "
+					 "it keeps it", x->base.id,
+					 x->pbr.id.pid, fmd_path_len(&x->path) ?
+					 "reached by that PID" :
+					 "on an endpoint of its own");
+				fmd_retry_failed(&x->pbr.update_retry);
+			}
+			continue;
+		}
+		if (!fmd_retry_due(&x->pbr.update_retry))
+			continue;
+		fmd_pbr_pid_map(ctx, &map, x);
+		fmd_pid_use(&map, x->pbr.id.pid);
+		got = pid_alloc_unrouted(ctx, &map, &pid, 1);
+		if (got <= 0) {
+			fmd_warn(ctx, "%s: its PID %03xh is another's of this "
+				 "FM's as well, and %s", x->base.id,
+				 x->pbr.id.pid, got < 0 ?
+				 "which PIDs the DRTs route is not known for "
+				 "now: given another later" :
+				 "none of --pbr-pids is free to give it");
+			fmd_retry_failed(&x->pbr.update_retry);
+			continue;
+		}
+		n += pid_update(ctx, x, pid);
+	}
+	/* the switches that had a PID with another have it alone now */
+	if (n)
+		fmd_pbr_pid_conflicts(ctx);
+	return n;
+}

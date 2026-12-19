@@ -2682,6 +2682,17 @@ require a task to outlive a restart.
     `failed` if the switch has no primary FM. The claim is never sent
     again from its record. The record is kept for the next start if the
     switch is not found, does not answer, or is not asked (`--no-pbr`).
+  - an Update PID (Claim Ownership, Operation 02h, sent only with
+    `--pbr-manage`; a record of kind `pbr_update_pid`, with the switch,
+    its path, the Operation, the PID assigned, and the PID it had)
+    holds nothing. Its record is on the disk before it is sent, and ends
+    in the same run on what Identify PBR Component shows after it:
+    `done` if the switch has the PID assigned, `failed` if another,
+    `unknown` if it could not be read. For a record left open the
+    switch is asked which PID it has, and the record ends `done` or
+    `failed`. It is never sent again from its record, and is kept for
+    the next start if the switch is not found, does not answer, or is
+    not asked (`--no-pbr`).
   - a Set DRT (5709h, sent only with `--pbr-manage`; a record of kind
     `pbr_drt`, with the switch, its path, the DRT, the first entry, the
     entries written and those they replace, each as `[Entry Type,
@@ -3163,8 +3174,44 @@ In summary:
     `--pbr-pids` is free. Nothing in a mock topology is claimed. A PBR
     switch whose PID is found in use elsewhere, at discovery or at a
     re-scan, is named in a warning of the log, whoever its primary FM
-    is; it is not in `Oem.Cxl.PBR`, and cxl-fmd does not change the PID. Its `Oem.Cxl.PBR` and
+    is; it is not in `Oem.Cxl.PBR`. cxl-fmd changes the PID only when
+    every other component that has it is its own (another `Self`
+    switch, a PID target of one, or the FM, `--fm-pid`), with
+    `--pbr-manage` and an operation journal: the switch on an endpoint,
+    then one reached by that PID, then the one found first keeps it, and
+    each other `Self` switch that has it is given a PID of `--pbr-pids`
+    that nothing has with Claim Ownership, "02h = Update PID", "valid
+    only when received from the primary FM" (Table 8-304), sent along
+    its path and recorded first (a record of kind `pbr_update_pid`).
+    Not the switch on an endpoint, nor one reached by that PID: the
+    update would cut the path it is sent along. A PID shared with a
+    component of another FM, or with one not known to be cxl-fmd's, is
+    not changed. Its `Oem.Cxl.PBR` and
     its `Status` say whose it is (see "PBR switches").
+    At each re-scan a `Self` switch is asked first who its primary FM
+    is and which PID it has (Identify PBR Component), once the path to
+    it is checked and before anything else is sent to it: nothing in
+    the specification tells an FM that another FM has taken one of its
+    switches, or that one was reset. One whose primary FM is another
+    now is `OtherFM` and only observed from then on: nothing more is
+    written to it or sent through it (no task step, route, PID
+    assignment, PID binding or event log clear), a bind or unbind of
+    one of its vPPBs fails, a bind or unbind task on it is
+    `Interrupted`, a PID binding step on it is not followed, and the
+    journal records of it are kept as they are. One with no primary FM
+    now, as after a reset, is claimed again with `--pbr-manage`, with
+    the PID it had if it has none and nothing else has that PID (the
+    routes the fabric has for that PID lead to it), and then read as a
+    switch found anew; the switches behind it are reached out the
+    ports until each is routed by its PID again. Its ports are assigned
+    PIDs anew, and the entries the DRTs have for the PIDs they had are
+    left as they are. Without
+    `--pbr-manage` it is `Unowned` and only observed. What a reset of a
+    switch keeps is not said by the specification. A `Self` switch
+    whose PID is another is routed by the PID it has now, as any PID is,
+    and the entries the DRTs have for the PID it had, where they are
+    still the routes to it, are made Invalid while nothing else has
+    that PID.
     The PBR switches behind a `Self` switch are found: a port whose link
     is up and that received the Link Partner Info of a PBR switch
     (5702h) has it at the far end, and Identify is sent there through

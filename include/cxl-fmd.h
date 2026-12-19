@@ -949,6 +949,36 @@ struct fmd_switch {
 		 */
 		bool pid_conflict;
 		/*
+		 * It was this FM's, and a re-scan read it with no primary FM
+		 * (fmd_pbr_recheck()): the PID it had then, which a claim
+		 * gives it again if nothing else has it (reclaim set)
+		 */
+		uint16_t reclaim_pid;
+		bool reclaim;
+		/*
+		 * It, or a switch it was found behind, was read with no
+		 * primary FM where it was this FM's (fmd_pbr_recheck()), and
+		 * it has not answered by its PID since: what the DRTs on the
+		 * way have for it is not known, and it is not asked by its
+		 * PID before cxl-fmd has routed it (fmd_pbr_path_check())
+		 */
+		bool reset;
+		/*
+		 * The PID it had before it was given another while this
+		 * FM's (fmd_pbr_recheck(), fmd_pbr_pid_update()): the
+		 * entries the DRTs have for it, where they are still the
+		 * routes to this switch, are made Invalid while nothing
+		 * else has it (fmd_pbr_sync()), until a pass finds nothing
+		 * left to write
+		 */
+		uint16_t pid_was;
+		bool pid_moved;
+		/*
+		 * fmd_pbr_pid_update(): an Update PID that did not give it
+		 * the PID asked for, and when it is tried again
+		 */
+		struct fmd_retry update_retry;
+		/*
 		 * fmd_pbr_assign_pids(): a Configure PID Assignment failed
 		 * for the moment, and when the next is sent; one of several
 		 * targets was refused, and each is asked for on its own until
@@ -3212,6 +3242,20 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task);
 int fmd_journal_pbr_claim(struct fmd_ctx *ctx, const char *id,
 			  const struct fmd_switch *sw, uint16_t assigned_pid);
 /*
+ * Claim Ownership (0701h) of @sw, Operation 02h, Update PID: the switch,
+ * whose primary FM is this one, is to have @assigned_pid in place of the
+ * PID it has, about to be sent along the switch's path. It ends
+ * FMD_UPDATE_PID_DONE if Identify PBR Component (0700h) read after it
+ * shows that PID, FMD_UPDATE_PID_FAILED if it shows another, and
+ * FMD_UPDATE_PID_UNKNOWN if it could not be read.
+ */
+#define FMD_UPDATE_PID_DONE    "done"
+#define FMD_UPDATE_PID_FAILED  "failed"
+#define FMD_UPDATE_PID_UNKNOWN "unknown"
+int fmd_journal_pbr_update_pid(struct fmd_ctx *ctx, const char *id,
+			       const struct fmd_switch *sw,
+			       uint16_t assigned_pid);
+/*
  * Set DRT (5709h) of @sw, about to be sent along the switch's path: the @n
  * entries from @start of its DPID Routing Table @drt become @entries, and
  * were @replaced as last read. It ends FMD_DRT_DONE if the switch returned
@@ -3885,6 +3929,40 @@ int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
 bool fmd_pbr_path_check(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
 /*
+ * At a re-scan, before anything else is sent to @sw, a switch whose
+ * primary FM is this one (and not refused): whose it is now, and which PID
+ * it has (Identify PBR Component, 0700h, along its path). Nothing in the
+ * specification tells an FM that another has taken a switch, or that it
+ * was reset; the switch says so here.
+ *
+ *  - This FM's still: its PID is taken as it is now. A PID that changed is
+ *    routed as any other PID is (fmd_pbr_sync()), and a switch reached by
+ *    the PID it had is reached out the port it was found behind until it
+ *    is routed by the new one.
+ *  - Another FM's: only observed from then on, as one found so is
+ *    (fmd_pbr_observe_only()): nothing more is written to it, nor sent
+ *    through it, and what was read of it as its primary FM is dropped.
+ *    The records of the journal that are of it are left as they are.
+ *  - No primary FM, as after a reset: under --pbr-manage it is claimed
+ *    again (fmd_pbr_probe()), with the PID it had if it has none and
+ *    nothing else has that PID; only observed otherwise.
+ *
+ * Returns 0 if the switch is to be read as before, 1 if it is not (only
+ * observed now, or to be claimed when the pass ends), 2 if it was claimed
+ * again and is to be read as a switch found anew (fmd_switch_set_up()),
+ * and -EAGAIN if it could not say for the moment: it is not read again in
+ * this re-scan, and is kept as it was. A switch that answers 0700h
+ * Unsupported is kept as it was (0).
+ */
+int fmd_pbr_recheck(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/*
+ * How many switches @sw was found behind, one behind the other, back to
+ * a switch on an endpoint of its own (pbr.parent): 0 for that one
+ */
+int fmd_pbr_switch_depth(struct fmd_ctx *ctx, const struct fmd_switch *sw);
+
+/*
  * A switch found behind @via, out its port @port (src/discovery.c, for
  * fmd_pbr_sync()): made with @identify, which it answered along @path from
  * the endpoint of @via, asked whose it is (fmd_pbr_probe()) and added to
@@ -3932,6 +4010,26 @@ void fmd_switch_reached(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * every re-scan. Returns how many switches are marked.
  */
 int fmd_pbr_pid_conflicts(struct fmd_ctx *ctx);
+
+/*
+ * Under --pbr-manage, with a journal: a PID that a switch of this FM has
+ * and another component of this FM's has as well (fmd_pbr_pid_conflicts()):
+ * another switch of its own, a PID target of one, or the FM itself. Which
+ * of them keeps it is cxl-fmd's to tell, as each is this FM's: the switch
+ * on an endpoint, then one reached by that PID, then the one found first
+ * (fewer switches away, then the lower Id), and a target or the FM ahead
+ * of any switch. Each other switch that has it is given a PID that nothing
+ * has (--pbr-pids) with Claim Ownership, Operation 02h, Update PID ("valid
+ * only when received from the primary FM", Section 8.2.10.8.2), sent along
+ * its path, with its record (fmd_journal_pbr_update_pid()); Identify PBR
+ * Component read after it says what it has. Its routes are then written
+ * as those of any switch that has a PID with none (fmd_pbr_sync()). A PID
+ * that a component of another FM, or one not known to be this FM's, has
+ * as well is left as it is: nothing of another FM's is changed. Nor is
+ * one of the switch on the endpoint, which every route back uses, nor of
+ * a switch reached by that PID. Returns how many were given another PID.
+ */
+int fmd_pbr_pid_update(struct fmd_ctx *ctx);
 
 /*
  * Routes of a PBR fabric (src/route.c): which port each switch sends a

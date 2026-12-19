@@ -115,6 +115,12 @@
  *   Code Background Operation Status gives. Background Operation Status
  *   reports the last command that ran so, and none (all zero) before the
  *   first.
+ * - A reset of a switch (sim_reset()) leaves it as one that no FM has
+ *   managed: no PID, no primary or secondary FM, no PID on any target, no
+ *   valid entry in any DRT and no VCS bound to a PID, which is what an FM
+ *   sets of it (Sections 7.7.12.2 and 7.7.12.3). Its ports, links, VCSs
+ *   and the vPPBs that are bound to a port are as they were, and so are
+ *   its event logs. The text says nothing of what a reset keeps.
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -1737,6 +1743,37 @@ void sim_own(struct sim_fabric *sim, int sw, uint16_t pid, uint16_t fm_pid,
 	memset(s->primary_uuid, 0, sizeof(s->primary_uuid));
 	if (s->primary_pid != SIM_PID_NONE && fm_uuid)
 		memcpy(s->primary_uuid, fm_uuid, sizeof(s->primary_uuid));
+	sim_vdms(sim);
+}
+
+void sim_reset(struct sim_fabric *sim, int sw)
+{
+	struct sim_switch *s = sim_sw(sim, sw);
+
+	if (!s)
+		return;
+	s->pid = SIM_PID_NONE;
+	s->primary_pid = SIM_PID_NONE;
+	memset(s->primary_uuid, 0, sizeof(s->primary_uuid));
+	s->secondary_pid = SIM_PID_NONE;
+	memset(s->secondary_uuid, 0, sizeof(s->secondary_uuid));
+	for (int i = 0; i < s->nports; i++)
+		s->port[i].pid = SIM_PID_NONE;
+	for (int i = 0; i < s->ntargets; i++)
+		s->target[i].pid = SIM_PID_NONE;
+	memset(s->drt, 0, sizeof(s->drt));
+	for (int i = 0; i < s->nvcs; i++) {
+		struct sim_vcs *v = &s->vcs[i];
+
+		v->bound_pid = SIM_PID_NONE;
+		v->lat_base = v->bw_base = 0;
+		v->lat = v->bw = 0;
+		for (int k = 0; k < v->nvppbs; k++) {
+			if (v->vppb[k].status == 0x04)
+				memset(&v->vppb[k], 0, sizeof(v->vppb[k]));
+		}
+	}
+	memset(&s->bg, 0, sizeof(s->bg));
 	sim_vdms(sim);
 }
 

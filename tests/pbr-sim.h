@@ -433,6 +433,14 @@ void sim_link_set(struct sim_fabric *sim, int sw, uint8_t num, bool up);
 void sim_own(struct sim_fabric *sim, int sw, uint16_t pid, uint16_t fm_pid,
 	     const uint8_t *fm_uuid);
 
+/*
+ * Switch @sw is reset: no PID, no primary or secondary FM, no PID on any
+ * of its targets, no valid entry in its DRTs, and no VCS or vPPB bound to
+ * a PID; its ports, links and the rest are as they were. Its ports send
+ * a new Link Partner Info VDM, and those at the far ends of its links do.
+ */
+void sim_reset(struct sim_fabric *sim, int sw);
+
 /* The PID of port @num of switch @sw becomes @pid */
 void sim_port_pid(struct sim_fabric *sim, int sw, uint8_t num, uint16_t pid);
 
