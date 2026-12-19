@@ -117,12 +117,34 @@ void fmd_log(struct fmd_ctx *ctx, enum fmd_log_level level,
  * 8-218). Both are 2^n bytes, from 256 to 1024. A command with a list in
  * either direction is asked a part at a time so that neither is exceeded.
  *
- * A command tunnelled with Tunnel Management Command (5300h) is carried in
- * the payload of another, after 4 bytes of tunnel header and its own 12-byte
- * CCI message header (Tables 7-39 and 7-40).
+ * A tunnelled command is carried in the payload of another, after a tunnel
+ * header and its own 12-byte CCI message header (Figure 7-19). The tunnel
+ * header of a Tunnel Management Command (5300h) is 4 bytes (Table 7-39),
+ * and that of a Fabric Crawl Out (5701h) is 6 (Table 7-115).
  */
 #define FMD_CCI_MSG_MIN          256
-#define FMD_CCI_TUNNEL_OVERHEAD  16
+#define FMD_CCI_MSG_HDR          12
+#define FMD_CCI_TUNNEL_HDR       4	/* 5300h */
+#define FMD_CCI_CRAWL_OUT_HDR    6	/* 5701h */
+
+/*
+ * A PBR ID (PID) is 12 bits. "PID FFFh is reserved and is used to indicate
+ * that a transaction should be processed locally" (CXL r4.0 Section
+ * 7.7.6.5), and it is what a PID field holds when no PID is assigned
+ * (Tables 7-122 and 8-303).
+ */
+#define FMD_PID_MASK   0x0FFF
+#define FMD_PID_NONE   0x0FFF
+
+/*
+ * How many layers of tunnelling a request may have. Each hop of a path is
+ * one layer. "Components shall terminate the processing of a request that
+ * includes more than two layers of tunneling" (Fabric Crawl Out, Section
+ * 7.7.13.2), and a Multi-Headed device does so past three (Tunnel
+ * Management Command, Section 7.6.7.3.1).
+ */
+#define FMD_PBR_MAX_LAYERS 2
+#define FMD_MHD_MAX_LAYERS 3
 
 /*
  * libcxlmi copies as many list entries into a response as the device says
@@ -2525,6 +2547,82 @@ static inline bool fmd_path_equal(const struct fmd_path *a,
 		    a->hop[i].id != b->hop[i].id)
 			return false;
 	return true;
+}
+
+/*
+ * Add a hop of @type to @id after the last hop of @path. Returns 0,
+ * -E2BIG if the path has as many hops as a libcxlmi tunnel can have, or
+ * -EINVAL if @type is no hop; the path is as it was on an error.
+ */
+int fmd_path_append(struct fmd_path *path, uint8_t type, uint16_t id);
+
+/*
+ * @path as text in @buf of @n bytes, its hops in order, e.g.
+ * "PBR_PID 020h > PORT 3"; nothing for a path of no hops. A PID is in
+ * hexadecimal, as the specification writes one. Returns what snprintf()
+ * would: the length of the whole text, which is cut if @n is not more.
+ */
+int fmd_path_format(const struct fmd_path *path, char *buf, size_t n);
+
+/* Whether @hop is a Fabric Crawl Out (5701h), not a Tunnel Management
+ * Command (5300h) */
+static inline bool fmd_hop_is_pbr(const struct fmd_hop *hop)
+{
+	return hop->type == CXLMI_TUNNEL_HOP_PBR_PORT ||
+	       hop->type == CXLMI_TUNNEL_HOP_PBR_PID;
+}
+
+/* Whether a hop of @path is through a PBR fabric */
+static inline bool fmd_path_has_pbr(const struct fmd_path *path)
+{
+	int len = fmd_path_len(path);
+
+	for (int i = 0; i < len; i++)
+		if (fmd_hop_is_pbr(&path->hop[i]))
+			return true;
+	return false;
+}
+
+/*
+ * Whether a request sent along @path has no more layers of tunnelling
+ * than its target processes: FMD_PBR_MAX_LAYERS if a hop is through a PBR
+ * fabric, FMD_MHD_MAX_LAYERS if none is.
+ */
+static inline bool fmd_path_ok(const struct fmd_path *path)
+{
+	return fmd_path_len(path) <= (fmd_path_has_pbr(path) ?
+				      FMD_PBR_MAX_LAYERS : FMD_MHD_MAX_LAYERS);
+}
+
+/*
+ * How many bytes of the request payload of the command sent to the
+ * endpoint the hops of @path take, before the payload of the command sent
+ * along it: a tunnel header and a CCI message header a hop.
+ */
+static inline size_t fmd_path_overhead(const struct fmd_path *path)
+{
+	int len = fmd_path_len(path);
+	size_t n = 0;
+
+	for (int i = 0; i < len; i++)
+		n += FMD_CCI_MSG_HDR + (fmd_hop_is_pbr(&path->hop[i]) ?
+					FMD_CCI_CRAWL_OUT_HDR :
+					FMD_CCI_TUNNEL_HDR);
+	return n;
+}
+
+/*
+ * The limit of a component reached along @path through one whose own is
+ * @root_limit. What it accepts itself is not known without asking it, so
+ * it is held to the minimum, and to what the path can carry.
+ */
+static inline uint16_t fmd_path_msg_limit(size_t root_limit,
+					  const struct fmd_path *path)
+{
+	size_t overhead = fmd_path_overhead(path);
+	size_t limit = root_limit > overhead ? root_limit - overhead : 0;
+
+	return limit < FMD_CCI_MSG_MIN ? (uint16_t)limit : FMD_CCI_MSG_MIN;
 }
 
 _Static_assert(CXLMI_TUNNEL_MAX_HOPS == 8,

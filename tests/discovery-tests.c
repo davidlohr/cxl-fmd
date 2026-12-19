@@ -355,6 +355,15 @@ static void test_two_mlds(void)
 			CHECK(ld->memory_size == 4ULL << 28,
 			      "LD 1 of MLD %d: %" PRIu64 " bytes", i,
 			      ld->memory_size);
+			/*
+			 * One Tunnel Management Command (5300h) from an MLD
+			 * of 256 bytes: less the 4 bytes of its tunnel
+			 * header (Table 7-39) and a 12-byte message header
+			 */
+			CHECK(mld[i]->base.msg_limit == 256 &&
+			      ld->base.msg_limit == 240,
+			      "msg_limit of MLD %d %u, of its LD 1 %u", i,
+			      mld[i]->base.msg_limit, ld->base.msg_limit);
 		}
 	}
 
@@ -1511,6 +1520,11 @@ static void test_mld_on_switch_and_alone(void)
 		CHECK(comp->ep == sw, "the MLD is not reached through the switch");
 		CHECK(fmd_to_mld(comp)->switch_port == 5, "tunnel port %d",
 		      fmd_to_mld(comp)->switch_port);
+		/* one 5300h from a switch of 256 bytes, as an LD of an MLD */
+		CHECK(comp->parent && comp->parent->parent &&
+		      comp->parent->parent->msg_limit == 256 &&
+		      comp->msg_limit == 240,
+		      "msg_limit of the MLD on port 5 %u", comp->msg_limit);
 	}
 	CHECK(ctx->topology.root->device_count == 1, "%d devices",
 	      ctx->topology.root->device_count);
@@ -17396,8 +17410,190 @@ static void test_sysfs_char_dir(void)
 	report("sysfs directory of a character device", before);
 }
 
+/*
+ * The path helpers. A layer of tunnelling is one hop: a Tunnel Management
+ * Command (5300h) for a PORT, LD or LD_POOL hop, which puts 4 bytes (CXL
+ * r4.0 Table 7-39) and the 12-byte header of the command it carries before
+ * that command's payload, or a Fabric Crawl Out (5701h) for a PBR_PORT or
+ * PBR_PID hop, which puts 6 (Table 7-115) and the same 12. A request of
+ * more than two layers is refused by a PBR component (Section 7.7.13.2)
+ * and one of more than three by a Multi-Headed device (Section 7.6.7.3.1).
+ */
+static void test_path_helpers(void)
+{
+	static const struct {
+		struct fmd_path path;
+		int len;
+		bool has_pbr, ok;
+		size_t overhead;
+		const char *text;
+	} cases[] = {
+		{ FMD_PATH(), 0, false, true, 0, "" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }),
+		  1, false, true, 16, "PORT 3" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_LD, 1 }),
+		  1, false, true, 16, "LD 1" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_LD_POOL, 0 }),
+		  1, false, true, 16, "LD_POOL" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 5 },
+			   { CXLMI_TUNNEL_HOP_LD, 2 }),
+		  2, false, true, 32, "PORT 5 > LD 2" },
+		/* Figure 7-24, behind a switch port: three layers */
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 5 },
+			   { CXLMI_TUNNEL_HOP_LD_POOL, 0 },
+			   { CXLMI_TUNNEL_HOP_LD, 2 }),
+		  3, false, true, 48, "PORT 5 > LD_POOL > LD 2" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 5 },
+			   { CXLMI_TUNNEL_HOP_PORT, 6 },
+			   { CXLMI_TUNNEL_HOP_LD_POOL, 0 },
+			   { CXLMI_TUNNEL_HOP_LD, 2 }),
+		  4, false, false, 64, "PORT 5 > PORT 6 > LD_POOL > LD 2" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 }),
+		  1, true, true, 18, "PBR_PID 020h" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 }),
+		  1, true, true, 18, "PBR_PORT 4" },
+		/* Figure 7-56 */
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+			   { CXLMI_TUNNEL_HOP_PBR_PORT, 4 }),
+		  2, true, true, 36, "PBR_PID 020h > PBR_PORT 4" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+			   { CXLMI_TUNNEL_HOP_PORT, 3 }),
+		  2, true, true, 34, "PBR_PID 020h > PORT 3" },
+		/* a PBR hop anywhere makes it two layers at most */
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0xffe },
+			   { CXLMI_TUNNEL_HOP_PORT, 3 },
+			   { CXLMI_TUNNEL_HOP_LD, 1 }),
+		  3, true, false, 50, "PBR_PID FFEh > PORT 3 > LD 1" },
+		{ FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 },
+			   { CXLMI_TUNNEL_HOP_LD, 1 },
+			   { CXLMI_TUNNEL_HOP_PBR_PORT, 255 }),
+		  3, true, false, 50, "PORT 3 > LD 1 > PBR_PORT 255" },
+	};
+	static const struct {
+		size_t root;
+		struct fmd_path path;
+		unsigned int limit;
+	} limits[] = {
+		/* held to the minimum, which the path costs nothing of */
+		{ 256, FMD_PATH(), 256 },
+		{ 1024, FMD_PATH(), 256 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }), 240 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_LD, 0 }), 240 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_LD_POOL, 0 }), 240 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 },
+				{ CXLMI_TUNNEL_HOP_LD, 0 }), 224 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 }), 238 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PORT, 4 }), 238 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+				{ CXLMI_TUNNEL_HOP_PBR_PORT, 4 }), 220 },
+		{ 256, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+				{ CXLMI_TUNNEL_HOP_PORT, 3 }), 222 },
+		/* a root that carries more leaves the minimum whole */
+		{ 512, FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }), 256 },
+		{ 1024, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+				 { CXLMI_TUNNEL_HOP_PBR_PORT, 4 }), 256 },
+		/* 256 + 18 - 1: one byte short of it */
+		{ 273, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 }), 255 },
+		/* a root that cannot carry the headers carries nothing */
+		{ 16, FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }), 0 },
+		{ 17, FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 }), 0 },
+	};
+	struct cxlmi_tunnel_info buf;
+	struct fmd_path p = FMD_PATH(), full;
+	int before = failures;
+	char text[64];
+	int rc;
+
+	CHECK(FMD_PID_MASK == 0xfff && FMD_PID_NONE == 0xfff,
+	      "PID mask %#x, none %#x", FMD_PID_MASK, FMD_PID_NONE);
+	CHECK(FMD_PBR_MAX_LAYERS == 2 && FMD_MHD_MAX_LAYERS == 3,
+	      "layers: PBR %d, MHD %d", FMD_PBR_MAX_LAYERS, FMD_MHD_MAX_LAYERS);
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const struct fmd_path *path = &cases[i].path;
+
+		CHECK(fmd_path_len(path) == cases[i].len, "case %zu: len %d",
+		      i, fmd_path_len(path));
+		CHECK(fmd_path_has_pbr(path) == cases[i].has_pbr,
+		      "case %zu: has_pbr %d", i, fmd_path_has_pbr(path));
+		CHECK(fmd_path_ok(path) == cases[i].ok, "case %zu: ok %d", i,
+		      fmd_path_ok(path));
+		CHECK(fmd_path_overhead(path) == cases[i].overhead,
+		      "case %zu: overhead %zu, not %zu", i,
+		      fmd_path_overhead(path), cases[i].overhead);
+		memset(text, 'x', sizeof(text));
+		rc = fmd_path_format(path, text, sizeof(text));
+		CHECK(rc == (int)strlen(cases[i].text) &&
+		      !strcmp(text, cases[i].text),
+		      "case %zu: format %d \"%.63s\", not \"%s\"", i, rc, text,
+		      cases[i].text);
+	}
+
+	for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+		unsigned int got = fmd_path_msg_limit(limits[i].root,
+						      &limits[i].path);
+
+		CHECK(got == limits[i].limit, "limit %zu: %u, not %u", i, got,
+		      limits[i].limit);
+	}
+
+	/* a buffer too small: cut, ended, and the whole length returned */
+	memset(text, 'x', sizeof(text));
+	rc = fmd_path_format(&FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+				       { CXLMI_TUNNEL_HOP_PORT, 3 }), text, 10);
+	CHECK(rc == 21 && !strcmp(text, "PBR_PID 0") && text[10] == 'x',
+	      "cut: %d \"%.9s\"", rc, text);
+	rc = fmd_path_format(&FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }), NULL, 0);
+	CHECK(rc == 6, "no buffer: %d", rc);
+
+	/* append: one hop after the last, as fmd_path_tunnel() sends them */
+	rc = fmd_path_append(&p, CXLMI_TUNNEL_HOP_PBR_PID, 0x20);
+	CHECK(rc == 0 && fmd_path_len(&p) == 1 &&
+	      fmd_path_equal(&p, &FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 })),
+	      "append 1: %d, len %d", rc, fmd_path_len(&p));
+	rc = fmd_path_append(&p, CXLMI_TUNNEL_HOP_PORT, 3);
+	CHECK(rc == 0 && fmd_path_len(&p) == 2 &&
+	      fmd_path_equal(&p, &FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+					   { CXLMI_TUNNEL_HOP_PORT, 3 })),
+	      "append 2: %d, len %d", rc, fmd_path_len(&p));
+	{
+		DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 },
+				    { CXLMI_TUNNEL_HOP_PORT, 3 });
+
+		CHECK(fmd_path_tunnel(&p, &buf) == &buf &&
+		      !memcmp(&buf, &want, sizeof(buf)),
+		      "the tunnel of an appended path is not [PBR_PID 20h][PORT 3]");
+	}
+
+	/* no hop is not a hop to append */
+	full = p;
+	rc = fmd_path_append(&p, CXLMI_TUNNEL_HOP_NONE, 7);
+	CHECK(rc == -EINVAL && fmd_path_equal(&p, &full),
+	      "append of no hop: %d, len %d", rc, fmd_path_len(&p));
+
+	/* as many hops as a libcxlmi tunnel has, and no more */
+	for (int i = 2; i < CXLMI_TUNNEL_MAX_HOPS; i++) {
+		rc = fmd_path_append(&p, CXLMI_TUNNEL_HOP_PORT, (uint16_t)i);
+		CHECK(rc == 0 && fmd_path_len(&p) == i + 1,
+		      "append %d: %d, len %d", i + 1, rc, fmd_path_len(&p));
+	}
+	full = p;
+	rc = fmd_path_append(&p, CXLMI_TUNNEL_HOP_LD, 9);
+	CHECK(rc == -E2BIG && fmd_path_equal(&p, &full) &&
+	      fmd_path_len(&p) == CXLMI_TUNNEL_MAX_HOPS,
+	      "append past the last hop: %d, len %d", rc, fmd_path_len(&p));
+	CHECK(!fmd_path_ok(&p) && fmd_path_has_pbr(&p) &&
+	      fmd_path_overhead(&p) == 18 + 7 * 16,
+	      "full path: ok %d, has_pbr %d, overhead %zu", fmd_path_ok(&p),
+	      fmd_path_has_pbr(&p), fmd_path_overhead(&p));
+
+	report("path helpers: layers, overhead, message limit, append, format",
+	       before);
+}
+
 int main(void)
 {
+	test_path_helpers();
 	test_sld();
 	test_two_mlds();
 	test_mld_granularity();

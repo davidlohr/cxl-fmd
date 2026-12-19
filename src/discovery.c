@@ -148,15 +148,13 @@ uint64_t fmd_cmd_bit(uint16_t opcode)
 }
 
 /*
- * The limit of a component reached through one more tunnel than @parent.
- * What it accepts itself is not known without asking it, so it is held to
- * the minimum, and to what its parent can carry.
+ * The limit of a component reached through one more Tunnel Management
+ * Command (5300h) than @parent, whichever target of it the hop is to
  */
 static uint16_t tunnelled_msg_limit(const struct fmd_component *parent)
 {
-	size_t limit = fmd_cci_msg_limit(parent) - FMD_CCI_TUNNEL_OVERHEAD;
-
-	return limit < FMD_CCI_MSG_MIN ? limit : FMD_CCI_MSG_MIN;
+	return fmd_path_msg_limit(fmd_cci_msg_limit(parent),
+				  &FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 0 }));
 }
 
 /* A CEL entry is 4 bytes and there are 2^16 opcodes */

@@ -389,6 +389,61 @@ struct fmd_port *fmd_switch_find_port(const struct fmd_switch *sw, int port_numb
 	return NULL;
 }
 
+int fmd_path_append(struct fmd_path *path, uint8_t type, uint16_t id)
+{
+	int len = fmd_path_len(path);
+
+	if (type == CXLMI_TUNNEL_HOP_NONE)
+		return -EINVAL;
+	if (len >= CXLMI_TUNNEL_MAX_HOPS)
+		return -E2BIG;
+	path->hop[len].type = type;
+	path->hop[len].id = id;
+	return 0;
+}
+
+int fmd_path_format(const struct fmd_path *path, char *buf, size_t n)
+{
+	int len = fmd_path_len(path);
+	size_t off = 0;
+
+	if (n)
+		buf[0] = '\0';
+	for (int i = 0; i < len; i++) {
+		const struct fmd_hop *hop = &path->hop[i];
+		const char *sep = i ? " > " : "";
+		char *at = off < n ? buf + off : NULL;
+		size_t room = off < n ? n - off : 0;
+		int rc;
+
+		switch (hop->type) {
+		case CXLMI_TUNNEL_HOP_PORT:
+			rc = snprintf(at, room, "%sPORT %u", sep, hop->id);
+			break;
+		case CXLMI_TUNNEL_HOP_LD:
+			rc = snprintf(at, room, "%sLD %u", sep, hop->id);
+			break;
+		case CXLMI_TUNNEL_HOP_LD_POOL:
+			rc = snprintf(at, room, "%sLD_POOL", sep);
+			break;
+		case CXLMI_TUNNEL_HOP_PBR_PORT:
+			rc = snprintf(at, room, "%sPBR_PORT %u", sep, hop->id);
+			break;
+		case CXLMI_TUNNEL_HOP_PBR_PID:
+			rc = snprintf(at, room, "%sPBR_PID %03Xh", sep, hop->id);
+			break;
+		default:
+			rc = snprintf(at, room, "%sHOP%u %u", sep, hop->type,
+				      hop->id);
+			break;
+		}
+		if (rc < 0)
+			return rc;
+		off += (size_t)rc;
+	}
+	return (int)off;
+}
+
 struct fmd_ld *fmd_device_find_ld(const struct fmd_component *dev, int ld_id)
 {
 	struct fmd_component *child;
