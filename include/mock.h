@@ -78,6 +78,13 @@ struct fmd_mock_fabric {
 	int version;
 
 	/*
+	 * The switch the FM is on, "switch" of the file's "fm": a switch
+	 * that is reached through another is reached from this one. "" if
+	 * the file names none.
+	 */
+	char fm_switch[FMD_MAX_ID_LEN];
+
+	/*
 	 * Devices to pull out of their switch ports, in order: one each time
 	 * the daemon is sent SIGUSR1 (see fmd_mock_unplug_next()).
 	 */

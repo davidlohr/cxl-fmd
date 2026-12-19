@@ -1,0 +1,29 @@
+{
+    "_comment": [
+        "A PBR switch with no primary FM (CXL r4.0 Section 7.7.12.2)",
+        "",
+        "Identify PBR Component (0700h, Table 8-303) answers FFFh for the",
+        "switch's PID and for the PID of its primary FM: nobody has registered",
+        "with it. cxl-fmd is not its primary FM, so the switch accepts only",
+        "Identify, Get Supported Logs, Get Log, Identify PBR Component and",
+        "Claim Ownership from it: nothing is known of its ports and VCSs, and",
+        "the file gives none.",
+        "",
+        "  pbr_sw0   Unowned, no PID"
+    ],
+    "version": 1,
+    "id": "pbr_unmanaged",
+    "description": "A PBR switch nobody has registered with: only observed",
+
+    "switches": [
+        {
+            "id": "pbr_sw0",
+            "vendor_id": "0x8086",
+            "device_id": "0x0e10",
+            "serial_number": "0x5042525357303030",
+            "pbr": {
+                "owner": "none"
+            }
+        }
+    ]
+}

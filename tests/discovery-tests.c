@@ -10352,6 +10352,89 @@ static int validate_logged(struct fmd_ctx *ctx, char *buf, size_t len)
 }
 
 /*
+ * The "fm" of a mock topology is the identity of the FM: its UUID, whatever
+ * UUID the context had (the fm-uuid of a state directory), and its PID
+ * unless --fm-pid gave one. The switches of the file are described as
+ * registered with them. And a rule no file can break, as none gives a
+ * secondary FM: the PID of a switch is not that of its secondary FM
+ * either ("FMs connected to a PBR switch via an MCTP-based CCI also
+ * consume a PID", CXL r4.0 Section 7.7.6.5).
+ */
+static void test_mock_fm_identity(void)
+{
+	static const char topology[] =
+		"{\"fm\": {\"uuid\": \"6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31\","
+		" \"pid\": \"0x001\", \"switch\": \"pbr_sw0\"},"
+		" \"switches\": [{\"id\": \"pbr_sw0\", \"pbr\": {\"owner\": \"self\","
+		" \"pid\": \"0x010\", \"drts\": 2}, \"ports\": ["
+		"{\"port_number\": 0, \"type\": \"upstream\", \"link_status\": \"up\"}"
+		"]}]}";
+	static const uint8_t kept[16] = {
+		0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+		0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
+	};
+	char uuid[FMD_UUID_STR_LEN], log[2048];
+	int before = failures, invalid;
+	struct fmd_switch *sw;
+
+	for (int given = 0; given < 2; given++) {
+		char path[] = "/tmp/cxl-fmd-mock-XXXXXX";
+		struct fmd_ctx *ctx = new_ctx();
+		int fd = mkstemp(path), rc;
+
+		if (fd < 0 || write(fd, topology, strlen(topology)) !=
+			      (ssize_t)strlen(topology)) {
+			printf("FAIL  cannot write a mock topology\n");
+			exit(1);
+		}
+		close(fd);
+		if (given) {
+			/* an fm-uuid that was read, and --fm-pid 0x005 */
+			memcpy(ctx->pbr.fm_uuid, kept, sizeof(kept));
+			ctx->pbr.fm_uuid_valid = true;
+			ctx->config.fm_pid = 0x005;
+		}
+		ctx->config.mock_topology_path = strdup(path);
+		rc = ctx->config.mock_topology_path ? fmd_mock_load(ctx, path) : -1;
+		unlink(path);
+		CHECK(rc == 0, "given %d: the topology is not loaded: %d", given,
+		      rc);
+
+		fmd_uuid_format(ctx->pbr.fm_uuid, uuid, sizeof(uuid));
+		CHECK(ctx->pbr.fm_uuid_valid &&
+		      !strcmp(uuid, "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31"),
+		      "given %d: the FM UUID is %s (valid %d), not the fm's",
+		      given, uuid, ctx->pbr.fm_uuid_valid);
+		CHECK(ctx->config.fm_pid == (given ? 0x005 : 0x001),
+		      "given %d: the FM PID is %03xh", given, ctx->config.fm_pid);
+
+		sw = fmd_topology_find_switch(&ctx->topology, "pbr_sw0");
+		CHECK(sw && sw->pbr.owner == FMD_PBR_SELF &&
+		      sw->pbr.id.primary_fm_pid == 0x001 &&
+		      !memcmp(sw->pbr.id.primary_fm_uuid, ctx->pbr.fm_uuid, 16) &&
+		      sw->pbr.fm_pid_mismatch == !!given,
+		      "given %d: the switch: owner %d, primary FM %03xh, "
+		      "mismatch %d", given, sw ? (int)sw->pbr.owner : -1,
+		      sw ? sw->pbr.id.primary_fm_pid : 0,
+		      sw ? sw->pbr.fm_pid_mismatch : 0);
+		invalid = validate_logged(ctx, log, sizeof(log));
+		CHECK(invalid == 0, "given %d: %d error(s): %s", given, invalid,
+		      log);
+		if (sw && !given) {
+			sw->pbr.id.secondary_fm_pid = sw->pbr.id.pid;
+			invalid = validate_logged(ctx, log, sizeof(log));
+			CHECK(invalid == 1 && strstr(log, "pbr_sw0 has the PID "
+			      "010h, which is the PID of its secondary FM"),
+			      "a switch with the PID of its secondary FM: %d "
+			      "error(s): %s", invalid, log);
+		}
+		fmd_ctx_free(ctx);
+	}
+
+	report("mock: the fm of a topology is the identity of the FM", before);
+}
+
+/*
  * The validator's rules on bindings a real switch may report, which the mock
  * loader cannot load: a vPPB bound to an LD of a head of a Multi-Headed
  * device that presents an MLD is valid, and warned of: "The MH-MLD maps the
@@ -19668,6 +19751,7 @@ int main(void)
 	test_notification_ack();
 	test_log_ring();
 	test_mock_fabric_port();
+	test_mock_fm_identity();
 	test_overcount_switch();
 	test_overcount_mld();
 	test_mld_ld_counts();

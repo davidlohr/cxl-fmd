@@ -1,0 +1,122 @@
+{
+    "_comment": [
+        "A PBR fabric of two switches, one of them another FM's (CXL r4.0",
+        "Section 7.7.12.2)",
+        "",
+        "The FM is on pbr_sw0 and is its primary FM: Identify PBR Component",
+        "(0700h, Table 8-303) names it by the PID and UUID of \"fm\". That",
+        "switch is read as any switch is, and Identify PBR Switch (5700h,",
+        "Table 7-114) gives its 2 DRTs and 1 RGT.",
+        "",
+        "pbr_sw1 is behind Fabric Port 4 of pbr_sw0, and another FM is",
+        "registered as its primary. It accepts only Identify, Get Supported",
+        "Logs, Get Log, Identify PBR Component and Claim Ownership from this",
+        "one: nothing is known of its ports and VCSs, and the file gives none.",
+        "",
+        "  pbr_sw0   Self, PID 010h",
+        "    USP (port 0)          host, VCS 0",
+        "    Fabric Port (port 4)  pbr_sw1: OtherFM, PID 011h",
+        "    DSP (port 8)          SLD pbr_sw0_dev0, bound to vPPB 1 of VCS 0"
+    ],
+    "version": 1,
+    "id": "pbr_foreign",
+    "description": "A PBR switch of this FM, and behind it one of another FM",
+
+    "fm": {
+        "uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31",
+        "pid": "0x001",
+        "switch": "pbr_sw0"
+    },
+
+    "switches": [
+        {
+            "id": "pbr_sw0",
+            "vendor_id": "0x8086",
+            "device_id": "0x0e10",
+            "serial_number": "0x5042525357303030",
+            "max_vcs": 4,
+            "pbr": {
+                "owner": "self",
+                "pid": "0x010",
+                "drts": 2,
+                "rgts": 1,
+                "gae_support_map": "0x1",
+                "routing_modes": ["random", "congestion_avoidance"]
+            },
+
+            "ports": [
+                {
+                    "port_number": 0,
+                    "type": "upstream",
+                    "link_status": "up"
+                },
+                {
+                    "port_number": 4,
+                    "type": "fabric",
+                    "link_status": "up",
+                    "conn_dev_type": "pbr"
+                },
+                {
+                    "port_number": 8,
+                    "type": "downstream",
+                    "link_status": "up",
+                    "conn_dev_type": "sld",
+                    "supported_ld_count": 1
+                }
+            ],
+
+            "vcs": [
+                {
+                    "vcs_id": 0,
+                    "state": 1,
+                    "upstream_port_id": 0,
+                    "vppbs": [
+                        {"vppb_id": 0, "binding_status": "bound_physical_port", "bound_port_id": 0},
+                        {"vppb_id": 1, "binding_status": "bound_physical_port", "bound_port_id": 8},
+                        {"vppb_id": 2, "binding_status": "unbound"}
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "pbr_sw1",
+            "vendor_id": "0x8086",
+            "device_id": "0x0e10",
+            "serial_number": "0x5042525357303031",
+            "pbr": {
+                "owner": "other",
+                "pid": "0x011",
+                "primary_fm": {
+                    "pid": "0x002",
+                    "uuid": "d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e"
+                },
+                "reached_through": {"switch": "pbr_sw0", "port": 4}
+            }
+        }
+    ],
+
+    "devices": [
+        {
+            "id": "pbr_sw0_dev0",
+            "vendor_id": "0x144d",
+            "device_id": "0xa80a",
+            "serial_number": "0x5042523044455630",
+            "component_type": 3,
+            "parent_switch": "pbr_sw0",
+            "parent_port": 8,
+
+            "identify_memory_device": {
+                "fw_revision": "2.1.0",
+                "total_capacity_mb": 32768,
+                "persistent_capacity_mb": 32768
+            },
+
+            "health_info": {
+                "health_status": 0,
+                "media_status": 0,
+                "life_used": 2,
+                "temperature": 38
+            }
+        }
+    ]
+}

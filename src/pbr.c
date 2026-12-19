@@ -48,12 +48,11 @@ static int hex_digit(char c)
 }
 
 /*
- * The @len bytes of the file as a UUID: the 36 characters of RFC 4122
- * Section 3 (8-4-4-4-12 hexadecimal digits, of either case), and then
- * nothing, or one newline. The nil UUID (Section 4.1.7) is none: it names
- * no FM.
+ * The 36 characters of RFC 4122 Section 3 (8-4-4-4-12 hexadecimal digits,
+ * of either case), and then nothing, or one newline, as the file has it.
+ * The nil UUID (Section 4.1.7) is none: it names no FM.
  */
-static bool uuid_parse(const char *text, size_t len, uint8_t uuid[16])
+bool fmd_uuid_parse(const char *text, size_t len, uint8_t uuid[16])
 {
 	uint8_t out[16], any = 0;
 	int n = 0;
@@ -230,7 +229,7 @@ int fmd_fm_identity_load(struct fmd_ctx *ctx, const char *dir, bool create)
 		len += (size_t)n;
 	}
 	close(fd);
-	if (!uuid_parse(text, len, uuid)) {
+	if (!fmd_uuid_parse(text, len, uuid)) {
 		fmd_err(ctx, "FM UUID: %s/%s does not hold a UUID (one line, as "
 			"RFC 4122 writes one, and not the nil UUID). It is not "
 			"written again: switches may be registered to the UUID "

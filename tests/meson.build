@@ -204,6 +204,23 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
+    # A PBR fabric as it is served: whose each switch is
+    test(
+        'pbr-fabric',
+        python,
+        args: [
+            '-m', 'pytest',
+            '-v',
+            '--tb=short',
+            files('test_pbr_fabric.py'),
+        ],
+        env: {
+            'MESON_BUILD_ROOT': meson.project_build_root(),
+        },
+        timeout: 180,
+        suite: 'api',
+    )
+
     # Provisioning on the larger topologies, as an orchestrator does
     test(
         'orchestration',

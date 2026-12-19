@@ -160,6 +160,10 @@ def crawl(base):
     ("mock/event-logs.json", {"Cxl.v1_0_0.Connection", "Cxl.v1_0_0.MemoryDomain",
                               "#Cxl.ForceUnbind"}),
     ("mock/mhd-device.json", {"Cxl.v1_0_0.Connection", "Cxl.v1_0_0.MemoryDomain"}),
+    # Oem.Cxl.PBR of a PBR switch: with no primary FM, and this FM's own
+    # and another's
+    ("mock/pbr-unmanaged.json", {"Cxl.v1_0_0.Switch"}),
+    ("mock/pbr-foreign.json", {"Cxl.v1_0_0.Switch", "Cxl.v1_0_0.Connection"}),
 ])
 def test_every_oem_object_has_its_schema(cxl_fmd_executable, topology, expected):
     from conftest import _find_free_port, _wait_for_service
@@ -225,7 +229,8 @@ def test_schema_is_well_formed():
 
 
 # Oem.Cxl of a PBR switch, as tests/discovery-tests.c (test_pbr_redfish)
-# has the handler serve it: no mock topology has a PBR switch yet
+# has the handler serve it: more than the mock topologies with a PBR switch
+# (above) have, a secondary FM, an FM PID mismatch and a LastError
 OUR_UUID = "4f1d0b52-8c1e-4a7b-9d35-6e0211c85a90"
 NO_FM = {"PID": None, "UUID": None}
 PBR_SWITCHES = [

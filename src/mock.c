@@ -2080,6 +2080,284 @@ static void parse_vcs_config(struct fmd_ctx *ctx, struct fmd_switch *sw,
 }
 
 /*
+ * The Fabric Manager a PBR fabric is described to, the "fm" of the file:
+ *
+ *   "fm": { "uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31", "pid": "0x001",
+ *           "switch": "sw0" }
+ *
+ * A PBR component names the FM registered as its primary by a PID and a
+ * UUID (Identify PBR Component, CXL r4.0 Table 8-303): a switch whose
+ * "owner" is "self" names this one. "switch" is the switch the FM is on,
+ * the one every switch that is "reached_through" another is reached from.
+ * Kept while the file is read.
+ */
+static struct mock_fm {
+	bool present;
+	uint8_t uuid[16];
+	uint16_t pid;
+	const char *sw;		/* NULL if it names none */
+} mock_fm;
+
+/*
+ * "pid" of @obj: 000h to FFEh. "PID FFFh is reserved" (Section
+ * 7.7.6.5), and is what a PID field holds when no PID is assigned (Table
+ * 8-303): one that is not given is that, unless it is @required.
+ */
+static uint16_t parse_pid(json_t *obj, const char *what, bool required)
+{
+	json_t *val = json_object_get(obj, "pid");
+	char name[FMD_MAX_ID_LEN + 32];
+	uint64_t n;
+
+	if (!val) {
+		if (required)
+			load_error("%s: no pid", what);
+		return FMD_PID_NONE;
+	}
+	snprintf(name, sizeof(name), "%s: pid", what);
+	if (!json_number(val, name, false, UINT64_MAX, &n))
+		return FMD_PID_NONE;
+	if (n >= FMD_PID_NONE) {
+		load_error("%s %#llx is not a PID, 000h to FFEh: \"PID FFFh is "
+			   "reserved\" (CXL r4.0 Section 7.7.6.5)", name,
+			   (unsigned long long)n);
+		return FMD_PID_NONE;
+	}
+	return (uint16_t)n;
+}
+
+/* "uuid" of @obj, which has to have one, as RFC 4122 writes a UUID */
+static bool parse_fm_uuid(json_t *obj, const char *what, uint8_t uuid[16])
+{
+	json_t *val = json_object_get(obj, "uuid");
+	const char *str = json_string_value(val);
+
+	if (!val) {
+		load_error("%s: no uuid", what);
+		return false;
+	}
+	if (!str || strlen(str) != FMD_UUID_STR_LEN - 1 ||
+	    !fmd_uuid_parse(str, strlen(str), uuid)) {
+		load_error("%s: uuid \"%s\" is not a UUID (as RFC 4122 writes "
+			   "one, and not the nil UUID)", what, str ? str : "");
+		return false;
+	}
+	return true;
+}
+
+static void parse_fm(json_t *root)
+{
+	json_t *jfm = json_object_get(root, "fm");
+
+	memset(&mock_fm, 0, sizeof(mock_fm));
+	if (!jfm)
+		return;
+	if (!json_is_object(jfm)) {
+		load_error("fm is not an object: a fabric is described to one "
+			   "Fabric Manager");
+		return;
+	}
+	mock_fm.present = true;
+	parse_fm_uuid(jfm, "fm", mock_fm.uuid);
+	mock_fm.pid = parse_pid(jfm, "fm", true);
+	mock_fm.sw = json_str_or(jfm, "switch", NULL);
+}
+
+/* Dynamic routing modes, Identify PBR Switch byte Bh (Table 7-114) */
+static const struct {
+	const char *name;
+	uint8_t bit;
+} routing_modes[] = {
+	{ "random", 0 },
+	{ "congestion_avoidance", 1 },
+	{ "advanced_congestion_avoidance", 2 },
+	{ "vendor_specific_1", 6 },
+	{ "vendor_specific_2", 7 },
+};
+
+/* A count of one byte: Number of DRTs or of RGTs (Table 7-114) */
+static uint8_t pbr_count(json_t *obj, const char *key, uint8_t def)
+{
+	json_t *val = json_object_get(obj, key);
+	uint64_t n;
+
+	if (!val || !json_number(val, key, false, UINT8_MAX, &n))
+		return def;
+	return (uint8_t)n;
+}
+
+/* What only the primary FM of a switch is answered, and @sw has another */
+static void pbr_not_read(json_t *obj, const struct fmd_switch *sw,
+			 const char *key)
+{
+	if (json_object_get(obj, key))
+		load_error("%s: %s is of a switch this FM is the primary FM of: "
+			   "to another the switch fails every command but "
+			   "Identify, Get Supported Logs, Get Log, Identify PBR "
+			   "Component and Claim Ownership (CXL r4.0 Section "
+			   "7.7.12.2)", sw->base.id, key);
+}
+
+/*
+ * What a switch is in a PBR fabric, the "pbr" of a switch: as Identify PBR
+ * Component (0700h, Table 8-303) and, to its primary FM, Identify PBR
+ * Switch (5700h, Table 7-114) would have answered.
+ *
+ *   "pbr": { "owner": "self", "pid": "0x010",
+ *            "drts": 1, "rgts": 0, "gae_support_map": "0x0",
+ *            "routing_modes": ["random"],
+ *            "reached_through": { "switch": "sw0", "port": 4 } }
+ *   "pbr": { "owner": "other", "pid": "0x011",
+ *            "primary_fm": { "pid": "0x002", "uuid": "..." } }
+ *
+ * "owner" is "self" (the primary FM is the "fm" of the file), "other" (it
+ * is "primary_fm") or "none" (no primary FM; the default). A switch whose
+ * owner is not "self" is only observed, as fmd_pbr_probe() leaves one: the
+ * file is the result of a discovery, and nothing claims a switch. The
+ * state is the one the probe gives, too. Returns whether the switch is one
+ * that is only observed.
+ */
+static bool parse_pbr(struct fmd_ctx *ctx, json_t *jsw, struct fmd_switch *sw)
+{
+	static const char *const own_keys[] = {
+		"drts", "rgts", "gae_support_map", "routing_modes",
+	};
+	json_t *jpbr = json_object_get(jsw, "pbr");
+	struct fmd_pbr_switch *pbr = &sw->pbr;
+	const char *id = sw->base.id;
+	json_t *jfm, *jreach, *jmodes;
+	const char *owner;
+
+	if (!jpbr)
+		return false;
+	if (!json_is_object(jpbr)) {
+		load_error("%s: pbr is not an object", id);
+		return false;
+	}
+
+	owner = json_str_or(jpbr, "owner", "none");
+	if (!strcmp(owner, "self")) {
+		pbr->owner = FMD_PBR_SELF;
+	} else if (!strcmp(owner, "other")) {
+		pbr->owner = FMD_PBR_OTHER;
+	} else if (!strcmp(owner, "none")) {
+		pbr->owner = FMD_PBR_UNOWNED;
+	} else {
+		load_error("%s: owner \"%s\" is not self, other or none", id,
+			   owner);
+		pbr->owner = FMD_PBR_UNOWNED;
+	}
+
+	pbr->id.pid = parse_pid(jpbr, id, false);
+	pbr->id.primary_fm_pid = FMD_PID_NONE;
+	pbr->id.secondary_fm_pid = FMD_PID_NONE;
+	pbr->state = FMD_PBR_STATE_IDENTIFIED;
+
+	jfm = json_object_get(jpbr, "primary_fm");
+	if (jfm && pbr->owner != FMD_PBR_OTHER) {
+		load_error("%s: primary_fm is of a switch whose owner is other: "
+			   "the primary FM of one whose owner is self is the fm "
+			   "of the topology", id);
+	} else if (pbr->owner == FMD_PBR_OTHER) {
+		char what[FMD_MAX_ID_LEN + 16];
+
+		snprintf(what, sizeof(what), "%s primary_fm", id);
+		if (!json_is_object(jfm)) {
+			load_error("%s: owner is other, and it has no primary_fm",
+				   id);
+		} else {
+			pbr->id.primary_fm_pid = parse_pid(jfm, what, true);
+			if (parse_fm_uuid(jfm, what, pbr->id.primary_fm_uuid) &&
+			    mock_fm.present &&
+			    !memcmp(pbr->id.primary_fm_uuid, mock_fm.uuid,
+				    sizeof(mock_fm.uuid)))
+				load_error("%s: owner is other, and primary_fm "
+					   "has the UUID of fm: a switch is this "
+					   "FM's by that UUID (Identify PBR "
+					   "Component, CXL r4.0 Table 8-303)", id);
+		}
+	}
+
+	if (pbr->owner == FMD_PBR_SELF && !mock_fm.present) {
+		load_error("%s: owner is self, and the topology has no fm to be "
+			   "the primary FM of it", id);
+	} else if (pbr->owner == FMD_PBR_SELF) {
+		pbr->id.primary_fm_pid = mock_fm.pid;
+		memcpy(pbr->id.primary_fm_uuid, mock_fm.uuid,
+		       sizeof(mock_fm.uuid));
+		/* as fmd_pbr_probe() */
+		if (pbr->id.pid != FMD_PID_NONE)
+			pbr->state = FMD_PBR_STATE_OWNED;
+		if (ctx->config.fm_pid != FMD_PID_NONE &&
+		    mock_fm.pid != FMD_PID_NONE &&
+		    mock_fm.pid != ctx->config.fm_pid) {
+			pbr->fm_pid_mismatch = true;
+			fmd_warn(ctx, "%s: its primary FM has this FM's UUID and "
+				 "the PID %03xh, not the %03xh of --fm-pid: no "
+				 "command changes the PID of a registered FM",
+				 id, mock_fm.pid, ctx->config.fm_pid);
+		}
+
+		/* Identify PBR Switch (5700h), Table 7-114 */
+		pbr->ident.gae_support_map = json_uint_or(jpbr, "gae_support_map", 0);
+		pbr->ident.num_drts = pbr_count(jpbr, "drts", 1);
+		pbr->ident.num_rgts = pbr_count(jpbr, "rgts", 0);
+		pbr->ident_valid = true;
+
+		jmodes = json_object_get(jpbr, "routing_modes");
+		if (jmodes && !json_is_array(jmodes))
+			load_error("%s: routing_modes is not an array", id);
+		for (size_t i = 0; i < json_array_size(jmodes); i++) {
+			const char *mode = json_string_value(json_array_get(jmodes, i));
+			size_t m;
+
+			for (m = 0; m < ARRAY_SIZE(routing_modes); m++) {
+				if (mode && !strcmp(mode, routing_modes[m].name))
+					break;
+			}
+			if (m == ARRAY_SIZE(routing_modes)) {
+				load_error("%s: routing mode \"%s\" is not random, "
+					   "congestion_avoidance, "
+					   "advanced_congestion_avoidance, "
+					   "vendor_specific_1 or vendor_specific_2",
+					   id, mode ? mode : "");
+				continue;
+			}
+			pbr->ident.routing_modes_supported |=
+				(uint8_t)(1u << routing_modes[m].bit);
+		}
+	} else {
+		for (size_t i = 0; i < ARRAY_SIZE(own_keys); i++)
+			pbr_not_read(jpbr, sw, own_keys[i]);
+		/*
+		 * Its ports and VCSs are for the validator to refuse; these
+		 * two would give it some without a word
+		 */
+		pbr_not_read(jsw, sw, "physical_ports");
+		pbr_not_read(jsw, sw, "max_vcs");
+	}
+
+	/* the switch it is behind, and that switch's Fabric Port */
+	jreach = json_object_get(jpbr, "reached_through");
+	if (jreach) {
+		const char *parent = json_string_value(json_object_get(jreach, "switch"));
+		json_t *jport = json_object_get(jreach, "port");
+		uint64_t port = 0;
+
+		if (!parent || !parent[0] || !jport)
+			load_error("%s: reached_through names no switch or no "
+				   "port", id);
+		else if (json_number(jport, "reached_through port", false,
+				     UINT8_MAX, &port)) {
+			snprintf(pbr->parent, sizeof(pbr->parent), "%s", parent);
+			pbr->parent_port = (uint8_t)port;
+		}
+	}
+
+	return fmd_pbr_observe_only(sw);
+}
+
+/*
  * What a mock switch port has when the file does not say (Get Physical
  * Port State, Table 7-21): Supported CXL Modes, Supported Link Speeds
  * Vector, and for a CXL device on a link that is up, Connected Device Mode
@@ -2103,6 +2381,7 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 	struct fmd_switch *sw;
 	struct fmd_component *child;
 	int num_ports = 0;
+	bool observed;
 
 	id = json_str_or(jsw, "id", NULL);
 	if (!id || id[0] == '\0') {
@@ -2118,8 +2397,11 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 	parse_identify(jsw, &sw->identify);
 	sw->identify.component_type = CXL_COMPONENT_SWITCH;
 
+	/* What it is in a PBR fabric, before what only its primary FM reads */
+	observed = parse_pbr(ctx, jsw, sw);
+
 	/* VCS configuration: none until a vcs array is parsed */
-	sw->max_vcs = (uint8_t)json_int_or(jsw, "max_vcs", 8);
+	sw->max_vcs = observed ? 0 : (uint8_t)json_int_or(jsw, "max_vcs", 8);
 	/* binds and unbinds in the background, as a switch does them */
 	sw->mock_bind_time_ms = (unsigned int)json_uint_or(jsw, "bind_time_ms", 0);
 	sw->mock_bind_result = parse_bind_result(jsw, "bind_result");
@@ -2255,7 +2537,7 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				port_id, port->conn_dev_type,
 				port->link_status == FMD_LINK_UP ? "up" : "down");
 		}
-	} else {
+	} else if (!observed) {
 		/* Create default ports based on physical_ports count */
 		int default_ports = (int)json_int_or(jsw, "physical_ports", 8);
 
@@ -2545,8 +2827,12 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 	load_ctx = ctx;
 	load_errors = 0;
 
-	/* Parse JSON file */
-	root = json_load_file(path, 0, &error);
+	/*
+	 * Parse JSON file. A key given twice in one object is an error: all
+	 * but the last would be dropped without a word, a second "fm" or
+	 * "pbr" among them.
+	 */
+	root = json_load_file(path, JSON_REJECT_DUPLICATES, &error);
 	if (!root) {
 		fmd_err(ctx, "Failed to parse %s: %s (line %d)",
 			path, error.text, error.line);
@@ -2570,6 +2856,9 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 	fmd_info(ctx, "Mock fabric: %s (v%d) - %s",
 		 fabric->id, fabric->version, fabric->description);
 
+	/* The FM the fabric is described to, before the switches it owns */
+	parse_fm(root);
+
 	/* Get devices array for later use */
 	json_t *devices = json_object_get(root, "devices");
 
@@ -2583,6 +2872,19 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 			if (parse_switch(ctx, jsw, devices) < 0)
 				load_error("switch %zu could not be loaded", idx);
 		}
+	}
+
+	/* The switch the FM is on is a PBR switch of the file */
+	if (mock_fm.sw) {
+		struct fmd_component *fm_sw = fmd_topology_find(&ctx->topology,
+								mock_fm.sw);
+
+		if (!fm_sw || fm_sw->type != FMD_COMPONENT_SWITCH ||
+		    fmd_to_switch(fm_sw)->pbr.owner == FMD_PBR_NOT)
+			load_error("fm: switch %s is not a PBR switch of the "
+				   "topology", mock_fm.sw);
+		snprintf(fabric->fm_switch, sizeof(fabric->fm_switch), "%s",
+			 mock_fm.sw);
 	}
 
 	/* Parse direct-attached devices (no parent_switch) */
@@ -2660,6 +2962,29 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 	if (load_errors) {
 		fmd_err(ctx, "%s: %d error(s)", path, load_errors);
 		goto out;
+	}
+
+	/*
+	 * The identity of the FM is the topology's, whatever fm-uuid of a
+	 * state directory holds: its switches are described as registered
+	 * with that UUID and PID. The file is left as it is.
+	 */
+	if (mock_fm.present) {
+		char uuid[FMD_UUID_STR_LEN], kept[FMD_UUID_STR_LEN];
+
+		fmd_uuid_format(mock_fm.uuid, uuid, sizeof(uuid));
+		if (ctx->pbr.fm_uuid_valid &&
+		    memcmp(ctx->pbr.fm_uuid, mock_fm.uuid, sizeof(mock_fm.uuid))) {
+			fmd_uuid_format(ctx->pbr.fm_uuid, kept, sizeof(kept));
+			fmd_warn(ctx, "the FM UUID %s of the state directory is "
+				 "not used: the topology gives %s", kept, uuid);
+		}
+		memcpy(ctx->pbr.fm_uuid, mock_fm.uuid, sizeof(mock_fm.uuid));
+		ctx->pbr.fm_uuid_valid = true;
+		if (ctx->config.fm_pid == FMD_PID_NONE)
+			ctx->config.fm_pid = mock_fm.pid;
+		fmd_info(ctx, "FM UUID %s, PID %03xh (the fm of the topology)",
+			 uuid, mock_fm.pid);
 	}
 
 	fmd_info(ctx, "Loaded: %d switch(es), %d device(s), %d LD(s), %d host(s)",

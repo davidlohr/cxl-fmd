@@ -28,6 +28,8 @@ From the simplest to the largest. "Bound" is what the hosts already have;
 | `hot-removal.json` | `fm-boots-first.json` with `sld_0`, then `mld_0`, pulled out of their switch ports, one each time the daemon is sent `SIGUSR1` | Devices removed from a switch, and what becomes of their connections |
 | `event-logs.json` | `multi-host-vcs.json` with records in the event logs of the switch and of two devices | CXL event records as Redfish log entries |
 | `switch-dcd.json` | One switch, two hosts: an MLD and an SLD with dynamic capacity | Dynamic capacity through a switch, an extent shared by two hosts |
+| `pbr-unmanaged.json` | One PBR switch with no primary Fabric Manager: no ports, no VCSs | A PBR switch that is only observed (`Unowned`) |
+| `pbr-foreign.json` | Two PBR switches: one of this Fabric Manager's with a host, an SLD and a Fabric Port, and behind that port one of another Fabric Manager's | Whose a PBR switch is (`Self`, `OtherFM`), and what is served of each |
 | `large-fabric.json` | Two switches, six hosts: six SLDs, MLDs of 4, 8 and 16 LDs; bound and unbound capacity; links down and training | Scale, more than one switch, partly provisioned pools |
 | `unit/unit-direct-*.json`, `unit/unit-switch-{sld,mld}.json` | One device each | One device type at a time |
 | `unit/unit-switch-mhsld.json` | One switch, two hosts: an MH-SLD with each head on a port of its own | A Multi-Headed device through a switch |
@@ -56,6 +58,19 @@ or reading, not the specification's, says so.
   on a switch port of its own. Each LD is mapped to at most one head and each
   head has 1 to 16 LDs; a head with one LD presents an SLD, with more an MLD
   (Section 2.5). The port a head is on sees what the head presents.
+- **PBR switches.** A PBR switch names the Fabric Manager registered as its
+  primary by a PID and a UUID (Table 8-303), and "A PBR device shall accept
+  only the following commands from an FM that is not registered as the
+  primary FM: Identify, Get Supported Logs, Get Log, Identify PBR Component,
+  Claim Ownership" (Section 7.7.12.2). So a switch whose `owner` is not
+  `self` has no ports and no VCSs: cxl-fmd could not have read them. A switch
+  with a primary FM has a PID, which Claim Ownership assigns with the
+  registration (Section 8.2.10.8.2), and that PID is not the FM's: an FM
+  consumes a PID of its own (Section 7.7.6.5). Its own switch has at least
+  one DRT (Table 7-114). A switch behind another (`reached_through`) is
+  behind a Fabric Port of a switch of this FM's, as only the primary FM of a
+  switch is told what is on its ports and sends through them, and is reached
+  from the switch the FM is on (cxl-fmd's reading and model).
 - **Dynamic capacity.** The Host ID of an LD-FAM device is the LD-ID of the
   host interface (Table 7-66). On a Multi-Headed device cxl-fmd takes it to be
   the pool LD index; the specification does not say (see
@@ -82,7 +97,12 @@ or reading, not the specification's, says so.
   property of mock topologies only. Get Head Info gives the port number of a
   head as the device sees it, not the switch port it is plugged into, so on
   hardware a head is not placed on a port.
-- **PBR switches, Fabric Ports and G-FAM devices.**
+- **A PBR fabric as cxl-fmd would bring it up.** A topology says whose each
+  PBR switch is (`fm`, and `pbr` of a switch) and through which switch it is
+  reached, and that is all: no PIDs of ports, no links between Fabric Ports,
+  no routing tables, no PID bindings. Nothing is claimed in a mock, with
+  `--pbr-manage` or without.
+- **G-FAM devices.**
 - **Cascaded switches.**
 - **A bind or unbind that fails in the background.** `background-bind.json`
   has a switch that takes its time and then succeeds. One that fails is tested

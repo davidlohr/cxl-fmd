@@ -96,7 +96,7 @@ meson test -C build --list
 | Suite | Tests | Description | Dependencies |
 |-------|-------|-------------|--------------|
 | `redfish` | redfish-endpoints | Basic endpoint accessibility | pytest |
-| `api` | topology-inventory, orchestration, tasks, hot-removal, event-logs, concurrency, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
+| `api` | topology-inventory, pbr-fabric, orchestration, tasks, hot-removal, event-logs, concurrency, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
 | `security` | fuzzing, adversarial | Input fuzzing and security tests | pytest, requests |
 | `unit` | discovery, mock-topologies, manpage, lock-file, journal, pbr-options, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), the checks of the mock topologies, the man page against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
 | `validator` | redfish-validator-sld, redfish-validator-mld, redfish-validator-event-logs, redfish-validator-hot-removal, redfish-validator-dcd, redfish-validator-dcd-perhost, redfish-validator-degraded, redfish-validator-all, redfish-protocol-validator | The DMTF Redfish Service Validator over `single-sld.json`, `mld-device.json`, `event-logs.json` (a switch, its VCSs, connections, tasks and log services), `hot-removal.json` after a device with a connection has been pulled out, `dcd-device.json`, `dcd-shared-perhost.json`, `degraded-device.json` (`Status.Conditions` and the `CxlHealth` registry), and (`redfish-validator-all`) every other topology in `mock/` and `mock/unit/`. Oem extensions are checked (no `--nooemcheck`), against cxl-fmd's Oem schema `Cxl_v1.xml`, which the validator fetches from `/redfish/v1/Schemas` through `$metadata` (the copy it saves in `schema/dmtf/csdl` is removed after each run). A run fails on any `FAIL`, and on any `WARN` but the deprecated `TemporaryThroughputReductionSupported` cxl-fmd still serves: the validator reports a bad Oem extension only as a `WARN`. `redfish-protocol-validator` runs the DMTF Redfish-Protocol-Validator over every topology in `mock/` and `mock/unit/` (see "DMTF Redfish-Protocol-Validator") | pytest, `.venv-validator` |
@@ -166,7 +166,8 @@ stand between a file and the daemon:
   cannot be used as what it is meant to be is an error: a number that does not
   parse or does not fit its field, a capacity that is not a multiple of
   256 MB, more entries than a list can hold, a device on a switch or port the
-  file does not have, an extent outside every region. None of these is rounded,
+  file does not have, an extent outside every region, a key given twice in
+  one object, a PID of FFFh. None of these is rounded,
   truncated, dropped or replaced by a default.
 - **The topology is checked against the CXL specification**
   (`src/validate.c`). A check that comes from CXL r4.0 names its section or
@@ -180,7 +181,10 @@ stand between a file and the daemon:
   overlap, a Shared Extent Sequence out of place, a tag two hosts hold
   through a region that is not Sharable, two devices with one serial
   number, vPPB 0 of an enabled VCS (the USP vPPB, Section 7.1.4, as
-  cxl-fmd reads it) bound to anything but its USP. Some are only doubtful:
+  cxl-fmd reads it) bound to anything but its USP, a PBR switch with ports
+  or VCSs whose primary FM is not this one, with a primary FM and no PID or
+  the PID of its FM, with no DRT, or reached through a switch this FM
+  could not send through. Some are only doubtful:
   logged as a warning, and the topology is still valid. Among them, those
   that give a binding no Connection, or an unresolved one: a vPPB bound in
   a VCS that is not enabled, a vPPB bound to an LD of a head that presents
@@ -346,8 +350,8 @@ The pytest test suite provides comprehensive API testing against mock topologies
 
 | File | Description | Tests |
 |------|-------------|-------|
-| `test_redfish_validator.py` | Basic endpoint accessibility, and the DMTF validator runs | 32 |
-| `test_topology_inventory.py` | Device/switch/host/MHD discovery | 99 |
+| `test_redfish_validator.py` | Basic endpoint accessibility, and the DMTF validator runs | 34 |
+| `test_topology_inventory.py` | Device/switch/host/MHD discovery | 101 |
 | `test_orchestration.py` | Provisioning on the larger mock topologies | 15 |
 | `test_tasks.py` | Binds and unbinds in the background | 10 |
 | `test_hot_removal.py` | Devices pulled out of a switch port | 3 |
@@ -360,7 +364,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_fuzzing.py` | Input fuzzing and boundary tests | 28 |
 | `test_adversarial.py` | Security and adversarial tests | 59 |
 | `test_dcd.py` | Dynamic capacity, the tasks of an add or a release, and when each DC read was made | 111 |
-| `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 100 |
+| `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 150 |
 | `test_manpage.py` | The man page against `--help` | 5 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
 | `test_journal.py` | The operation journal: a bind under way served again under its Task Id after a restart, one daemon per state directory, a journal of another version refused | 5 |
@@ -368,8 +372,9 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
 | `test_conditions.py` | `Status.Conditions` from Get Health Info, and the `CxlHealth` registry | 20 |
-| `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch as the discovery harness has it served | 8 |
-| `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 24 |
+| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity | 12 |
+| `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch, from the mock topologies and as the discovery harness has it served | 10 |
+| `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 26 |
 | `test_protocol.py` | Query parameters, methods a resource does not take (`405`, `Allow`), conditional requests, and the request and response headers the Protocol Validator checks | 95 |
 | `test_ld_security.py` | The security actions of a `CXLLogicalDevice` | 15 |
 | `test_health.py` | Status from Get Health Info, the same in every view of a device | 14 |
@@ -378,7 +383,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu (skipped without a guest) | 7 |
-| **Total** | | **1093** |
+| **Total** | | **1163** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

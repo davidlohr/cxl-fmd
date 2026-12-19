@@ -307,7 +307,7 @@ no privileges; it is meant for developing and testing clients.
 A topology file is read strictly, and the topology is then checked against the
 CXL specification: what is bound to what, what a port sees of the device on
 it, capacities, Logical Device counts, the heads of a Multi-Headed device,
-dynamic capacity regions and extents.
+dynamic capacity regions and extents, whose each switch of a PBR fabric is.
 A file that cannot be read, or a topology that could not be a real fabric, is
 refused with the rule it breaks, and
 .B cxl-fmd
@@ -553,6 +553,16 @@ no UUID is read or drawn, and with
 only if
 .B \-\-state\-dir
 is given.
+A mock topology that has PBR switches says itself what Fabric Manager it is
+described to, in its
+.I fm
+object: that UUID and PID are then the identity, whatever
+.I fm\-uuid
+holds, and the file is left as it is.
+Each of its switches is whose the topology says it is, and nothing is
+registered with, with
+.B \-\-pbr\-manage
+or without.
 .PP
 When it discovers a switch,
 .B cxl-fmd

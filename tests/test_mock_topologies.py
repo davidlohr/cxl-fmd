@@ -388,6 +388,202 @@ def host_base_not_256mb(t):
     perhost(t)["regions"][2]["host_base_mb"] = {"2": 32768 + 100}
 
 
+# pbr-foreign.json: pbr_sw0 is this FM's, with the PID 010h; pbr_sw1, behind
+# its Fabric Port 4, is another FM's, with the PID 011h. pbr-unmanaged.json:
+# one switch with no primary FM.
+def pbr(t, n=0):
+    return t["switches"][n]["pbr"]
+
+
+def foreign_switch_with_ports(t):
+    t["switches"][1]["ports"] = [{"port_number": 0, "type": "upstream"}]
+
+
+def foreign_switch_with_a_vcs(t):
+    t["switches"][1]["vcs"] = [{"vcs_id": 0, "state": 0, "vppbs": []}]
+
+
+def foreign_switch_with_a_device(t):
+    device(t, "pbr_sw0_dev0")["parent_switch"] = "pbr_sw1"
+
+
+def unowned_switch_with_ports(t):
+    t["switches"][0]["ports"] = [{"port_number": 4, "type": "fabric"}]
+
+
+def unowned_switch_with_a_port_count(t):
+    t["switches"][0]["physical_ports"] = 4
+
+
+def own_switch_without_an_fm(t):
+    del t["fm"]
+
+
+def no_drts(t):
+    pbr(t)["drts"] = 0
+
+
+def counts_of_a_foreign_switch(t):
+    pbr(t, 1)["drts"] = 1
+
+
+def routing_modes_of_a_foreign_switch(t):
+    pbr(t, 1)["routing_modes"] = ["random"]
+
+
+def routing_mode_of_no_kind(t):
+    pbr(t)["routing_modes"] = ["random", "fastest"]
+
+
+def gae_map_of_65_bits(t):
+    pbr(t)["gae_support_map"] = "0x10000000000000000"
+
+
+def owner_misspelt(t):
+    pbr(t)["owner"] = "mine"
+
+
+def pbr_is_not_an_object(t):
+    t["switches"][0]["pbr"] = True
+
+
+def switch_pid_fffh(t):
+    pbr(t)["pid"] = "0xfff"
+
+
+def switch_pid_of_13_bits(t):
+    pbr(t)["pid"] = 4096
+
+
+def fm_pid_fffh(t):
+    t["fm"]["pid"] = "0xfff"
+
+
+def fm_without_a_pid(t):
+    del t["fm"]["pid"]
+
+
+def fm_without_a_uuid(t):
+    del t["fm"]["uuid"]
+
+
+def fm_uuid_malformed(t):
+    t["fm"]["uuid"] = "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a3"
+
+
+def fm_uuid_nil(t):
+    t["fm"]["uuid"] = "00000000-0000-0000-0000-000000000000"
+
+
+def fm_is_not_an_object(t):
+    t["fm"] = [t["fm"], dict(t["fm"], pid=2)]
+
+
+def fm_on_a_missing_switch(t):
+    t["fm"]["switch"] = "pbr_sw9"
+
+
+def fm_on_a_switch_that_is_not_pbr(t):
+    t["fm"]["switch"] = "hbr_sw"
+    t["switches"].append({"id": "hbr_sw", "serial_number": "0x4842525357303030"})
+
+
+def fm_on_no_switch(t):
+    del t["fm"]["switch"]
+
+
+def fm_pid_is_the_switch_pid(t):
+    t["fm"]["pid"] = "0x010"
+
+
+def foreign_fm_pid_is_the_switch_pid(t):
+    pbr(t, 1)["primary_fm"]["pid"] = "0x011"
+
+
+def foreign_switch_without_its_fm(t):
+    del pbr(t, 1)["primary_fm"]
+
+
+def foreign_fm_has_this_fm_uuid(t):
+    pbr(t, 1)["primary_fm"]["uuid"] = t["fm"]["uuid"].upper()
+
+
+def foreign_fm_without_a_pid(t):
+    del pbr(t, 1)["primary_fm"]["pid"]
+
+
+def primary_fm_of_an_own_switch(t):
+    pbr(t)["primary_fm"] = {"pid": 2, "uuid": "d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e"}
+
+
+def primary_fm_of_an_unowned_switch(t):
+    pbr(t)["primary_fm"] = {"pid": 2, "uuid": "d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e"}
+
+
+def own_switch_without_a_pid(t):
+    del pbr(t)["pid"]
+
+
+def foreign_switch_without_a_pid(t):
+    del pbr(t, 1)["pid"]
+
+
+def reached_through_a_missing_switch(t):
+    pbr(t, 1)["reached_through"]["switch"] = "pbr_sw9"
+
+
+def reached_through_a_missing_port(t):
+    pbr(t, 1)["reached_through"]["port"] = 5
+
+
+def reached_through_a_downstream_port(t):
+    pbr(t, 1)["reached_through"]["port"] = 8
+
+
+def reached_through_without_a_port(t):
+    del pbr(t, 1)["reached_through"]["port"]
+
+
+def reached_through_itself(t):
+    pbr(t, 1)["reached_through"]["switch"] = "pbr_sw1"
+
+
+# a third switch, behind pbr_sw1, which this FM cannot read
+def reached_through_a_foreign_switch(t):
+    t["switches"].append(
+        {"id": "pbr_sw2", "serial_number": "0x5042525357303032",
+         "pbr": {"owner": "none",
+                 "reached_through": {"switch": "pbr_sw1", "port": 4}}})
+
+
+# a second switch of this FM's on an endpoint of its own, and pbr_sw1 behind
+# it: not a switch the FM of "fm" reaches from the switch it is on
+def own_switch(pid, **more):
+    return {"id": "pbr_sw2", "serial_number": "0x5042525357303032",
+            "pbr": dict({"owner": "self", "pid": pid}, **more),
+            "ports": [{"port_number": 4, "type": "fabric", "link_status": "up",
+                       "conn_dev_type": "pbr"}]}
+
+
+def reached_from_another_switch_than_the_fm_is_on(t):
+    t["switches"].append(own_switch("0x012"))
+    pbr(t, 1)["reached_through"]["switch"] = "pbr_sw2"
+
+
+def fm_switch_reached_through_another(t):
+    t["switches"].append(own_switch("0x012"))
+    pbr(t)["reached_through"] = {"switch": "pbr_sw2", "port": 4}
+
+
+# two switches of this FM's, each behind the other
+def reached_through_each_other(t):
+    t["switches"].append(own_switch(
+        "0x012", reached_through={"switch": "pbr_sw3", "port": 4}))
+    t["switches"].append(dict(own_switch(
+        "0x013", reached_through={"switch": "pbr_sw2", "port": 4}),
+        id="pbr_sw3", serial_number="0x5042525357303033"))
+
+
 BROKEN = [
     # (base topology, what to break, part of the message that names the rule)
     ("multi-host-vcs.json", port_bound_twice, "is bound to vPPB"),
@@ -466,6 +662,82 @@ BROKEN = [
     ("switch-dcd.json", unsharable_tag_on_two_hosts, "and region 1 is not Sharable"),
     ("dcd-shared-perhost.json", host_base_not_256mb,
      "host 2 region 2 base 0x806400000 is not aligned to 256 MB"),
+    ("pbr-foreign.json", foreign_switch_with_ports,
+     "pbr_sw1 has 1 port(s) and 0 VCS(s), and this FM is not its primary FM"),
+    ("pbr-foreign.json", foreign_switch_with_a_vcs,
+     "pbr_sw1 has 0 port(s) and 1 VCS(s), and this FM is not its primary FM"),
+    ("pbr-foreign.json", foreign_switch_with_a_device,
+     "pbr_sw1 has 1 port(s) and 0 VCS(s), and this FM is not its primary FM"),
+    ("pbr-unmanaged.json", unowned_switch_with_ports,
+     "pbr_sw0 has 1 port(s) and 0 VCS(s), and this FM is not its primary FM"),
+    ("pbr-unmanaged.json", unowned_switch_with_a_port_count,
+     "pbr_sw0: physical_ports is of a switch this FM is the primary FM of"),
+    ("pbr-foreign.json", own_switch_without_an_fm,
+     "pbr_sw0: owner is self, and the topology has no fm"),
+    ("pbr-foreign.json", no_drts,
+     "pbr_sw0 has 0 DRTs: \"This value shall be greater than 0\""),
+    ("pbr-foreign.json", counts_of_a_foreign_switch,
+     "pbr_sw1: drts is of a switch this FM is the primary FM of"),
+    ("pbr-foreign.json", routing_modes_of_a_foreign_switch,
+     "pbr_sw1: routing_modes is of a switch this FM is the primary FM of"),
+    ("pbr-foreign.json", routing_mode_of_no_kind,
+     "pbr_sw0: routing mode \"fastest\" is not random"),
+    ("pbr-foreign.json", gae_map_of_65_bits, "is not a number that fits"),
+    ("pbr-foreign.json", owner_misspelt,
+     "pbr_sw0: owner \"mine\" is not self, other or none"),
+    ("pbr-foreign.json", pbr_is_not_an_object, "pbr_sw0: pbr is not an object"),
+    ("pbr-foreign.json", switch_pid_fffh,
+     "pbr_sw0: pid 0xfff is not a PID, 000h to FFEh"),
+    ("pbr-foreign.json", switch_pid_of_13_bits,
+     "pbr_sw0: pid 0x1000 is not a PID, 000h to FFEh"),
+    ("pbr-foreign.json", fm_pid_fffh, "fm: pid 0xfff is not a PID, 000h to FFEh"),
+    ("pbr-foreign.json", fm_without_a_pid, "fm: no pid"),
+    ("pbr-foreign.json", fm_without_a_uuid, "fm: no uuid"),
+    ("pbr-foreign.json", fm_uuid_malformed, "fm: uuid \"6c1f0a4e-93d2-4b7a-8e15-"
+     "2f6d0c9b7a3\" is not a UUID"),
+    ("pbr-foreign.json", fm_uuid_nil, "is not a UUID"),
+    ("pbr-foreign.json", fm_is_not_an_object, "fm is not an object"),
+    ("pbr-foreign.json", fm_on_a_missing_switch,
+     "fm: switch pbr_sw9 is not a PBR switch of the topology"),
+    ("pbr-foreign.json", fm_on_a_switch_that_is_not_pbr,
+     "fm: switch hbr_sw is not a PBR switch of the topology"),
+    ("pbr-foreign.json", fm_on_no_switch,
+     "pbr_sw1 is reached through pbr_sw0, and fm names no switch"),
+    ("pbr-foreign.json", fm_pid_is_the_switch_pid,
+     "pbr_sw0 has the PID 010h, which is the PID of its primary FM"),
+    ("pbr-foreign.json", foreign_fm_pid_is_the_switch_pid,
+     "pbr_sw1 has the PID 011h, which is the PID of its primary FM"),
+    ("pbr-foreign.json", foreign_switch_without_its_fm,
+     "pbr_sw1: owner is other, and it has no primary_fm"),
+    ("pbr-foreign.json", foreign_fm_has_this_fm_uuid,
+     "pbr_sw1: owner is other, and primary_fm has the UUID of fm"),
+    ("pbr-foreign.json", foreign_fm_without_a_pid, "pbr_sw1 primary_fm: no pid"),
+    ("pbr-foreign.json", primary_fm_of_an_own_switch,
+     "pbr_sw0: primary_fm is of a switch whose owner is other"),
+    ("pbr-unmanaged.json", primary_fm_of_an_unowned_switch,
+     "pbr_sw0: primary_fm is of a switch whose owner is other"),
+    ("pbr-foreign.json", own_switch_without_a_pid,
+     "pbr_sw0 has a primary FM and no PID"),
+    ("pbr-foreign.json", foreign_switch_without_a_pid,
+     "pbr_sw1 has a primary FM and no PID"),
+    ("pbr-foreign.json", reached_through_a_missing_switch,
+     "pbr_sw1 is reached through switch pbr_sw9, which the topology does not have"),
+    ("pbr-foreign.json", reached_through_a_missing_port,
+     "pbr_sw1 is reached through port 5 of pbr_sw0, which is not a Fabric Port of it"),
+    ("pbr-foreign.json", reached_through_a_downstream_port,
+     "pbr_sw1 is reached through port 8 of pbr_sw0, which is not a Fabric Port of it"),
+    ("pbr-foreign.json", reached_through_without_a_port,
+     "pbr_sw1: reached_through names no switch or no port"),
+    ("pbr-foreign.json", reached_through_itself,
+     "pbr_sw1 is reached through pbr_sw1, and this FM is not its primary FM"),
+    ("pbr-foreign.json", reached_through_a_foreign_switch,
+     "pbr_sw2 is reached through pbr_sw1, and this FM is not its primary FM"),
+    ("pbr-foreign.json", reached_from_another_switch_than_the_fm_is_on,
+     "pbr_sw1 is reached from pbr_sw2, not from pbr_sw0, the switch the FM is on"),
+    ("pbr-foreign.json", fm_switch_reached_through_another,
+     "pbr_sw0 is reached from pbr_sw2, not from pbr_sw0, the switch the FM is on"),
+    ("pbr-foreign.json", reached_through_each_other,
+     "pbr_sw2 is reached through itself"),
 ]
 
 
@@ -540,6 +812,42 @@ def vcs_on_a_fabric_port(t):
         {"vcs_id": 2, "upstream_port_id": 6, "vppbs": []})
 
 
+# pbr-unmanaged.json: a switch with a PID and no primary FM, as one that is
+# initialized statically has (Section 7.7.12.1.1)
+def unowned_switch_with_a_pid(t):
+    pbr(t)["pid"] = "0x020"
+
+
+# pbr-foreign.json: a switch with no primary FM behind one of this FM's
+def unowned_switch_behind_an_own_one(t):
+    t["switches"][1]["pbr"] = {"owner": "none", "reached_through":
+                               {"switch": "pbr_sw0", "port": 4}}
+
+
+# its own switch with what 5700h answers left to the defaults, 1 DRT
+def own_switch_with_no_counts(t):
+    for key in ("drts", "rgts", "gae_support_map", "routing_modes"):
+        del pbr(t)[key]
+
+
+# a third switch, of this FM's, behind a second Fabric Port of pbr_sw0, and
+# a fourth behind that one: read, so with ports
+def own_switches_in_a_line(t):
+    t["switches"][0]["ports"].append(
+        {"port_number": 5, "type": "fabric", "link_status": "up",
+         "conn_dev_type": "pbr"})
+    t["switches"].append(own_switch(
+        "0x012", reached_through={"switch": "pbr_sw0", "port": 5}))
+    t["switches"].append(dict(own_switch(
+        "0x013", reached_through={"switch": "pbr_sw2", "port": 4}),
+        id="pbr_sw3", serial_number="0x5042525357303033"))
+
+
+# an FM, and no PBR switch: multi-host-vcs.json
+def fm_and_no_pbr_switch(t):
+    t["fm"] = {"uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31", "pid": 1}
+
+
 ACCEPTED = [
     # (base topology, what to change)
     ("multi-host-vcs.json", disabled_vcs_with_a_stale_usp),
@@ -549,6 +857,11 @@ ACCEPTED = [
     ("unit/unit-switch-mhsld.json", head_on_a_port_that_is_down),
     ("dcd-device.json", region_with_no_length),
     ("dcd-shared-perhost.json", same_dpa_two_hosts_different_tags),
+    ("pbr-unmanaged.json", unowned_switch_with_a_pid),
+    ("pbr-foreign.json", unowned_switch_behind_an_own_one),
+    ("pbr-foreign.json", own_switch_with_no_counts),
+    ("pbr-foreign.json", own_switches_in_a_line),
+    ("multi-host-vcs.json", fm_and_no_pbr_switch),
 ]
 
 
@@ -660,3 +973,23 @@ def test_bound_ld_id_of_a_whole_port_is_ffh(cxl_fmd_executable, tmp_path):
     assert rc == 0, output
     assert (f"vPPB {entry['vppb_id']} is bound_physical_port with bound_ld_id 3"
             in output), output
+
+
+# ---------------------------------------------------------------------------
+# One FM: a key given twice
+# ---------------------------------------------------------------------------
+
+def test_two_fm_objects_are_refused(cxl_fmd_executable, tmp_path):
+    """A JSON object with one key twice is read as its last value alone, and
+    a file is read strictly: two "fm" objects, of which one would be dropped
+    without a word, are an error, and so is any other key given twice."""
+    text = (ROOT / "mock" / "pbr-foreign.json").read_text()
+    assert text.count('"fm": {') == 1
+    second = '"fm": {"uuid": "d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e", "pid": 2},\n'
+    path = tmp_path / "broken.json"
+    path.write_text(text.replace('"fm": {', second + '"fm": {'))
+    assert len(json.loads(path.read_text())["switches"]) == 2
+
+    rc, output = check(cxl_fmd_executable, path)
+    assert rc != 0, output
+    assert "duplicate object key" in output, output

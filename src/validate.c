@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "cxl-fmd.h"
+#include "mock.h"
 
 struct validation {
 	struct fmd_ctx *ctx;
@@ -937,6 +938,147 @@ static void check_hosts(struct validation *v)
 	}
 }
 
+/* The switch @sw is behind (pbr.parent), NULL if the topology has none */
+static struct fmd_switch *pbr_parent(struct validation *v, struct fmd_switch *sw)
+{
+	struct fmd_component *comp;
+
+	comp = fmd_topology_find(&v->ctx->topology, sw->pbr.parent);
+	return comp && comp->type == FMD_COMPONENT_SWITCH ?
+	       fmd_to_switch(comp) : NULL;
+}
+
+/*
+ * The switches of a PBR fabric: whose each is, and through which switch it
+ * is reached. What a switch tells an FM depends on whether that FM is
+ * registered as its primary (CXL r4.0 Section 7.7.12.2), so a topology
+ * that has more of a switch than its owner allows could not have been
+ * discovered.
+ */
+static void check_pbr(struct validation *v)
+{
+	static const char gate_rule[] = "PBR Fabric Discovery, Section 7.7.12.2: "
+		"\"A PBR device shall accept only the following commands from "
+		"an FM that is not registered as the primary FM: Identify, Get "
+		"Supported Logs, Get Log, Identify PBR Component, Claim "
+		"Ownership\"";
+	static const char claim_rule[] = "Claim Ownership, Section 8.2.10.8.2";
+	static const char reach_rule[] = "PBR Fabric Discovery, Section 7.7.12.2, "
+		"as cxl-fmd reads it";
+	const char *fm_switch = v->ctx->mock_fabric ?
+				v->ctx->mock_fabric->fm_switch : NULL;
+	struct fmd_component *comp, *child;
+	int nswitches = 0;
+
+	fmd_for_each_type(&v->ctx->topology, comp, FMD_COMPONENT_SWITCH)
+		nswitches++;
+
+	fmd_for_each_type(&v->ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+		const struct fmd_pbr_switch *pbr = &sw->pbr;
+		struct fmd_switch *parent, *root;
+		struct fmd_port *port;
+		int nports = 0, steps;
+
+		if (pbr->owner == FMD_PBR_NOT)
+			continue;
+
+		/* "All other commands shall fail": 5100h, 5101h and 5200h do */
+		fmd_for_each_child_type(&sw->base, child, FMD_COMPONENT_PORT)
+			nports++;
+		if (fmd_pbr_observe_only(sw) && (nports || sw->num_vcs))
+			invalid(v, gate_rule, "%s has %d port(s) and %d VCS(s), "
+				"and this FM is not its primary FM", comp->id,
+				nports, sw->num_vcs);
+
+		if (pbr->ident_valid && !pbr->ident.num_drts)
+			invalid(v, "Identify PBR Switch, Table 7-114", "%s has 0 "
+				"DRTs: \"This value shall be greater than 0\"",
+				comp->id);
+
+		/*
+		 * A primary FM registers with Operation 00h, "Register
+		 * Primary FM and assign PID", or was the secondary FM of
+		 * one that did, and "Attempting to register or assign a
+		 * PID of FFFh shall result in an Invalid Input failure".
+		 */
+		if (pbr->id.primary_fm_pid != FMD_PID_NONE &&
+		    pbr->id.pid == FMD_PID_NONE)
+			invalid(v, claim_rule, "%s has a primary FM and no PID: "
+				"\"The device's PID is also assigned as part of "
+				"this operation\"", comp->id);
+
+		/*
+		 * "FMs connected to a PBR switch via an MCTP-based CCI also
+		 * consume a PID ... The PID is used to direct transactions
+		 * to the FM": it cannot be a switch's own as well.
+		 */
+		if (pbr->id.pid != FMD_PID_NONE &&
+		    (pbr->id.pid == pbr->id.primary_fm_pid ||
+		     pbr->id.pid == pbr->id.secondary_fm_pid))
+			invalid(v, "PBR ID, Section 7.7.6.5: an FM consumes a PID",
+				"%s has the PID %03xh, which is the PID of its "
+				"%s FM", comp->id, pbr->id.pid,
+				pbr->id.pid == pbr->id.primary_fm_pid ?
+				"primary" : "secondary");
+
+		/*
+		 * The switch it is behind. An FM learns what is on a port
+		 * of a switch, and sends through that port (Fabric Crawl
+		 * Out, 5701h), only as the primary FM of the switch: "As
+		 * primary FM, the switch capabilities and switch port status
+		 * can be queried".
+		 */
+		if (!pbr->parent[0])
+			continue;
+		parent = pbr_parent(v, sw);
+		if (!parent) {
+			invalid(v, reach_rule, "%s is reached through switch %s, "
+				"which the topology does not have", comp->id,
+				pbr->parent);
+			continue;
+		}
+		if (parent->pbr.owner != FMD_PBR_SELF ||
+		    fmd_pbr_observe_only(parent)) {
+			invalid(v, reach_rule, "%s is reached through %s, and "
+				"this FM is not its primary FM: it sends nothing "
+				"through a switch of another's", comp->id,
+				parent->base.id);
+			continue;
+		}
+		port = fmd_topology_find_port(&v->ctx->topology, parent->base.id,
+					      pbr->parent_port);
+		if (!port || port->state != FMD_PORT_FABRIC)
+			invalid(v, reach_rule, "%s is reached through port %d of "
+				"%s, which is not a Fabric Port of it", comp->id,
+				pbr->parent_port, parent->base.id);
+
+		/* and from the switch the FM is on, through no switch twice */
+		root = sw;
+		for (steps = 0; root && root->pbr.parent[0] && steps <= nswitches;
+		     steps++)
+			root = pbr_parent(v, root);
+		if (!root)
+			continue;	/* said of the switch that is behind it */
+		if (steps > nswitches) {
+			invalid(v, reach_rule, "%s is reached through itself",
+				comp->id);
+			continue;
+		}
+		/* which switch that is, only a mock topology says */
+		if (!fm_switch)
+			continue;
+		if (!fm_switch[0])
+			invalid(v, "cxl-fmd consistency", "%s is reached through "
+				"%s, and fm names no switch for the FM to be on",
+				comp->id, parent->base.id);
+		else if (strcmp(root->base.id, fm_switch) != 0)
+			invalid(v, "cxl-fmd consistency", "%s is reached from %s, "
+				"not from %s, the switch the FM is on", comp->id,
+				root->base.id, fm_switch);
+	}
+}
+
 /* Returns the number of ways the topology is not a valid CXL fabric. */
 int fmd_topology_validate(struct fmd_ctx *ctx)
 {
@@ -948,6 +1090,7 @@ int fmd_topology_validate(struct fmd_ctx *ctx)
 	walk(&v, &ctx->topology.root->base, 0);
 	check_serials(&v);
 	check_hosts(&v);
+	check_pbr(&v);
 
 	return v.errors;
 }

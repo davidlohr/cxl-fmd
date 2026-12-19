@@ -35,6 +35,8 @@ The project includes pre-built mock topologies for testing:
 | `multi-host-vcs.json` | Multi-host fabric with VCS partitioning |
 | `degraded-device.json` | Devices with various health states |
 | `dcd-device.json` | Dynamic Capacity Devices (SLD DCD and two-host MLD DCD with a shared region) |
+| `pbr-unmanaged.json` | A PBR switch with no primary Fabric Manager |
+| `pbr-foreign.json` | A PBR switch of this Fabric Manager's, and behind it one of another's |
 
 ### Unit Test Topologies (`mock/unit/`)
 
@@ -59,6 +61,7 @@ A topology file is a JSON object with the following top-level structure:
     "version": 1,
     "id": "topology_identifier",
     "description": "Human-readable description",
+    "fm": { ... },
     "hosts": [ ... ],
     "devices": [ ... ],
     "switches": [ ... ]
@@ -72,6 +75,7 @@ A topology file is a JSON object with the following top-level structure:
 | `version` | integer | No | Schema version (default: 1) |
 | `id` | string | No | Unique identifier for this topology |
 | `description` | string | No | Human-readable description |
+| `fm` | object | No | The Fabric Manager a PBR fabric is described to: see *PBR Switches* |
 | `hosts` | array | No | Array of host objects (for MHD topologies) |
 | `devices` | array | Yes | Array of CXL device objects (SLD, MLD, or MHD) |
 | `switches` | array | No | Array of CXL switch objects |
@@ -777,6 +781,7 @@ Switches define the fabric topology for switch-attached devices.
 | `unbind_result` | string | "success" | What the switch answers Unbind vPPB (5202h) with: see *Bind and Unbind Outcomes* |
 | `ports` | array | [] | Port configuration array |
 | `vcs` | array | [] | VCS configuration array |
+| `pbr` | object | - | What the switch is in a PBR fabric: see *PBR Switches*. A switch without it is not a PBR switch |
 
 ### Port Configuration
 
@@ -865,6 +870,123 @@ Virtual PCI-to-PCI Bridges (vPPBs) bind physical ports/LDs to a VCS.
 | `"busy"` | vPPB binding/unbinding operation in progress |
 
 Any other value is an error.
+
+## PBR Switches
+
+A PBR switch names the Fabric Manager registered as its primary by a PID and
+a UUID (Identify PBR Component, 0700h, CXL r4.0 Table 8-303), and tells
+another FM nothing but that: "A PBR device shall accept only the following
+commands from an FM that is not registered as the primary FM: Identify, Get
+Supported Logs, Get Log, Identify PBR Component, Claim Ownership" (Section
+7.7.12.2). A topology file is the result of a discovery, so it says whose
+each PBR switch is, and gives ports and VCSs only to those of its own FM.
+
+```json
+{
+    "fm": {
+        "uuid": "6c1f0a4e-93d2-4b7a-8e15-2f6d0c9b7a31",
+        "pid": "0x001",
+        "switch": "pbr_sw0"
+    },
+    "switches": [
+        {
+            "id": "pbr_sw0",
+            "serial_number": "0x5042525357303030",
+            "pbr": {
+                "owner": "self", "pid": "0x010",
+                "drts": 2, "rgts": 1, "gae_support_map": "0x1",
+                "routing_modes": ["random", "congestion_avoidance"]
+            },
+            "ports": [
+                {"port_number": 0, "type": "upstream", "link_status": "up"},
+                {"port_number": 4, "type": "fabric", "link_status": "up",
+                 "conn_dev_type": "pbr"}
+            ],
+            "vcs": [ ... ]
+        },
+        {
+            "id": "pbr_sw1",
+            "serial_number": "0x5042525357303031",
+            "pbr": {
+                "owner": "other", "pid": "0x011",
+                "primary_fm": {"pid": "0x002",
+                               "uuid": "d2a8c5f0-1b3e-4c6d-9f47-5e8a0b1c2d3e"},
+                "reached_through": {"switch": "pbr_sw0", "port": 4}
+            }
+        }
+    ]
+}
+```
+
+### The `fm` Object
+
+The Fabric Manager the fabric is described to: cxl-fmd itself. There is one;
+a second `fm` key, as any key given twice in one object, is an error.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `uuid` | string | **Required** | The UUID the FM is registered with, as RFC 4122 writes one (36 characters), and not the nil UUID |
+| `pid` | string/int | **Required** | The PID the FM is registered with, 0x000 to 0xFFE. "PID FFFh is reserved" (Section 7.7.6.5) |
+| `switch` | string | - | The `id` of the PBR switch the FM is on. Needed when a switch is `reached_through` another: every such switch is reached from this one |
+
+These are the identity of the daemon while it serves the topology: `uuid`
+is used whatever the `fm-uuid` file of a `--state-dir` holds (the file is
+left as it is, and a warning says it is not used), and `pid` is the FM PID
+unless `--fm-pid` gives one. With `--fm-pid` of another value, each switch of
+the FM's own is marked as registered with another PID than the option's
+(`Oem.Cxl.PBR.FMPIDMismatch`), as it is on hardware.
+
+### The `pbr` Object of a Switch
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `owner` | string | "none" | Whose the switch is: `"self"` (its primary FM is the `fm` of the file, which has to be there), `"other"` (its primary FM is `primary_fm`) or `"none"` (no primary FM is registered). Any other value is an error |
+| `pid` | string/int | - | The PID of the switch, 0x000 to 0xFFE; not given: none is assigned (FFFh, Table 8-303) |
+| `primary_fm` | object | - | `{"pid": ..., "uuid": ...}` of the FM registered as primary, for `"owner": "other"` only, where it is required. Its UUID is not the `fm`'s: a switch is this FM's by that UUID |
+| `drts` | integer | 1 | Number of DRTs (Identify PBR Switch, 5700h, Table 7-114). "This value shall be greater than 0" |
+| `rgts` | integer | 0 | Number of RGTs (Table 7-114) |
+| `gae_support_map` | string/int | 0 | GAE Support Map (Table 7-114): bit *n* is VCS *n* |
+| `routing_modes` | array | [] | The dynamic routing modes supported (Table 7-114, byte Bh): `"random"`, `"congestion_avoidance"`, `"advanced_congestion_avoidance"`, `"vendor_specific_1"`, `"vendor_specific_2"` |
+| `reached_through` | object | - | `{"switch": ID, "port": N}`: the switch this one is behind, and the Fabric Port of that switch it is on. Not given: the switch is on an endpoint of its own |
+
+`drts`, `rgts`, `gae_support_map` and `routing_modes` are what 5700h answers
+the primary FM, so they are given only with `"owner": "self"`; with another
+owner they are an error, and so are `physical_ports` and `max_vcs` of the
+switch.
+
+What is loaded is what discovery would have left (`fmd_pbr_probe()`):
+
+| `owner` | Served as | `Oem.Cxl.PBR.State` | Ports and VCSs |
+|---------|-----------|---------------------|----------------|
+| `"self"` | `Self`, `Enabled` | `Owned`, or `Identified` without a `pid` (which the checker refuses) | As the file gives them, like any switch |
+| `"other"` | `OtherFM`, `UnavailableOffline` | `Identified` | None |
+| `"none"` | `Unowned`, `StandbyOffline` | `Identified` | None |
+
+Nothing is claimed in a mock: with `--pbr-manage` too, which needs no
+`--fm-pid` here, a switch stays whose the file says it is. `reached_through`
+is checked and kept; nothing is served from it yet.
+
+### What the Checker Refuses
+
+- A switch whose owner is not `self` with ports, VCSs or devices on it
+  (Section 7.7.12.2: 5100h, 5101h and 5200h fail for an FM that is not the
+  primary).
+- A switch with a primary FM and no PID: "The device's PID is also assigned
+  as part of this operation", and "Attempting to register or assign a PID of
+  FFFh shall result in an Invalid Input failure return code" (Claim
+  Ownership, Section 8.2.10.8.2).
+- A switch whose PID is the PID of its primary FM: "FMs connected to a PBR
+  switch via an MCTP-based CCI also consume a PID" (Section 7.7.6.5).
+- `"drts": 0` (Table 7-114).
+- `reached_through` that names a switch the file does not have, a switch
+  that is not this FM's (it is told nothing of that switch's ports, and
+  sends nothing through it), or a port that is not a Fabric Port of it; a
+  switch that is reached through itself; and one that is not reached from
+  the `fm`'s `switch`. These are cxl-fmd's reading of Section 7.7.12.2 and
+  its own model.
+
+Not in the language yet: the PIDs of ports, links between Fabric Ports,
+routing tables and PID bindings.
 
 ## Multi-Headed Devices and Switches
 
@@ -1543,7 +1665,7 @@ The following features are planned for future releases:
 
 - **Dynamic Capacity events**: Simulated host acceptance of pending extents
 - **Event Injection**: Simulate device events and errors
-- **Port-Based Routing (PBR)**: Full PBR fabric topologies (vPPB binding status exists)
+- **Port-Based Routing (PBR)**: Full PBR fabric topologies. Whose each PBR switch is can be described (*PBR Switches*); port PIDs, links between Fabric Ports, routing tables and PID bindings cannot yet
 
 ## References
 

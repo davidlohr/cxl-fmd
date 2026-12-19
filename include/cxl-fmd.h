@@ -657,6 +657,14 @@ struct fmd_switch {
 		 * answer once, and does not send 5100h again
 		 */
 		bool sw_identify_read;
+		/*
+		 * The switch it is behind and that switch's Fabric Port; ""
+		 * for a switch on an endpoint of its own. Only a mock
+		 * topology gives it ("reached_through"): discovery finds no
+		 * switch behind another yet.
+		 */
+		char parent[FMD_MAX_ID_LEN];
+		uint8_t parent_port;
 		struct fmd_pbr_error last_error;
 	} pbr;
 
@@ -2561,6 +2569,12 @@ extern int (*fmd_journal_sync)(int fd);
 /* a UUID as text: 36 characters and the NUL */
 #define FMD_UUID_STR_LEN 37
 int fmd_fm_identity_load(struct fmd_ctx *ctx, const char *dir, bool create);
+/*
+ * The @len characters of @text as a UUID: the 36 of RFC 4122 Section 3, of
+ * either case, and then nothing or one newline. False if they are not one,
+ * or are the nil UUID, which names no FM.
+ */
+bool fmd_uuid_parse(const char *text, size_t len, uint8_t uuid[16]);
 /* @uuid as RFC 4122 writes it, in lower case, into @buf (FMD_UUID_STR_LEN) */
 void fmd_uuid_format(const uint8_t uuid[16], char *buf, size_t len);
 
