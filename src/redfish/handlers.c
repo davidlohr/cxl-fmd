@@ -4818,14 +4818,18 @@ static int cover_add(struct cover_port *p, int n, struct fmd_switch *sw,
 	return n + 1;
 }
 
-/* the switch whose endpoint @ep is, NULL if none */
+/*
+ * The switch whose endpoint @ep is, NULL if none: not one reached along a
+ * path from it, whose ports a path through @ep does not start at.
+ */
 static struct fmd_switch *switch_on_ep(struct fmd_ctx *ctx,
 				       const struct cxlmi_endpoint *ep)
 {
 	struct fmd_component *comp;
 
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
-		if (ep && comp->ep == ep)
+		if (ep && comp->ep == ep &&
+		    !fmd_path_len(&fmd_to_switch(comp)->path))
 			return fmd_to_switch(comp);
 	}
 	return NULL;
@@ -7058,6 +7062,7 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
 		return -1;
 
 	struct fmd_switch *sw = fmd_to_switch(port->base.parent);
+	struct cxlmi_tunnel_info tbuf;
 
 	/* offered only on a DSP (see fmd_redfish_port()), in mock mode too */
 	if (port->state != FMD_PORT_DSP)
@@ -7075,7 +7080,8 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
 	req.port_opcode = 0x02;  /* Reset PPB */
 
 	if (cxlmi_cmd_fmapi_phys_port_control(sw->base.ep,
-					      CXLMI_NO_TUNNEL, &req) != 0)
+					      fmd_switch_tunnel(sw, &tbuf),
+					      &req) != 0)
 		return -1;
 
 	return 0;

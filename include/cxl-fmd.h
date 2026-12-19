@@ -528,10 +528,31 @@ struct fmd_vcs {
 };
 
 /*
+ * A path from an endpoint to a CCI, as cxl-fmd keeps it: up to
+ * CXLMI_TUNNEL_MAX_HOPS hops, first hop first, each a libcxlmi hop type
+ * (enum cxlmi_tunnel_hop_type) and the target it names, ended by the
+ * first hop of type 0, after which every hop is 0. A path of no hops is
+ * the endpoint's own CCI. cxl-fmd never keeps or reads a libcxlmi tunnel:
+ * fmd_path_tunnel() makes one from a path, to send a command through it.
+ */
+struct fmd_hop {
+	uint8_t type;
+	uint16_t id;
+};
+
+struct fmd_path {
+	struct fmd_hop hop[CXLMI_TUNNEL_MAX_HOPS];
+};
+
+/* A path from its hops, e.g. FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }) */
+#define FMD_PATH(...) ((struct fmd_path){ { __VA_ARGS__ } })
+
+/*
  * CXL Switch
  *
  * Children: fmd_port nodes (both USPs and DSPs in component tree)
- * Reached through its own endpoint (base.ep).
+ * Reached through an endpoint (base.ep): its own, or along path, another
+ * switch's.
  *
  * VCS configuration is stored separately from the component tree.
  * Physical topology: switch → ports → devices
@@ -548,6 +569,13 @@ struct fmd_switch {
 
 	/* FM-API Identify Switch Device (5100h) response */
 	struct cxlmi_cmd_fmapi_identify_sw_device_rsp sw_identify;
+
+	/*
+	 * From base.ep to the switch's CCI: no hops for a switch on an
+	 * endpoint of its own. Every command to the switch is sent along it
+	 * (fmd_switch_tunnel()).
+	 */
+	struct fmd_path path;
 
 	/* Port counts */
 	uint8_t num_usps;
@@ -1026,26 +1054,6 @@ enum fmd_cci_role {
 	 */
 	FMD_CCI_HEAD_FMLD,
 };
-
-/*
- * A path from an endpoint to a CCI, as cxl-fmd keeps it: up to
- * CXLMI_TUNNEL_MAX_HOPS hops, first hop first, each a libcxlmi hop type
- * (enum cxlmi_tunnel_hop_type) and the target it names, ended by the
- * first hop of type 0, after which every hop is 0. A path of no hops is
- * the endpoint's own CCI. cxl-fmd never keeps or reads a libcxlmi tunnel:
- * fmd_path_tunnel() makes one from a path, to send a command through it.
- */
-struct fmd_hop {
-	uint8_t type;
-	uint16_t id;
-};
-
-struct fmd_path {
-	struct fmd_hop hop[CXLMI_TUNNEL_MAX_HOPS];
-};
-
-/* A path from its hops, e.g. FMD_PATH({ CXLMI_TUNNEL_HOP_PORT, 3 }) */
-#define FMD_PATH(...) ((struct fmd_path){ { __VA_ARGS__ } })
 
 /*
  * One way to reach a device: an endpoint, and the path through it, if
@@ -2648,6 +2656,15 @@ fmd_path_tunnel(const struct fmd_path *path, struct cxlmi_tunnel_info *buf)
 	return buf;
 }
 
+/*
+ * The libcxlmi tunnel to the CCI of @sw, along its path: CXLMI_NO_TUNNEL
+ * for a switch on an endpoint of its own, else @buf, as fmd_path_tunnel().
+ */
+static inline struct cxlmi_tunnel_info *
+fmd_switch_tunnel(const struct fmd_switch *sw, struct cxlmi_tunnel_info *buf)
+{
+	return fmd_path_tunnel(&sw->path, buf);
+}
 
 /*
  * Tunnel to LD @ld_id of @mld: straight to the LD if the MLD is attached

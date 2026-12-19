@@ -129,11 +129,12 @@ static void switch_record(struct fmd_ctx *ctx, struct fmd_component *comp,
 static int drain_log(struct fmd_ctx *ctx, struct fmd_switch *sw, int log,
 		     struct switch_events *ev)
 {
+	struct cxlmi_tunnel_info tbuf;
 	struct fmd_overflow o;
 	int rc;
 
-	rc = fmd_event_log_drain(ctx, &sw->base, CXLMI_NO_TUNNEL, log,
-				 switch_record, ev, &o);
+	rc = fmd_event_log_drain(ctx, &sw->base, fmd_switch_tunnel(sw, &tbuf),
+				 log, switch_record, ev, &o);
 	if (o.set) {
 		ev->everything = true;
 		fmd_log_overflowed(&sw->base, log, o.count, o.first_ns, o.last_ns,
@@ -228,13 +229,16 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
  * a new record, and when a background operation completes (Set MCTP Event
  * Interrupt Policy, 0105h). A switch that will not is still read on the
  * timer, and so is one whose logs are the host's: those are not asked for.
+ * Nor is a switch reached along a path: the endpoint is another switch's,
+ * and the notifications it sends are of that one's logs.
  */
 void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	uint16_t want = FMD_EVENT_NOTIFY_LOGS | EVENT_NOTIFY_BG_DONE;
 	int rc;
 
-	if (unlikely(!sw->base.ep) || !fmd_endpoint_owns_events(ctx, sw->base.ep))
+	if (unlikely(!sw->base.ep) || !fmd_endpoint_owns_events(ctx, sw->base.ep) ||
+	    fmd_path_len(&sw->path))
 		return;
 
 	rc = fmd_event_interrupts_enable(sw->base.ep, want);

@@ -1428,6 +1428,7 @@ static int query_vcs(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t vcs_id,
 	struct cxlmi_cmd_fmapi_get_vcs_info_rsp *rsp;
 	struct cxlmi_cmd_fmapi_vcs_info_block *block;
 	int total = FMD_MAX_VPPB, got = 0, rc = 0;
+	struct cxlmi_tunnel_info tbuf;
 	bool truncated = false;
 
 	req = calloc(1, sizeof(*req) + 1);
@@ -1455,7 +1456,9 @@ static int query_vcs(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t vcs_id,
 		req->num_vcs = 1;
 		req->vcs_id_list[0] = vcs_id;
 
-		rc = cxlmi_cmd_fmapi_get_vcs_info(sw->base.ep, CXLMI_NO_TUNNEL, req, rsp);
+		rc = cxlmi_cmd_fmapi_get_vcs_info(sw->base.ep,
+						  fmd_switch_tunnel(sw, &tbuf),
+						  req, rsp);
 		/* the blocks differ in size: libcxlmi finds the first */
 		block = rc ? NULL : cxlmi_fmapi_vcs_info_block(rsp, want, 0);
 		if (rc || rsp->num_vcs == 0 || !block) {
@@ -1565,7 +1568,7 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 
 	if (!ctx || !sw)
 		return -EINVAL;
-	if (!sw->base.ep) {
+	if (unlikely(fmd_is_mock(ctx))) {
 		/* mock: the table is all there is */
 		fmd_binding_marks_prune(ctx, sw->base.id);
 		fmd_tasks_reconcile(ctx, sw, 0);
@@ -1894,6 +1897,7 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 {
 	struct cxlmi_cmd_fmapi_get_phys_port_state_req *port_req;
 	struct cxlmi_cmd_fmapi_get_phys_port_state_rsp *port_rsp;
+	struct cxlmi_tunnel_info tbuf;
 	struct fmd_component *child;
 	int rc = 0;
 
@@ -1915,8 +1919,9 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		memcpy(port_req->ports, port_ids + done, want);
 		memset(port_rsp, 0, sizeof(*port_rsp));
 
-		rc = cxlmi_cmd_fmapi_get_phys_port_state(sw->base.ep, CXLMI_NO_TUNNEL,
-							 port_req, port_rsp);
+		rc = cxlmi_cmd_fmapi_get_phys_port_state(sw->base.ep,
+						fmd_switch_tunnel(sw, &tbuf),
+						port_req, port_rsp);
 		if (rc) {
 			fmd_warn(ctx, "%s: get physical port state failed: %d",
 				 sw->base.id, rc);
@@ -1956,7 +1961,7 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 {
 	int rc;
 
-	if (!sw->base.ep || nports <= 0)
+	if (unlikely(fmd_is_mock(ctx)) || nports <= 0)
 		return 0;
 
 	rc = read_switch_ports(ctx, sw, port_ids, nports);
@@ -1974,6 +1979,7 @@ int fmd_switch_refresh_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
  */
 static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
+	struct cxlmi_tunnel_info tbuf;
 	struct cxlmi_endpoint *ep;
 	uint8_t port_ids[256];
 	int rc;
@@ -1985,7 +1991,8 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		return -1;
 
 	/* FM-API Identify Switch Device (5100h) */
-	rc = cxlmi_cmd_fmapi_identify_sw_device(ep, CXLMI_NO_TUNNEL, &sw->sw_identify);
+	rc = cxlmi_cmd_fmapi_identify_sw_device(ep, fmd_switch_tunnel(sw, &tbuf),
+						&sw->sw_identify);
 	if (rc) {
 		fmd_warn(ctx, "%s: FM-API switch identify failed: %d", sw->base.id, rc);
 		return rc;
@@ -3360,6 +3367,7 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		  uint8_t port_id, uint16_t ld_id)
 {
 	struct cxlmi_cmd_fmapi_bind_vppb_req req;
+	struct cxlmi_tunnel_info tbuf, *ti;
 	struct fmd_vcs *vcs, *user_vcs = NULL;
 	struct fmd_vppb *vppb, *user;
 	struct fmd_port *target_port;
@@ -3448,7 +3456,7 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		return -EBUSY;
 	}
 
-	if (!sw->base.ep) {
+	if (unlikely(fmd_is_mock(ctx))) {
 		/* Mock mode - update local state only */
 		fmd_info(ctx, "%s: mock bind vPPB %d in VCS %d to port %d%s",
 			 sw->base.id, vppb_id, vcs_id, port_id,
@@ -3485,10 +3493,11 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		 ld_id != 0xFFFF ? " (MLD LD)" : "");
 
 	/* the switch may bind in the background: that is not a failure */
-	rc = cxlmi_cmd_fmapi_bind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
+	ti = fmd_switch_tunnel(sw, &tbuf);
+	rc = cxlmi_cmd_fmapi_bind_vppb(sw->base.ep, ti, &req);
 	/* "An optional single retry may resolve the issue" (Table 8-208) */
 	if (rc == CXLMI_RET_RETRY)
-		rc = cxlmi_cmd_fmapi_bind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
+		rc = cxlmi_cmd_fmapi_bind_vppb(sw->base.ep, ti, &req);
 	rc = vppb_cmd_result(ctx, sw, rc, vcs_id, vppb_id, true);
 	if (rc)
 		return rc;
@@ -3536,6 +3545,7 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		    uint16_t ld_id, enum fmd_unbind_option option)
 {
 	struct cxlmi_cmd_fmapi_unbind_vppb_req req;
+	struct cxlmi_tunnel_info tbuf, *ti;
 	const struct fmd_binding_op *op;
 	const char *option_str;
 	struct fmd_vcs *vcs;
@@ -3613,7 +3623,7 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		return -ENOENT;
 	}
 
-	if (!sw->base.ep) {
+	if (unlikely(fmd_is_mock(ctx))) {
 		/* Mock mode - update local state only */
 		fmd_info(ctx, "%s: mock unbind vPPB %d in VCS %d (%s hot-remove)",
 			 sw->base.id, vppb_id, vcs_id, option_str);
@@ -3639,9 +3649,10 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		 sw->base.id, vppb_id, vcs_id, option_str);
 
 	/* as for bind, the switch may do this in the background */
-	rc = cxlmi_cmd_fmapi_unbind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
+	ti = fmd_switch_tunnel(sw, &tbuf);
+	rc = cxlmi_cmd_fmapi_unbind_vppb(sw->base.ep, ti, &req);
 	if (rc == CXLMI_RET_RETRY)
-		rc = cxlmi_cmd_fmapi_unbind_vppb(sw->base.ep, CXLMI_NO_TUNNEL, &req);
+		rc = cxlmi_cmd_fmapi_unbind_vppb(sw->base.ep, ti, &req);
 	rc = vppb_cmd_result(ctx, sw, rc, vcs_id, vppb_id, false);
 	if (rc)
 		return rc;
@@ -3666,12 +3677,13 @@ int fmd_switch_bg_status(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			 uint16_t opcode, int *percent, uint16_t *rc)
 {
 	struct cxlmi_cmd_bg_op_status_rsp rsp = { 0 };
+	struct cxlmi_tunnel_info tbuf;
 	int ret;
 
 	*percent = 0;
 	*rc = CXLMI_RET_SUCCESS;
 
-	if (!sw->base.ep) {
+	if (unlikely(fmd_is_mock(ctx))) {
 		/* Mock: the operation is over when its time is up */
 		int64_t now = fmd_mono_ms();
 		bool running = false;
@@ -3711,7 +3723,8 @@ int fmd_switch_bg_status(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		return 0;
 	}
 
-	ret = cxlmi_cmd_bg_op_status(sw->base.ep, CXLMI_NO_TUNNEL, &rsp);
+	ret = cxlmi_cmd_bg_op_status(sw->base.ep, fmd_switch_tunnel(sw, &tbuf),
+				     &rsp);
 	if (ret) {
 		fmd_warn(ctx, "%s: background operation status failed: %d",
 			 sw->base.id, ret);

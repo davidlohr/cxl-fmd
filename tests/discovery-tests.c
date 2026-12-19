@@ -92,6 +92,22 @@ static struct fmd_ctx *new_ctx(void)
 	return ctx;
 }
 
+/*
+ * A context as --mock has it: a switch built by hand, with no endpoint, is
+ * then all there is of it, and nothing is sent to bind, unbind or read it.
+ */
+static struct fmd_ctx *new_mock_ctx(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+
+	ctx->config.mock_topology_path = strdup("built by the test");
+	if (!ctx->config.mock_topology_path) {
+		printf("FAIL  cannot create a mock context\n");
+		exit(1);
+	}
+	return ctx;
+}
+
 static struct cxlmi_endpoint *new_device(struct fmd_ctx *ctx)
 {
 	struct cxlmi_endpoint *ep = cxlmi_open_mock(ctx->cxlmi);
@@ -9764,6 +9780,236 @@ static void test_vcs_link_fabric_usp(void)
 	report("vcs_link_fabric_usp: Links.Port is the port the USP ID names", before);
 }
 
+/*
+ * A switch that is reached through another: it shares the endpoint of the
+ * one it is reached through, and has a path from it, here to a PID of the
+ * fabric (Fabric Crawl Out, 5701h, Target Type 1: "PBR-ID - Target PID",
+ * CXL r4.0 Table 7-115). Every command to the switch goes along that path.
+ * The endpoint's event notifications are not its own, so it is asked for
+ * none (Set MCTP Event Interrupt Policy, 0105h), and it is not the switch
+ * on that endpoint; its logs are read on the timer.
+ *
+ * It has two ports and one VCS: port 0 a USP, port 1 a DSP with nothing
+ * attached, so no command goes past the switch to a device.
+ */
+static void answer_remote_switch(struct cxlmi_endpoint *ep, bool ports_read)
+{
+	uint8_t id[0x49] = { 0 }, ports[4 + 2 * 16] = { 0 };
+
+	/* Identify Switch Device (5100h), Table 7-18 */
+	id[0x02] = 2;				/* Number of Physical Ports */
+	id[0x03] = 1;				/* Number of VCSs */
+	id[0x04] = 0x03;			/* Active Port Bitmask */
+	id[0x24] = 0x01;			/* Active VCS Bitmask */
+	put16(id + 0x44, 3);			/* Total Number of vPPBs */
+	put16(id + 0x46, 1);			/* Number of Bound vPPBs */
+	answer(ep, 0x5100, id, sizeof(id));
+
+	/* Get Physical Port State (5101h), Table 7-20 */
+	if (!ports_read) {
+		answer_rc(ep, 0x5101, CXLMI_RET_INTERNAL);
+		return;
+	}
+	ports[0] = 2;				/* Number of Ports */
+	port_block(ports + 4 + 0 * 16, 0, 0x04, 0, 0x00, 0x04, 0x0004);
+	port_block(ports + 4 + 1 * 16, 1, 0x03, 0, 0x00, 0x00, 0x0000);
+	answer(ep, 0x5101, ports, sizeof(ports));
+}
+
+static void test_switch_path(void)
+{
+	DEFINE_CXLMI_TUNNEL(want, { CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_switch *sw = fmd_switch_create("sw_remote");
+	int before = failures, rc, percent = 0;
+	uint16_t bg_rc = 0;
+	unsigned int sent, once;
+	struct fmd_port *port;
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	sw->base.ep = ep;
+	sw->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID, 0x20 });
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+
+	/* Identify Switch Device (5100h), the first command of a discovery */
+	answer_rc(ep, 0x5100, CXLMI_RET_INTERNAL);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc != 0, "a switch that fails 5100h is discovered: %d", rc);
+	CHECK(last_opcode(ep) == 0x5100, "last command %04xh, not 5100h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5100h not sent along the path");
+
+	/* Get Physical Port State (5101h) */
+	cxlmi_mock_clear_responses(ep);
+	answer_remote_switch(ep, false);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc != 0, "a switch that fails 5101h is discovered: %d", rc);
+	CHECK(last_opcode(ep) == 0x5101, "last command %04xh, not 5101h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5101h not sent along the path");
+
+	/* Get Virtual CXL Switch Info (5200h), the last one of a discovery */
+	cxlmi_mock_clear_responses(ep);
+	answer_remote_switch(ep, true);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	sent = commands_sent(ep);
+	rc = fmd_switch_rediscover(ctx, sw);
+	CHECK(rc == 0, "the switch is not discovered: %d", rc);
+	CHECK(commands_sent(ep) == sent + 3, "%u commands, not 5100h, 5101h "
+	      "and 5200h", commands_sent(ep) - sent);
+	CHECK(last_opcode(ep) == 0x5200, "last command %04xh, not 5200h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5200h not sent along the path");
+	CHECK(sw->num_vcs == 1 && sw->num_usps == 1 && sw->num_dsps == 1,
+	      "%d VCS(s), %d USP(s), %d DSP(s)", sw->num_vcs, sw->num_usps,
+	      sw->num_dsps);
+	port = fmd_topology_find_port(&ctx->topology, "sw_remote", 1);
+	CHECK(port && port->state == FMD_PORT_DSP, "no DSP 1");
+
+	/* 5101h of one port and the VCSs after it, as an event has them read */
+	answer_one_port(ep, 1, 0x00, 0x00);
+	answer_rc(ep, 0x5200, CXLMI_RET_INTERNAL);
+	sent = commands_sent(ep);
+	fmd_switch_refresh_ports(ctx, sw, (uint8_t[]){ 1 }, 1);
+	CHECK(commands_sent(ep) == sent + 2, "%u commands, not 5101h and 5200h",
+	      commands_sent(ep) - sent);
+	CHECK(last_tunnel_is(ep, &want), "%04xh of a port refresh not sent "
+	      "along the path", last_opcode(ep));
+
+	/* Bind vPPB (5201h) and Unbind vPPB (5202h), each refused */
+	cxlmi_mock_clear_responses(ep);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_rc(ep, 0x5201, CXLMI_RET_INPUT);
+	sent = commands_sent(ep);
+	rc = fmd_vppb_bind(ctx, sw, 0, 1, 1, 0xFFFF);
+	CHECK(rc != 0, "bind returns %d for Invalid Input", rc);
+	CHECK(last_opcode(ep) == 0x5201, "last command %04xh, not 5201h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5201h not sent along the path");
+	once = commands_sent(ep) - sent;
+
+	/*
+	 * Retry Required, then refused: "An optional single retry may
+	 * resolve the issue" (Table 8-208), and the one more 5201h goes to
+	 * the same switch
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_rc(ep, 0x5201, CXLMI_RET_RETRY);
+	answer_rc(ep, 0x5201, CXLMI_RET_INPUT);
+	sent = commands_sent(ep);
+	rc = fmd_vppb_bind(ctx, sw, 0, 1, 1, 0xFFFF);
+	CHECK(rc != 0 && commands_sent(ep) == sent + once + 1 &&
+	      last_opcode(ep) == 0x5201,
+	      "bind after Retry Required: %d, %u command(s), not %u, the last "
+	      "%04xh", rc, commands_sent(ep) - sent, once + 1, last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5201h not sent again along the path");
+
+	cxlmi_mock_clear_responses(ep);
+	answer_vcs(ep, 0, 0, (uint8_t[3]){ 0x02, 1, 0xff }, unbound);
+	answer_rc(ep, 0x5202, CXLMI_RET_INPUT);
+	sent = commands_sent(ep);
+	rc = fmd_vppb_unbind(ctx, sw, 0, 1, 1, FMD_LD_NONE,
+			     FMD_UNBIND_WAIT_FOR_CLEAN);
+	CHECK(rc != 0, "unbind returns %d for Invalid Input", rc);
+	CHECK(last_opcode(ep) == 0x5202, "last command %04xh, not 5202h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5202h not sent along the path");
+	once = commands_sent(ep) - sent;
+
+	cxlmi_mock_clear_responses(ep);
+	answer_vcs(ep, 0, 0, (uint8_t[3]){ 0x02, 1, 0xff }, unbound);
+	answer_rc(ep, 0x5202, CXLMI_RET_RETRY);
+	answer_rc(ep, 0x5202, CXLMI_RET_INPUT);
+	sent = commands_sent(ep);
+	rc = fmd_vppb_unbind(ctx, sw, 0, 1, 1, FMD_LD_NONE,
+			     FMD_UNBIND_WAIT_FOR_CLEAN);
+	CHECK(rc != 0 && commands_sent(ep) == sent + once + 1 &&
+	      last_opcode(ep) == 0x5202,
+	      "unbind after Retry Required: %d, %u command(s), not %u, the "
+	      "last %04xh", rc, commands_sent(ep) - sent, once + 1,
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5202h not sent again along the path");
+
+	/* Physical Port Control (5102h), the Reset PPB of a DSP */
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5102, CXLMI_RET_SUCCESS);
+	rc = port ? fmd_redfish_action_reset_ppb(ctx, "sw_remote",
+						 port->base.id) : -1;
+	CHECK(rc == 0, "Reset PPB: %d", rc);
+	CHECK(last_opcode(ep) == 0x5102, "last command %04xh, not 5102h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "5102h not sent along the path");
+
+	/* Background Operation Status (0002h) */
+	answer_bg_status(ep, true, 40, 0x5201, CXLMI_RET_SUCCESS);
+	rc = fmd_switch_bg_status(ctx, sw, 0x5201, &percent, &bg_rc);
+	CHECK(rc == 1 && percent == 40, "background status %d, %d%%", rc,
+	      percent);
+	CHECK(last_opcode(ep) == 0x0002, "last command %04xh, not 0002h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "0002h not sent along the path");
+
+	/*
+	 * Set MCTP Event Interrupt Policy (0105h) is not sent, nor Get
+	 * (0104h) before it: the endpoint would notify for the switch whose
+	 * own it is, not for this one.
+	 */
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+	sent = commands_sent(ep);
+	fmd_switch_events_enable(ctx, sw);
+	CHECK(commands_sent(ep) == sent, "%u command(s) to have the switch "
+	      "notify, the last %04xh", commands_sent(ep) - sent,
+	      last_opcode(ep));
+	cxlmi_mock_clear_responses(ep);
+
+	/* it is not the component an Event Notification of the endpoint is of */
+	CHECK(!fmd_component_on_ep(&sw->base, ep),
+	      "a switch reached along a path is the one on the endpoint");
+	CHECK(fmd_component_on_ep(&sw->base, NULL),
+	      "a switch reached along a path is not polled on the timer");
+	for (int i = 0; i < 4; i++)
+		answer_no_events(ep, false);
+	sent = commands_sent(ep);
+	rc = fmd_switch_events_poll_ep(ctx, ep);
+	CHECK(rc == 0 && commands_sent(ep) == sent, "a notification of the "
+	      "endpoint had %d component(s) read, with %u command(s)", rc,
+	      commands_sent(ep) - sent);
+
+	/* Get Event Records (0100h) of its four logs, on the timer */
+	fmd_switch_events_poll(ctx);
+	CHECK(commands_sent(ep) == sent + 4, "%u commands, not 0100h of four "
+	      "logs", commands_sent(ep) - sent);
+	CHECK(last_opcode(ep) == 0x0100, "last command %04xh, not 0100h",
+	      last_opcode(ep));
+	CHECK(last_tunnel_is(ep, &want), "0100h not sent along the path");
+
+	/*
+	 * The same switch on an endpoint of its own, with no path: no
+	 * tunnel, and it is asked to notify.
+	 */
+	sw->path = FMD_PATH({ 0 });
+	answer_bg_status(ep, false, 100, 0x5201, CXLMI_RET_SUCCESS);
+	rc = fmd_switch_bg_status(ctx, sw, 0x5201, &percent, &bg_rc);
+	CHECK(rc == 0 && last_tunnel_is(ep, CXLMI_NO_TUNNEL),
+	      "0002h to a switch with no path: %d, through a tunnel", rc);
+	CHECK(fmd_component_on_ep(&sw->base, ep),
+	      "a switch with no path is not the one on its endpoint");
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+	fmd_switch_events_enable(ctx, sw);
+	CHECK(last_opcode(ep) == 0x0105, "a switch with no path is not asked "
+	      "to notify: last command %04xh", last_opcode(ep));
+
+	fmd_ctx_free(ctx);
+	report("switch_path: every command to a switch goes along its path", before);
+}
+
 /* fmd_topology_validate(), with what it logs at warning level and above in @buf */
 static int validate_logged(struct fmd_ctx *ctx, char *buf, size_t len)
 {
@@ -9936,7 +10182,7 @@ static void test_bound_ld_sentinel(void)
 
 	/* a mock switch: what it binds as a whole and unbinds has LD FFh */
 	fmd_ctx_free(ctx);
-	ctx = new_ctx();
+	ctx = new_mock_ctx();
 	msw = fmd_switch_create("sw_sentinel");
 	if (!msw) {
 		printf("FAIL  cannot create a switch\n");
@@ -11690,7 +11936,7 @@ static void test_conn_view_unresolved_mh_mld(void)
 		 "{\"@odata.id\": \"/redfish/v1/Chassis/mhd/MemoryDomains/"
 		 "mhd_domain0/MemoryChunks/mhd_ld1_chunk\"}}]}"),
 	};
-	struct fmd_ctx *ctx = new_ctx();
+	struct fmd_ctx *ctx = new_mock_ctx();
 	struct fmd_switch *sw = fmd_switch_create("sw_mh");
 	struct fmd_port *p4, *p5, *p3;
 	struct fmd_mhd *mhd;
@@ -15779,6 +16025,86 @@ static int m7_conn_head(const struct fmd_conn_view *v, void *arg)
 	return 0;
 }
 
+/*
+ * The route through port 5, with no head placed there, is through a port
+ * of the switch whose endpoint @sw is, and a chunk of a pool LD is not
+ * changed while a vPPB of that switch is bound to the port
+ * (cover_ports()). Another switch reached through the same endpoint,
+ * along a path, is not that switch: a path that starts at the endpoint
+ * with a port does not start at one of its ports. It has no VCS, so taken
+ * for the route's switch it would let the chunk be changed.
+ */
+static void m7_route_switch(struct fmd_ctx *ctx, struct cxlmi_endpoint *sw,
+			    struct cxlmi_endpoint *pool, const char *id)
+{
+	char dom[FMD_MAX_ID_LEN + 16], chunk[FMD_MAX_ID_LEN + 16], body[512];
+	unsigned int sent_pool = commands_sent(pool);
+	struct fmd_component *comp, *first = NULL;
+	json_t *resp = NULL;
+	int rc;
+
+	/*
+	 * Switches reached along a path from the same endpoint, until one
+	 * comes before the endpoint's own where the switches are looked
+	 * through, which is in the order of the hash of their IDs
+	 */
+	for (int i = 0; i < 64; i++) {
+		struct fmd_switch *remote;
+		char name[32];
+
+		snprintf(name, sizeof(name), "sw_remote%d", i);
+		remote = fmd_switch_create(name);
+		if (!remote) {
+			printf("FAIL  cannot create a switch\n");
+			exit(1);
+		}
+		remote->base.ep = sw;
+		remote->path = FMD_PATH({ CXLMI_TUNNEL_HOP_PBR_PID,
+					  (uint16_t)(0x20 + i) });
+		fmd_topology_add(&ctx->topology, &remote->base, NULL);
+
+		first = NULL;
+		fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+			if (!first)
+				first = comp;
+		}
+		if (first && fmd_path_len(&fmd_to_switch(first)->path))
+			break;
+	}
+	CHECK(first && fmd_path_len(&fmd_to_switch(first)->path),
+	      "no switch along a path comes before the endpoint's own");
+
+	snprintf(dom, sizeof(dom), "%s_domain0", id);
+	snprintf(chunk, sizeof(chunk), "%s_ld0_chunk", id);
+	CHECK(fmd_topology_find_chunk(&ctx->topology, chunk), "no chunk %s",
+	      chunk);
+
+	/* VCS 2 vPPB 1 still bound to port 5, LD 0, as the switch reads now */
+	answer_vcs(sw, 0, 0, port2, unbound);
+	answer_vcs(sw, 2, 1, (const uint8_t[]){ 0x03, 5, 0 }, unbound);
+	rc = fmd_redfish_delete_memory_chunk(ctx, id, dom, chunk);
+	CHECK(rc == -10 && last_opcode(sw) == 0x5200 &&
+	      last_tunnel_is(sw, CXLMI_NO_TUNNEL) &&
+	      fmd_topology_find_chunk(&ctx->topology, chunk),
+	      "chunk DELETE with port 5 bound and a switch along a path on "
+	      "the same endpoint: %d, last %04xh", rc, last_opcode(sw));
+
+	snprintf(body, sizeof(body),
+		 "{\"MemoryChunkSizeMiB\": 256, \"InterleaveSets\": [{\"Memory\": "
+		 "{\"@odata.id\": \"/redfish/v1/Chassis/%s/Memory/%s_ld0\"}}]}",
+		 id, id);
+	answer_vcs(sw, 0, 0, port2, unbound);
+	answer_vcs(sw, 2, 1, (const uint8_t[]){ 0x03, 5, 0 }, unbound);
+	rc = fmd_redfish_post_memory_chunk(ctx, id, dom, body, strlen(body),
+					   &resp);
+	CHECK(rc == -18 && !resp && last_tunnel_is(sw, CXLMI_NO_TUNNEL),
+	      "chunk POST with port 5 bound and a switch along a path on the "
+	      "same endpoint: %d", rc);
+	json_decref(resp);
+	CHECK(commands_sent(pool) == sent_pool, "%u command(s) to the device",
+	      commands_sent(pool) - sent_pool);
+}
+
 static void test_m7_fmld_head(int mode)
 {
 	static const char *const what[] = {
@@ -15859,6 +16185,9 @@ static void test_m7_fmld_head(int mode)
 		      "the binding on port 5 taken for head %d's",
 		      m7_guard_head->head_id);
 	}
+
+	if (mode == 0)
+		m7_route_switch(ctx, sw, pool, id);
 
 	if (mode == 1) {
 		struct fmd_host *host = vcs_host(ctx, sw_id, 2);
@@ -17696,6 +18025,7 @@ int main(void)
 	test_not_ready();
 	test_validate_usp_id();
 	test_vcs_link_fabric_usp();
+	test_switch_path();
 	test_bound_ld_sentinel();
 	test_bound_pid_decode();
 	test_disabled_vcs_has_no_host();

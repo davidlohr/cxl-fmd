@@ -643,7 +643,8 @@ void fmd_dc_log_overflowed(struct fmd_component *dev, uint16_t count,
 /*
  * A component is on @ep, and the one whose notifications come from it, if
  * it is reached through @ep and not through a tunnel: a device behind a
- * switch is reached through the switch's endpoint, and does not notify.
+ * switch is reached through the switch's endpoint, and does not notify,
+ * and neither does a switch reached along a path from another's.
  * Every component is on NULL.
  */
 bool fmd_component_on_ep(struct fmd_component *comp, struct cxlmi_endpoint *ep)
@@ -654,6 +655,8 @@ bool fmd_component_on_ep(struct fmd_component *comp, struct cxlmi_endpoint *ep)
 		return false;
 	if (comp->type == FMD_COMPONENT_MLD)
 		return fmd_to_mld(comp)->switch_port < 0;
+	if (comp->type == FMD_COMPONENT_SWITCH)
+		return !fmd_path_len(&fmd_to_switch(comp)->path);
 	return !(comp->parent && comp->parent->type == FMD_COMPONENT_PORT);
 }
 
