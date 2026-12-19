@@ -1157,7 +1157,35 @@ struct fmd_port {
 	 */
 	struct fmd_retry lp_retry;
 	bool lp_far;
+
+	/*
+	 * Of a Fabric Port that is one end of an ISL (fmd_port_isl()), under
+	 * --pbr-manage (fmd_pbr_sync()): its going down was taken in (down:
+	 * the PID bindings on it were listed, and the routes go round it);
+	 * how many times in a row it went down (flaps); and, once it is up
+	 * again, how many more re-scans it is left out of the routes for
+	 * (damp), and for how many it has stayed up since (stable).
+	 * fmd_route_compute() takes a port with damp as down. At the end of
+	 * damp, it is being taken back (taking): every entry its routes
+	 * change is made Invalid before any is written (fmd_pbr_sync()).
+	 */
+	struct fmd_isl_state {
+		bool down;
+		bool taking;
+		uint8_t flaps;
+		uint16_t damp;
+		uint16_t stable;
+	} isl;
 };
+
+/*
+ * An ISL that came up again is left out of the routes for
+ * FMD_ISL_DAMP_FIRST re-scans, twice as many each time it went down again
+ * since, up to FMD_ISL_DAMP_MAX; it is taken as not flapping once it has
+ * stayed in for FMD_ISL_DAMP_MAX re-scans (cxl-fmd's choice).
+ */
+#define FMD_ISL_DAMP_FIRST 2
+#define FMD_ISL_DAMP_MAX   64
 
 /*
  * Whether @port is one end of a PBR link, by what Get Physical Port State
@@ -2178,6 +2206,31 @@ enum fmd_sysfs_kind {
 	FMD_SYSFS_SKIP,
 };
 
+/*
+ * A PID binding an ISL that went down was on (fmd_pbr_sync()): "The FM
+ * requires an inventory of users of an ISL to correctly resolve an ISL
+ * Down event" (CXL r4.0 Section 7.7.11.4.1). vPPB vppb of VCS vcs of the
+ * Host ES hes, bound to ds_pid, and VCS ds_vcs of the Downstream ES des,
+ * bound to host_pid, as they were read when the ISL went down, before any
+ * route was written round it; where, the end of the ISL their routes went
+ * out ("port N of <switch>"). Each half is unbound (src/pid_bind.c) once
+ * its switch is reached, and is done once it reads unbound: vdsp_done,
+ * vusp_done. A try that does not get there backs off (retry).
+ */
+struct fmd_isl_user {
+	char hes[FMD_MAX_ID_LEN];
+	uint8_t vcs;
+	uint8_t vppb;
+	char des[FMD_MAX_ID_LEN];
+	uint8_t ds_vcs;
+	uint16_t host_pid;
+	uint16_t ds_pid;
+	char where[FMD_MAX_ID_LEN + 16];
+	bool vdsp_done;
+	bool vusp_done;
+	struct fmd_retry retry;
+};
+
 struct fmd_ctx {
 	/* libcxlmi context */
 	struct cxlmi_ctx *cxlmi;
@@ -2365,6 +2418,24 @@ struct fmd_ctx {
 		bool no_journal_said;
 		/* said once while an ISL is down: no route is written */
 		bool isl_hold_said;
+		/*
+		 * Under --pbr-manage: the PID bindings an ISL that went down
+		 * was on (allocated), until both halves of each are unbound
+		 * (src/pid_bind.c); whether the last pass brought the DRTs
+		 * of every switch of the routes to them and wrote nothing
+		 * (drt_quiet); Set DRT commands sent (drt_sets); and whether
+		 * every ISL that is down is resolved: routed round, and what
+		 * was on it unbound as far as its switches are reached. Of
+		 * an ISL being taken back (port->isl.taking): whether the
+		 * last pass found every entry its routes change Invalid in
+		 * each switch reached (isl_broken).
+		 */
+		struct fmd_isl_user *isl_users;
+		int nisl_users;
+		bool drt_quiet;
+		unsigned int drt_sets;
+		bool isl_resolved;
+		bool isl_broken;
 	} pbr;
 };
 
@@ -2813,6 +2884,10 @@ struct fmd_pid_task {
 	bool half;			/* a bind whose Downstream ES VCS reads
 					   host_pid already: its step is neither
 					   sent nor undone */
+	bool only;			/* the step it starts at is all it does,
+					   nothing undone: the half of a binding
+					   an ISL that went down was on, whose
+					   switch is reached (fmd_pid_isl_unbind()) */
 	uint16_t step2_rc;		/* how the second step failed, for the
 					   message once it is undone */
 	char step2_why[96];
@@ -2916,6 +2991,22 @@ bool fmd_pid_task_holds(const struct fmd_ctx *ctx, const char *switch_id,
 
 /* Whether --pbr-manage and a journal let cxl-fmd bind PIDs */
 bool fmd_pid_managed(const struct fmd_ctx *ctx);
+
+/*
+ * The PID bindings an ISL that went down was on (ctx->pbr.isl_users),
+ * unbound: "Unbinding any affected VHs' vDSP; Unbinding any affected VHs'
+ * vUSP" (CXL r4.0 Section 7.7.11.4.1). Called by fmd_pbr_sync() once the
+ * routes go round the ISL (ctx->pbr.drt_quiet). Each that is still bound
+ * is unbound by a task of its own (FMD_TASK_PID_UNBIND), the vDSP first
+ * and then the Downstream ES VCS, each step journaled, or the half whose
+ * switch is reached alone if the other is not (a fabric cut in two):
+ * nothing is sent to a switch that is not. A half is done once its switch
+ * reads it unbound, and the binding is dropped from the list once both
+ * are. Returns how many halves are left that could be unbound now (their
+ * switch is reached, and the tries have not given up). fabric_lock held
+ * exclusively.
+ */
+int fmd_pid_isl_unbind(struct fmd_ctx *ctx);
 
 /*
  * Mock: Configure PID Binding @req to @sw, emulated: what it answers, as
@@ -3558,10 +3649,17 @@ bool fmd_port_isl_down(struct fmd_topology *topo, const struct fmd_port *port);
 
 /*
  * Whether an ISL between switches this FM is the primary FM of is down
- * (fmd_port_isl_down()), with a switch and a port of it at one end in @sw
- * and @port, either may be NULL. While one is, no DRT entry is written
- * (fmd_pbr_sync()), and no PID binding is made (fmd_pid_task_start()).
- * The caller holds the topology lock.
+ * (fmd_port_isl_down()) and not resolved, with a switch and a port of it
+ * at one end in @sw and @port, either may be NULL. While one is, no PID
+ * binding is made (fmd_pid_task_start()). Without --pbr-manage nothing
+ * resolves it, and no DRT entry is written either. Under --pbr-manage
+ * (fmd_pbr_sync()) the PID bindings on it are listed first
+ * (ctx->pbr.isl_users), then the routes go round it, far side first, and
+ * then the bindings are unbound; it is resolved once the DRTs of every
+ * switch that is reached are those routes, and nothing listed is left
+ * bound on a switch that is reached. One that came up again holds too
+ * while it is being taken back into the routes (port->isl.taking). The
+ * caller holds the topology lock.
  */
 bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
 		      int *port);
@@ -3569,21 +3667,26 @@ bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
 /*
  * Whether the PID binding of vPPB @vppb of VCS @vcs of the Host ES @hes,
  * resolved to a Downstream ES VCS (fmd_pbr_resolve_binding()), is on an
- * ISL that is down: the Host PID it is bound to, routed from the
- * Downstream ES, or the PID it is bound to, routed from @hes, goes out a
- * port that is one end of one (fmd_port_isl_down()), as the switches were
- * last routed (fmd_route_compute_written()). That end is named in @where,
- * "port N of <switch>". "The FM manages any required topology changes
- * associated with an ISL Link Down event, including clearing the PID
- * binding between the Upstream ES and Downstream ES VCSs" (CXL r4.0
- * Section 7.7.12.6.3). The caller holds the topology lock.
+ * ISL that is down: it is listed as on one (ctx->pbr.isl_users) and its
+ * vDSP is not unbound yet, or, of an ISL down that is not resolved, the
+ * Host PID it is bound to, routed from the Downstream ES, or the PID it
+ * is bound to, routed from @hes, goes out a port that is one end of one
+ * (fmd_port_isl_down()), as the switches were last routed
+ * (fmd_route_compute_written()). That end is named in @where, "port N of
+ * <switch>". "The FM manages any required topology changes associated
+ * with an ISL Link Down event, including clearing the PID binding between
+ * the Upstream ES and Downstream ES VCSs" (CXL r4.0 Section 7.7.12.6.3).
+ * The caller holds the topology lock.
  */
 bool fmd_pbr_binding_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *hes,
 			      const struct fmd_vcs *vcs,
 			      const struct fmd_vppb *vppb, char *where,
 			      size_t len);
 
-/* The same of Downstream ES VCS @vcs of @sw, through the vPPB bound to it */
+/*
+ * The same of Downstream ES VCS @vcs of @sw, through the vPPB bound to it,
+ * or listed as on one with its own half not unbound yet
+ */
 bool fmd_pbr_vcs_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 			  const struct fmd_vcs *vcs, char *where, size_t len);
 
@@ -3596,9 +3699,9 @@ bool fmd_switch_isl_down(struct fmd_topology *topo,
  * read again says: whether each switch behind another is still where its
  * path leads is asked at once (fmd_pbr_path_check()), the switches a
  * path goes through first, so that one that is not is sent nothing from
- * then on (pbr.unreachable) and not only from the next re-scan. Nothing
- * is done about the ISL: no route is written round it while it is down
- * (fmd_pbr_sync()). Called with fabric_lock held exclusively.
+ * then on (pbr.unreachable) and not only from the next re-scan. The ISL
+ * is resolved by the next re-scan, under --pbr-manage (fmd_pbr_sync()).
+ * Called with fabric_lock held exclusively.
  */
 void fmd_pbr_isl_down(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
@@ -3901,7 +4004,8 @@ void fmd_route_set_free(struct fmd_route_set *set);
  * The switches routed are those whose primary FM is this one, that have a
  * PID and are not incomplete; the links, those between two Fabric Ports of
  * two of them whose links are up and that both ends agree on
- * (fmd_port_isl()). The switches form trees, one from each switch on an
+ * (fmd_port_isl()), but for one left out a while after it came up again
+ * (port->isl.damp). The switches form trees, one from each switch on an
  * endpoint of its own that is not in an earlier one, taken by Id: breadth
  * first, a switch behind the one nearest the root, then of the lowest Id,
  * then out its lowest port. A switch no tree reaches has no routes. Every
@@ -3941,12 +4045,32 @@ int fmd_route_compute(struct fmd_topology *topo, uint16_t fm_pid,
 
 /*
  * The routes fmd_route_compute() gives with every link it takes as an ISL
- * up, those that are down included: while one is down no DRT entry is
- * written (fmd_pbr_isl_held()), so these are the routes the switches were
- * last brought to, the ones that go over it.
+ * up, those that are down included, but for those whose going down was
+ * taken in (port->isl.down), which the routes go round, and those left
+ * out after they came up again (port->isl.damp): these are the routes
+ * the switches were last brought to (no DRT entry is written while an ISL
+ * that went down is not taken in, fmd_pbr_isl_held()), the ones that go
+ * over a link that went down since.
  */
 int fmd_route_compute_written(struct fmd_topology *topo, uint16_t fm_pid,
 			      struct fmd_route_set *set);
+
+/*
+ * The routes fmd_route_compute() gives with every ISL taken as up, down or
+ * left out: those of the tree with every link it ever had. What a switch
+ * has of them for a PID that has no route now is what is left of a link
+ * that went down (fmd_pbr_sync()).
+ */
+int fmd_route_compute_linked(struct fmd_topology *topo, uint16_t fm_pid,
+			     struct fmd_route_set *set);
+
+/*
+ * The routes fmd_route_compute() gives with the ISLs that are being taken
+ * back taken as up (port->isl.taking): those the switches are brought to
+ * next (fmd_pbr_sync()).
+ */
+int fmd_route_compute_taking(struct fmd_topology *topo, uint16_t fm_pid,
+			     struct fmd_route_set *set);
 
 /* What fmd_route_check() found wrong with a set of routes */
 enum fmd_route_fault {

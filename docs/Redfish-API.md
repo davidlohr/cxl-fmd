@@ -607,7 +607,7 @@ re-scan, read: a `GET` sends nothing.
 | `GAESupportVCSs` | 5700h, GAE Support Map | The VCS ID of each bit set, "bit position corresponds to VCS ID". Absent as above |
 | `DynamicRoutingModes` | 5700h, byte Bh | `Random` (Bit[0]), `CongestionAvoidance` (Bit[1], "Mix with CA"), `AdvancedCongestionAvoidance` (Bit[2], "Advanced CA"), `VendorSpecific1` (Bit[6]), `VendorSpecific2` (Bit[7]), each when set. Absent as above |
 | `LastError` | cxl-fmd | `{"Opcode", "ReturnCode", "Message"}` of the last command the switch failed that keeps cxl-fmd from managing it: the opcode as a number (22272 is 5700h, and 22274, 22275, 22277 and 22279 are 5702h, 5703h, 5705h and 5707h, of an `Incomplete` switch; 1793 is 0701h, a Claim Ownership that left an `Unowned` switch with no primary FM, which stands until the next claim of it), the Return Code of Table 8-208 (0, Success, for a claim that returned it and did not take; `null` if no response was read), and cxl-fmd's reading of it. With `--pbr-manage` it is also what keeps a switch behind another from being reached by its PID, or the routing tables of a switch that is reached from being brought to the routes of the fabric (`Conditions`): 22280 or 22281 (5708h Get DRT, 5709h Set DRT) with the switch, the DRT and the entry or entries in `Message`, or 1792 (0700h) when the switch does not answer by its PID with its entries written. Absent when there is none |
-| `Conditions` | cxl-fmd | With `--pbr-manage`, why a `Self` switch behind another is not reached by its PID, as one of: `RouteConflict` (an entry of a DPID Routing Table it needs is for a PID that another component has too, and is not what cxl-fmd would write: cxl-fmd leaves the entry, and writes no other for the switch), `RouteUnverified` (an entry could not be read or written, or the switch does not answer Identify PBR Component by its PID as itself: tried again at later re-scans), `RouteDependencyCycle` (the routes would close a loop of forwarding dependencies, Section 7.7.5.1: none is written). The switch is still read, out the port of the switch it is behind. Of a `Self` switch that is reached, on its endpoint or by its PID, it is what the last re-scan that read its DPID Routing Tables found: `RouteConflict` (an entry of its own tables is for such a PID and is not what cxl-fmd would write: that entry is left, and its others are written), `RouteUnverified` (its entries could not be read or written: tried again), `RouteDependencyCycle` (the routes of the fabric, with the entries its tables have, would close such a loop: none is written to it). Of any PBR switch, with or without `--pbr-manage`, also: `ISLDown` (a Fabric Port of the switch is one end of an Inter-Switch Link, both ends of which named each other in 5702h, whose link this end or the far end read as not up in 5101h when it was read last: Section 7.7.11.4.1. Reported only: no route is written while one is down) and `Unreachable` (a switch behind another that is no longer where its path leads: it is sent nothing, and what is served of it is what it was last read as). Absent when there is nothing to report |
+| `Conditions` | cxl-fmd | With `--pbr-manage`, why a `Self` switch behind another is not reached by its PID, as one of: `RouteConflict` (an entry of a DPID Routing Table it needs is for a PID that another component has too, and is not what cxl-fmd would write: cxl-fmd leaves the entry, and writes no other for the switch), `RouteUnverified` (an entry could not be read or written, or the switch does not answer Identify PBR Component by its PID as itself: tried again at later re-scans), `RouteDependencyCycle` (the routes would close a loop of forwarding dependencies, Section 7.7.5.1: none is written). The switch is still read, out the port of the switch it is behind. Of a `Self` switch that is reached, on its endpoint or by its PID, it is what the last re-scan that read its DPID Routing Tables found: `RouteConflict` (an entry of its own tables is for such a PID and is not what cxl-fmd would write: that entry is left, and its others are written), `RouteUnverified` (its entries could not be read or written: tried again), `RouteDependencyCycle` (the routes of the fabric, with the entries its tables have, would close such a loop: none is written to it). Of any PBR switch, with or without `--pbr-manage`, also: `ISLDown` (a Fabric Port of the switch is one end of an Inter-Switch Link, both ends of which named each other in 5702h, whose link this end or the far end read as not up in 5101h when it was read last: Section 7.7.11.4.1. Without `--pbr-manage` reported only, and no route is written while one is down; with it, resolved: see "Known Gaps") and `Unreachable` (a switch behind another that is no longer where its path leads: it is sent nothing, and what is served of it is what it was last read as). Absent when there is nothing to report |
 
 Of a `Self` switch cxl-fmd also reads, at discovery and at each re-scan,
 what each port that is one end of a PBR link received from the far end
@@ -1335,11 +1335,13 @@ What is served of a VCS of a PBR switch, and of what it is bound to:
   PID the Downstream ES VCS is bound to, routed from the Downstream ES, or
   the PID the vPPB is bound to, routed from the Host ES, goes out a port
   at one end of it, as the routes were last written (the routes cxl-fmd
-  computes with the link up, as nothing is written while it is down).
-  "The FM manages any required topology changes associated with an ISL
-  Link Down event, including clearing the PID binding between the
-  Upstream ES and Downstream ES VCSs" (Section 7.7.12.6.3): nothing is
-  unbound yet, so the bindings that would be are shown.
+  computes with the link up). "The FM manages any required topology
+  changes associated with an ISL Link Down event, including clearing the
+  PID binding between the Upstream ES and Downstream ES VCSs" (Section
+  7.7.12.6.3): without `--pbr-manage` nothing is unbound, so the bindings
+  that would be are shown; with it, the bindings on the link are listed
+  when it goes down, and each half has the Condition until it is unbound
+  (see "Known Gaps").
 - The `Zone` of a Host ES VCS, and the `Links.Endpoints` of that VCS, have
   the targets bound in each Downstream ES VCS bound to it, after its own;
   the `Zone`'s `Links.InvolvedSwitches` is its switch, then the switch of
@@ -1429,8 +1431,10 @@ otherwise with the reason in the message:
 A PID binding of the vDSP or of the Downstream ES VCS under way is `409`;
 Bind vPPB of a vDSP that a PID bind holds is refused. A bind while an
 Inter-Switch Link between switches of cxl-fmd's is down (`ISLDown`) is
-`503`, with nothing sent: no route is written then, so the routes it would
-be judged on are not those of the switches (see "Known Gaps").
+`503`, with nothing sent: the routes it would be judged on are not those of
+the switches (see "Known Gaps"). With `--pbr-manage` that lasts until the
+link is resolved, and again while a link that came up is being taken back
+into the routes.
 
 Each action answers `202` with a `Task` (`Bind PID` or `Unbind PID`, its
 `Payload` the action), even when both commands were answered at once. A
@@ -3287,7 +3291,8 @@ In summary:
     Section 7.7.11.4.1, which names no record; cxl-fmd takes it to be
     the Physical Switch Event Record of the port, Table 7-79, Event Type
     00h, Link State Change, which has the port read again at once, as
-    the next re-scan would) is reported, and nothing is done about it yet:
+    the next re-scan would) is reported, and, without `--pbr-manage`,
+    nothing is done about it:
     the two switches at its ends have `ISLDown` in
     `Oem.Cxl.PBR/Conditions`, each switch behind another is asked at
     once whether it is still where its path leads (as at a re-scan,
@@ -3302,7 +3307,46 @@ In summary:
     FM manages any required topology changes associated with an ISL
     Link Down event, including clearing the PID binding" (Section
     7.7.12.6.3), not making one; an unbind is not held. The link up
-    again, the routes are written as before. A
+    again, the routes are written as before. With `--pbr-manage` and an
+    operation journal it is resolved (Section 7.7.11.4.1, "The FM is
+    responsible for resolving the ISL Down event for all involved VHs").
+    The PID bindings on it are listed first, from the routes as they
+    were last written ("The FM requires an inventory of users of an ISL
+    to correctly resolve an ISL Down event"); if they cannot be, nothing
+    is written. Then the routes go round it: a switch cut off is found
+    out a port of another and routed far side first, as a switch found
+    again, and the reconcile of the whole fabric brings every DRT to the
+    new routes, with the forwarding dependencies checked. An entry for a
+    PID that has no route left (a Fabric Port at an end of the link, or
+    a switch past a cut when no other link leads there) is made Invalid
+    (Entry Type 00b, Table 7-133) where it still leads to the link, on
+    the switches that are reached ("PBR switches drop unroutable
+    transactions", Section 7.7.12.6.3); nothing is sent past the cut.
+    Once a re-scan finds the DRTs as the routes and writes nothing, each
+    binding on the link is unbound with Configure PID Binding: the vDSP
+    first, then the Downstream ES VCS, along its new path ("Unbinding
+    any affected VHs' vDSP; Unbinding any affected VHs' vUSP"), each
+    step recorded in the journal first, a step that fails tried again
+    with a backoff. A half whose switch is not reached is
+    left, and unbound once it is reached again. The ISL Down is resolved
+    once no half that is reached is left: `#Cxl.BindPID` is taken again.
+    The list is kept in memory only: after a restart the bindings that
+    were on a link that is still down are found again from the routes.
+    Up again, the link is left out of the routes for 2 re-scans, twice
+    as many each time it went down again since (up to 64; a link up for
+    64 re-scans is counted as new), so that a link that flaps does not
+    have the routes of the fabric written round it and back each time.
+    Then, for one re-scan or more, each entry that the routes with it
+    change is made Invalid on every switch that is reached, far side
+    first, the entries a switch's answers take last, before any is
+    written: the routes without the link and those with it are each
+    free of a closed loop of forwarding dependencies, but a fabric with
+    some of each may not be (Section 7.7.5.1); messages to those PIDs
+    are dropped meanwhile, and `#Cxl.BindPID` is `503`. Then the
+    switches are found again and routed as after a link goes down. Not
+    done: the DPC clear (Clear DPC Trigger, 5103h) the FM may need
+    after an ISL Down, any RGT (Routing Group Table) entry, and GFD
+    access vectors (GFDs are not managed). A
     switch assigned its PID by a discovery or re-scan
     is routed by the next. A discovery or
     re-scan sends about 64 commands to find and read new switches, and

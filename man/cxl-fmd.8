@@ -873,13 +873,24 @@ A switch that is not there any more is left as it was last read and sent
 nothing, until a port receives its Link Partner ID again; it is served as
 Unreachable, with the Health Critical.
 An Inter-Switch Link that goes down (Section 7.7.11.4.1), which a Physical
-Switch Event Record of either switch says or a re-scan reads, is reported
-and not resolved: the switches at its ends are served with it, each switch
-behind another is asked at once whether it is still there, as at a re-scan,
-and while it is down no route is written, so that none goes round it, and
-no PID binding is made; a vPPB and a Downstream ES VCS whose PID binding is
-on it are served with the Health Warning and a Condition that says so.
-Nothing that was bound over it is unbound.
+Switch Event Record of either switch says or a re-scan reads, is reported:
+the switches at its ends are served with it, each switch behind another is
+asked at once whether it is still there, as at a re-scan, and a vPPB and a
+Downstream ES VCS whose PID binding is on it are served with the Health
+Warning and a Condition that says so.
+Without
+.B \-\-pbr\-manage
+no route is written while it is down, and no PID binding is made.
+With it and an operation journal it is resolved: the bindings on it are
+listed, the routes are written round it far side first, an entry for a PID
+that has no route left is made Invalid on the switches that are reached
+(nothing is sent past a cut), and then each binding on it is unbound, the
+vDSP first, then the Downstream ES VCS, each step journaled; a half whose
+switch is not reached is unbound once it is.
+Up again, the link is left out of the routes for 2 re-scans, twice as many
+each time it went down again, up to 64; then each entry the routes with it
+change is made Invalid before any is written, and no PID binding is made
+until it is taken back.
 The event logs of a switch behind another are read, and cleared, along its
 path when the
 .B \-\-event\-poll

@@ -45,8 +45,12 @@ discovery_tests = executable(
 test('discovery', discovery_tests, suite: 'unit')
 
 # The PBR fabric simulator's own tests, and those of cxl-fmd on a simulated
-# fabric: exit status 77, a skip, from a build with no simulator
-test('pbr-sim', discovery_tests, args: ['pbr-sim'], suite: 'unit')
+# fabric: exit status 77, a skip, from a build with no simulator. Each
+# operation journaled is synced to the disk before it is sent, and the ISL
+# tests re-scan a ring many times: far longer than meson's default of 30
+# seconds on a loaded machine.
+test('pbr-sim', discovery_tests, args: ['pbr-sim'], suite: 'unit',
+     timeout: 180)
 
 # Find Python
 python = find_program('python3', required: true)

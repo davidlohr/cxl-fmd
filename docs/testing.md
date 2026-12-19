@@ -408,8 +408,9 @@ port PID that is there gets no Get DRT and no Set DRT (`test_drt_off`).
 PID and each edge port PID is carried from the first switch, and each
 Fabric Port PID from the far end of its link.
 
-An Inter-Switch Link that goes down is reported, and nothing is written
-(`test_isl_down`): on the ring above, with each of three links down in
+An Inter-Switch Link that goes down is reported, and, without
+`--pbr-manage`, nothing is written (`test_isl_down`, which turns the option
+off while the link is down): on the ring above, with each of three links down in
 turn, told by a Physical Switch Event Record or found by a re-scan, the
 switches at its ends are served with `ISLDown`; a switch whose PID the
 DRTs lead out the link, or whose way back to the FM goes over it, is
@@ -424,6 +425,35 @@ it by, a bind is refused, and nothing is sent (`test_pid_bind_isl_down`); a
 vDSP bound over an ISL that goes down, and its Downstream ES VCS, are
 served with the Health Warning and a `PIDBindingISLDown` Condition, and a
 vPPB bound to a port is not (`test_pid_bind_isl_conditions`).
+
+With `--pbr-manage` an ISL that goes down is resolved. On the ring, each
+of the five links of `test_isl_down` down in turn, and the first again with
+two DRTs in each switch (`test_isl_reroute`):
+the routes go round it, every Set DRT for the PID of a switch cut off to
+another switch comes after one to that switch (far side first), every Set
+DRT has its record, nothing but the Identify that asks whether a switch
+cut off is back is lost, no forwarding dependency makes a loop, the ends
+keep `ISLDown`, and nothing holds once it is resolved. Up again, nothing
+is written for `FMD_ISL_DAMP_FIRST` re-scans; then no re-scan leaves a
+closed loop of forwarding dependencies, only reads along the PID of a
+switch cut off by the entries made Invalid first, and the Set DRT that
+made an entry its answer takes Invalid, are lost, and every PID is routed
+again, the link taken back and two re-scans writing nothing. Two ISLs
+between the Host ES and the Downstream ES, the one the
+tree and a binding take down (`test_isl_unbind`): both 5706h come after
+every Set DRT, the vDSP's first, then the Downstream ES VCS's along its
+new path, two `pid_unbind` records, the conditions gone and a vPPB bound
+to a port untouched. Three switches in a line cut in two
+(`test_isl_partition`): no request reaches the switch past the cut, the
+switches before it have the entries for its PID and its port's PID made
+Invalid, only the vDSP is unbound, and the Downstream ES VCS is once the
+link is up again. A link that goes down and up at every re-scan
+(`test_isl_flap`) has the routes written once, adds nothing to the
+journal while it flaps, is not in the routes last written if it goes down
+while it is left out, and is taken back after more re-scans than the first
+time, with no loop on the way. A link that is up and being taken back holds
+binds as one that is down does: a bind is refused, and nothing is sent
+(`test_pid_bind_isl_down`).
 
 PID bindings are read and resolved, and made with Configure PID Binding.
 The simulator's own test is `test_sim_bindings`: the VCSs in Identify Switch Device and Get

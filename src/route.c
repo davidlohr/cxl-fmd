@@ -104,8 +104,8 @@ struct graph {
 	uint16_t fm_pid;
 	struct dest dest[NPIDS];
 	int conflicts;
-	/* an ISL that is down is taken as up (fmd_route_compute_written()) */
-	bool with_down;
+	/* which links are taken as up: enum route_links */
+	int links;
 	/* the route of each switch for each PID: a port number, or -1 */
 	int16_t *egress;
 };
@@ -150,10 +150,37 @@ static int node_of(const struct graph *g, const struct fmd_switch *sw)
 	return -1;
 }
 
+/*
+ * Which links are taken as up: those that are up and not left out after
+ * they came up again (fmd_route_compute()); those too that are down and
+ * whose going down was not taken in, which the routes were last written
+ * with (fmd_route_compute_written()); those too that are being taken back
+ * (fmd_route_compute_taking()); or every one (fmd_route_compute_linked())
+ */
+enum route_links {
+	ROUTE_LINKS_UP,
+	ROUTE_LINKS_WRITTEN,
+	ROUTE_LINKS_TAKING,
+	ROUTE_LINKS_ALL,
+};
+
 static bool link_end(const struct graph *g, const struct fmd_port *port)
 {
-	return port->state == FMD_PORT_FABRIC &&
-	       (port->link_status == FMD_LINK_UP || g->with_down);
+	bool up = port->link_status == FMD_LINK_UP;
+
+	if (port->state != FMD_PORT_FABRIC)
+		return false;
+	switch (g->links) {
+	case ROUTE_LINKS_WRITTEN:
+		return up ? !port->isl.damp :
+			    !port->isl.down && !port->isl.damp;
+	case ROUTE_LINKS_TAKING:
+		return up && (!port->isl.damp || port->isl.taking);
+	case ROUTE_LINKS_ALL:
+		return true;
+	default:
+		return up && !port->isl.damp;
+	}
 }
 
 /* The links of node @i: see fmd_route_compute() for which they are */
@@ -323,14 +350,14 @@ static void dests_find(struct graph *g)
  * fmd_route_compute() and fmd_route_check() go by. With no route yet.
  */
 static int graph_build(struct fmd_topology *topo, uint16_t fm_pid,
-		       struct graph *g, bool with_down)
+		       struct graph *g, int links)
 {
 	struct fmd_component *comp;
 	int n = 0;
 
 	memset(g, 0, sizeof(*g));
 	g->fm_pid = fm_pid & FMD_PID_MASK;
-	g->with_down = with_down;
+	g->links = links;
 	fmd_for_each_type(topo, comp, FMD_COMPONENT_SWITCH)
 		n += routable(fmd_to_switch(comp));
 	if (!n)
@@ -540,12 +567,12 @@ void fmd_route_set_free(struct fmd_route_set *set)
 }
 
 static int route_compute(struct fmd_topology *topo, uint16_t fm_pid,
-			 struct fmd_route_set *set, bool with_down)
+			 struct fmd_route_set *set, int links)
 {
 	struct graph g;
 	int rc;
 
-	rc = graph_build(topo, fm_pid, &g, with_down);
+	rc = graph_build(topo, fm_pid, &g, links);
 	if (rc)
 		return rc;
 	routes_make(&g);
@@ -587,13 +614,25 @@ static int route_compute(struct fmd_topology *topo, uint16_t fm_pid,
 int fmd_route_compute(struct fmd_topology *topo, uint16_t fm_pid,
 		      struct fmd_route_set *set)
 {
-	return route_compute(topo, fm_pid, set, false);
+	return route_compute(topo, fm_pid, set, ROUTE_LINKS_UP);
 }
 
 int fmd_route_compute_written(struct fmd_topology *topo, uint16_t fm_pid,
 			      struct fmd_route_set *set)
 {
-	return route_compute(topo, fm_pid, set, true);
+	return route_compute(topo, fm_pid, set, ROUTE_LINKS_WRITTEN);
+}
+
+int fmd_route_compute_linked(struct fmd_topology *topo, uint16_t fm_pid,
+			     struct fmd_route_set *set)
+{
+	return route_compute(topo, fm_pid, set, ROUTE_LINKS_ALL);
+}
+
+int fmd_route_compute_taking(struct fmd_topology *topo, uint16_t fm_pid,
+			     struct fmd_route_set *set)
+{
+	return route_compute(topo, fm_pid, set, ROUTE_LINKS_TAKING);
 }
 
 static int fault(struct fmd_route_result *res, enum fmd_route_fault what,
@@ -813,7 +852,7 @@ int fmd_route_check(struct fmd_topology *topo, uint16_t fm_pid,
 
 	if (res)
 		memset(res, 0, sizeof(*res));
-	rc = graph_build(topo, fm_pid, &g, false);
+	rc = graph_build(topo, fm_pid, &g, ROUTE_LINKS_UP);
 	if (rc)
 		return rc;
 

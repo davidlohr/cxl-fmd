@@ -34543,7 +34543,12 @@ static void test_isl_down(void)
 			sim_drt_set(sim, 1, 0, sim_port(sim, 0, 0)->pid,
 				    SIM_DRT_INVALID, 0);
 
-		/* the link goes down, and is told of, or found */
+		/*
+		 * the link goes down, and is told of, or found, by cxl-fmd
+		 * without --pbr-manage from then on, which only reports it:
+		 * under --pbr-manage it is resolved (test_isl_reroute())
+		 */
+		ctx->config.pbr_manage = false;
 		n0 = sim->nlog;
 		w0 = sync_writes(sim);
 		sim_link_set(sim, t[mode].sw, t[mode].port, false);
@@ -34627,6 +34632,7 @@ static void test_isl_down(void)
 		 * nothing to report
 		 */
 		sim_link_set(sim, t[mode].sw, t[mode].port, true);
+		ctx->config.pbr_manage = true;
 		for (passes = 1; passes <= 40; passes++) {
 			fmd_rescan(ctx);
 			ok = true;
@@ -34739,9 +34745,25 @@ static void test_pid_bind_isl_down(void)
 	      "with the ISL down: the switches: %03xh, %02xh",
 	      dv->bound_pid, hv->vppb[2].status);
 
+	/*
+	 * up, and being taken back into the routes (port->isl.taking): the
+	 * routes are neither those without it nor those with it, and no
+	 * binding is made on them either
+	 */
+	p4->link_status = FMD_LINK_UP;
+	p4->isl.taking = true;
+	n0 = sim->nlog;
+	task = NULL;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == -EAGAIN && !task && strstr(why, "Inter-Switch Link") &&
+	      !crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+	      "with the ISL being taken back: %d, task %p, %u 5706h: %s", rc,
+	      (void *)task, crawl_count(sim, n0, SIM_ANY, 0x5706, NULL), why);
+	p4->isl.taking = false;
+
 	/* up again: the tree takes it, out port 5 of the second, which has
 	 * not the PID of the Fabric Port, and that is what refuses it */
-	p4->link_status = FMD_LINK_UP;
 	task = NULL;
 	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
 				why, sizeof(why));
@@ -34841,6 +34863,750 @@ out:
 	       before);
 }
 
+/*
+ * Whether @e is a Set DRT (5709h) that writes the entry for @pid: Number
+ * of Entries at 2h, Start Entry at 4h (Table 7-134)
+ */
+static bool isl_writes_pid(const struct sim_log_entry *e, uint16_t pid)
+{
+	unsigned int n, start;
+
+	if (e->opcode != 0x5709 || e->sw < 0 || e->payload_size < 6)
+		return false;
+	n = e->payload[2] | (unsigned int)e->payload[3] << 8;
+	start = e->payload[4] | (unsigned int)e->payload[5] << 8;
+	return pid >= start && pid < start + n;
+}
+
+/*
+ * Whether, from the @from-th request on, each Set DRT that writes the
+ * entry for the PID of switch @sw (@pid) to another switch comes after
+ * one to @sw itself: far side first (CXL r4.0 Section 7.7.5.1, design 6.4)
+ */
+static bool isl_far_first(const struct sim_fabric *sim, unsigned int from,
+			  int sw, uint16_t pid)
+{
+	bool own = false;
+
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		const struct sim_log_entry *e = &sim->log[i];
+
+		if (e->opcode != 0x5709 || e->sw < 0)
+			continue;
+		if (e->sw == sw)
+			own = true;
+		else if (isl_writes_pid(e, pid) && !own)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Requests from the @from-th on that were lost on the way, or refused
+ * there: how many, and in @ok whether each is an Identify (0001h) by the
+ * PID of a switch that is cut off, asking whether it is still reached
+ * (fmd_pbr_path_check()), which reaches no switch. With @back (an ISL
+ * taken back), whether each is also, or instead, a request that reads
+ * along the PID of a switch cut off by the entries made Invalid first,
+ * which reaches no switch, or reaches it and is not answered, or a Set
+ * DRT that reached its switch and whose answer is lost: one that made an
+ * entry the answer takes Invalid, or sent after one.
+ */
+static unsigned int isl_lost(const struct sim_fabric *sim, unsigned int from,
+			     const uint16_t *pid, const bool *cut, bool back,
+			     bool *ok)
+{
+	unsigned int sent = 0;
+
+	*ok = true;
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		const struct sim_log_entry *e = &sim->log[i];
+		bool cut_pid = false;
+
+		if (e->reach != SIM_DROPPED && e->reach != SIM_NO_ENTRY &&
+		    e->reach != SIM_NO_RETURN)
+			continue;
+		sent++;
+		for (int k = 0; k < 4; k++)
+			cut_pid |= (cut[k] || (back && k)) &&
+				   e->path.hop[0].id == pid[k];
+		if (back && e->opcode == 0x5709) {
+			*ok &= e->sw >= 0 && e->reach == SIM_NO_RETURN;
+			continue;
+		}
+		*ok &= (e->opcode == 0x0001 || back) &&
+		       e->opcode != 0x5706 &&
+		       (e->sw < 0 || (back && e->reach == SIM_NO_RETURN)) &&
+		       (fmd_path_len(&e->path) == 1 || back) &&
+		       e->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID &&
+		       cut_pid;
+	}
+	return sent;
+}
+
+/*
+ * Whether no ISL is left out of the routes, or being taken back into them
+ * (port->isl.damp, port->isl.taking)
+ */
+static bool isl_back(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp, *child;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
+			const struct fmd_port *port = fmd_to_port(child);
+
+			if (port->isl.damp || port->isl.taking)
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Re-scan until every switch of @s but the first is reached by its PID
+ * (@p) and two re-scans in a row write nothing: how many re-scans that
+ * took, -1 if @max were not enough
+ */
+static int isl_settle(struct fmd_ctx *ctx, const struct sim_fabric *sim,
+		      struct fmd_switch *const *s, const uint16_t *p, int n,
+		      int max)
+{
+	int quiet = 0;
+
+	for (int i = 0; i < max; i++) {
+		unsigned int was = sync_writes(sim);
+		bool ok = true;
+
+		fmd_rescan(ctx);
+		for (int k = 1; k < n; k++)
+			ok &= route_by_pid(s[k], p[k]) && !s[k]->pbr.unreachable;
+		quiet = ok && sync_writes(sim) == was ? quiet + 1 : 0;
+		if (quiet == 2)
+			return i + 1;
+	}
+	return -1;
+}
+
+/*
+ * An Inter-Switch Link of a ring that goes down is resolved under
+ * --pbr-manage (CXL r4.0 Section 7.7.11.4.1): the four switches and the
+ * five links of test_isl_down(), each mode one link down, and the first
+ * again with two DRTs in each switch, port 4 with the second. The routes are
+ * brought to those of the fabric without the link, round the ring the
+ * other way, far side first: a switch that is cut off is found out a port
+ * of another, its own entries are written along that path, then its PID
+ * on the switches in front of it, and it is reached by its PID again; the
+ * reconcile of the whole fabric then brings every DRT to the new routes.
+ * Every Set DRT has its record. No forwarding dependency makes a loop,
+ * and nothing is lost on the way but the Identify that asks whether a
+ * switch that is cut off is still reached. The two ends keep ISLDown while
+ * the link is down; no switch is Unreachable, and nothing holds: the ISL
+ * Down is resolved.
+ *
+ * The link up again, it is taken back once it has stayed up a few
+ * re-scans (a link that is not taken back at once cannot make the routes
+ * go back and forth): the entries the routes with it change are made
+ * Invalid first, then the switches are routed again, with no closed loop
+ * of forwarding dependencies after any re-scan.
+ */
+static void test_isl_reroute(void)
+{
+	static const struct {
+		int sw, port, ev;
+		bool cut[4];
+		bool ends[4];
+		bool cross;
+		int drts;
+	} t[6] = {
+		{ 0, 5, 0, { false, true, true, false },
+		  { true, true, false, false }, false, 0 },
+		{ 1, 5, -1, { false, false, true, false },
+		  { false, true, true, false }, false, 0 },
+		{ 3, 4, 3, { false, false, false, false },
+		  { false, false, true, true }, false, 0 },
+		{ 0, 4, 0, { false, false, false, true },
+		  { true, false, false, true }, false, 0 },
+		{ 0, 5, 0, { false, true, true, false },
+		  { true, false, true, false }, true, 0 },
+		{ 0, 5, 0, { false, true, true, false },
+		  { true, true, false, false }, false, 2 },
+	};
+	int before = failures;
+
+	for (int mode = 0; mode < 6; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[4];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[160], health[32];
+		unsigned int n0, nd, w0, lost, n5709;
+		int passes, routes, n, recs, quiet;
+		uint16_t p[4];
+		bool ok = true, lost_ok;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = sim_ring(ep);
+		if (t[mode].cross) {
+			sim_unlink(sim, 0, 5);
+			sim_unlink(sim, 1, 5);
+			sim_unlink(sim, 2, 5);
+			if (sim_link(sim, 0, 5, 2, 4) ||
+			    sim_link(sim, 2, 5, 1, 4) ||
+			    sim_link(sim, 1, 5, 3, 4)) {
+				printf("FAIL  cannot make a simulated ring\n");
+				exit(1);
+			}
+		}
+		/* two DRTs, port 4 of each switch with the second */
+		for (int i = 0; t[mode].drts && i < 4; i++) {
+			if (sim_set_drts(sim, i, t[mode].drts) ||
+			    sim_port_drt(sim, i, 4, 1)) {
+				printf("FAIL  cannot give a switch two DRTs\n");
+				exit(1);
+			}
+		}
+		for (int i = 0; i < 4; i++) {
+			sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+			p[i] = SIM_PID + i;
+		}
+		fmd_discover(ctx);
+		passes = sync_settle(ctx, sim, 12);
+		for (int i = 0; i < 4; i++) {
+			s[i] = crawl_switch(ctx, i);
+			ok &= s[i] && (i ? route_by_pid(s[i], p[i]) :
+					   !fmd_path_len(&s[i]->path));
+		}
+		CHECK(ok && passes >= 0 &&
+		      !sync_differs(ctx, sim, &routes, NULL, 0),
+		      "mode %d: the ring is not brought up: %d re-scan(s)",
+		      mode, passes);
+		if (!ok)
+			goto next;
+
+		/* the link goes down, and is told of, or found */
+		n0 = sim->nlog;
+		w0 = sync_writes(sim);
+		recs = journal_count(dir, "\"kind\":\"pbr_drt\"");
+		sim_link_set(sim, t[mode].sw, t[mode].port, false);
+		if (t[mode].ev >= 0) {
+			sim_event(sim, t[mode].ev, 0, physical_switch_event,
+				  (uint8_t[2]){ t[mode].port, 0x00 }, 2);
+			fmd_switch_events_poll(ctx);
+		}
+		passes = isl_settle(ctx, sim, s, p, 4, 60);
+
+		n = sync_differs(ctx, sim, &routes, why, sizeof(why));
+		CHECK(passes >= 0 && !n,
+		      "mode %d: link down: %d re-scan(s), %d entries are not "
+		      "the routes round it (%s); paths %d %d %d", mode,
+		      passes, n, why, fmd_path_len(&s[1]->path),
+		      fmd_path_len(&s[2]->path), fmd_path_len(&s[3]->path));
+		/* the switches cut off: rerouted far side first */
+		ok = true;
+		for (int i = 1; i < 4; i++)
+			ok &= !t[mode].cut[i] || isl_far_first(sim, n0, i, p[i]);
+		n5709 = crawl_count(sim, n0, SIM_ANY, 0x5709, NULL);
+		CHECK(ok && (n5709 > 0) == (mode != 2 || sync_writes(sim) > w0),
+		      "mode %d: link down: a Set DRT for the PID of a switch "
+		      "cut off before one to it; %u Set DRT", mode, n5709);
+		CHECK(journal_count(dir, "\"kind\":\"pbr_drt\"") - recs ==
+		      (int)n5709 && !fmd_journal_open_ops(ctx),
+		      "mode %d: link down: %d record(s) for %u Set DRT, %d "
+		      "open", mode,
+		      journal_count(dir, "\"kind\":\"pbr_drt\"") - recs, n5709,
+		      fmd_journal_open_ops(ctx));
+		lost = isl_lost(sim, n0, p, t[mode].cut, false, &lost_ok);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(lost_ok && n == (int)lost && !sim->unmatched &&
+		      !sim->gated,
+		      "mode %d: link down: %d thing(s) that do not hold (%s), "
+		      "%u request(s) lost on the way", mode, n, why, lost);
+		/* the ends of the link still say it is down; it is resolved */
+		ok = true;
+		for (int i = 0; i < 4; i++) {
+			bool isl = isl_served(ctx, s[i], "ISLDown", health,
+					      sizeof(health));
+
+			ok &= isl == t[mode].ends[i] &&
+			      !strcmp(health, isl ? "Warning" : "OK") &&
+			      !isl_served(ctx, s[i], "Unreachable", health,
+					  sizeof(health));
+		}
+		CHECK(ok && !fmd_pbr_isl_held(ctx, NULL, NULL),
+		      "mode %d: link down: the conditions, or still held",
+		      mode);
+
+		/*
+		 * Up again: not taken back for FMD_ISL_DAMP_FIRST re-scans,
+		 * then the entries the routes with it change are made
+		 * Invalid, and the switches routed again. No forwarding
+		 * dependency makes a loop after any re-scan, until it is
+		 * taken back and two re-scans write nothing, and nothing but
+		 * what was lost while it was down, and what the entries made
+		 * Invalid lose, is.
+		 */
+		w0 = sync_writes(sim);
+		nd = n0;
+		sim_link_set(sim, t[mode].sw, t[mode].port, true);
+		for (int i = 0; i < FMD_ISL_DAMP_FIRST; i++)
+			fmd_rescan(ctx);
+		CHECK(sync_writes(sim) == w0,
+		      "mode %d: the link up: %u write(s) before it is taken "
+		      "back", mode, sync_writes(sim) - w0);
+		ok = true;
+		why[0] = '\0';
+		quiet = 0;
+		for (int i = 0; i < 40 && ok && quiet < 2; i++) {
+			unsigned int was = sync_writes(sim);
+
+			fmd_rescan(ctx);
+			lost = isl_lost(sim, nd, p, t[mode].cut, true,
+					&lost_ok);
+			n = sim_check_invariants(sim, why, sizeof(why));
+			ok = lost_ok && n == (int)lost;
+			quiet = isl_back(ctx) && sync_writes(sim) == was ?
+				quiet + 1 : 0;
+		}
+		CHECK(ok && quiet == 2, "mode %d: the link up again: %d "
+		      "thing(s) that do not hold (%s) after a re-scan, or not "
+		      "taken back", mode, n, why);
+		passes = isl_settle(ctx, sim, s, p, 4, 30);
+		n = sim_check_routed(sim, why, sizeof(why));
+		CHECK(passes >= 0 && !n && sync_writes(sim) > w0,
+		      "mode %d: the link up again: %d re-scan(s), %d PID(s) "
+		      "not routed (%s)", mode, passes, n, why);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		lost = isl_lost(sim, nd, p, t[mode].cut, true, &lost_ok);
+		CHECK(lost_ok && n == (int)lost && !fmd_journal_open_ops(ctx) &&
+		      !fmd_pbr_isl_held(ctx, NULL, NULL),
+		      "mode %d: the link up again: %d thing(s) that do not "
+		      "hold (%s), %u lost", mode, n, why, lost);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR ISL down: rerouted round the ring far side first, and "
+	       "back to the tree once it is up", before);
+}
+
+/*
+ * Re-scan until no ISL holds (fmd_pbr_isl_held()) and two re-scans in a
+ * row write nothing: how many re-scans that took, -1 if @max were not
+ * enough
+ */
+static int isl_resolve(struct fmd_ctx *ctx, const struct sim_fabric *sim,
+		       int max)
+{
+	int quiet = 0;
+
+	for (int i = 0; i < max; i++) {
+		unsigned int was = sync_writes(sim);
+
+		fmd_rescan(ctx);
+		quiet = sync_writes(sim) == was &&
+			!fmd_pbr_isl_held(ctx, NULL, NULL) ? quiet + 1 : 0;
+		if (quiet == 2)
+			return i + 1;
+	}
+	return -1;
+}
+
+/* Whether the vPPB @vppb of VCS 0 of @sw, as served, has the ISL condition */
+static bool isl_cond_vppb(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			  const char *vppb)
+{
+	char ids[512];
+	json_t *j = fmd_redfish_vppb(ctx, "CXL", sw->base.id, "0", vppb);
+	bool has = j && strstr(isl_status(j, ids, sizeof(ids)), "Warning") &&
+		   strstr(ids, "PIDBindingISLDown");
+
+	json_decref(j);
+	return has;
+}
+
+/* ... of VCS 0 of the Downstream ES @sw */
+static bool isl_cond_vcs(struct fmd_ctx *ctx, const struct fmd_switch *sw)
+{
+	char ids[512], vcs_id[96];
+	json_t *j;
+	bool has;
+
+	snprintf(vcs_id, sizeof(vcs_id), "%s_vcs0", sw->base.id);
+	j = fmd_redfish_vcs(ctx, "CXL", sw->base.id, vcs_id);
+	has = j && strstr(isl_status(j, ids, sizeof(ids)), "Warning") &&
+	      strstr(ids, "PIDBindingISLDown");
+	json_decref(j);
+	return has;
+}
+
+/* Set DRT commands from the @from-th request on that reached a switch */
+static unsigned int isl_drt_sets(const struct sim_fabric *sim,
+				 unsigned int from)
+{
+	unsigned int n = 0;
+
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++)
+		n += sim->log[i].opcode == 0x5709 && sim->log[i].sw >= 0;
+	return n;
+}
+
+/*
+ * The PID binding an ISL that goes down was on is unbound, under
+ * --pbr-manage, once the routes go round it. The fabric of sim_bound(),
+ * with a second ISL, port 6 of S0 to port 6 of S1, which the tree does not
+ * take. vPPB 2 of the Host ES VCS is bound to the Downstream ES VCS, whose
+ * vUSP is port 4 of S1, PID 141h, at the far end of port 5 of S0. Port 5
+ * goes down: every Set DRT that takes the routes round it, over port 6,
+ * comes first; then the vDSP is unbound, then the Downstream ES VCS, along
+ * its new path ("Unbinding any affected VHs' vDSP; Unbinding any affected
+ * VHs' vUSP", CXL r4.0 Section 7.7.11.4.1), each step with its record.
+ * The conditions that said so are gone, the vPPB bound to port 8 is left
+ * as it is, and nothing holds a bind any more.
+ */
+static void test_isl_unbind(void)
+{
+	const struct fmd_path none = { 0 };
+	const struct sim_log_entry *e1, *e2;
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256];
+	uint16_t p[4] = { 0 };
+	bool cut[4] = { false, true, false, false }, lost_ok;
+	unsigned int n0, lost, after;
+	int before = failures, rc, recs, passes, n;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	sim = sim_bound(new_device(ctx), &hv, &dv);
+	hv->vppb[1].status = 0x00;
+	hv->vppb[1].pid = 0;
+	dv->bound_pid = SIM_PID_NONE;
+	dv->lat_base = dv->lat = dv->bw_base = dv->bw = 0;
+	if (!sim_add_port(sim, 0, 6, SIM_PORT_FABRIC) ||
+	    !sim_add_port(sim, 1, 6, SIM_PORT_FABRIC) ||
+	    sim_link(sim, 0, 6, 1, 6)) {
+		printf("FAIL  cannot link the simulated switches\n");
+		exit(1);
+	}
+	fmd_discover(ctx);
+	passes = sync_settle(ctx, sim, 12);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	if (!s0 || !s1 || passes < 0) {
+		CHECK(0, "the fabric was not discovered: %d", passes);
+		goto out;
+	}
+	p[0] = s0->pbr.id.pid;
+	p[1] = s1->pbr.id.pid;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && task &&
+	      task->state == FMD_TASK_COMPLETED && dv->bound_pid ==
+	      SIM_BIND_HOST_PID && hv->vppb[2].pid == SIM_BIND_FPORT_PID,
+	      "bind: %d: %s", rc, why);
+	CHECK(!isl_cond_vppb(ctx, s0, "2") && !isl_cond_vcs(ctx, s1),
+	      "bound: a condition before the link goes down");
+
+	n0 = sim->nlog;
+	recs = journal_count(dir, "\"kind\":\"pid_unbind\"");
+	sim_link_set(sim, 0, 5, false);
+	sim_event(sim, 0, 0, physical_switch_event,
+		  (uint8_t[2]){ 5, 0x00 }, 2);
+	fmd_switch_events_poll(ctx);
+	fmd_rescan(ctx);
+	CHECK(isl_cond_vppb(ctx, s0, "2") && isl_cond_vcs(ctx, s1) &&
+	      fmd_pbr_isl_held(ctx, NULL, NULL),
+	      "the link down: the vDSP and the Downstream ES VCS do not say "
+	      "the binding is on it, or nothing holds");
+	passes = isl_resolve(ctx, sim, 30);
+
+	e1 = pid_entry(sim, n0, 1);
+	e2 = pid_entry(sim, n0, 2);
+	CHECK(passes >= 0 && pid_req_is(e1, 0, &none, 1, 0, 2,
+					SIM_BIND_FPORT_PID, 0, 0, 0, 0),
+	      "%d re-scan(s): the first 5706h is not the unbind of the vDSP",
+	      passes);
+	CHECK(pid_req_is(e2, 1, &s1->path, 1, 0, 0, SIM_BIND_HOST_PID, 0, 0,
+			 0, 0) && fmd_path_len(&s1->path) == 1 &&
+	      s1->path.hop[0].type == CXLMI_TUNNEL_HOP_PBR_PID,
+	      "the second 5706h is not the unbind of the Downstream ES VCS, "
+	      "along its PID");
+	if (failures > before) {
+		pid_req_dump("first", e1);
+		pid_req_dump("second", e2);
+	}
+	CHECK(!pid_entry(sim, n0, 3), "more than two 5706h");
+	after = e1 ? (unsigned int)(e1 - sim->log) : sim->nlog;
+	CHECK(isl_drt_sets(sim, n0) > 0 && !isl_drt_sets(sim, after),
+	      "%u Set DRT before the first 5706h, %u after",
+	      isl_drt_sets(sim, n0) - isl_drt_sets(sim, after),
+	      isl_drt_sets(sim, after));
+	CHECK(journal_count(dir, "\"kind\":\"pid_unbind\"") - recs == 2 &&
+	      !fmd_journal_open_ops(ctx),
+	      "%d unbind record(s), %d open",
+	      journal_count(dir, "\"kind\":\"pid_unbind\"") - recs,
+	      fmd_journal_open_ops(ctx));
+	CHECK(hv->vppb[2].status == 0x00 && dv->bound_pid == SIM_PID_NONE &&
+	      dv->vppb[1].status == 0x02 && dv->vppb[1].port == 8,
+	      "the switches: vDSP %02xh, Downstream ES VCS %03xh, vPPB 1 "
+	      "%02xh to port %u", hv->vppb[2].status, dv->bound_pid,
+	      dv->vppb[1].status, dv->vppb[1].port);
+	CHECK(!isl_cond_vppb(ctx, s0, "2") && !isl_cond_vcs(ctx, s1) &&
+	      !fmd_pbr_isl_held(ctx, NULL, NULL),
+	      "unbound: a condition is left, or the ISL still holds");
+	lost = isl_lost(sim, n0, p, cut, false, &lost_ok);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(lost_ok && n == (int)lost && !sim_check_routed(sim, NULL, 0),
+	      "%d thing(s) that do not hold (%s), %u lost", n, why, lost);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR ISL down: the PID bindings on it unbound once the routes "
+	       "go round it, the vDSP first", before);
+}
+
+/*
+ * A fabric cut in two: three switches in a line, the link of port 5 of S1
+ * to port 4 of S2 goes down, and no other leads to S2. vPPB 2 of the Host
+ * ES VCS of S0 is bound to the Downstream ES VCS of S2 (its vUSP port 4,
+ * PID 142h). Nothing at all reaches S2; S0 and S1 have the entries for its
+ * PID and the PID of its port made Invalid (Table 7-133: 00b), and S2 is
+ * not written. The vDSP alone is unbound, and the ISL is resolved as far
+ * as its switches are reached. The link up again, the Downstream ES VCS is
+ * unbound too, and the routes take S2 again.
+ */
+static void test_isl_partition(void)
+{
+	struct fmd_switch *s[3];
+	struct sim_vcs *hv, *dv;
+	struct fmd_task *task = NULL;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64], why[256];
+	uint16_t p[4] = { 0 };
+	bool cut[4] = { false, false, true, false }, lost_ok;
+	unsigned int n0, lost, to2 = 0, w2;
+	int before = failures, rc, passes, n;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	sim = sim_line(new_device(ctx), 3);
+	sim_own_all(sim);
+	sim_port_pid(sim, 0, 0, SIM_BIND_HOST_PID);
+	sim_port_pid(sim, 2, 4, 0x142);
+	hv = sim_add_vcs(sim, 0, 0, 0, 3);
+	dv = sim_add_vcs(sim, 2, 0, 4, 2);
+	if (!hv || !dv) {
+		printf("FAIL  cannot make a simulated VCS\n");
+		exit(1);
+	}
+	dv->bound_pid = SIM_PID_NONE;
+	fmd_discover(ctx);
+	passes = sync_settle(ctx, sim, 12);
+	for (int i = 0; i < 3; i++) {
+		s[i] = crawl_switch(ctx, i);
+		if (s[i])
+			p[i] = s[i]->pbr.id.pid;
+	}
+	if (!s[0] || !s[1] || !s[2] || passes < 0) {
+		CHECK(0, "the fabric was not discovered: %d", passes);
+		goto out;
+	}
+	rc = fmd_pid_task_start(ctx, true, s[0], 0, 2, s[2], 0, &sim_hmat,
+				&task, why, sizeof(why));
+	CHECK(rc == FMD_OP_STARTED && task &&
+	      task->state == FMD_TASK_COMPLETED && dv->bound_pid ==
+	      SIM_BIND_HOST_PID && hv->vppb[2].pid == 0x142,
+	      "bind: %d: %s", rc, why);
+
+	n0 = sim->nlog;
+	w2 = sim->sw[2].drt_writes;
+	sim_link_set(sim, 1, 5, false);
+	sim_event(sim, 1, 0, physical_switch_event,
+		  (uint8_t[2]){ 5, 0x00 }, 2);
+	fmd_switch_events_poll(ctx);
+	passes = isl_resolve(ctx, sim, 30);
+	for (unsigned int i = n0; i < sim->nlog && i < SIM_LOG_MAX; i++)
+		to2 += sim->log[i].sw == 2;
+	CHECK(passes >= 0 && !to2 && sim->sw[2].drt_writes == w2,
+	      "cut: %d re-scan(s), %u request(s) reached the switch cut off, "
+	      "%u Set DRT", passes, to2, sim->sw[2].drt_writes - w2);
+	n = 0;
+	for (int i = 0; i < 2; i++) {
+		n += sim->sw[i].drt[0][p[2]].type != SIM_DRT_INVALID;
+		n += sim->sw[i].drt[0][0x142].type != SIM_DRT_INVALID;
+	}
+	CHECK(!n, "cut: %d entr%s for the PIDs of the switch cut off still "
+	      "valid", n, n == 1 ? "y" : "ies");
+	CHECK(hv->vppb[2].status == 0x00 && dv->bound_pid == SIM_BIND_HOST_PID &&
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) == 1 &&
+	      !fmd_journal_open_ops(ctx) &&
+	      !fmd_pbr_isl_held(ctx, NULL, NULL),
+	      "cut: vDSP %02xh, Downstream ES VCS %03xh, %u 5706h, %d open, "
+	      "held %d", hv->vppb[2].status, dv->bound_pid,
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
+	      fmd_journal_open_ops(ctx), fmd_pbr_isl_held(ctx, NULL, NULL));
+	lost = isl_lost(sim, n0, p, cut, false, &lost_ok);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(lost_ok && n == (int)lost,
+	      "cut: %d thing(s) that do not hold (%s), %u lost", n, why, lost);
+
+	/* up again: S2 is routed, and what is left of the binding unbound */
+	sim_link_set(sim, 1, 5, true);
+	sim_event(sim, 1, 0, physical_switch_event,
+		  (uint8_t[2]){ 5, 0x00 }, 2);
+	fmd_switch_events_poll(ctx);
+	passes = isl_settle(ctx, sim, s, p, 3, 40);
+	n = sim_check_routed(sim, why, sizeof(why));
+	CHECK(passes >= 0 && !n && dv->bound_pid == SIM_PID_NONE &&
+	      crawl_count(sim, n0, SIM_ANY, 0x5706, NULL) == 2 &&
+	      !fmd_journal_open_ops(ctx),
+	      "up: %d re-scan(s), %d not routed (%s), Downstream ES VCS %03xh",
+	      passes, n, why, dv->bound_pid);
+	lost = isl_lost(sim, n0, p, cut, true, &lost_ok);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(lost_ok && n == (int)lost,
+	      "up: %d thing(s) that do not hold (%s), %u lost", n, why, lost);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR ISL down: a fabric cut in two, nothing sent past the cut",
+	       before);
+}
+
+/*
+ * A link that goes down and up again at every re-scan: the routes go round
+ * it once, and are not written back and forth (each time it is up, it is
+ * left out of the routes for twice as many re-scans as the time before, up
+ * to FMD_ISL_DAMP_MAX). The journal does not grow while it flaps. Up for
+ * good, it is taken back after those re-scans, with no closed loop of
+ * forwarding dependencies after any re-scan on the way.
+ */
+static void test_isl_flap(void)
+{
+	struct fmd_route_set set = { 0 };
+	struct fmd_switch *s[4];
+	struct fmd_port *port, *far;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	char dir[64], why[160], text[16];
+	uint16_t p[4];
+	bool cut[4] = { false, true, true, false }, lost_ok, ok = true;
+	unsigned int n0, w0, w1, lost;
+	long size;
+	int before = failures, passes, n, recs, waited = 0;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ctx->pbr.budget = 1000;
+	sim = sim_ring(new_device(ctx));
+	for (int i = 0; i < 4; i++) {
+		sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+		p[i] = SIM_PID + i;
+	}
+	fmd_discover(ctx);
+	passes = sync_settle(ctx, sim, 12);
+	for (int i = 0; i < 4; i++) {
+		s[i] = crawl_switch(ctx, i);
+		ok &= s[i] != NULL;
+	}
+	if (!ok || passes < 0) {
+		CHECK(0, "the ring is not brought up: %d", passes);
+		goto out;
+	}
+
+	/* down: the routes go round it */
+	n0 = sim->nlog;
+	sim_link_set(sim, 0, 5, false);
+	passes = isl_resolve(ctx, sim, 30);
+	CHECK(passes >= 0 && sync_writes(sim) > 0,
+	      "down: %d re-scan(s)", passes);
+
+	/* up and down at every re-scan: nothing written, nor recorded */
+	w0 = sync_writes(sim);
+	recs = journal_count(dir, "\"kind\"");
+	size = journal_size(dir, text, sizeof(text));
+	for (int i = 0; i < 16; i++) {
+		sim_link_set(sim, 0, 5, i % 2 == 0);
+		fmd_rescan(ctx);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		lost = isl_lost(sim, n0, p, cut, false, &lost_ok);
+		ok &= n == (int)lost && lost_ok;
+	}
+	CHECK(ok && sync_writes(sim) == w0 &&
+	      journal_count(dir, "\"kind\"") == recs &&
+	      journal_size(dir, text, sizeof(text)) == size &&
+	      !fmd_journal_open_ops(ctx),
+	      "flapping: %u write(s), %d record(s), %ld bytes more, %d open; "
+	      "%d thing(s) that do not hold (%s)", sync_writes(sim) - w0,
+	      journal_count(dir, "\"kind\"") - recs,
+	      journal_size(dir, text, sizeof(text)) - size,
+	      fmd_journal_open_ops(ctx), n, why);
+
+	/*
+	 * Up, and left out of the routes: as it goes down again, before a
+	 * pass takes that in, it is not in the routes last written either
+	 * (fmd_route_compute_written()), which the bindings on it are
+	 * listed from
+	 */
+	sim_link_set(sim, 0, 5, true);
+	fmd_rescan(ctx);
+	port = fmd_switch_find_port(s[0], 5);
+	far = fmd_switch_find_port(s[1], 4);
+	ok = port && far && port->isl.damp && !port->isl.down &&
+	     port->link_status == FMD_LINK_UP;
+	if (ok) {
+		port->link_status = far->link_status = FMD_LINK_DOWN;
+		ok = !fmd_route_compute_written(&ctx->topology,
+						ctx->config.fm_pid, &set);
+		for (int i = 0; ok && i < set.nroutes; i++)
+			ok = set.routes[i].sw != s[0] ||
+			     set.routes[i].port != 5;
+		port->link_status = far->link_status = FMD_LINK_UP;
+		fmd_route_set_free(&set);
+	}
+	CHECK(ok, "flapping: a link that goes down while it is left out is "
+	      "in the routes last written");
+
+	/*
+	 * up for good: left out longer than the first time, then taken back,
+	 * with no loop after any re-scan until two write nothing
+	 */
+	sim_link_set(sim, 0, 5, true);
+	w1 = sync_writes(sim);
+	ok = true;
+	for (int i = 0, quiet = 0; i < FMD_ISL_DAMP_MAX + 30 && quiet < 2;
+	     i++) {
+		unsigned int was = sync_writes(sim);
+
+		fmd_rescan(ctx);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		lost = isl_lost(sim, n0, p, cut, true, &lost_ok);
+		ok &= n == (int)lost && lost_ok;
+		waited += sync_writes(sim) == w1;
+		quiet = isl_back(ctx) && sync_writes(sim) == was ?
+			quiet + 1 : 0;
+	}
+	passes = isl_settle(ctx, sim, s, p, 4, 30);
+	n = sim_check_routed(sim, why, sizeof(why));
+	CHECK(ok && waited > 2 * FMD_ISL_DAMP_FIRST && passes >= 0 && !n &&
+	      !fmd_journal_open_ops(ctx),
+	      "up: %d re-scan(s) with nothing written, then %d; %d not "
+	      "routed (%s)", waited, passes, n, why);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR ISL down: a link that flaps writes the routes once, and "
+	       "is taken back later each time", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -34925,6 +35691,10 @@ static void test_pbr_sim(void)
 	test_isl_down();
 	test_pid_bind_isl_down();
 	test_pid_bind_isl_conditions();
+	test_isl_reroute();
+	test_isl_unbind();
+	test_isl_partition();
+	test_isl_flap();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

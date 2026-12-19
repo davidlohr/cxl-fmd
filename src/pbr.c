@@ -765,6 +765,9 @@ void fmd_pbr_cleanup(struct fmd_ctx *ctx)
 	free(ctx->pbr.pending);
 	ctx->pbr.pending = NULL;
 	ctx->pbr.npending = 0;
+	free(ctx->pbr.isl_users);
+	ctx->pbr.isl_users = NULL;
+	ctx->pbr.nisl_users = 0;
 }
 
 /*
@@ -2000,6 +2003,7 @@ static int drt_set(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t drt,
 						  fmd_switch_tunnel(sw, &tbuf),
 						  req);
 		crawl_spend(ctx, 1);
+		ctx->pbr.drt_sets++;
 		/* no response: it may have been carried out all the same */
 		fmd_journal_end(ctx, id, !*cmd_rc ? FMD_DRT_DONE :
 				*cmd_rc > 0 ? FMD_DRT_FAILED : FMD_DRT_UNKNOWN);
@@ -2057,8 +2061,13 @@ static bool route_managed(struct fmd_ctx *ctx)
 	return false;
 }
 
-bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
-		      int *port)
+/*
+ * Whether an ISL between switches of this FM is down, and its going down
+ * not taken in (port->isl.down) if @untaken; with a switch and a port of
+ * it in @sw and @port (either may be NULL)
+ */
+static bool isl_down_any(struct fmd_ctx *ctx, bool untaken,
+			 const struct fmd_switch **sw, int *port)
 {
 	struct fmd_component *comp, *child;
 
@@ -2070,7 +2079,8 @@ bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
 		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
 			const struct fmd_port *p = fmd_to_port(child);
 
-			if (!fmd_port_isl_down(&ctx->topology, p))
+			if (!fmd_port_isl_down(&ctx->topology, p) ||
+			    (untaken && p->isl.down))
 				continue;
 			if (sw)
 				*sw = x;
@@ -2080,6 +2090,76 @@ bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
 		}
 	}
 	return false;
+}
+
+/* Whether ISLs that go down are resolved: --pbr-manage and a journal */
+static bool isl_managed(const struct fmd_ctx *ctx)
+{
+	return ctx->config.pbr_manage && ctx->journal;
+}
+
+/*
+ * Whether an ISL between switches of this FM is being taken back
+ * (port->isl.taking), with the first that is in @sw and @port if they are
+ * not NULL
+ */
+static bool isl_taking(struct fmd_ctx *ctx, const struct fmd_switch **sw,
+		       int *port)
+{
+	struct fmd_component *comp, *child;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
+			const struct fmd_port *p = fmd_to_port(child);
+
+			if (!p->isl.taking)
+				continue;
+			if (sw)
+				*sw = fmd_to_switch(comp);
+			if (port)
+				*port = p->port_number;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool fmd_pbr_isl_held(struct fmd_ctx *ctx, const struct fmd_switch **sw,
+		      int *port)
+{
+	/*
+	 * one not taken in yet, or any while they are not resolved; one
+	 * being taken back, while the routes are neither those without it
+	 * nor those with it
+	 */
+	if (isl_taking(ctx, sw, port))
+		return true;
+	if (isl_managed(ctx) && ctx->pbr.isl_resolved)
+		return isl_down_any(ctx, true, sw, port);
+	return isl_down_any(ctx, false, sw, port);
+}
+
+/*
+ * The binding of vPPB @vppb_id of VCS @vcs_id of @hes (@hes NULL: of VCS
+ * @vcs_id of the Downstream ES @des), listed as on an ISL that went down
+ * with that half not unbound yet: see struct fmd_isl_user
+ */
+static const struct fmd_isl_user *isl_user(const struct fmd_ctx *ctx,
+					   const struct fmd_switch *hes,
+					   const struct fmd_switch *des,
+					   uint8_t vcs_id, uint8_t vppb_id)
+{
+	for (int i = 0; i < ctx->pbr.nisl_users; i++) {
+		const struct fmd_isl_user *u = &ctx->pbr.isl_users[i];
+
+		if (hes && !u->vdsp_done && !strcmp(u->hes, hes->base.id) &&
+		    u->vcs == vcs_id && u->vppb == vppb_id)
+			return u;
+		if (!hes && des && !u->vusp_done &&
+		    !strcmp(u->des, des->base.id) && u->ds_vcs == vcs_id)
+			return u;
+	}
+	return NULL;
 }
 
 /*
@@ -2122,11 +2202,19 @@ bool fmd_pbr_binding_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *hes,
 {
 	struct fmd_route_set set = { 0 };
 	const struct fmd_switch *des = NULL;
+	const struct fmd_isl_user *u;
 	const struct fmd_vcs *w;
 	bool down;
 
-	if (vppb->binding_status != FMD_VPPB_BOUND_PBR ||
-	    !fmd_pbr_isl_held(ctx, NULL, NULL))
+	if (vppb->binding_status != FMD_VPPB_BOUND_PBR)
+		return false;
+	/* listed when the ISL went down, and not unbound yet */
+	u = isl_user(ctx, hes, NULL, vcs->vcs_id, vppb->vppb_id);
+	if (u && vppb->bound_pbr_id == u->ds_pid) {
+		snprintf(where, len, "%s", u->where);
+		return true;
+	}
+	if (!fmd_pbr_isl_held(ctx, NULL, NULL))
 		return false;
 	w = fmd_pbr_resolve_binding(ctx, hes, vcs, vppb, &des);
 	if (!w || !des ||
@@ -2146,8 +2234,15 @@ bool fmd_pbr_vcs_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 			  const struct fmd_vcs *vcs, char *where, size_t len)
 {
 	const struct fmd_switch *hes = NULL, *des;
+	const struct fmd_isl_user *u;
 	const struct fmd_vcs *h;
 
+	/* listed when the ISL went down, and its half not unbound yet */
+	u = isl_user(ctx, NULL, sw, vcs->vcs_id, 0);
+	if (u && vcs->pid_binding.read && vcs->pid_binding.pid == u->host_pid) {
+		snprintf(where, len, "%s", u->where);
+		return true;
+	}
 	if (!fmd_pbr_isl_held(ctx, NULL, NULL))
 		return false;
 	h = fmd_vcs_host_es(ctx, sw, vcs, &hes);
@@ -2164,27 +2259,278 @@ bool fmd_pbr_vcs_isl_down(struct fmd_ctx *ctx, const struct fmd_switch *sw,
 }
 
 /*
- * Whether an Inter-Switch Link between switches of this FM is down
- * (fmd_pbr_isl_held()). The routes of the fabric are then left as they
- * are, which is said once: what is written while one is down is a route
- * round it, and "The FM is responsible for resolving the ISL Down event
- * for all involved VHs" (CXL r4.0 Section 7.7.11.4.1), of which the routes
- * are one part, and unbinding the VHs that used the link another. cxl-fmd
- * only reports it (cxl-fmd's choice), until the link is up again.
+ * List the PID bindings of the switches of this FM whose routes, as
+ * @set has them, go out an end of an ISL that is down: see struct
+ * fmd_isl_user. One listed already is not listed again. 0, or -ENOMEM.
+ */
+static int isl_list(struct fmd_ctx *ctx, const struct fmd_route_set *set)
+{
+	struct fmd_component *comp;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *hes = fmd_to_switch(comp);
+
+		if (hes->pbr.owner != FMD_PBR_SELF)
+			continue;
+		for (int v = 0; v < hes->num_vcs; v++) {
+			const struct fmd_vcs *vcs = &hes->vcs[v];
+
+			for (int b = 0; b < vcs->num_vppbs; b++) {
+				const struct fmd_vppb *vppb = &vcs->vppbs[b];
+				const struct fmd_switch *des = NULL;
+				struct fmd_isl_user *more, *u;
+				const struct fmd_vcs *w;
+				char where[sizeof(u->where)];
+				bool listed = false;
+
+				if (vppb->binding_status != FMD_VPPB_BOUND_PBR)
+					continue;
+				w = fmd_pbr_resolve_binding(ctx, hes, vcs, vppb,
+							    &des);
+				if (!w || !des ||
+				    (!path_isl_down(ctx, set, des, hes,
+						    w->pid_binding.pid, where,
+						    sizeof(where)) &&
+				     !path_isl_down(ctx, set, hes, des,
+						    vppb->bound_pbr_id, where,
+						    sizeof(where))))
+					continue;
+				for (int i = 0; i < ctx->pbr.nisl_users; i++) {
+					u = &ctx->pbr.isl_users[i];
+					listed |= !strcmp(u->hes, hes->base.id) &&
+						  u->vcs == vcs->vcs_id &&
+						  u->vppb == vppb->vppb_id;
+				}
+				if (listed)
+					continue;
+				more = realloc(ctx->pbr.isl_users,
+					       (size_t)(ctx->pbr.nisl_users + 1) *
+					       sizeof(*more));
+				if (!more)
+					return -ENOMEM;
+				ctx->pbr.isl_users = more;
+				u = &more[ctx->pbr.nisl_users++];
+				memset(u, 0, sizeof(*u));
+				snprintf(u->hes, sizeof(u->hes), "%s",
+					 hes->base.id);
+				u->vcs = vcs->vcs_id;
+				u->vppb = vppb->vppb_id;
+				snprintf(u->des, sizeof(u->des), "%s",
+					 des->base.id);
+				u->ds_vcs = w->vcs_id;
+				u->host_pid = w->pid_binding.pid;
+				u->ds_pid = vppb->bound_pbr_id;
+				snprintf(u->where, sizeof(u->where), "%s", where);
+				fmd_warn(ctx, "%s: the PID binding of vPPB %d of "
+					 "VCS %d (PID %03xh) and VCS %d of %s "
+					 "(PID %03xh) was on the Inter-Switch "
+					 "Link that is down out %s: it is to be "
+					 "unbound", hes->base.id, u->vppb,
+					 u->vcs, u->ds_pid, u->ds_vcs, u->des,
+					 u->host_pid, u->where);
+			}
+		}
+	}
+	return 0;
+}
+
+/* re-scans an ISL that came up again after @flaps is left out for */
+static uint16_t isl_damp(uint8_t flaps)
+{
+	unsigned int n = FMD_ISL_DAMP_FIRST;
+
+	for (int i = 1; i < flaps && n < FMD_ISL_DAMP_MAX; i++)
+		n *= 2;
+	return (uint16_t)(n < FMD_ISL_DAMP_MAX ? n : FMD_ISL_DAMP_MAX);
+}
+
+/*
+ * The ISLs between switches of this FM, at the start of a pass under
+ * --pbr-manage (fmd_pbr_sync()). One that went down since the last pass
+ * is taken in: the PID bindings on it are listed (isl_list()), as the
+ * routes were last written (fmd_route_compute_written(), the link taken
+ * as up), before any route is written round it; it is marked (isl.down),
+ * so that the routes go round it from then on (fmd_route_compute()). It
+ * is resolved again (ctx->pbr.isl_resolved). If the list cannot be made,
+ * nothing is marked, and no route is written (isl_hold()).
+ *
+ * One that came up again is left out of the routes for a while
+ * (isl.damp, isl_damp()), longer each time it went down again since: a
+ * link that goes down and up again, and again, does not have the routes
+ * of the whole fabric written round it and back each time ("no write
+ * storm", cxl-fmd's choice). At the end of that, it is being taken
+ * back (isl.taking) for a pass or more: each entry the routes with it
+ * change is made Invalid (isl_break()). Once that is done on every switch
+ * that is reached (ctx->pbr.isl_broken), it is taken back: each switch
+ * behind another is asked whether it is still where its path leads, one
+ * that is not is found out a port of another and routed far side first,
+ * and the reconcile of the whole fabric writes the rest.
+ */
+static void isl_track(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp, *child;
+	struct fmd_switch *made = NULL;
+
+	if (!isl_managed(ctx))
+		return;
+	if (isl_down_any(ctx, true, NULL, NULL)) {
+		struct fmd_route_set set = { 0 };
+		int rc;
+
+		if (fmd_route_compute_written(&ctx->topology,
+					      ctx->config.fm_pid, &set))
+			return;
+		rc = isl_list(ctx, &set);
+		fmd_route_set_free(&set);
+		if (rc)
+			return;
+		fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+			const struct fmd_switch *sw = fmd_to_switch(comp);
+
+			if (sw->pbr.owner != FMD_PBR_SELF)
+				continue;
+			fmd_for_each_child_type(comp, child,
+						FMD_COMPONENT_PORT) {
+				struct fmd_port *p = fmd_to_port(child);
+
+				if (p->isl.down ||
+				    !fmd_port_isl_down(&ctx->topology, p))
+					continue;
+				p->isl.down = true;
+				p->isl.taking = false;
+				p->isl.damp = 0;
+				p->isl.stable = 0;
+				if (p->isl.flaps < UINT8_MAX)
+					p->isl.flaps++;
+				fmd_info(ctx, "%s: the Inter-Switch Link out "
+					 "port %d is down: the routes go round "
+					 "it", sw->base.id, p->port_number);
+			}
+		}
+		ctx->pbr.isl_resolved = false;
+	}
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
+			struct fmd_port *p = fmd_to_port(child);
+
+			if (fmd_port_isl_down(&ctx->topology, p))
+				continue;
+			if (p->isl.down) {
+				p->isl.down = false;
+				p->isl.damp = isl_damp(p->isl.flaps);
+				p->isl.stable = 0;
+				fmd_info(ctx, "%s: the Inter-Switch Link out "
+					 "port %d is up again: the routes take "
+					 "it back in %u re-scan(s)", sw->base.id,
+					 p->port_number, p->isl.damp);
+			} else if (p->isl.damp > 1) {
+				p->isl.damp--;
+			} else if (p->isl.damp && !p->isl.taking) {
+				/* left out one more pass: see isl_break() */
+				p->isl.taking = true;
+				ctx->pbr.isl_broken = false;
+				fmd_info(ctx, "%s: the Inter-Switch Link out "
+					 "port %d is to be taken back into the "
+					 "routes: each entry they change is "
+					 "made Invalid first", sw->base.id,
+					 p->port_number);
+			} else if (p->isl.damp && ctx->pbr.isl_broken) {
+				p->isl.damp = 0;
+				p->isl.taking = false;
+				made = sw;
+				fmd_info(ctx, "%s: the Inter-Switch Link out "
+					 "port %d is taken back into the "
+					 "routes", sw->base.id, p->port_number);
+			} else if (p->isl.flaps &&
+				   ++p->isl.stable >= FMD_ISL_DAMP_MAX) {
+				p->isl.flaps = 0;
+				p->isl.stable = 0;
+			}
+		}
+	}
+	/*
+	 * Taken back: a switch whose PID now has no entry on the way is
+	 * found out a port of another, and its routes are written along
+	 * that path first, as of one cut off by an ISL that went down
+	 */
+	if (made)
+		fmd_pbr_isl_down(ctx, made);
+}
+
+/*
+ * The end of a pass under --pbr-manage (fmd_pbr_sync()): once the routes
+ * go round every ISL that is down (the reconcile of the whole fabric
+ * found nothing to write, ctx->pbr.drt_quiet), the PID bindings that were
+ * on one are unbound (fmd_pid_isl_unbind()). "The FM is responsible for
+ * resolving the ISL Down event for all involved VHs" (CXL r4.0 Section
+ * 7.7.11.4.1): it is resolved once nothing listed that a switch that is
+ * reached could unbind is left, and nothing new is down.
+ */
+static void isl_settle(struct fmd_ctx *ctx)
+{
+	const struct fmd_switch *sw;
+	int left, port;
+
+	if (!isl_managed(ctx) || !ctx->pbr.drt_quiet)
+		return;
+	left = fmd_pid_isl_unbind(ctx);
+	if (ctx->pbr.isl_resolved || left ||
+	    isl_down_any(ctx, true, NULL, NULL))
+		return;
+	ctx->pbr.isl_resolved = true;
+	if (isl_down_any(ctx, false, &sw, &port))
+		fmd_info(ctx, "PBR fabric: the Inter-Switch Link out port %d "
+			 "of %s is down, and resolved: the routes go round it, "
+			 "and what was on it is unbound where it is reached",
+			 port, sw->base.id);
+}
+
+/*
+ * Whether a port of a switch of this FM is the end of an ISL whose going
+ * down was taken in, or that is left out after it came up again: the
+ * routes do not take it
+ */
+static bool isl_left_out(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp, *child;
+
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		fmd_for_each_child_type(comp, child, FMD_COMPONENT_PORT) {
+			const struct fmd_port *p = fmd_to_port(child);
+
+			if (p->isl.down || p->isl.damp)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether an Inter-Switch Link between switches of this FM is down, and
+ * its going down is not taken in (isl_track()): the routes of the fabric
+ * are then left as they are, which is said once. What is written round
+ * it would hide which PID bindings were on it, and "The FM requires an
+ * inventory of users of an ISL to correctly resolve an ISL Down event"
+ * (CXL r4.0 Section 7.7.11.4.1). Once they are listed, the routes go round
+ * it, and the bindings are unbound after that.
  */
 static bool isl_hold(struct fmd_ctx *ctx)
 {
 	const struct fmd_switch *sw;
 	int port;
 
-	if (!fmd_pbr_isl_held(ctx, &sw, &port)) {
+	if (!isl_down_any(ctx, true, &sw, &port)) {
 		ctx->pbr.isl_hold_said = false;
 		return false;
 	}
 	if (!ctx->pbr.isl_hold_said)
 		fmd_warn(ctx, "PBR fabric: the Inter-Switch Link out port %d "
-			 "of %s is down: no route is written until it is up "
-			 "again", port, sw->base.id);
+			 "of %s is down, and what was on it could not be "
+			 "listed: no route is written until it is", port,
+			 sw->base.id);
 	ctx->pbr.isl_hold_said = true;
 	return true;
 }
@@ -2193,7 +2539,8 @@ static bool isl_hold(struct fmd_ctx *ctx)
 static bool route_due(struct fmd_ctx *ctx, const struct fmd_switch *x)
 {
 	return route_managed(ctx) && pbr_readable(x) && x->pbr.tables_valid &&
-	       x->pbr.state >= FMD_PBR_STATE_READ && !isl_hold(ctx);
+	       x->pbr.state >= FMD_PBR_STATE_READ && !isl_hold(ctx) &&
+	       !isl_taking(ctx, NULL, NULL);
 }
 
 /*
@@ -3003,6 +3350,19 @@ enum sync_pid {
 struct sync_pass {
 	struct fmd_route_set want;	/* fmd_route_compute() */
 	struct fmd_route_set eff;	/* with what the switches keep */
+	/*
+	 * fmd_route_compute_linked(), while an ISL is down or left out:
+	 * what a switch has of these for a PID that has no route in want is
+	 * left of the link, and made invalid
+	 */
+	struct fmd_route_set linked;
+	/*
+	 * An ISL is being taken back (port->isl.taking): want is what the
+	 * routes without it and with it have alike, and linked those
+	 * without it. What they change is made Invalid, and nothing is
+	 * written (isl_break()).
+	 */
+	bool breaking;
 	uint8_t pid[FMD_PID_NONE + 1];	/* enum sync_pid, once asked */
 };
 
@@ -3021,6 +3381,12 @@ struct sync_entry {
 	uint8_t port;		/* the port it has, of one that is kept */
 	uint8_t state;		/* enum sync_state */
 	bool ours;
+	/*
+	 * the PID has no route now, and want is the port it had with every
+	 * ISL up, or before an ISL is taken back (pass->linked): an entry
+	 * that has it is made Invalid
+	 */
+	bool clear;
 };
 
 /*
@@ -3123,6 +3489,65 @@ static bool sync_is(const struct cxlmi_cmd_fmapi_drt_entry *e, uint8_t port)
 	return (e->entry_type & 0x3) == 1 && e->routing_target == port;
 }
 
+/* Whether the DRT that has @h for @e is to be written */
+static bool sync_due(const struct sync_entry *e,
+		     const struct cxlmi_cmd_fmapi_drt_entry *h)
+{
+	if (e->state != SYNC_WRITE)
+		return false;
+	return e->clear ? sync_is(h, e->want) : !sync_is(h, e->want);
+}
+
+/*
+ * Whether @pid, which has no route now, is this FM's alone: of a switch
+ * of this FM, or of a port of one (not the FM's own PID, which always has
+ * its routes)
+ */
+static bool sync_stale_ours(struct fmd_ctx *ctx, uint16_t pid)
+{
+	struct fmd_component *comp;
+
+	if (pid == ctx->config.fm_pid)
+		return false;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (sw->pbr.owner != FMD_PBR_SELF)
+			continue;
+		if (sw->pbr.id.pid == pid)
+			return route_pid_ours(ctx, sw);
+		for (int k = 0; sw->pbr.targets_valid &&
+		     k < sw->pbr.ntargets; k++) {
+			if (sw->pbr.targets[k].pid == pid)
+				return route_port_pid_ours(ctx, sw, pid);
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether an answer of @sw along its path takes its entry for @pid: the
+ * PID of the FM, or of the switch on the FM's endpoint, which carries out
+ * the hop by PID to @sw (a response goes back to where the request came
+ * from)
+ */
+static bool sync_answers(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			 uint16_t pid)
+{
+	struct fmd_component *comp;
+
+	if (pid == ctx->config.fm_pid)
+		return true;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *x = fmd_to_switch(comp);
+
+		if (comp->ep == sw->base.ep && !fmd_path_len(&x->path) &&
+		    x->pbr.id.pid == pid)
+			return true;
+	}
+	return false;
+}
+
 /* The entries @sw keeps are those of @ent that are kept: said of a new one */
 static void sync_keep(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		      const struct sync_entry *ent, int nent)
@@ -3191,10 +3616,12 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	struct fmd_route_result res;
 	int nent = 0, ndrt = 0, ret = 1, rc, cmd_rc;
 	uint8_t *drt = NULL;
-	bool kept = false;
+	bool kept = false, mute = false;
 
 	for (int i = 0; i < pass->want.nroutes; i++)
 		nent += pass->want.routes[i].sw == sw;
+	for (int i = 0; i < pass->linked.nroutes; i++)
+		nent += pass->linked.routes[i].sw == sw;
 	ent = calloc((size_t)nent + 1, sizeof(*ent));
 	drt = calloc((size_t)sw->pbr.ntables + 1, sizeof(*drt));
 	/* as many as a DRT has: "A DRT has 4096 entries" (Section 7.7.6.3) */
@@ -3216,6 +3643,27 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		ent[nent].pid = r->pid;
 		ent[nent].want = r->port;
 		ent[nent++].ours = is == SYNC_PID_OURS;
+	}
+	/*
+	 * What is left of an ISL that went down, or a fabric cut in two: a
+	 * PID that has no route now, whose entry is still the route it had
+	 * with every ISL up, leads to a link that is down. It is made Invalid
+	 * (Entry Type 00b, Table 7-133), if the PID is this FM's alone: a
+	 * message to it is not sent on to be dropped further on ("PBR
+	 * switches drop unroutable transactions", Section 7.7.12.6.3), and
+	 * no switch is left to wait on one that cannot go.
+	 */
+	for (int i = 0; i < pass->linked.nroutes; i++) {
+		const struct fmd_pid_route *r = &pass->linked.routes[i];
+
+		if (r->sw != sw || fmd_route_find(&pass->want, sw, r->pid) ||
+		    (!sync_stale_ours(ctx, r->pid) &&
+		     !(pass->breaking && sync_answers(ctx, sw, r->pid))))
+			continue;
+		ent[nent].pid = r->pid;
+		ent[nent].want = r->port;
+		ent[nent].ours = true;
+		ent[nent++].clear = true;
 	}
 	qsort(ent, (size_t)nent, sizeof(*ent), sync_entry_cmp);
 	/* none to have: its tables are not looked at */
@@ -3288,6 +3736,15 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		bool differs = false, same = true;
 		int port = -1;
 
+		/* left of a link: made Invalid in each DRT that has it */
+		if (e->clear) {
+			e->state = SYNC_SAME;
+			for (int d = 0; d < ndrt; d++) {
+				if (sync_is(&had[i * ndrt + d], e->want))
+					e->state = SYNC_WRITE;
+			}
+			continue;
+		}
 		for (int d = 0; d < ndrt; d++) {
 			const struct cxlmi_cmd_fmapi_drt_entry *h =
 				&had[i * ndrt + d];
@@ -3330,8 +3787,12 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			      e->port : e->want);
 	}
 
-	/* the routes as they would be, with what the fabric has and is kept */
-	rc = fmd_route_check(&ctx->topology, fm_pid, &pass->eff, &res);
+	/*
+	 * the routes as they would be, with what the fabric has and is kept;
+	 * of a break, fewer routes than are safe, and nothing else
+	 */
+	rc = pass->breaking ? 0 :
+	     fmd_route_check(&ctx->topology, fm_pid, &pass->eff, &res);
 	if (rc > 0 && kept) {
 		fmd_warn(ctx, "%s: the routes with the entries it has are not "
 			 "safe (fault %d, PID %03xh at %s): they are written "
@@ -3367,18 +3828,34 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		goto failed;
 	}
 
-	/* the entries next to one another that a DRT has not, in one command */
-	for (int d = 0; d < ndrt; d++) {
+	/*
+	 * the entries next to one another that a DRT has not, in one
+	 * command; of a break, those for the PIDs its answers go to in the
+	 * last ones (sync_answers()): the switch answers no more along its
+	 * path once it has none
+	 */
+	for (int r = 0; r < ndrt * (1 + pass->breaking); r++) {
+		int d = r % ndrt, last = r / ndrt;
+
 		for (int i = 0, j; i < nent; i = j) {
 			unsigned int n = 0;
 
-			for (j = i; j < nent && ent[j].state == SYNC_WRITE &&
-			     !sync_is(&had[j * ndrt + d], ent[j].want) &&
+			for (j = i; j < nent &&
+			     sync_due(&ent[j], &had[j * ndrt + d]) &&
+			     (!pass->breaking ||
+			      sync_answers(ctx, sw, ent[j].pid) == !!last) &&
 			     (j == i || ent[j].pid == ent[j - 1].pid + 1);
 			     j++) {
-				/* Table 7-133: 01b, the physical port number */
-				buf[n] = (struct cxlmi_cmd_fmapi_drt_entry) {
-					0x1, ent[j].want };
+				/*
+				 * Table 7-133: 01b, the physical port
+				 * number; 00b, Invalid, with the Routing
+				 * Target "00h = Reserved"
+				 */
+				buf[n] = ent[j].clear ?
+					(struct cxlmi_cmd_fmapi_drt_entry) {
+						0x0, 0 } :
+					(struct cxlmi_cmd_fmapi_drt_entry) {
+						0x1, ent[j].want };
 				now[n++] = had[j * ndrt + d];
 			}
 			if (!n) {
@@ -3388,6 +3865,21 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			errno = 0;
 			rc = drt_set(ctx, sw, drt[d], ent[i].pid, n, buf, now,
 				     &cmd_rc);
+			/*
+			 * Of a break, an entry its answers take made
+			 * Invalid: no answer is what comes back if it was,
+			 * and the others are sent all the same (which DRT
+			 * its answers take is the switch's). The switch is
+			 * not reached along its path from then on: it is
+			 * found out a port of another (fmd_pbr_path_check()).
+			 */
+			if (!rc && cmd_rc < 0 && last) {
+				fmd_info(ctx, "%s: DRT %u, an entry its answers "
+					 "take made Invalid: no answer",
+					 sw->base.id, drt[d]);
+				mute = true;
+				continue;
+			}
 			if (rc || cmd_rc) {
 				route_error(ctx, sw, 0x5709, rc ? -1 : cmd_rc,
 					    "DRT %u of %s, entries %03xh to "
@@ -3401,11 +3893,16 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			fmd_info(ctx, "%s: DRT %u, %u entr%s from %03xh: the "
 				 "routes of the fabric", sw->base.id, drt[d],
 				 n, n == 1 ? "y" : "ies", ent[i].pid);
-			for (int k = i; k < j; k++)
-				wrote[nwrote++] = (struct fmd_drt_wrote) {
-					ent[k].pid, drt[d], ent[k].want };
+			for (int k = i; k < j; k++) {
+				if (!ent[k].clear)
+					wrote[nwrote++] = (struct fmd_drt_wrote) {
+						ent[k].pid, drt[d],
+						ent[k].want };
+			}
 		}
 	}
+	if (mute)
+		fmd_pbr_path_check(ctx, sw);
 
 done:
 	sync_keep(ctx, sw, ent, nent);
@@ -3454,8 +3951,10 @@ failed:
 	 * What it has is not known, or stays: to the switches after it, it
 	 * is as cxl-fmd would have it, but for what it kept before
 	 */
-	for (int i = 0; ent && i < nent; i++)
-		fmd_route_put(&pass->eff, sw, ent[i].pid, ent[i].want);
+	for (int i = 0; ent && i < nent; i++) {
+		if (!ent[i].clear)
+			fmd_route_put(&pass->eff, sw, ent[i].pid, ent[i].want);
+	}
 	for (int k = 0; ent && k < sw->pbr.ndrt_kept; k++) {
 		if (fmd_route_find(&pass->eff, sw, sw->pbr.drt_kept[k].pid))
 			fmd_route_put(&pass->eff, sw, sw->pbr.drt_kept[k].pid,
@@ -3488,6 +3987,49 @@ static int sync_sw_cmp(const void *a, const void *b)
 }
 
 /*
+ * An ISL is being taken back (port->isl.taking): the routes of @pass are
+ * those without it that it does not change, and it is the routes without
+ * it that are left (pass->linked). Each switch has what they change made
+ * Invalid, before any is written: the routes without it and those with it
+ * are each free of a closed loop of forwarding dependencies, and so is
+ * what is left of either, but a fabric with some of each may not be ("The
+ * dependencies must not be allowed to form a closed loop", CXL r4.0
+ * Section 7.7.5.1). A message to a PID whose entry is Invalid is dropped
+ * ("PBR switches drop unroutable transactions", Section 7.7.12.6.3) until
+ * the routes with the link are written (isl_track()).
+ */
+static int isl_break(struct fmd_ctx *ctx, struct sync_pass *pass)
+{
+	struct fmd_route_set with = { 0 };
+	int n = 0;
+
+	if (fmd_route_compute(&ctx->topology, ctx->config.fm_pid,
+			      &pass->linked) ||
+	    fmd_route_compute_taking(&ctx->topology, ctx->config.fm_pid,
+				     &with))
+		return -1;
+	for (int i = 0; i < pass->want.nroutes; i++) {
+		const struct fmd_pid_route *r = &pass->want.routes[i];
+		const struct fmd_pid_route *w = fmd_route_find(&with, r->sw,
+							       r->pid);
+
+		if (w && w->port == r->port)
+			pass->want.routes[n++] = *r;
+	}
+	pass->want.nroutes = n;
+	n = 0;
+	for (int i = 0; i < pass->eff.nroutes; i++) {
+		const struct fmd_pid_route *r = &pass->eff.routes[i];
+
+		if (fmd_route_find(&pass->want, r->sw, r->pid))
+			pass->eff.routes[n++] = *r;
+	}
+	pass->eff.nroutes = n;
+	fmd_route_set_free(&with);
+	return 0;
+}
+
+/*
  * The DRTs of every switch that is read and reached, brought to the routes
  * of the fabric, as far as what is left of the pass goes: see
  * fmd_pbr_sync()
@@ -3495,17 +4037,23 @@ static int sync_sw_cmp(const void *a, const void *b)
 static void drt_sync_all(struct fmd_ctx *ctx)
 {
 	uint16_t fm_pid = ctx->config.fm_pid;
+	unsigned int sets = ctx->pbr.drt_sets;
 	struct sync_pass *pass;
 	struct sync_sw *list = NULL;
-	int n = 0, first = 0, k;
+	int n = 0, first = 0, k, rc;
+	bool done = true;
 
 	if (!route_managed(ctx) || !ctx->pbr.pass_left || isl_hold(ctx))
 		return;
 	pass = calloc(1, sizeof(*pass));
 	if (!pass)
 		return;
+	pass->breaking = isl_taking(ctx, NULL, NULL);
 	if (fmd_route_compute(&ctx->topology, fm_pid, &pass->want) ||
 	    fmd_route_compute(&ctx->topology, fm_pid, &pass->eff) ||
+	    (pass->breaking ? isl_break(ctx, pass) :
+	     isl_left_out(ctx) &&
+	     fmd_route_compute_linked(&ctx->topology, fm_pid, &pass->linked)) ||
 	    !pass->want.nnodes)
 		goto out;
 	list = calloc((size_t)pass->want.nnodes, sizeof(*list));
@@ -3547,12 +4095,25 @@ static void drt_sync_all(struct fmd_ctx *ctx)
 
 		snprintf(ctx->pbr.drt_cursor, sizeof(ctx->pbr.drt_cursor), "%s",
 			 sw->base.id);
-		if (!fmd_retry_due(&sw->pbr.drt_retry))
+		if (!fmd_retry_due(&sw->pbr.drt_retry)) {
+			done = false;
 			continue;
+		}
+		rc = drt_sync(ctx, sw, pass);
+		done &= !rc;
 		/* no answer: each of the others may take as long for none */
-		if (drt_sync(ctx, sw, pass) < 0)
+		if (rc < 0)
 			break;
 	}
+	/*
+	 * Every switch of the routes is reached and brought to them, and
+	 * nothing was written: the routes are those of the fabric as it is
+	 */
+	ctx->pbr.drt_quiet = k == n && done && n == pass->want.nnodes &&
+			     ctx->pbr.drt_sets == sets && !pass->breaking;
+	/* of a break, each switch reached has nothing left to make Invalid */
+	ctx->pbr.isl_broken = pass->breaking && k == n && done &&
+			      ctx->pbr.drt_sets == sets;
 	/* all of them: the next pass begins with the farthest */
 	if (k == n)
 		ctx->pbr.drt_cursor[0] = '\0';
@@ -3563,6 +4124,7 @@ static void drt_sync_all(struct fmd_ctx *ctx)
 out:
 	fmd_route_set_free(&pass->want);
 	fmd_route_set_free(&pass->eff);
+	fmd_route_set_free(&pass->linked);
 	free(pass);
 	free(list);
 }
@@ -3918,8 +4480,11 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 	bool resume = false;
 
 	ctx->pbr.pass_added = 0;
+	ctx->pbr.drt_quiet = false;
 	if (!ctx->config.pbr_probe || fmd_is_mock(ctx))
 		return 0;
+	/* an ISL that went down, or came up again, since the last pass */
+	isl_track(ctx);
 
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
 		struct fmd_switch *sw = fmd_to_switch(comp);
@@ -4027,6 +4592,8 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 		drt_sync_all(ctx);
 	}
 out:
+	/* and once the routes go round an ISL that is down, what was on it */
+	isl_settle(ctx);
 	free(list);
 	return ctx->pbr.pass_added;
 }

@@ -667,6 +667,31 @@ static void pid_verify(struct fmd_ctx *ctx, struct fmd_task *task)
 	char msg[sizeof(task->message)];
 	int ds, vdsp;
 
+	/* the one step it does: on its switch alone */
+	if (task->pid->only) {
+		bool to_ds = task->pid->step == FMD_PID_STEP_SECOND;
+		int holds = to_ds ? second : first;
+
+		if (holds == 1 && to_ds)
+			snprintf(msg, sizeof(msg), "VCS %d of %s is unbound "
+				 "from the PID %03xh; the vDSP is not unbound by "
+				 "this task", task->pid->ds_vcs,
+				 task->pid->des_id, task->pid->host_pid);
+		else if (holds == 1)
+			snprintf(msg, sizeof(msg), "vPPB %d of VCS %d is "
+				 "unbound from the PID %03xh; the Downstream ES "
+				 "VCS is not unbound by this task",
+				 task->vppb_id, task->vcs_id,
+				 task->pid->ds_pid);
+		else
+			snprintf(msg, sizeof(msg), "The Configure PID Binding "
+				 "command was answered Success, and the %s %s",
+				 to_ds ? "Downstream ES VCS" : "vDSP",
+				 read_text(holds));
+		pid_end(ctx, task, holds == 1, holds == 1 ? CXLMI_RET_SUCCESS :
+			holds < 0 ? STEP_UNKNOWN : STEP_NOT_DONE, msg);
+		return;
+	}
 	if (first == 1 && second == 1) {
 		snprintf(msg, sizeof(msg), bind ?
 			 "vPPB %d of VCS %d is bound to the PID %03xh, and VCS "
@@ -711,6 +736,11 @@ static void pid_next(struct fmd_ctx *ctx, struct fmd_task *task, int rc)
 				pid_end(ctx, task, false, rc, msg);
 				return;
 			}
+			/* the vDSP alone: the task is over */
+			if (p->only) {
+				pid_verify(ctx, task);
+				return;
+			}
 			p->step = FMD_PID_STEP_SECOND;
 			task->percent = 50;
 			break;
@@ -725,6 +755,17 @@ static void pid_next(struct fmd_ctx *ctx, struct fmd_task *task, int rc)
 					 "left done", step_name(task, p->step),
 					 outcome_text(rc, buf, sizeof(buf)));
 				pid_end(ctx, task, false, rc, msg);
+				return;
+			}
+			/* the Downstream ES VCS alone: nothing to undo */
+			if (p->only) {
+				snprintf(msg, sizeof(msg), "Configure PID "
+					 "Binding, %s, failed: %s; nothing "
+					 "else was sent",
+					 step_name(task, p->step),
+					 outcome_text(rc, buf, sizeof(buf)));
+				pid_end(ctx, task, false, rc > 0 ? rc :
+					STEP_NOT_DONE, msg);
 				return;
 			}
 			/* half a binding that was there: not the task's */
@@ -818,6 +859,48 @@ static int pid_refused(int rc)
 	}
 }
 
+/*
+ * @task, made, goes: its first step is recorded and sent, and it is listed
+ * unless that was refused at once (then it is discarded). What
+ * fmd_pid_task_start() returns.
+ */
+static int pid_task_go(struct fmd_ctx *ctx, struct fmd_task *task, char *why,
+		       size_t len)
+{
+	int rc;
+
+	fmd_op_id(ctx, task->id, sizeof(task->id));
+	if (fmd_journal_pid(ctx, task)) {
+		fmd_task_discard(task);
+		return FMD_JOURNAL_UNAVAILABLE;
+	}
+	rc = step_send(ctx, task);
+	if (rc != CXLMI_RET_SUCCESS && rc != CXLMI_RET_BACKGROUND && rc != -1) {
+		/* refused at once: nothing is under way */
+		fmd_journal_end(ctx, task->id, "Failed");
+		snprintf(why, len, "Configure PID Binding, %s, was refused: %s",
+			 step_name(task, task->pid->step),
+			 cxlmi_cmd_retcode_tostr((uint16_t)rc));
+		fmd_task_discard(task);
+		return pid_refused(rc);
+	}
+
+	fmd_task_list(ctx, task);
+	fmd_info(ctx, "Task %s: %s of vPPB %d of VCS %d of %s and VCS %d of %s "
+		 "(Host PID %03xh, Downstream ES PID %03xh) started", task->id,
+		 pid_bind_task(task) ? "PID bind" : "PID unbind", task->vppb_id,
+		 task->vcs_id, task->switch_id, task->pid->ds_vcs,
+		 task->pid->des_id, task->pid->host_pid, task->pid->ds_pid);
+	if (rc == CXLMI_RET_SUCCESS) {
+		pid_next(ctx, task, CXLMI_RET_SUCCESS);
+	} else {
+		/* in the background, or no response: followed with 0002h */
+		task->pid->waiting = true;
+		task->pid->lost = rc == -1;
+	}
+	return FMD_OP_STARTED;
+}
+
 int fmd_pid_task_start(struct fmd_ctx *ctx, bool bind, struct fmd_switch *hes,
 		       uint8_t vcs_id, uint8_t vppb_id, struct fmd_switch *des,
 		       uint8_t ds_vcs, const struct fmd_pid_hmat *hmat,
@@ -897,38 +980,10 @@ int fmd_pid_task_start(struct fmd_ctx *ctx, bool bind, struct fmd_switch *hes,
 	task->pid->step = task->pid->half ? FMD_PID_STEP_SECOND :
 					    FMD_PID_STEP_FIRST;
 	task->percent = task->pid->half ? 50 : 0;
-	fmd_op_id(ctx, task->id, sizeof(task->id));
-
-	if (fmd_journal_pid(ctx, task)) {
-		fmd_task_discard(task);
-		return FMD_JOURNAL_UNAVAILABLE;
-	}
-	rc = step_send(ctx, task);
-	if (rc != CXLMI_RET_SUCCESS && rc != CXLMI_RET_BACKGROUND && rc != -1) {
-		/* refused at once: nothing is under way */
-		fmd_journal_end(ctx, task->id, "Failed");
-		snprintf(why, len, "Configure PID Binding, %s, was refused: %s",
-			 step_name(task, task->pid->step),
-			 cxlmi_cmd_retcode_tostr((uint16_t)rc));
-		fmd_task_discard(task);
-		return pid_refused(rc);
-	}
-
-	fmd_task_list(ctx, task);
-	fmd_info(ctx, "Task %s: %s of vPPB %d of VCS %d of %s and VCS %d of %s "
-		 "(Host PID %03xh, Downstream ES PID %03xh) started", task->id,
-		 bind ? "PID bind" : "PID unbind", vppb_id, vcs_id,
-		 hes->base.id, w->vcs_id, des->base.id, task->pid->host_pid,
-		 task->pid->ds_pid);
-	*out = task;
-	if (rc == CXLMI_RET_SUCCESS) {
-		pid_next(ctx, task, CXLMI_RET_SUCCESS);
-	} else {
-		/* in the background, or no response: followed with 0002h */
-		task->pid->waiting = true;
-		task->pid->lost = rc == -1;
-	}
-	return FMD_OP_STARTED;
+	rc = pid_task_go(ctx, task, why, len);
+	if (rc == FMD_OP_STARTED)
+		*out = task;
+	return rc;
 }
 
 void fmd_pid_task_poll(struct fmd_ctx *ctx, struct fmd_task *task)
@@ -990,6 +1045,154 @@ void fmd_pid_task_poll(struct fmd_ctx *ctx, struct fmd_task *task)
 		pid_next(ctx, task, STEP_NOT_DONE);
 	else
 		pid_next(ctx, task, rc);
+}
+
+/*
+ * ISL Down: the PID bindings an ISL that went down was on
+ * (ctx->pbr.isl_users, listed by fmd_pbr_sync() before any route was
+ * written round it) are unbound, once the routes go round it. "FM tasks
+ * for the resolution of an ISL Down event involves the following:
+ * Unbinding any affected VHs' vDSP; Unbinding any affected VHs' vUSP"
+ * (CXL r4.0 Section 7.7.11.4.1), and "The FM manages any required
+ * topology changes associated with an ISL Link Down event, including
+ * clearing the PID binding between the Upstream ES and Downstream ES VCSs,
+ * which is presented to the host as a hot-remove of the Downstream ES VCS"
+ * (Section 7.7.12.6.3). Each binding is unbound by a task of its own, as
+ * #Cxl.UnbindPID unbinds one: the vDSP first, then the Downstream ES VCS,
+ * each step journaled, from what was listed, not from what the vDSP reads
+ * now. A half whose switch is not reached (the fabric is cut in two) is
+ * not sent anything: the other half is unbound alone (cxl-fmd's choice,
+ * so that what is reached does not keep a binding that leads nowhere), and
+ * the half that is left is, once its switch is reached again.
+ */
+
+/* whether the vDSP of @u reads bound to its PID, as @hes was last read */
+static bool isl_vdsp_bound(struct fmd_switch *hes, const struct fmd_isl_user *u)
+{
+	struct fmd_vcs *vcs = fmd_switch_find_vcs(hes, u->vcs);
+	struct fmd_vppb *vppb = vcs ? fmd_vcs_find_vppb(vcs, u->vppb) : NULL;
+
+	return vppb && vppb->binding_status == FMD_VPPB_BOUND_PBR &&
+	       vppb->bound_pbr_id == u->ds_pid;
+}
+
+/*
+ * ... of the Downstream ES VCS of @u, as @des was last read (one whose
+ * binding was not read is taken as bound)
+ */
+static bool isl_vusp_bound(struct fmd_switch *des, const struct fmd_isl_user *u)
+{
+	struct fmd_vcs *vcs = fmd_switch_find_vcs(des, u->ds_vcs);
+
+	return vcs && (!vcs->pid_binding.read ||
+		       vcs->pid_binding.pid == u->host_pid);
+}
+
+/* The halves of @u that read unbound, or whose switch is gone, are done */
+static bool isl_user_done(struct fmd_ctx *ctx, struct fmd_isl_user *u)
+{
+	struct fmd_switch *hes = fmd_topology_find_switch(&ctx->topology, u->hes);
+	struct fmd_switch *des = fmd_topology_find_switch(&ctx->topology, u->des);
+
+	if (!u->vdsp_done && (!hes || (pid_switch_ok(hes) &&
+				       !isl_vdsp_bound(hes, u))))
+		u->vdsp_done = true;
+	if (!u->vusp_done && (!des || (pid_switch_ok(des) &&
+				       !isl_vusp_bound(des, u))))
+		u->vusp_done = true;
+	return u->vdsp_done && u->vusp_done;
+}
+
+/*
+ * The task that unbinds what of @u is left, of a switch that is reached:
+ * the vDSP (@first), then the Downstream ES VCS (@second), or either alone
+ */
+static int isl_unbind_start(struct fmd_ctx *ctx, const struct fmd_isl_user *u,
+			    bool first, bool second, char *why, size_t len)
+{
+	struct fmd_task *task;
+
+	task = fmd_task_calloc(1, sizeof(*task));
+	if (task)
+		task->pid = fmd_task_calloc(1, sizeof(*task->pid));
+	if (!task || !task->pid) {
+		free(task);
+		return -ENOMEM;
+	}
+	task->kind = FMD_TASK_PID_UNBIND;
+	task->state = FMD_TASK_RUNNING;
+	snprintf(task->switch_id, sizeof(task->switch_id), "%s", u->hes);
+	task->vcs_id = u->vcs;
+	task->vppb_id = u->vppb;
+	task->ld_id = FMD_LD_NONE;
+	snprintf(task->pid->des_id, sizeof(task->pid->des_id), "%s", u->des);
+	task->pid->ds_vcs = u->ds_vcs;
+	task->pid->host_pid = u->host_pid;
+	task->pid->ds_pid = u->ds_pid;
+	task->pid->step = first ? FMD_PID_STEP_FIRST : FMD_PID_STEP_SECOND;
+	task->pid->only = !(first && second);
+	task->percent = first ? 0 : 50;
+	return pid_task_go(ctx, task, why, len);
+}
+
+int fmd_pid_isl_unbind(struct fmd_ctx *ctx)
+{
+	int left = 0;
+
+	if (!fmd_pid_managed(ctx))
+		return 0;
+	for (int i = 0; i < ctx->pbr.nisl_users;) {
+		struct fmd_isl_user *u = &ctx->pbr.isl_users[i];
+		struct fmd_switch *hes, *des;
+		bool first, second;
+		char why[256];
+		int rc;
+
+		if (isl_user_done(ctx, u)) {
+			fmd_info(ctx, "%s: the PID binding of vPPB %d of VCS %d "
+				 "and VCS %d of %s, which was on the "
+				 "Inter-Switch Link that went down out %s, is "
+				 "unbound", u->hes, u->vppb, u->vcs, u->ds_vcs,
+				 u->des, u->where);
+			memmove(u, u + 1, (size_t)(ctx->pbr.nisl_users - i - 1) *
+			       sizeof(*u));
+			ctx->pbr.nisl_users--;
+			continue;
+		}
+		i++;
+		/* one under way: it goes on (fmd_tasks_poll()) */
+		if (fmd_pid_task_holds(ctx, u->hes, u->vcs, u->vppb) ||
+		    fmd_pid_task_holds(ctx, u->des, u->ds_vcs, -1)) {
+			left++;
+			continue;
+		}
+		hes = fmd_topology_find_switch(&ctx->topology, u->hes);
+		des = fmd_topology_find_switch(&ctx->topology, u->des);
+		first = !u->vdsp_done && pid_switch_ok(hes);
+		second = !u->vusp_done && pid_switch_ok(des);
+		/* nothing is sent to a switch that is not reached */
+		if (!first && !second)
+			continue;
+		if (!fmd_retry_due(&u->retry)) {
+			left += u->retry.failures < FMD_RETRY_MAX;
+			continue;
+		}
+		rc = isl_unbind_start(ctx, u, first, second, why, sizeof(why));
+		/* done at once: the next pass drops it, which reads it so */
+		if (rc == FMD_OP_STARTED && isl_user_done(ctx, u))
+			continue;
+		left++;
+		if (rc != FMD_OP_STARTED)
+			fmd_warn(ctx, "%s: the PID binding of vPPB %d of VCS %d, "
+				 "on the Inter-Switch Link that went down out "
+				 "%s, was not unbound: %s (%d)", u->hes, u->vppb,
+				 u->vcs, u->where, why[0] ? why : "-", rc);
+		if (fmd_retry_failed(&u->retry))
+			fmd_warn(ctx, "%s: the PID binding of vPPB %d of VCS %d "
+				 "is not tried again: unbind it with "
+				 "#Cxl.UnbindPID", u->hes, u->vppb, u->vcs);
+	}
+	return left;
 }
 
 /*
