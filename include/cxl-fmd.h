@@ -5002,8 +5002,6 @@ void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
 			    int which, const struct cxlmi_event_record *rec);
 void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 
-/* Bits[3:0] of the MCTP Event Interrupt Policy (Table 8-236): the four logs */
-#define FMD_EVENT_NOTIFY_LOGS		0x000f	/* Informational to Fatal */
 /*
  * Set the MCTP Event Interrupt Policy (0105h) of @ep to its bits and @want:
  * 0, or the return code of the Get or Set that failed

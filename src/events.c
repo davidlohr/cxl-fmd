@@ -27,10 +27,6 @@
 #define CCI_CMDSET_EVENTS	0x01
 #define CCI_CMD_EVENT_NOTIFY	0x06
 
-/* Event Interrupt Settings bit 4: Dynamic Capacity Event Log */
-#define CCI_EVENT_DC_LOG	(1 << 4)
-#define CCI_EVENT_LOGS		0x000f	/* Informational to Fatal */
-
 static int bind_listener(struct fmd_ctx *ctx, uint8_t type)
 {
 	struct sockaddr_mctp addr = {
@@ -189,7 +185,7 @@ void fmd_events_route(struct fmd_ctx *ctx, unsigned int net, uint8_t eid,
 	fmd_dbg(ctx, "event notification from network %u EID %u: logs 0x%04x%s",
 		net, eid, events, ep ? "" : ", from no endpoint of ours");
 
-	if (events & CCI_EVENT_DC_LOG) {
+	if (events & CXLMI_EVENT_NOTIFY_DCD) {
 		read = ep ? fmd_dcd_poll_events_ep(ctx, ep) : 0;
 		if (!read)
 			fmd_dcd_poll_events(ctx);
@@ -201,7 +197,8 @@ void fmd_events_route(struct fmd_ctx *ctx, unsigned int net, uint8_t eid,
 	 * them now. Bit[15], a background operation that has completed, needs
 	 * nothing here: the tasks are looked at on every turn of the loop.
 	 */
-	if (events & CCI_EVENT_LOGS) {
+	if (events & (CXLMI_EVENT_NOTIFY_INFO | CXLMI_EVENT_NOTIFY_WARN |
+		      CXLMI_EVENT_NOTIFY_FAIL | CXLMI_EVENT_NOTIFY_FATAL)) {
 		read = ep ? fmd_switch_events_poll_ep(ctx, ep) : 0;
 		if (!read)
 			fmd_switch_events_poll(ctx);

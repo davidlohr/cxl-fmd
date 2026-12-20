@@ -55,9 +55,6 @@
 #define EVENT_LOG_WARNING	1
 #define EVENT_LOG_FATAL		3
 
-/* MCTP Event Interrupt Policy, Table 8-236 */
-#define EVENT_NOTIFY_BG_DONE	(1 << 15)
-
 /* Event Record Identifiers, Table 8-221, as RFC 4122 lays a UUID out */
 static const uint8_t physical_switch_uuid[0x10] = FMD_PHYSICAL_SWITCH_EVENT_UUID;
 static const uint8_t virtual_switch_uuid[0x10] = FMD_VIRTUAL_SWITCH_EVENT_UUID;
@@ -286,7 +283,9 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
  */
 void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
-	uint16_t want = FMD_EVENT_NOTIFY_LOGS | EVENT_NOTIFY_BG_DONE;
+	uint16_t want = CXLMI_EVENT_NOTIFY_INFO | CXLMI_EVENT_NOTIFY_WARN |
+			CXLMI_EVENT_NOTIFY_FAIL | CXLMI_EVENT_NOTIFY_FATAL |
+			CXLMI_EVENT_NOTIFY_BG_OP;
 	int rc;
 
 	if (unlikely(!sw->base.ep) || !fmd_endpoint_owns_events(ctx, sw->base.ep) ||

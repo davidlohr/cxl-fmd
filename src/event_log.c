@@ -534,10 +534,6 @@ bool fmd_device_logs_read(struct fmd_ctx *ctx, struct fmd_component *dev)
 	return fmd_first_child_type(dev, FMD_COMPONENT_LD) != NULL;
 }
 
-/* MCTP Event Interrupt Policy, Table 8-236 */
-#define NOTIFY_DC_LOG		0x0010
-#define NOTIFY_DEFINED		0x801f	/* Bits[14:5] are reserved */
-
 int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want)
 {
 	struct cxlmi_cmd_get_mctp_event_interrupt_policy_rsp cur = { 0 };
@@ -557,7 +553,7 @@ int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want)
 	 * (Reserved, Table 1-1)
 	 */
 	pol.event_interrupt_settings = (cur.event_interrupt_settings | want) &
-				       NOTIFY_DEFINED;
+				       CXLMI_EVENT_NOTIFY_DEFINED;
 	rc = cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL, &pol);
 
 	/*
@@ -591,9 +587,10 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 		return;
 
 	if (fmd_device_logs_read(ctx, dev))
-		want |= FMD_EVENT_NOTIFY_LOGS;
+		want |= CXLMI_EVENT_NOTIFY_INFO | CXLMI_EVENT_NOTIFY_WARN |
+			CXLMI_EVENT_NOTIFY_FAIL | CXLMI_EVENT_NOTIFY_FATAL;
 	if (fmd_memdev_dcd(dev))
-		want |= NOTIFY_DC_LOG;
+		want |= CXLMI_EVENT_NOTIFY_DCD;
 	if (!want)
 		return;
 
