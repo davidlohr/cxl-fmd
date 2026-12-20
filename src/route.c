@@ -26,10 +26,14 @@
  * topologies, such as PCIe tree or fat tree, are inherently free of loops.
  * Thus, the resulting Fabric Port-forwarding dependencies are inherently
  * non-circular" (same section). Each is one port, for a table entry that
- * holds "a single physical port number" (Section 7.7.6.3): no Routing
- * Group Table is used, and a link that is not of the tree, a second one
- * between two switches included, carries nothing but what is for the
- * Fabric Port at its end.
+ * holds "a single physical port number" (Section 7.7.6.3), and a link that
+ * is not of the tree carries nothing but what is for the Fabric Port at
+ * its end: but for the links between two switches that the tree has one
+ * of. A switch that uses its Routing Group Tables (fmd_pbr_rgt_usable())
+ * sends what the tree has it send over that one out a Routing Group of
+ * all of them, that one first: "DRT entries that contain an RGT index are
+ * required when multiple egress ports need to be specified for use with
+ * dynamic routing" (same section).
  *
  * Why no closed loop comes of it. Take a link in one direction as a
  * channel. A dependency goes from the channel a message comes in by to the
@@ -51,6 +55,12 @@
  * every dependency is between two channels of the tree that follow each
  * other on a path with no step back, and a chain of those is such a path
  * itself. A tree has no closed one.
+ *
+ * A Routing Group is of the links between a switch and the one the tree
+ * has next on the way, in the same direction: take them as one channel,
+ * and the dependencies are those of the tree again. A message to a PID of
+ * Fabric Ports is never sent out one: it has to come in by a port that has
+ * the PID.
  */
 
 #include <errno.h>
@@ -73,6 +83,7 @@ struct node {
 	uint16_t pid;
 	struct isl *isl;	/* by port number */
 	int nisl;
+	bool rgt;		/* it uses its RGTs: fmd_pbr_rgt_usable() */
 	int16_t isl_of[256];	/* by port number: its place in isl, or -1 */
 	/* the tree: root is -1 for a switch that is in none */
 	int root;
@@ -108,6 +119,12 @@ struct graph {
 	int links;
 	/* the route of each switch for each PID: a port number, or -1 */
 	int16_t *egress;
+	/*
+	 * and, of one out a Routing Group, how many ports it has, and those,
+	 * the first of which is in egress: FMD_RGT_PORTS for each route
+	 */
+	uint8_t *ngrp;
+	uint8_t *grp;
 };
 
 static void graph_free(struct graph *g)
@@ -116,8 +133,12 @@ static void graph_free(struct graph *g)
 		free(g->node[i].isl);
 	free(g->node);
 	free(g->egress);
+	free(g->ngrp);
+	free(g->grp);
 	g->node = NULL;
 	g->egress = NULL;
+	g->ngrp = NULL;
+	g->grp = NULL;
 	g->n = 0;
 }
 
@@ -364,7 +385,9 @@ static int graph_build(struct fmd_topology *topo, uint16_t fm_pid,
 		return 0;
 	g->node = calloc(n, sizeof(*g->node));
 	g->egress = malloc((size_t)n * NPIDS * sizeof(*g->egress));
-	if (!g->node || !g->egress) {
+	g->ngrp = calloc((size_t)n * NPIDS, sizeof(*g->ngrp));
+	g->grp = malloc((size_t)n * NPIDS * FMD_RGT_PORTS);
+	if (!g->node || !g->egress || !g->ngrp || !g->grp) {
 		graph_free(g);
 		return -ENOMEM;
 	}
@@ -378,6 +401,7 @@ static int graph_build(struct fmd_topology *topo, uint16_t fm_pid,
 			continue;
 		nd->sw = sw;
 		nd->pid = sw->pbr.id.pid & FMD_PID_MASK;
+		nd->rgt = fmd_pbr_rgt_usable(sw);
 		nd->root = -1;
 		nd->parent = -1;
 		memset(nd->isl_of, 0xff, sizeof(nd->isl_of));
@@ -401,6 +425,49 @@ static int graph_build(struct fmd_topology *topo, uint16_t fm_pid,
 static int16_t *egress(const struct graph *g, int node, uint16_t pid)
 {
 	return &g->egress[(size_t)node * NPIDS + pid];
+}
+
+/*
+ * The ports switch @x sends @pid out, into @ports (room for
+ * FMD_RGT_PORTS): how many, 0 if it has no route for it
+ */
+static int egress_ports(const struct graph *g, int x, uint16_t pid,
+			uint8_t *ports)
+{
+	size_t at = (size_t)x * NPIDS + pid;
+
+	if (g->egress[at] < 0)
+		return 0;
+	if (g->ngrp[at] > 1) {
+		memcpy(ports, &g->grp[at * FMD_RGT_PORTS], g->ngrp[at]);
+		return g->ngrp[at];
+	}
+	ports[0] = (uint8_t)g->egress[at];
+	return 1;
+}
+
+/*
+ * The route of @s for @pid, out @port, is out a Routing Group if @s uses
+ * its RGTs and the port is one of several links to the switch at its far
+ * end: that port, then the others by number. See fmd_route_compute().
+ */
+static void group_make(struct graph *g, int s, uint16_t pid, int port)
+{
+	const struct node *ns = &g->node[s];
+	size_t at = (size_t)s * NPIDS + pid;
+	uint8_t *grp = &g->grp[at * FMD_RGT_PORTS];
+	int k0, n = 1;
+
+	if (port < 0 || !ns->rgt || ns->isl_of[port] < 0)
+		return;
+	k0 = ns->isl_of[port];
+	grp[0] = (uint8_t)port;
+	for (int k = 0; k < ns->nisl && n < FMD_RGT_PORTS; k++) {
+		if (k != k0 && ns->isl[k].peer == ns->isl[k0].peer)
+			grp[n++] = ns->isl[k].port;
+	}
+	if (n > 1)
+		g->ngrp[at] = (uint8_t)n;
 }
 
 /* How many links of the tree are between @a and @b, of one tree */
@@ -489,16 +556,24 @@ static void routes_make(struct graph *g)
 			case DEST_FPORT:
 				if (g->node[d->node].root != ns->root)
 					break;
-				if (d->kind == DEST_FPORT)
+				/*
+				 * that of a Fabric Port out one port: a
+				 * message to it comes in by a port that has it
+				 */
+				if (d->kind == DEST_FPORT) {
 					port = fport_route(g, s, d->node, pid);
-				else if (d->node != s)
+				} else if (d->node != s) {
 					port = toward(g, s, d->node);
-				else if (d->kind == DEST_EDGE)
+					group_make(g, s, pid, port);
+				} else if (d->kind == DEST_EDGE) {
 					port = d->port;
+				}
 				break;
 			case DEST_FM:
-				if (ns->root != s)
+				if (ns->root != s) {
 					port = toward(g, s, ns->root);
+					group_make(g, s, pid, port);
+				}
 				break;
 			default:
 				break;
@@ -521,6 +596,7 @@ static int route_append(struct fmd_route_set *set, const struct fmd_switch *sw,
 		set->routes = r;
 		set->cap = cap;
 	}
+	memset(&set->routes[set->nroutes], 0, sizeof(set->routes[0]));
 	set->routes[set->nroutes].sw = sw;
 	set->routes[set->nroutes].pid = pid;
 	set->routes[set->nroutes].port = port;
@@ -534,10 +610,33 @@ int fmd_route_put(struct fmd_route_set *set, const struct fmd_switch *sw,
 	for (int i = 0; i < set->nroutes; i++) {
 		if (set->routes[i].sw == sw && set->routes[i].pid == pid) {
 			set->routes[i].port = port;
+			set->routes[i].ngroup = 0;
 			return 0;
 		}
 	}
 	return route_append(set, sw, pid, port);
+}
+
+int fmd_route_put_group(struct fmd_route_set *set, const struct fmd_switch *sw,
+			uint16_t pid, const uint8_t *ports, int n)
+{
+	int rc;
+
+	if (n < 1 || n > FMD_RGT_PORTS)
+		return -EINVAL;
+	rc = fmd_route_put(set, sw, pid, ports[0]);
+	if (rc || n == 1)
+		return rc;
+	for (int i = 0; i < set->nroutes; i++) {
+		struct fmd_pid_route *r = &set->routes[i];
+
+		if (r->sw != sw || r->pid != pid)
+			continue;
+		r->ngroup = (uint8_t)n;
+		memcpy(r->group, ports, (size_t)n);
+		break;
+	}
+	return 0;
 }
 
 const struct fmd_pid_route *fmd_route_find(const struct fmd_route_set *set,
@@ -598,11 +697,18 @@ static int route_compute(struct fmd_topology *topo, uint16_t fm_pid,
 			t->parent_port = nd->parent_port;
 		}
 		for (unsigned int p = 0; !rc && p < NPIDS; p++) {
-			int port = *egress(&g, i, (uint16_t)p);
+			uint8_t ports[FMD_RGT_PORTS];
+			int n = egress_ports(&g, i, (uint16_t)p, ports);
+			struct fmd_pid_route *r;
 
-			if (port >= 0)
-				rc = route_append(set, nd->sw, (uint16_t)p,
-						  (uint8_t)port);
+			if (!n)
+				continue;
+			rc = route_append(set, nd->sw, (uint16_t)p, ports[0]);
+			if (rc || n < 2)
+				continue;
+			r = &set->routes[set->nroutes - 1];
+			r->ngroup = (uint8_t)n;
+			memcpy(r->group, ports, (size_t)n);
 		}
 	}
 	graph_free(&g);
@@ -665,20 +771,17 @@ static bool taken(const struct graph *g, int x, int ingress, uint16_t pid)
 }
 
 /*
- * Where switch @x sends a message to @pid that it does not take: 1 and
- * the link in @isl, 0 if it leaves the fabric by the edge port that has
- * the PID, and -1 if it is lost (no route, or one out a port that is
- * neither).
+ * Where switch @x sends a message to @pid that it does not take out
+ * @port, one of its route: 1 and the link in @isl, 0 if it leaves the
+ * fabric by the edge port that has the PID, and -1 if it is lost (a port
+ * that is neither).
  */
-static int forward(const struct graph *g, int x, uint16_t pid,
+static int forward(const struct graph *g, int x, uint16_t pid, uint8_t port,
 		   const struct isl **isl)
 {
 	const struct node *nd = &g->node[x];
-	int port = *egress(g, x, pid);
 
-	if (port < 0)
-		return -1;
-	if (has_edge(nd, (uint8_t)port, pid))
+	if (has_edge(nd, port, pid))
 		return 0;
 	if (nd->isl_of[port] < 0)
 		return -1;
@@ -713,24 +816,50 @@ static bool wanted(const struct graph *g, int s, uint16_t pid)
 }
 
 /*
- * Follow a message to @pid from @s: 0 if it arrives, or the fault. One
- * that arrives has been through each switch once, and the last perhaps
- * twice: the switch of a Fabric Port that sent it round to that port.
+ * What a message is followed with: of each switch and the port it came in
+ * by (plus 1; 0 for none), whether it is on the way from where it was sent
+ * (gen) or arrives from there (gen + 1), for the message gen is of
  */
-static int follow(const struct graph *g, int s, uint16_t pid,
-		  struct fmd_route_result *res)
+#define WALK_INGRESS 257
+
+struct walk {
+	const struct graph *g;
+	uint32_t *mark;
+	uint32_t gen;
+};
+
+/*
+ * Follow a message to @pid, sent from @s, from switch @x, which it came in
+ * by @ingress (-1: it is the switch's own): 0 if it arrives, or the
+ * fault. Out a Routing Group it goes out each port, and each has to
+ * arrive. One that arrives has been through each switch once, and the
+ * last perhaps twice: the switch of a Fabric Port that sent it round to
+ * that port. One that comes to a switch by a port it came in by before is
+ * in a loop.
+ */
+static int follow_at(struct walk *w, int s, int x, int ingress, uint16_t pid,
+		     struct fmd_route_result *res)
 {
-	int x = s, ingress = -1;
+	const struct graph *g = w->g;
+	uint32_t *mark = &w->mark[(size_t)x * WALK_INGRESS +
+				  (size_t)(ingress + 1)];
+	uint8_t ports[FMD_RGT_PORTS];
+	int n, rc;
 
-	for (int steps = 0; steps <= g->n; steps++) {
+	if (*mark == w->gen + 1)
+		return 0;
+	if (*mark == w->gen)
+		return fault(res, FMD_ROUTE_LOOP, g, s, pid, 0);
+	if (taken(g, x, ingress, pid))
+		return 0;
+	n = egress_ports(g, x, pid, ports);
+	*mark = w->gen;
+	for (int i = 0; i < (n ? n : 1); i++) {
 		const struct isl *isl = NULL;
-		int how;
+		int how = n ? forward(g, x, pid, ports[i], &isl) : -1;
 
-		if (taken(g, x, ingress, pid))
-			return 0;
-		how = forward(g, x, pid, &isl);
 		if (!how)
-			return 0;
+			continue;
 		if (how < 0) {
 			if (g->dest[pid].kind == DEST_FPORT &&
 			    g->dest[pid].node == x && ingress >= 0)
@@ -738,10 +867,19 @@ static int follow(const struct graph *g, int s, uint16_t pid,
 					     ingress);
 			return fault(res, FMD_ROUTE_UNREACHABLE, g, s, pid, 0);
 		}
-		x = isl->peer;
-		ingress = isl->peer_port;
+		rc = follow_at(w, s, isl->peer, isl->peer_port, pid, res);
+		if (rc)
+			return rc;
 	}
-	return fault(res, FMD_ROUTE_LOOP, g, s, pid, 0);
+	*mark = w->gen + 1;
+	return 0;
+}
+
+static int follow(struct walk *w, int s, uint16_t pid,
+		  struct fmd_route_result *res)
+{
+	w->gen += 2;
+	return follow_at(w, s, s, -1, pid, res);
 }
 
 /*
@@ -750,7 +888,7 @@ static int follow(const struct graph *g, int s, uint16_t pid,
  * the switch that sends. @dep[a * n + b] is not 0 if channel a depends on
  * channel b: a PID, plus 1, that the switch at the far end of a sends on
  * out b. Each route is taken for what it would do with a message, wherever
- * one may come from.
+ * one may come from, and out each port of a Routing Group.
  */
 static int deps_check(const struct graph *g, struct fmd_route_result *res)
 {
@@ -781,22 +919,37 @@ static int deps_check(const struct graph *g, struct fmd_route_result *res)
 		if (g->node[y].root < 0)
 			continue;
 		for (unsigned int p = 0; p < NPIDS; p++) {
-			const struct isl *in = NULL, *on = NULL;
+			uint8_t yp[FMD_RGT_PORTS], xp[FMD_RGT_PORTS];
 			uint16_t pid = (uint16_t)p;
-			int a, b, x;
+			int ny, nx;
 
-			/* y takes it itself, or does not send it on a link */
-			if (taken(g, y, -1, pid) ||
-			    forward(g, y, pid, &in) <= 0)
+			/* y takes it itself */
+			if (taken(g, y, -1, pid))
 				continue;
-			x = in->peer;
-			if (taken(g, x, in->peer_port, pid) ||
-			    forward(g, x, pid, &on) <= 0)
-				continue;
-			a = first[y] + (int)(in - g->node[y].isl);
-			b = first[x] + (int)(on - g->node[x].isl);
-			if (!dep[(size_t)a * n + b])
-				dep[(size_t)a * n + b] = pid + 1;
+			ny = egress_ports(g, y, pid, yp);
+			for (int i = 0; i < ny; i++) {
+				const struct isl *in = NULL;
+				int x;
+
+				/* not sent on a link */
+				if (forward(g, y, pid, yp[i], &in) <= 0)
+					continue;
+				x = in->peer;
+				if (taken(g, x, in->peer_port, pid))
+					continue;
+				nx = egress_ports(g, x, pid, xp);
+				for (int k = 0; k < nx; k++) {
+					const struct isl *on = NULL;
+					int a, b;
+
+					if (forward(g, x, pid, xp[k], &on) <= 0)
+						continue;
+					a = first[y] + (int)(in - g->node[y].isl);
+					b = first[x] + (int)(on - g->node[x].isl);
+					if (!dep[(size_t)a * n + b])
+						dep[(size_t)a * n + b] = pid + 1;
+				}
+			}
 		}
 	}
 
@@ -847,6 +1000,7 @@ int fmd_route_check(struct fmd_topology *topo, uint16_t fm_pid,
 		    const struct fmd_route_set *set,
 		    struct fmd_route_result *res)
 {
+	struct walk w = { 0 };
 	struct graph g;
 	int rc;
 
@@ -859,37 +1013,56 @@ int fmd_route_check(struct fmd_topology *topo, uint16_t fm_pid,
 	/* the routes of the switches that are in a tree */
 	for (int i = 0; i < set->nroutes; i++) {
 		const struct fmd_pid_route *r = &set->routes[i];
-		int node = node_of(&g, r->sw);
+		int node = node_of(&g, r->sw), n = r->ngroup;
+		size_t at;
 		int16_t *e;
 
 		if (node < 0 || g.node[node].root < 0)
 			continue;
-		if (r->pid >= FMD_PID_NONE) {
+		if (r->pid >= FMD_PID_NONE || n > FMD_RGT_PORTS ||
+		    (n && r->group[0] != r->port)) {
 			rc = -EINVAL;
 			goto out;
 		}
 		e = egress(&g, node, r->pid);
-		if (*e >= 0 && *e != r->port) {
+		at = (size_t)node * NPIDS + r->pid;
+		if (*e >= 0 &&
+		    (*e != r->port || g.ngrp[at] != (n > 1 ? n : 0) ||
+		     (n > 1 && memcmp(&g.grp[at * FMD_RGT_PORTS], r->group,
+				      (size_t)n)))) {
 			rc = -EINVAL;
 			goto out;
 		}
 		*e = r->port;
+		if (n > 1) {
+			g.ngrp[at] = (uint8_t)n;
+			memcpy(&g.grp[at * FMD_RGT_PORTS], r->group, (size_t)n);
+		}
 	}
 
 	/* a PID of Fabric Ports, out one of them */
 	for (int t = 0; t < g.n; t++) {
 		for (unsigned int p = 0; p < NPIDS; p++) {
-			int port = *egress(&g, t, (uint16_t)p);
+			uint8_t ports[FMD_RGT_PORTS];
+			int n = egress_ports(&g, t, (uint16_t)p, ports);
 
-			if (port < 0 || !has_fpid(&g.node[t], (uint8_t)port,
-						  (uint16_t)p))
-				continue;
-			rc = fault(res, FMD_ROUTE_FPORT, &g, t, (uint16_t)p,
-				   port);
-			goto out;
+			for (int i = 0; i < n; i++) {
+				if (!has_fpid(&g.node[t], ports[i], (uint16_t)p))
+					continue;
+				rc = fault(res, FMD_ROUTE_FPORT, &g, t,
+					   (uint16_t)p, ports[i]);
+				goto out;
+			}
 		}
 	}
 
+	w.g = &g;
+	w.mark = g.n ? calloc((size_t)g.n * WALK_INGRESS, sizeof(*w.mark)) :
+		       NULL;
+	if (g.n && !w.mark) {
+		rc = -ENOMEM;
+		goto out;
+	}
 	for (int s = 0; s < g.n; s++) {
 		if (g.node[s].root < 0)
 			continue;
@@ -897,7 +1070,7 @@ int fmd_route_check(struct fmd_topology *topo, uint16_t fm_pid,
 			if (*egress(&g, s, (uint16_t)p) < 0 &&
 			    !wanted(&g, s, (uint16_t)p))
 				continue;
-			rc = follow(&g, s, (uint16_t)p, res);
+			rc = follow(&w, s, (uint16_t)p, res);
 			if (rc)
 				goto out;
 		}
@@ -905,6 +1078,7 @@ int fmd_route_check(struct fmd_topology *topo, uint16_t fm_pid,
 
 	rc = deps_check(&g, res);
 out:
+	free(w.mark);
 	graph_free(&g);
 	return rc;
 }

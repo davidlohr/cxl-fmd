@@ -527,6 +527,10 @@ it writes and those they replace; for a record left open by a stop the entries a
 read (Get DRT), and the record ends on whether they are those it was to
 write.
 A Set DRT is never sent again from its record either.
+A Set RGT is recorded the same way, with the entry it writes and the one it
+replaces; for a record left open by a stop the entry is read (Get RGT), the
+record ends on whether it is the one it was to write, and it is never sent
+again from its record.
 A Configure PID Assignment is recorded before it is sent, with the PID it
 asks for each target; for a record left open by a stop the targets are read
 (Get PID Target List), and the record ends on whether each has that PID.
@@ -882,7 +886,25 @@ of their edge ports and Fabric Ports, and the PID of
 .BR \-\-fm\-pid .
 The PID of a Fabric Port is routed to the far end of its link, which sends
 it over that link (Section 7.7.6.4): a link that is not of the tree the
-routes follow carries nothing else.
+routes follow carries nothing else, but for the links between two switches
+of which the tree takes one.
+A switch whose Command Effects Log lists Get RGT and Set RGT (570Ah,
+570Bh), that counts an RGT and a dynamic routing mode of Table 7-87, and
+that lists an RGT, sends what the tree has it send over one of those links
+out a Routing Group of all of them, that one first, as an RGT index in
+every DRT (Section 7.7.6.3); never the PID of a Fabric Port.
+Each group has one entry of each RGT its DRTs are associated with, all of
+its ports primary, in the first architected mode the switch supports: one
+the DRTs already name for that group and nothing else, kept if it has the
+ports of the group in any order and written otherwise (Set RGT, recorded
+first, before the Set DRT that names it), or else the first entry no DRT
+entry read names.
+An RGT index whose entry has ports that all lead to a switch of the
+fabric is kept as a valid entry is.
+A switch that answers Get RGT or Set RGT Unsupported or Invalid Input, or
+whose DRT is associated with an RGT it does not list, has its routes each
+out one port until it is read again; one that does not list both commands
+is never sent either, and is routed as one with no RGT.
 The switches are taken far side first.
 The entries are read (Get DRT), and dealt with as those of a new switch
 are: one that is what
@@ -925,7 +947,9 @@ Warning and a Condition that says so.
 Without
 .B \-\-pbr\-manage
 no route is written while it is down, and no PID binding is made.
-With it and an operation journal it is resolved: the bindings on it are
+With it and an operation journal it is resolved: an RGT entry that has the
+link and another that is up is written without it first, before anything
+else is written, the bindings on it are
 listed, the routes are written round it far side first, an entry for a PID
 that has no route left is made Invalid on the switches that are reached
 (nothing is sent past a cut), and then each binding on it is unbound, the
@@ -935,6 +959,8 @@ Up again, the link is left out of the routes for 2 re-scans, twice as many
 each time it went down again, up to 64; then each entry the routes with it
 change is made Invalid before any is written, and no PID binding is made
 until it is taken back.
+A Routing Group to the switch at its far end is not changed by that: it
+has the link again once it is taken back.
 The event logs of a switch behind another are read, and cleared, along its
 path when the
 .B \-\-event\-poll

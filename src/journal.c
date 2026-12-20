@@ -896,6 +896,45 @@ int fmd_journal_pbr_drt(struct fmd_ctx *ctx, const char *id,
 			 "replaced", drt_json(replaced, n)));
 }
 
+/*
+ * An entry of a Routing Group Table (Table 7-137): the Egress Ports, then
+ * the bytes at 8h (Highest Valid and Highest Primary Entry) and 9h
+ * (Dynamic Routing Mode and Mix Setting)
+ */
+static json_t *rgt_json(const struct cxlmi_cmd_fmapi_rgt_entry *e)
+{
+	json_t *ports = json_array();
+
+	for (int i = 0; ports && i < 8; i++)
+		json_array_append_new(ports, json_integer(e->egress_port[i]));
+	return json_pack("{s:o, s:i, s:i}", "ports", ports,
+			 "highest", e->highest_entry,
+			 "routing", e->dynamic_routing);
+}
+
+/*
+ * What is asked is the request of Table 7-138 for one entry: RGT Index,
+ * Start Entry and the entry; what it was is the baseline, kept with it
+ */
+int fmd_journal_pbr_rgt(struct fmd_ctx *ctx, const char *id,
+			const struct fmd_switch *sw, uint8_t rgt, uint8_t index,
+			const struct cxlmi_cmd_fmapi_rgt_entry *entry,
+			const struct cxlmi_cmd_fmapi_rgt_entry *replaced)
+{
+	char path[128];
+
+	if (!ctx->journal)
+		return 0;
+	fmd_path_format(&sw->path, path, sizeof(path));
+	return journal_intent(ctx, id, json_pack(
+		"{s:s, s:o, s:{s:s, s:i, s:i, s:o, s:o}}",
+		"kind", "pbr_rgt",
+		"dev", dev_json(&sw->base),
+		"scope", "path", path, "rgt", rgt, "start", index,
+			 "entry", rgt_json(entry),
+			 "replaced", rgt_json(replaced)));
+}
+
 /* A PID Assignment List: [PID, Target ID, Instance ID] each (Table 7-124) */
 static json_t *pids_json(const struct cxlmi_cmd_fmapi_pid_assignment *list,
 			 unsigned int n)
@@ -1333,7 +1372,7 @@ static void recover_pbr_drt(struct fmd_ctx *ctx, const char *id,
 		return;
 	}
 	rc = fmd_pbr_drt_get(sw, (uint8_t)drt, (uint16_t)start, (unsigned int)n,
-			     now);
+			     now, NULL);
 	if (rc) {
 		fmd_warn(ctx, "journal: %s: Set DRT of %s: Get DRT failed (%d): "
 			 "kept for the next start", id, c->id, rc);
@@ -1356,6 +1395,68 @@ static void recover_pbr_drt(struct fmd_ctx *ctx, const char *id,
 	fmd_warn(ctx, "journal: %s: Set DRT of %s: the %zu entries from %03xh "
 		 "of DRT %d are not what it was to write: " FMD_DRT_FAILED, id,
 		 c->id, n, start, drt);
+	fmd_journal_end(ctx, id, FMD_DRT_FAILED);
+}
+
+/*
+ * A Set RGT whose record has no end, as one of Set DRT (recover_pbr_drt()):
+ * the entry is read once (Get RGT, 570Ah), and the record ends on whether
+ * it is what it was to be. Nothing is written from the record.
+ */
+static void recover_pbr_rgt(struct fmd_ctx *ctx, const char *id,
+			    const json_t *rec)
+{
+	const json_t *scope = json_object_get(rec, "scope");
+	const json_t *want = json_object_get(scope, "entry");
+	const json_t *ports = json_object_get(want, "ports");
+	int rgt = get_int(scope, "rgt", -1), start = get_int(scope, "start", -1);
+	struct fmd_component *c = find_dev(ctx, rec);
+	struct cxlmi_cmd_fmapi_rgt_entry now;
+	struct fmd_switch *sw;
+	bool same;
+	int rc;
+
+	if (!c || c->type != FMD_COMPONENT_SWITCH) {
+		fmd_warn(ctx, "journal: %s: Set RGT of a switch not found: kept "
+			 "for the next start", id);
+		return;
+	}
+	sw = fmd_to_switch(c);
+	if (!c->ep || sw->pbr.owner != FMD_PBR_SELF || sw->pbr.incomplete ||
+	    sw->pbr.unreachable) {
+		fmd_warn(ctx, "journal: %s: Set RGT of %s: it is not read as a "
+			 "PBR switch of this FM, and its tables are not: kept "
+			 "for the next start", id, c->id);
+		return;
+	}
+	if (rgt < 0 || rgt > 0xff || start < 0 || start > 0xff ||
+	    json_array_size(ports) != 8) {
+		fmd_err(ctx, "journal: %s: Set RGT of %s: the record names no "
+			"entry of an RGT: " FMD_DRT_FAILED, id, c->id);
+		fmd_journal_end(ctx, id, FMD_DRT_FAILED);
+		return;
+	}
+	memset(&now, 0, sizeof(now));
+	rc = fmd_pbr_rgt_get(sw, (uint8_t)rgt, (uint16_t)start, 1, &now);
+	if (rc) {
+		fmd_warn(ctx, "journal: %s: Set RGT of %s: Get RGT failed (%d): "
+			 "kept for the next start", id, c->id, rc);
+		return;
+	}
+	same = get_int(want, "highest", -1) == now.highest_entry &&
+	       get_int(want, "routing", -1) == now.dynamic_routing;
+	for (int i = 0; i < 8; i++)
+		same &= json_integer_value(json_array_get(ports, i)) ==
+			now.egress_port[i];
+	if (same) {
+		fmd_info(ctx, "journal: %s: Set RGT of %s: entry %d of RGT %d "
+			 "is what it was to be: " FMD_DRT_DONE, id, c->id, start,
+			 rgt);
+		fmd_journal_end(ctx, id, FMD_DRT_DONE);
+		return;
+	}
+	fmd_warn(ctx, "journal: %s: Set RGT of %s: entry %d of RGT %d is not "
+		 "what it was to be: " FMD_DRT_FAILED, id, c->id, start, rgt);
 	fmd_journal_end(ctx, id, FMD_DRT_FAILED);
 }
 
@@ -1560,6 +1661,8 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 			recover_pbr_update_pid(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_drt"))
 			recover_pbr_drt(ctx, id, rec);
+		else if (!strcmp(kind, "pbr_rgt"))
+			recover_pbr_rgt(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_pids"))
 			recover_pbr_pids(ctx, id, rec);
 		else if (!strcmp(kind, "pid_bind") || !strcmp(kind, "pid_unbind"))

@@ -415,7 +415,8 @@ static int pid_map_routed(struct fmd_ctx *ctx, struct fmd_pid_map *map,
 			if (t->type != FMD_TABLE_DRT || t->index > 0xff)
 				continue;
 			errno = 0;	/* see fmd_probe_result() */
-			rc = fmd_pbr_drt_get(sw, (uint8_t)t->index, first, n, buf);
+			rc = fmd_pbr_drt_get(sw, (uint8_t)t->index, first, n, buf,
+					     NULL);
 			if (rc && fmd_probe_result(rc) == FMD_PROBE_ABSENT)
 				break;
 			if (rc) {
@@ -871,6 +872,10 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign,
 		.ndrt_kept = sw->pbr.ndrt_kept,
 		.drt_wrote = sw->pbr.drt_wrote,
 		.ndrt_wrote = sw->pbr.ndrt_wrote,
+		/* and of its RGTs */
+		.rgt_had = sw->pbr.rgt_had,
+		.nrgt_had = sw->pbr.nrgt_had,
+		.rgt_off = sw->pbr.rgt_off,
 	};
 	char claim[FMD_TASK_ID_LEN] = "";
 	/* found behind another switch: see fmd_pbr_sync() */
@@ -1201,6 +1206,10 @@ void fmd_pbr_switch_unread(struct fmd_pbr_switch *pbr)
 	free(pbr->drt_wrote);
 	pbr->drt_wrote = NULL;
 	pbr->ndrt_wrote = 0;
+	free(pbr->rgt_had);
+	pbr->rgt_had = NULL;
+	pbr->nrgt_had = 0;
+	pbr->rgt_off = false;
 	fmd_retry_reset(&pbr->drt_retry);
 }
 
@@ -1953,8 +1962,35 @@ bool fmd_pbr_path_answers(struct fmd_ctx *ctx, struct fmd_switch *sw)
  * that the switch is reached by its PID. See fmd_pbr_sync().
  */
 
+/*
+ * The dynamic routing modes of Table 7-87 that Identify PBR Switch says a
+ * switch supports: Bit[0] Random, Bit[1] Congestion Avoidance ("Mix with
+ * CA"), Bit[2] Advanced Congestion Avoidance (Table 7-114, byte Bh)
+ */
+#define RGT_MODES_ARCHITECTED 0x07
+
+bool fmd_pbr_rgt_usable(const struct fmd_switch *sw)
+{
+	const struct fmd_pbr_switch *pbr = &sw->pbr;
+
+	if (pbr->owner != FMD_PBR_SELF || pbr->rgt_off || !pbr->cel_valid ||
+	    !fmd_pbr_cel_has(sw, 0x570a) || !fmd_pbr_cel_has(sw, 0x570b) ||
+	    !pbr->ident_valid || !pbr->ident.num_rgts ||
+	    !(pbr->ident.routing_modes_supported & RGT_MODES_ARCHITECTED) ||
+	    !pbr->tables_valid)
+		return false;
+	/* RGT Index is one byte in Get RGT and Set RGT (Tables 7-135, 7-138) */
+	for (int i = 0; i < pbr->ntables; i++) {
+		if (pbr->tables[i].type == FMD_TABLE_RGT &&
+		    pbr->tables[i].index <= 0xff)
+			return true;
+	}
+	return false;
+}
+
 int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
-		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries)
+		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries,
+		    uint8_t *rgt)
 {
 	/* the DRT Entry List is at 8h of the response (Table 7-132) */
 	unsigned int fit = fmd_cci_list_fit(&sw->base, 8, sizeof(*entries), n);
@@ -1987,6 +2023,61 @@ int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
 			break;
 		}
 		memcpy(entries + done, rsp->drt_entry_list,
+		       ask * sizeof(*entries));
+		if (rgt)
+			*rgt = rsp->rgt_index;
+		done += ask;
+	}
+	free(rsp);
+	return rc;
+}
+
+/* The RGT entry @index of RGT @rgt of @sw that cxl-fmd has, NULL if none */
+static struct fmd_rgt_had *rgt_had_find(const struct fmd_switch *sw,
+					uint8_t rgt, uint8_t index)
+{
+	for (int i = 0; i < sw->pbr.nrgt_had; i++) {
+		struct fmd_rgt_had *h = &sw->pbr.rgt_had[i];
+
+		if (h->rgt == rgt && h->index == index)
+			return h;
+	}
+	return NULL;
+}
+
+int fmd_pbr_rgt_get(struct fmd_switch *sw, uint8_t rgt, uint16_t start,
+		    unsigned int n, struct cxlmi_cmd_fmapi_rgt_entry *entries)
+{
+	/* the RGT Entry List is at 6h of the response (Table 7-136) */
+	unsigned int fit = fmd_cci_list_fit(&sw->base, 6, sizeof(*entries), n);
+	struct cxlmi_cmd_fmapi_get_rgt_req req = { .rgt_index = rgt };
+	struct cxlmi_cmd_fmapi_get_rgt_rsp *rsp;
+	struct cxlmi_tunnel_info tbuf;
+	unsigned int done = 0;
+	int rc = 0;
+
+	rsp = calloc(1, sizeof(*rsp) + fit * sizeof(*entries));
+	if (!rsp) {
+		errno = ENOMEM;
+		return -1;
+	}
+	while (done < n) {
+		unsigned int ask = n - done < fit ? n - done : fit;
+
+		req.num_entries = (uint16_t)ask;
+		req.start_entry = (uint16_t)(start + done);
+		rc = cxlmi_cmd_fmapi_get_rgt(sw->base.ep,
+					     fmd_switch_tunnel(sw, &tbuf), &req,
+					     rsp);
+		if (rc)
+			break;
+		if (rsp->rgt_index != rgt || rsp->num_entries != ask ||
+		    rsp->start_entry != req.start_entry) {
+			errno = EPROTO;
+			rc = -1;
+			break;
+		}
+		memcpy(entries + done, rsp->rgt_entry_list,
 		       ask * sizeof(*entries));
 		done += ask;
 	}
@@ -2212,6 +2303,15 @@ static bool path_isl_down(struct fmd_ctx *ctx, const struct fmd_route_set *set,
 				(struct fmd_switch *)s, r->port) : NULL;
 		struct fmd_port *far;
 
+		/* out a Routing Group: on, over a link of it that is up */
+		for (int k = 1; out && r->ngroup > 1 && k < r->ngroup &&
+		     fmd_port_isl_down(&ctx->topology, out); k++) {
+			struct fmd_port *other = fmd_switch_find_port(
+				(struct fmd_switch *)s, r->group[k]);
+
+			if (other && !fmd_port_isl_down(&ctx->topology, other))
+				out = other;
+		}
 		if (!out)
 			return false;
 		if (fmd_port_isl_down(&ctx->topology, out)) {
@@ -2750,10 +2850,13 @@ static int plan_read(struct fmd_ctx *ctx, struct fmd_switch *x,
 
 		for (int j = 0; j < s->n; j++) {
 			struct route_cell *c = &plan->cell[s->first + j];
+			const struct fmd_rgt_had *g;
+			uint8_t assoc = 0;
 			int rc, type;
 
 			errno = 0;
-			rc = fmd_pbr_drt_get(s->sw, c->drt, s->pid, 1, &c->had);
+			rc = fmd_pbr_drt_get(s->sw, c->drt, s->pid, 1, &c->had,
+					     &assoc);
 			crawl_spend(ctx, 1);
 			if (rc) {
 				route_error(ctx, x, 0x5708, rc, "DRT %u of %s, "
@@ -2763,6 +2866,19 @@ static int plan_read(struct fmd_ctx *ctx, struct fmd_switch *x,
 			}
 			/* Entry Type, Bits[1:0]: 01b, a physical port number */
 			type = c->had.entry_type & 0x3;
+			/*
+			 * 10b, an RGT index: the Routing Group the reconcile
+			 * wrote (fmd_pbr_sync()), whose first port is this
+			 * one, is the route: what is routed statically goes
+			 * out its first port (Section 7.7.6.3)
+			 */
+			g = type == 2 ? rgt_had_find(s->sw, assoc,
+						     c->had.routing_target) :
+					NULL;
+			if (g && g->n && g->port[0] == s->want) {
+				c->write = false;
+				continue;
+			}
 			c->write = type != 1 || c->had.routing_target != s->want;
 			if (c->write && !differs)
 				differs = c;
@@ -3420,6 +3536,16 @@ struct sync_entry {
 	 * that has it is made Invalid
 	 */
 	bool clear;
+	/*
+	 * its Routing Group, if it has one (2 ports or more, want first),
+	 * and which of those of the switch that is (struct sync_rgt), -1
+	 * for none; of one that is kept and names an RGT entry, its ports
+	 */
+	uint8_t ngroup;
+	uint8_t ports[FMD_RGT_PORTS];
+	int group;
+	uint8_t nkept;
+	uint8_t kept[FMD_RGT_PORTS];
 };
 
 /*
@@ -3515,22 +3641,6 @@ static int sync_entry_cmp(const void *a, const void *b)
 	return (int)x->pid - (int)y->pid;
 }
 
-/* Whether @e is the entry cxl-fmd would write for a route out @port */
-static bool sync_is(const struct cxlmi_cmd_fmapi_drt_entry *e, uint8_t port)
-{
-	/* Entry Type, Bits[1:0]: 01b, a physical port number (Table 7-133) */
-	return (e->entry_type & 0x3) == 1 && e->routing_target == port;
-}
-
-/* Whether the DRT that has @h for @e is to be written */
-static bool sync_due(const struct sync_entry *e,
-		     const struct cxlmi_cmd_fmapi_drt_entry *h)
-{
-	if (e->state != SYNC_WRITE)
-		return false;
-	return e->clear ? sync_is(h, e->want) : !sync_is(h, e->want);
-}
-
 /*
  * Whether @pid, which has no route now, is this FM's alone: of a switch
  * of this FM, or of a port of one (not the FM's own PID, which always has
@@ -3615,14 +3725,23 @@ static void sync_keep(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			continue;
 		for (int k = 0; k < sw->pbr.ndrt_kept; k++)
 			known |= sw->pbr.drt_kept[k].pid == ent[i].pid &&
-				 sw->pbr.drt_kept[k].port == ent[i].port;
+				 sw->pbr.drt_kept[k].port == ent[i].port &&
+				 sw->pbr.drt_kept[k].ngroup ==
+				 (ent[i].nkept > 1 ? ent[i].nkept : 0);
 		if (!known)
-			fmd_info(ctx, "%s: DRT entry %03xh is out port %u, "
-				 "where cxl-fmd would have it out port %u: "
+			fmd_info(ctx, "%s: DRT entry %03xh is out port %u%s, "
+				 "where cxl-fmd would have it out port %u%s: "
 				 "kept", sw->base.id, ent[i].pid, ent[i].port,
-				 ent[i].want);
+				 ent[i].nkept > 1 ? " and others" : "",
+				 ent[i].want,
+				 ent[i].ngroup > 1 ? " and others" : "");
 		kept[n].pid = ent[i].pid;
-		kept[n++].port = ent[i].port;
+		kept[n].port = ent[i].port;
+		if (ent[i].nkept > 1) {
+			kept[n].ngroup = ent[i].nkept;
+			memcpy(kept[n].group, ent[i].kept, ent[i].nkept);
+		}
+		n++;
 	}
 	/* with no memory it is as if none were: they are found again */
 	free(sw->pbr.drt_kept);
@@ -3638,19 +3757,592 @@ static void sync_keep(struct fmd_ctx *ctx, struct fmd_switch *sw,
  */
 /*
  * Whether the last pass that brought the tables of @sw to the routes wrote
- * the entry @pid of its DRT @drt out @port
+ * the entry @pid of its DRT @drt out @port, or naming the RGT entry @port
+ * if @rgt
  */
 static bool sync_wrote(const struct fmd_switch *sw, uint8_t drt, uint16_t pid,
-		       uint8_t port)
+		       uint8_t port, bool rgt)
 {
 	for (int i = 0; i < sw->pbr.ndrt_wrote; i++) {
 		const struct fmd_drt_wrote *w = &sw->pbr.drt_wrote[i];
 
-		if (w->drt == drt && w->pid == pid && w->port == port)
+		if (w->drt == drt && w->pid == pid && w->port == port &&
+		    w->rgt == rgt)
 			return true;
 	}
 	return false;
 }
+
+/*
+ * The Routing Groups of the routes of a switch, and the RGTs its DRTs are
+ * associated with: what drt_sync() reads and writes of them
+ */
+struct sync_group {
+	uint8_t n;
+	uint8_t ports[FMD_RGT_PORTS];	/* as the routes have them */
+	int index;			/* its RGT entry, -1 if it has none */
+	uint8_t order[FMD_RGT_PORTS];	/* the ports of that entry, after */
+	bool write;			/* an RGT has another entry there */
+	bool skip;			/* of a break: left as it is */
+};
+
+struct sync_rgt {
+	bool use;			/* fmd_pbr_rgt_usable() */
+	uint8_t *assoc;			/* of each DRT: Table 7-132, 6h */
+	uint8_t rgt[FMD_RGT_PORTS + 1];	/* each RGT one of them names */
+	int nrgt;
+	/* entries 0 to nentries - 1 of each, as read and then written */
+	int nentries;
+	struct cxlmi_cmd_fmapi_rgt_entry *had;
+	bool *wrote;
+	struct sync_group *group;
+	int ngroup;
+};
+
+static void sync_rgt_free(struct sync_rgt *rg)
+{
+	free(rg->assoc);
+	free(rg->had);
+	free(rg->wrote);
+	free(rg->group);
+}
+
+/*
+ * The valid Egress Ports of RGT entry @e, into @ports: Highest Valid Entry,
+ * Bits[2:0] of 8h, is the index of the last (Table 7-137)
+ */
+static int rgt_entry_ports(const struct cxlmi_cmd_fmapi_rgt_entry *e,
+			   uint8_t *ports)
+{
+	int n = (e->highest_entry & 0x7) + 1;
+
+	memcpy(ports, e->egress_port, (size_t)n);
+	return n;
+}
+
+/* Whether each of the @n ports at @a is one of the @m at @b */
+static bool ports_in(const uint8_t *a, int n, const uint8_t *b, int m)
+{
+	for (int i = 0; i < n; i++) {
+		bool found = false;
+
+		for (int k = 0; k < m; k++)
+			found |= a[i] == b[k];
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+static bool ports_same(const uint8_t *a, int n, const uint8_t *b, int m)
+{
+	return n == m && ports_in(a, n, b, m);
+}
+
+/* Whether cxl-fmd wrote that entry, and it has not been read otherwise */
+static bool rgt_had_wrote(const struct fmd_switch *sw, uint8_t rgt,
+			  uint8_t index)
+{
+	const struct fmd_rgt_had *h = rgt_had_find(sw, rgt, index);
+
+	return h && h->wrote;
+}
+
+/*
+ * The Dynamic Routing Mode cxl-fmd writes (Table 7-137, Bits[2:0] of 9h):
+ * the first of the three architected ones that Identify PBR Switch says
+ * @sw supports (Table 7-114, Bh: Bit[0] Random, Bit[1] Congestion
+ * Avoidance, Bit[2] Advanced Congestion Avoidance). The Mix Setting is 0:
+ * every port is primary, and "When no secondary egress ports have been
+ * specified, the mix setting shall be ignored" (Section 7.7.6.3).
+ */
+static uint8_t rgt_mode(const struct fmd_switch *sw)
+{
+	uint8_t modes = sw->pbr.ident.routing_modes_supported;
+
+	return modes & 0x1 ? 0 : modes & 0x2 ? 1 : 2;
+}
+
+/*
+ * The RGT entry of @n ports at @ports, all of them primary ("all suitable
+ * egress ports should be specified as primary", Section 7.7.6.3): the
+ * Highest Valid and the Highest Primary Entry are the last
+ */
+static void rgt_entry_make(const struct fmd_switch *sw, const uint8_t *ports,
+			   int n, struct cxlmi_cmd_fmapi_rgt_entry *e)
+{
+	memset(e, 0, sizeof(*e));
+	memcpy(e->egress_port, ports, (size_t)n);
+	e->highest_entry = (uint8_t)((n - 1) | (n - 1) << 3);
+	e->dynamic_routing = rgt_mode(sw);
+}
+
+/*
+ * The RGTs of @sw are not used from now on: what it answered to a command
+ * of them, or how it has them, is not what it said of them. Its routes are
+ * each out one port again (fmd_route_compute()), until it is read again.
+ */
+static void rgt_fallback(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			 uint16_t opcode, int rc, const char *what)
+{
+	sw->pbr.rgt_off = true;
+	route_error(ctx, sw, opcode, rc, "%s: %s; its RGTs are not used, and "
+		    "its routes are each out one port", sw->base.id, what);
+}
+
+/*
+ * Set RGT (570Bh, Table 7-138) of @sw, along its path: entry @index of
+ * its RGT @rgt becomes @entry, and was @replaced. The command has its
+ * record, synced before it is sent and ended on what it returned
+ * (fmd_journal_pbr_rgt()). Returns 0 with what libcxlmi returned in
+ * @cmd_rc, -EIO or -ENOMEM if it was not sent.
+ */
+static int rgt_set(struct fmd_ctx *ctx, struct fmd_switch *sw, uint8_t rgt,
+		   uint8_t index, const struct cxlmi_cmd_fmapi_rgt_entry *entry,
+		   const struct cxlmi_cmd_fmapi_rgt_entry *replaced,
+		   int *cmd_rc)
+{
+	struct cxlmi_cmd_fmapi_set_rgt_req *req;
+	struct cxlmi_tunnel_info tbuf;
+	char id[FMD_TASK_ID_LEN];
+
+	*cmd_rc = 0;
+	/* the RGT Entry List is at 6h of the request (Table 7-138) */
+	req = calloc(1, sizeof(*req) + sizeof(*entry));
+	if (!req)
+		return -ENOMEM;
+	req->rgt_index = rgt;
+	req->num_entries = 1;
+	req->start_entry = index;
+	req->rgt_entry_list[0] = *entry;
+	fmd_op_id(ctx, id, sizeof(id));
+	if (fmd_journal_pbr_rgt(ctx, id, sw, rgt, index, entry, replaced) < 0) {
+		free(req);
+		return -EIO;
+	}
+	*cmd_rc = cxlmi_cmd_fmapi_set_rgt(sw->base.ep,
+					  fmd_switch_tunnel(sw, &tbuf), req);
+	crawl_spend(ctx, 1);
+	ctx->pbr.drt_sets++;
+	/* no response: it may have been carried out all the same */
+	fmd_journal_end(ctx, id, !*cmd_rc ? FMD_DRT_DONE :
+			*cmd_rc > 0 ? FMD_DRT_FAILED : FMD_DRT_UNKNOWN);
+	free(req);
+	return 0;
+}
+
+/*
+ * What a Set RGT of @sw that did not go returned: 1, with the RGTs of the
+ * switch not used from now on if it said it cannot (Unsupported, Invalid
+ * Input: it lists the command, and says how many RGTs it has, but no
+ * command says how many entries one has); -1 if it gave no answer
+ */
+static int rgt_set_failed(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			  uint8_t rgt, uint8_t index, int rc, int cmd_rc)
+{
+	char what[96];
+
+	snprintf(what, sizeof(what), "RGT %u, entry %u: not %s", rgt, index,
+		 rc ? "sent" : "written");
+	if (!rc && (cmd_rc == CXLMI_RET_UNSUPPORTED ||
+		    cmd_rc == CXLMI_RET_INPUT)) {
+		rgt_fallback(ctx, sw, 0x570b, cmd_rc, what);
+		return 1;
+	}
+	route_error(ctx, sw, 0x570b, rc ? -1 : cmd_rc, "%s of %s", what,
+		    sw->base.id);
+	return !rc && cmd_rc < 0 ? -1 : 1;
+}
+
+/* The Routing Group of @r, into @e, if @use and it has one */
+static void sync_group_of(struct sync_entry *e, const struct fmd_pid_route *r,
+			  bool use)
+{
+	e->ngroup = 0;
+	if (!use || r->ngroup < 2)
+		return;
+	e->ngroup = r->ngroup;
+	memcpy(e->ports, r->group, r->ngroup);
+}
+
+/* The entry cxl-fmd would write for @e: Table 7-133 */
+static struct cxlmi_cmd_fmapi_drt_entry sync_want(const struct sync_entry *e,
+						  const struct sync_rgt *rg)
+{
+	/* 10b, an RGT index */
+	if (e->ngroup > 1 && e->group >= 0 && rg &&
+	    rg->group[e->group].index >= 0)
+		return (struct cxlmi_cmd_fmapi_drt_entry) {
+			0x2, (uint8_t)rg->group[e->group].index };
+	/* 01b, a physical port number */
+	return (struct cxlmi_cmd_fmapi_drt_entry) { 0x1, e->want };
+}
+
+static bool sync_same(const struct cxlmi_cmd_fmapi_drt_entry *a,
+		      const struct cxlmi_cmd_fmapi_drt_entry *b)
+{
+	return (a->entry_type & 0x3) == (b->entry_type & 0x3) &&
+	       a->routing_target == b->routing_target;
+}
+
+/*
+ * The ports entry @h of a DRT associated with RGT @assoc sends a message
+ * out, into @ports: how many, 0 for none, -1 if that is not known (an RGT
+ * entry that was not read)
+ */
+static int sync_had_ports(const struct sync_rgt *rg,
+			  const struct cxlmi_cmd_fmapi_drt_entry *h,
+			  uint8_t assoc, uint8_t *ports)
+{
+	switch (h->entry_type & 0x3) {
+	case 1:
+		ports[0] = h->routing_target;
+		return 1;
+	case 2:
+		for (int r = 0; rg->had && r < rg->nrgt; r++) {
+			if (rg->rgt[r] == assoc &&
+			    h->routing_target < rg->nentries)
+				return rgt_entry_ports(&rg->had[r *
+						rg->nentries +
+						h->routing_target], ports);
+		}
+		return -1;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Whether the entry @h of a PID that has no route now, of a DRT associated
+ * with RGT @assoc, is what is left of the route @e had: it goes out its
+ * port, or some of the ports of its group
+ */
+static bool sync_clear_due(const struct sync_entry *e,
+			   const struct sync_rgt *rg,
+			   const struct cxlmi_cmd_fmapi_drt_entry *h,
+			   uint8_t assoc)
+{
+	uint8_t ports[FMD_RGT_PORTS];
+	int n = sync_had_ports(rg, h, assoc, ports);
+
+	if (n <= 0)
+		return false;
+	return e->ngroup > 1 ? ports_in(ports, n, e->ports, e->ngroup) :
+			       n == 1 && ports[0] == e->want;
+}
+
+/* The route of @e in pass->eff: as it is to be, or as it is kept */
+static void sync_eff(struct sync_pass *pass, const struct fmd_switch *sw,
+		     const struct sync_entry *e, const struct sync_rgt *rg)
+{
+	/* in the set before: no allocation */
+	if (e->state == SYNC_KEPT && e->nkept)
+		fmd_route_put_group(&pass->eff, sw, e->pid, e->kept, e->nkept);
+	else if (e->ngroup > 1 && rg && e->group >= 0 &&
+		 rg->group[e->group].index >= 0)
+		fmd_route_put_group(&pass->eff, sw, e->pid,
+				    rg->group[e->group].order, e->ngroup);
+	else if (e->ngroup > 1 && !rg)
+		fmd_route_put_group(&pass->eff, sw, e->pid, e->ports,
+				    e->ngroup);
+	else
+		fmd_route_put(&pass->eff, sw, e->pid, e->want);
+}
+
+/* What @sw keeps of a route that pass->eff still has */
+static void kept_eff(struct sync_pass *pass, const struct fmd_switch *sw,
+		     const struct fmd_drt_kept *kept)
+{
+	if (!fmd_route_find(&pass->eff, sw, kept->pid))
+		return;
+	if (kept->ngroup > 1)
+		fmd_route_put_group(&pass->eff, sw, kept->pid, kept->group,
+				    kept->ngroup);
+	else
+		fmd_route_put(&pass->eff, sw, kept->pid, kept->port);
+}
+
+/*
+ * The RGT entries the Routing Groups of the routes of @sw are to have
+ * (Section 7.7.6.3): its DRTs are read in @had. Each group has one entry,
+ * the same in every RGT its DRTs are associated with. It is one that the
+ * DRTs name for the group's PIDs and for no other, the first: what that
+ * has is kept if it has the ports of the group, in whatever order, and
+ * written over otherwise (a link that came back is in the group again).
+ * Failing that, the first that no entry read names. The RGTs are read from
+ * entry 0 to as far as that takes: no command says how many entries an RGT
+ * has. Returns 0, 1 if the routes cannot be had (the RGTs not used, or
+ * not read), -1 if the switch gave no answer.
+ */
+static int sync_rgt_plan(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			 struct sync_pass *pass, struct sync_rgt *rg,
+			 struct sync_entry *ent, int nent,
+			 const struct cxlmi_cmd_fmapi_drt_entry *had, int ndrt)
+{
+	uint8_t refs[256] = { 0 }, taken[256] = { 0 };
+	int maxref = -1, nref = 0, rc;
+	bool need = false;
+	char what[96];
+
+	if (!rg->use)
+		return 0;
+	for (int i = 0; i < nent; i++) {
+		need |= ent[i].ngroup > 1 && !ent[i].clear;
+		for (int d = 0; d < ndrt; d++) {
+			const struct cxlmi_cmd_fmapi_drt_entry *h =
+				&had[i * ndrt + d];
+
+			if ((h->entry_type & 0x3) != 2)
+				continue;
+			need = true;
+			nref += !refs[h->routing_target];
+			refs[h->routing_target] = 1;
+			if (h->routing_target > maxref)
+				maxref = h->routing_target;
+		}
+	}
+	if (!need)
+		return 0;
+	/* the RGT each DRT is associated with, as Get Table Descriptors
+	 * lists them (Table Type 01b, Table 7-130) */
+	for (int d = 0; d < ndrt; d++) {
+		bool listed = false, known = false;
+
+		for (int i = 0; i < sw->pbr.ntables; i++)
+			listed |= sw->pbr.tables[i].type == FMD_TABLE_RGT &&
+				  sw->pbr.tables[i].index == rg->assoc[d];
+		if (!listed) {
+			snprintf(what, sizeof(what), "a DRT is associated with "
+				 "RGT %u, which it does not list", rg->assoc[d]);
+			rgt_fallback(ctx, sw, 0x5708, 0, what);
+			return 1;
+		}
+		for (int r = 0; r < rg->nrgt; r++)
+			known |= rg->rgt[r] == rg->assoc[d];
+		if (!known && rg->nrgt < (int)sizeof(rg->rgt))
+			rg->rgt[rg->nrgt++] = rg->assoc[d];
+	}
+	/* the groups, one for each list of ports */
+	rg->group = calloc((size_t)nent + 1, sizeof(*rg->group));
+	if (!rg->group)
+		return 1;
+	for (int i = 0; i < nent; i++) {
+		struct sync_entry *e = &ent[i];
+		int j;
+
+		if (e->clear || e->ngroup < 2)
+			continue;
+		for (j = 0; j < rg->ngroup; j++) {
+			if (rg->group[j].n == e->ngroup &&
+			    !memcmp(rg->group[j].ports, e->ports, e->ngroup))
+				break;
+		}
+		if (j == rg->ngroup) {
+			rg->group[j].n = e->ngroup;
+			memcpy(rg->group[j].ports, e->ports, e->ngroup);
+			rg->group[j].index = -1;
+			rg->ngroup++;
+		}
+		e->group = j;
+	}
+	/* as far as the last entry named, and one free for each group */
+	rg->nentries = maxref + 1 > nref + rg->ngroup ? maxref + 1 :
+						      nref + rg->ngroup;
+	if (rg->nentries > 256)
+		rg->nentries = 256;
+	rg->had = calloc((size_t)rg->nrgt * (size_t)rg->nentries + 1,
+			 sizeof(*rg->had));
+	rg->wrote = calloc((size_t)rg->nrgt * (size_t)rg->nentries + 1,
+			   sizeof(*rg->wrote));
+	if (!rg->had || !rg->wrote)
+		return 1;
+	for (int r = 0; r < rg->nrgt; r++) {
+		/* the RGT Entry List is at 6h of the response (Table 7-136) */
+		unsigned int fit = fmd_cci_list_fit(&sw->base, 6,
+						    sizeof(*rg->had),
+						    (unsigned int)rg->nentries);
+
+		errno = 0;
+		rc = fmd_pbr_rgt_get(sw, rg->rgt[r], 0,
+				     (unsigned int)rg->nentries,
+				     &rg->had[r * rg->nentries]);
+		crawl_spend(ctx, ((unsigned int)rg->nentries + fit - 1) / fit);
+		/* it cannot: Unsupported, or Invalid Input (Table 8-397) */
+		if (rc == CXLMI_RET_UNSUPPORTED || rc == CXLMI_RET_INPUT) {
+			snprintf(what, sizeof(what), "RGT %u, entries 0 to %d: "
+				 "not read", rg->rgt[r], rg->nentries - 1);
+			rgt_fallback(ctx, sw, 0x570a, rc, what);
+			return 1;
+		}
+		if (rc) {
+			route_error(ctx, sw, 0x570a, rc, "RGT %u of %s, entries "
+				    "0 to %d: not read", rg->rgt[r],
+				    sw->base.id, rg->nentries - 1);
+			return rc < 0 ? -1 : 1;
+		}
+	}
+	/* an entry for each group */
+	for (int j = 0; j < rg->ngroup; j++) {
+		struct sync_group *g = &rg->group[j];
+
+		for (int x = 0; x < rg->nentries && g->index < 0; x++) {
+			bool only = refs[x] && !taken[x];
+
+			for (int i = 0; only && i < nent; i++) {
+				for (int d = 0; d < ndrt; d++) {
+					const struct cxlmi_cmd_fmapi_drt_entry
+						*h = &had[i * ndrt + d];
+
+					if ((h->entry_type & 0x3) == 2 &&
+					    h->routing_target == x &&
+					    (ent[i].clear || ent[i].group != j))
+						only = false;
+				}
+			}
+			if (only)
+				g->index = x;
+		}
+		for (int x = 0; x < rg->nentries && g->index < 0; x++) {
+			if (!refs[x] && !taken[x])
+				g->index = x;
+		}
+		if (g->index < 0)
+			continue;
+		taken[g->index] = 1;
+		memcpy(g->order, g->ports, g->n);
+		for (int r = 0; r < rg->nrgt; r++) {
+			uint8_t ports[FMD_RGT_PORTS];
+			int n = rgt_entry_ports(&rg->had[r * rg->nentries +
+							 g->index], ports);
+
+			if (!ports_same(ports, n, g->ports, g->n))
+				g->write = true;
+			else if (!r)
+				memcpy(g->order, ports, (size_t)n);
+		}
+		if (g->write)
+			memcpy(g->order, g->ports, g->n);
+		/* a break only takes away */
+		g->skip = g->write && pass->breaking;
+	}
+	/* a group with no entry: out its first port, for this pass */
+	for (int i = 0; i < nent; i++) {
+		if (ent[i].group >= 0 && rg->group[ent[i].group].index < 0)
+			ent[i].ngroup = 0;
+	}
+	return 0;
+}
+
+/*
+ * Write the RGT entries of the groups of @sw that are not what they are to
+ * be, and that a DRT entry is to name: see sync_rgt_plan(). Returns 0, 1
+ * if one could not be written, -1 if the switch gave no answer.
+ */
+static int sync_rgt_write(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			  struct sync_pass *pass, struct sync_rgt *rg,
+			  const struct sync_entry *ent, int nent)
+{
+	(void)pass;
+	for (int j = 0; j < rg->ngroup; j++) {
+		const struct sync_group *g = &rg->group[j];
+		bool used = false;
+
+		for (int i = 0; i < nent; i++)
+			used |= ent[i].group == j && ent[i].ngroup > 1 &&
+				(ent[i].state == SYNC_SAME ||
+				 ent[i].state == SYNC_WRITE);
+		if (g->index < 0 || g->skip || !g->write || !used)
+			continue;
+		for (int r = 0; r < rg->nrgt; r++) {
+			struct cxlmi_cmd_fmapi_rgt_entry *h =
+				&rg->had[r * rg->nentries + g->index];
+			struct cxlmi_cmd_fmapi_rgt_entry e;
+			uint8_t ports[FMD_RGT_PORTS];
+			int rc, cmd_rc, n = rgt_entry_ports(h, ports);
+
+
+			if (ports_same(ports, n, g->ports, g->n))
+				continue;
+			rgt_entry_make(sw, g->ports, g->n, &e);
+			errno = 0;
+			rc = rgt_set(ctx, sw, rg->rgt[r], (uint8_t)g->index,
+				     &e, h, &cmd_rc);
+			if (rc || cmd_rc)
+				return rgt_set_failed(ctx, sw, rg->rgt[r],
+						      (uint8_t)g->index, rc,
+						      cmd_rc);
+			fmd_info(ctx, "%s: RGT %u, entry %d: out %u port(s), "
+				 "the first %u: the routes of the fabric",
+				 sw->base.id, rg->rgt[r], g->index, g->n,
+				 g->ports[0]);
+			*h = e;
+			rg->wrote[r * rg->nentries + g->index] = true;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The RGT entries of @sw that its routes name, as they are now: those of
+ * its groups, and those of the entries it keeps (see struct fmd_rgt_had)
+ */
+static void sync_rgt_keep(struct fmd_switch *sw, const struct sync_rgt *rg,
+			  const struct sync_entry *ent, int nent,
+			  const struct cxlmi_cmd_fmapi_drt_entry *had, int ndrt)
+{
+	struct fmd_rgt_had *list = NULL;
+	int n = 0, max;
+
+	if (!rg->had) {
+		if (!rg->use || !rg->group) {
+			free(sw->pbr.rgt_had);
+			sw->pbr.rgt_had = NULL;
+			sw->pbr.nrgt_had = 0;
+		}
+		return;
+	}
+	max = rg->nrgt * (rg->ngroup + nent * ndrt);
+	list = calloc((size_t)max + 1, sizeof(*list));
+	if (!list)
+		return;
+	for (int r = 0; r < rg->nrgt; r++) {
+		for (int x = 0; x < rg->nentries; x++) {
+			const struct cxlmi_cmd_fmapi_rgt_entry *h =
+				&rg->had[r * rg->nentries + x];
+			bool named = false;
+
+			for (int j = 0; j < rg->ngroup; j++)
+				named |= rg->group[j].index == x &&
+					 !rg->group[j].skip;
+			for (int i = 0; !named && had && i < nent; i++) {
+				for (int d = 0; d < ndrt; d++)
+					named |= ent[i].state == SYNC_KEPT &&
+						 rg->assoc[d] == rg->rgt[r] &&
+						 (had[i * ndrt + d].entry_type &
+						  0x3) == 2 &&
+						 had[i * ndrt + d].
+						 routing_target == x;
+			}
+			if (!named || n >= max)
+				continue;
+			list[n].rgt = rg->rgt[r];
+			list[n].index = (uint8_t)x;
+			list[n].n = (uint8_t)rgt_entry_ports(h, list[n].port);
+			list[n].highest = h->highest_entry;
+			list[n].routing = h->dynamic_routing;
+			list[n].wrote = rg->wrote[r * rg->nentries + x] ||
+					rgt_had_wrote(sw, rg->rgt[r],
+						      (uint8_t)x);
+			n++;
+		}
+	}
+	free(sw->pbr.rgt_had);
+	sw->pbr.rgt_had = n ? list : NULL;
+	sw->pbr.nrgt_had = n;
+	if (!n)
+		free(list);
+}
+
 
 static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		    struct sync_pass *pass)
@@ -3661,12 +4353,15 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	int unheld = -1, unheld_drt = 0, nwrote = 0;
 	struct fmd_drt_wrote *wrote = NULL;
 	struct sync_entry *ent = NULL;
+	struct sync_rgt rg = { 0 };
 	struct fmd_route_result res;
 	int nent = 0, nmax, ndrt = 0, ret = 1, rc, cmd_rc;
 	struct fmd_component *comp;
 	uint8_t *drt = NULL;
+	bool *due = NULL;
 	bool kept = false, mute = false;
 
+	rg.use = fmd_pbr_rgt_usable(sw);
 	for (int i = 0; i < pass->want.nroutes; i++)
 		nent += pass->want.routes[i].sw == sw;
 	for (int i = 0; i < pass->linked.nroutes; i++)
@@ -3676,9 +4371,10 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	nmax = nent;
 	ent = calloc((size_t)nent + 1, sizeof(*ent));
 	drt = calloc((size_t)sw->pbr.ntables + 1, sizeof(*drt));
+	rg.assoc = calloc((size_t)sw->pbr.ntables + 1, sizeof(*rg.assoc));
 	/* as many as a DRT has: "A DRT has 4096 entries" (Section 7.7.6.3) */
 	buf = calloc(2 * (FMD_PID_NONE + 1), sizeof(*buf));
-	if (!ent || !drt || !buf)
+	if (!ent || !drt || !rg.assoc || !buf)
 		goto failed;
 	now = buf + FMD_PID_NONE + 1;
 	nent = 0;
@@ -3694,6 +4390,8 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			continue;
 		ent[nent].pid = r->pid;
 		ent[nent].want = r->port;
+		ent[nent].group = -1;
+		sync_group_of(&ent[nent], r, rg.use);
 		ent[nent++].ours = is == SYNC_PID_OURS;
 	}
 	/*
@@ -3714,6 +4412,8 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			continue;
 		ent[nent].pid = r->pid;
 		ent[nent].want = r->port;
+		ent[nent].group = -1;
+		sync_group_of(&ent[nent], r, true);
 		ent[nent].ours = true;
 		ent[nent++].clear = true;
 	}
@@ -3735,6 +4435,8 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			continue;
 		ent[nent].pid = x->pbr.pid_was;
 		ent[nent].want = r->port;
+		ent[nent].group = -1;
+		sync_group_of(&ent[nent], r, true);
 		ent[nent].ours = true;
 		ent[nent++].clear = true;
 	}
@@ -3768,13 +4470,15 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	}
 	had = calloc((size_t)nent * (size_t)ndrt + 1, sizeof(*had));
 	wrote = calloc((size_t)nent * (size_t)ndrt + 1, sizeof(*wrote));
-	if (!had || !wrote)
+	due = calloc((size_t)nent * (size_t)ndrt + 1, sizeof(*due));
+	if (!had || !wrote || !due)
 		goto failed;
 
 	/*
 	 * What each DRT has for them: from one PID, as many entries as one
 	 * Get DRT returns (the list is at 8h of the response, Table 7-132),
-	 * which takes in every PID after it that is that near
+	 * which takes in every PID after it that is that near; and the RGT
+	 * it is associated with
 	 */
 	for (int d = 0; d < ndrt; d++) {
 		for (int i = 0, j; i < nent; i = j) {
@@ -3788,7 +4492,8 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 				;
 			n = ent[j - 1].pid - start + 1u;
 			errno = 0;
-			rc = fmd_pbr_drt_get(sw, drt[d], start, n, buf);
+			rc = fmd_pbr_drt_get(sw, drt[d], start, n, buf,
+					     &rg.assoc[d]);
 			crawl_spend(ctx, 1);
 			if (rc) {
 				route_error(ctx, sw, 0x5708, rc, "DRT %u of "
@@ -3803,17 +4508,34 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		}
 	}
 
+	/* the Routing Groups, and the RGT entries they are to have */
+	rc = sync_rgt_plan(ctx, sw, pass, &rg, ent, nent, had, ndrt);
+	if (rc) {
+		ret = rc < 0 ? -1 : 1;
+		goto failed;
+	}
+
 	/* what is to become of each: as plan_read() has it of one switch */
 	for (int i = 0; i < nent; i++) {
 		struct sync_entry *e = &ent[i];
+		struct cxlmi_cmd_fmapi_drt_entry want = sync_want(e, &rg);
+		uint8_t first[FMD_RGT_PORTS];
 		bool differs = false, same = true;
-		int port = -1;
+		int nfirst = -1;
 
+		/* of a break, a group whose RGT entry is not there yet */
+		if (e->ngroup > 1 && e->group >= 0 &&
+		    rg.group[e->group].skip) {
+			e->state = SYNC_SAME;
+			continue;
+		}
 		/* left of a link: made Invalid in each DRT that has it */
 		if (e->clear) {
 			e->state = SYNC_SAME;
 			for (int d = 0; d < ndrt; d++) {
-				if (sync_is(&had[i * ndrt + d], e->want))
+				due[i * ndrt + d] = sync_clear_due(e, &rg,
+						&had[i * ndrt + d], rg.assoc[d]);
+				if (due[i * ndrt + d])
 					e->state = SYNC_WRITE;
 			}
 			continue;
@@ -3821,23 +4543,41 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		for (int d = 0; d < ndrt; d++) {
 			const struct cxlmi_cmd_fmapi_drt_entry *h =
 				&had[i * ndrt + d];
+			uint8_t ports[FMD_RGT_PORTS];
+			int n = sync_had_ports(&rg, h, rg.assoc[d], ports);
 
-			differs |= !sync_is(h, e->want);
-			if ((h->entry_type & 0x3) != 1 ||
-			    (port >= 0 && port != h->routing_target))
+			due[i * ndrt + d] = !sync_same(h, &want);
+			differs |= due[i * ndrt + d];
+			if (n <= 0 || (nfirst >= 0 &&
+				       (n != nfirst || memcmp(ports, first, n))))
 				same = false;
-			else
-				port = h->routing_target;
+			if (nfirst < 0 && n > 0) {
+				nfirst = n;
+				memcpy(first, ports, n);
+			}
+			/* an RGT entry cxl-fmd wrote is not another's */
+			if ((h->entry_type & 0x3) == 2 &&
+			    rgt_had_wrote(sw, rg.assoc[d], h->routing_target))
+				same = false;
 		}
+		/* a link of the group, or some of them, is not the group */
+		if (same && e->ngroup > 1 &&
+		    ports_in(first, nfirst, e->ports, e->ngroup) &&
+		    nfirst < e->ngroup)
+			same = false;
+		for (int k = 0; same && k < nfirst; k++)
+			same = route_port_usable(ctx, sw, first[k]);
 		if (!differs) {
 			e->state = SYNC_SAME;
 		} else if (!e->ours) {
 			e->state = SYNC_FOREIGN;
 			if (foreign < 0)
 				foreign = i;
-		} else if (same && route_port_usable(ctx, sw, (uint8_t)port)) {
+		} else if (same) {
 			e->state = SYNC_KEPT;
-			e->port = (uint8_t)port;
+			e->port = first[0];
+			e->nkept = (uint8_t)nfirst;
+			memcpy(e->kept, first, (size_t)nfirst);
 			kept = true;
 		} else {
 			e->state = SYNC_WRITE;
@@ -3849,15 +4589,15 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		 */
 		for (int d = 0; d < ndrt && unheld < 0 && differs && e->ours;
 		     d++) {
-			if (sync_is(&had[i * ndrt + d], e->want) ||
-			    !sync_wrote(sw, drt[d], e->pid, e->want))
+			if (!due[i * ndrt + d] ||
+			    !sync_wrote(sw, drt[d], e->pid, want.routing_target,
+					(want.entry_type & 0x3) == 2))
 				continue;
 			unheld = i;
 			unheld_drt = d;
 		}
 		/* in the set before: no allocation */
-		fmd_route_put(&pass->eff, sw, e->pid, e->state == SYNC_KEPT ?
-			      e->port : e->want);
+		sync_eff(pass, sw, e, &rg);
 	}
 
 	/*
@@ -3875,7 +4615,8 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			if (ent[i].state != SYNC_KEPT)
 				continue;
 			ent[i].state = SYNC_WRITE;
-			fmd_route_put(&pass->eff, sw, ent[i].pid, ent[i].want);
+			ent[i].nkept = 0;
+			sync_eff(pass, sw, &ent[i], &rg);
 		}
 		rc = fmd_route_check(&ctx->topology, fm_pid, &pass->eff, &res);
 	}
@@ -3902,6 +4643,16 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	}
 
 	/*
+	 * The RGT entries of the Routing Groups first: a DRT entry that
+	 * names one sends what it routes out the ports it has
+	 */
+	rc = sync_rgt_write(ctx, sw, pass, &rg, ent, nent);
+	if (rc) {
+		ret = rc < 0 ? -1 : 1;
+		goto failed;
+	}
+
+	/*
 	 * the entries next to one another that a DRT has not, in one
 	 * command; of a break, those for the PIDs its answers go to in the
 	 * last ones (sync_answers()): the switch answers no more along its
@@ -3914,21 +4665,20 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			unsigned int n = 0;
 
 			for (j = i; j < nent &&
-			     sync_due(&ent[j], &had[j * ndrt + d]) &&
+			     ent[j].state == SYNC_WRITE && due[j * ndrt + d] &&
 			     (!pass->breaking ||
 			      sync_answers(ctx, sw, ent[j].pid) == !!last) &&
 			     (j == i || ent[j].pid == ent[j - 1].pid + 1);
 			     j++) {
 				/*
 				 * Table 7-133: 01b, the physical port
-				 * number; 00b, Invalid, with the Routing
-				 * Target "00h = Reserved"
+				 * number; 10b, an RGT index; 00b, Invalid,
+				 * with the Routing Target "00h = Reserved"
 				 */
 				buf[n] = ent[j].clear ?
 					(struct cxlmi_cmd_fmapi_drt_entry) {
 						0x0, 0 } :
-					(struct cxlmi_cmd_fmapi_drt_entry) {
-						0x1, ent[j].want };
+					sync_want(&ent[j], &rg);
 				now[n++] = had[j * ndrt + d];
 			}
 			if (!n) {
@@ -3967,10 +4717,14 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 				 "routes of the fabric", sw->base.id, drt[d],
 				 n, n == 1 ? "y" : "ies", ent[i].pid);
 			for (int k = i; k < j; k++) {
-				if (!ent[k].clear)
-					wrote[nwrote++] = (struct fmd_drt_wrote) {
-						ent[k].pid, drt[d],
-						ent[k].want };
+				struct cxlmi_cmd_fmapi_drt_entry w;
+
+				if (ent[k].clear)
+					continue;
+				w = sync_want(&ent[k], &rg);
+				wrote[nwrote++] = (struct fmd_drt_wrote) {
+					ent[k].pid, drt[d], w.routing_target,
+					(w.entry_type & 0x3) == 2 };
 			}
 		}
 	}
@@ -3979,6 +4733,7 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 
 done:
 	sync_keep(ctx, sw, ent, nent);
+	sync_rgt_keep(sw, &rg, ent, nent, had, ndrt);
 	/* what the next pass is to find as it was written */
 	free(sw->pbr.drt_wrote);
 	sw->pbr.drt_wrote = nwrote ? wrote : NULL;
@@ -4002,8 +4757,7 @@ done:
 	if (foreign >= 0) {
 		int d = 0;
 
-		while (d < ndrt - 1 &&
-		       sync_is(&had[foreign * ndrt + d], ent[foreign].want))
+		while (d < ndrt - 1 && !due[foreign * ndrt + d])
 			d++;
 		route_error(ctx, sw, 0x5708, 0, "DRT %u of %s, entry %03xh: "
 			    "the PID is not this FM's alone, and the entry is "
@@ -4025,22 +4779,26 @@ failed:
 	 * is as cxl-fmd would have it, but for what it kept before
 	 */
 	for (int i = 0; ent && i < nent; i++) {
-		if (!ent[i].clear)
-			fmd_route_put(&pass->eff, sw, ent[i].pid, ent[i].want);
+		if (ent[i].clear)
+			continue;
+		ent[i].nkept = 0;
+		ent[i].state = SYNC_WRITE;
+		sync_eff(pass, sw, &ent[i], NULL);
 	}
-	for (int k = 0; ent && k < sw->pbr.ndrt_kept; k++) {
-		if (fmd_route_find(&pass->eff, sw, sw->pbr.drt_kept[k].pid))
-			fmd_route_put(&pass->eff, sw, sw->pbr.drt_kept[k].pid,
-				      sw->pbr.drt_kept[k].port);
-	}
+	for (int k = 0; ent && k < sw->pbr.ndrt_kept; k++)
+		kept_eff(pass, sw, &sw->pbr.drt_kept[k]);
+	if (rg.had)
+		sync_rgt_keep(sw, &rg, ent, nent, had, ndrt);
 	sw->pbr.route_cond = (uint8_t)cond;
 	crawl_failed(&sw->pbr.drt_retry);
 out:
+	sync_rgt_free(&rg);
 	free(ent);
 	free(drt);
 	free(buf);
 	free(had);
 	free(wrote);
+	free(due);
 	return ret;
 }
 
@@ -4057,6 +4815,22 @@ static int sync_sw_cmp(const void *a, const void *b)
 	if (x->depth != y->depth)
 		return x->depth > y->depth ? -1 : 1;
 	return strcmp(x->sw->base.id, y->sw->base.id);
+}
+
+/*
+ * Whether @a and @b go the same way: out the same port, or out ports of
+ * which one is of both (the links of a Routing Group all lead to one
+ * switch: see fmd_route_compute())
+ */
+static bool route_same_way(const struct fmd_pid_route *a,
+			   const struct fmd_pid_route *b)
+{
+	if (a->ngroup < 2 && b->ngroup < 2)
+		return a->port == b->port;
+	return ports_in(&a->port, 1, b->ngroup > 1 ? b->group : &b->port,
+			b->ngroup > 1 ? b->ngroup : 1) ||
+	       ports_in(&b->port, 1, a->ngroup > 1 ? a->group : &a->port,
+			a->ngroup > 1 ? a->ngroup : 1);
 }
 
 /*
@@ -4086,7 +4860,11 @@ static int isl_break(struct fmd_ctx *ctx, struct sync_pass *pass)
 		const struct fmd_pid_route *w = fmd_route_find(&with, r->sw,
 							       r->pid);
 
-		if (w && w->port == r->port)
+		/*
+		 * the same port, or a Routing Group to the same switch: one
+		 * that is of the link grows by it once it is taken back
+		 */
+		if (w && route_same_way(w, r))
 			pass->want.routes[n++] = *r;
 	}
 	pass->want.nroutes = n;
@@ -4100,6 +4878,105 @@ static int isl_break(struct fmd_ctx *ctx, struct sync_pass *pass)
 	pass->eff.nroutes = n;
 	fmd_route_set_free(&with);
 	return 0;
+}
+
+/*
+ * Whether port @num of @sw is down: no link that is up, or an ISL that is
+ * down (fmd_port_isl_down())
+ */
+static bool rgt_port_down(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			  uint8_t num)
+{
+	const struct fmd_port *port = fmd_switch_find_port(sw, num);
+
+	return !port || port->link_status != FMD_LINK_UP ||
+	       fmd_port_isl_down(&ctx->topology, port);
+}
+
+/*
+ * The RGT entries of the switches of this FM that have a port that is down
+ * and one that is not, written without those that are down, before any
+ * route is written round them: when an ISL goes down the FM is to clear
+ * "any affected multi-path in a switch's RGT" (CXL r4.0 Section
+ * 7.7.11.4.1). The others of the group lead where it did, so this takes
+ * nothing away but the port that is down, and needs no route check. The
+ * nearest switches first (as switch_depth() has them, then by Id): one
+ * behind another is then reached over what is left. A switch whose answer
+ * takes such an entry may not answer (its Set RGT is then ended unknown,
+ * and the entry read again by the next reconcile); one whose Set RGT is
+ * lost on the way is tried again by the next pass. An entry that has no
+ * port left is left to the routes, which go round it.
+ */
+static void rgt_shrink(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp;
+	struct crawl_sw *list;
+	int nsw = 0;
+
+	list = calloc((size_t)ctx->topology.root->switch_count + 1,
+		      sizeof(*list));
+	if (!list)
+		return;
+	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
+		struct fmd_switch *sw = fmd_to_switch(comp);
+
+		if (sw->pbr.owner != FMD_PBR_SELF || !sw->pbr.nrgt_had ||
+		    !pbr_readable(sw) || sw->pbr.unreachable ||
+		    nsw >= (int)ctx->topology.root->switch_count)
+			continue;
+		list[nsw].sw = sw;
+		list[nsw++].depth = switch_depth(ctx, sw);
+	}
+	qsort(list, (size_t)nsw, sizeof(*list), crawl_sw_cmp);
+	for (int s = 0; s < nsw; s++) {
+		struct fmd_switch *sw = list[s].sw;
+
+		for (int i = 0; i < sw->pbr.nrgt_had; i++) {
+			struct fmd_rgt_had *h = &sw->pbr.rgt_had[i];
+			struct cxlmi_cmd_fmapi_rgt_entry e, was;
+			int n = 0, primary = 0, rc, cmd_rc;
+			uint8_t ports[FMD_RGT_PORTS];
+			int hp = (h->highest >> 3) & 0x7;
+
+			for (int k = 0; k < h->n; k++) {
+				if (rgt_port_down(ctx, sw, h->port[k]))
+					continue;
+				ports[n++] = h->port[k];
+				primary += k <= hp;
+			}
+			if (n == h->n || !n)
+				continue;
+			if (!ctx->pbr.pass_left)
+				goto out;
+			memset(&was, 0, sizeof(was));
+			memcpy(was.egress_port, h->port, h->n);
+			was.highest_entry = h->highest;
+			was.dynamic_routing = h->routing;
+			memset(&e, 0, sizeof(e));
+			memcpy(e.egress_port, ports, (size_t)n);
+			/* Highest Valid Entry, Bits[2:0]; Highest Primary
+			 * Entry, Bits[5:3] (Table 7-137) */
+			e.highest_entry = (uint8_t)((n - 1) |
+					  (primary ? primary - 1 : n - 1) << 3);
+			e.dynamic_routing = h->routing;
+			errno = 0;
+			rc = rgt_set(ctx, sw, h->rgt, h->index, &e, &was,
+				     &cmd_rc);
+			if (rc || cmd_rc) {
+				rgt_set_failed(ctx, sw, h->rgt, h->index, rc,
+					       cmd_rc);
+				break;
+			}
+			fmd_info(ctx, "%s: RGT %u, entry %u: %d port(s) down "
+				 "taken out of it, %d left", sw->base.id,
+				 h->rgt, h->index, h->n - n, n);
+			memcpy(h->port, ports, (size_t)n);
+			h->n = (uint8_t)n;
+			h->highest = e.highest_entry;
+		}
+	}
+out:
+	free(list);
 }
 
 /*
@@ -4140,13 +5017,8 @@ static void drt_sync_all(struct fmd_ctx *ctx)
 		if (!sw)
 			continue;
 		/* what each keeps, of the routes it still has */
-		for (int j = 0; j < sw->pbr.ndrt_kept; j++) {
-			const struct fmd_drt_kept *kept = &sw->pbr.drt_kept[j];
-
-			if (fmd_route_find(&pass->eff, sw, kept->pid))
-				fmd_route_put(&pass->eff, sw, kept->pid,
-					      kept->port);
-		}
+		for (int j = 0; j < sw->pbr.ndrt_kept; j++)
+			kept_eff(pass, sw, &sw->pbr.drt_kept[j]);
 		if (!sync_reached(sw) || !sw->pbr.tables_valid ||
 		    sw->pbr.state < FMD_PBR_STATE_READ)
 			continue;
@@ -4735,6 +5607,10 @@ int fmd_pbr_sync(struct fmd_ctx *ctx)
 	}
 	ctx->pbr.pass_left = budget = ctx->pbr.budget ? ctx->pbr.budget :
 							FMD_PBR_PASS_BUDGET;
+	/* a link of a Routing Group that is down, out of it first */
+	if (route_managed(ctx))
+		rgt_shrink(ctx);
+	budget = ctx->pbr.pass_left;
 
 	/* the ports after the one the last pass stopped at, then the others */
 	for (int part = resume ? 0 : 1; part < 2; part++) {

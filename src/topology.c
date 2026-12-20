@@ -1008,6 +1008,7 @@ void fmd_component_free(struct fmd_component *comp)
 		/* and the entries of its DRTs that fmd_pbr_sync() kept */
 		free(fmd_to_switch(comp)->pbr.drt_kept);
 		free(fmd_to_switch(comp)->pbr.drt_wrote);
+		free(fmd_to_switch(comp)->pbr.rgt_had);
 		break;
 	default:
 		break;

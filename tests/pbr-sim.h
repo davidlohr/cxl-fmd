@@ -27,6 +27,15 @@
  * - DRTs (5707h for their descriptors, 5708h and 5709h for their entries).
  *   A hop by PID is walked through them switch by switch, and so is the way
  *   back of the reply.
+ * - RGTs, of a switch a test gives them (sim_set_rgts()): Identify PBR
+ *   Switch counts them, 5707h lists them after the DRTs, each DRT has one
+ *   as its Associated RGT Index (5708h), and Get RGT and Set RGT (570Ah,
+ *   570Bh) read and write their entries; the CEL of such a switch lists
+ *   both, or Get RGT alone (no_set_rgt). A DRT entry that is an RGT index
+ *   sends a message out Egress Port[0] of that entry of the DRT's RGT, the
+ *   first: "Cases that require static routing must always use the first
+ *   list entry" (Section 7.7.6.3), and a walk follows that. The
+ *   forwarding dependencies take every valid Egress Port of it.
  * - The limit of two layers of tunnelling (Section 7.7.13.2).
  * - What a fabric manager reads of any switch, as far as discovery needs
  *   it to read a PBR switch: its ports (5100h, 5101h), a Fabric Port with a
@@ -52,7 +61,7 @@
  * - Bind vPPB (5201h) of a Downstream Edge Port of a switch to a vPPB of
  *   one of its VCSs, at once.
  *
- * What it does not: RGTs (a switch has none), Unbind vPPB (5202h),
+ * What it does not: Unbind vPPB (5202h),
  * several PIDs for one target, devices on Edge Ports, the other
  * commands of a switch (Get Response Message Limit, the MCTP
  * notifications of its event logs, background operations other than a
@@ -80,6 +89,10 @@
 #define SIM_MAX_SWITCHES 8
 #define SIM_MAX_PORTS    16	/* of one switch */
 #define SIM_MAX_DRTS     4	/* of one switch */
+#define SIM_MAX_RGTS     2	/* of one switch */
+/* entries of an RGT: "a power-of-2-sized table with up to 256 entries" */
+#define SIM_RGT_ENTRIES  16
+#define SIM_RGT_PORTS    8	/* Egress Port[0] to [7], Table 7-137 */
 #define SIM_DRT_ENTRIES  4096	/* "A DRT has 4096 entries", Section 7.7.6.3 */
 #define SIM_MAX_FAULTS   8
 #define SIM_LOG_MAX      4096
@@ -119,6 +132,15 @@ enum sim_drt_type {
 struct sim_drt_entry {
 	uint8_t type;		/* enum sim_drt_type */
 	uint8_t target;		/* the physical port number, for SIM_DRT_PORT */
+};
+
+/* An entry of an RGT, Table 7-137 */
+struct sim_rgt_entry {
+	uint8_t port[SIM_RGT_PORTS];	/* Egress Port[0] to [7] */
+	uint8_t valid;		/* 8h: Highest Valid Entry, Bits[2:0], and
+				 * Highest Primary Entry, Bits[5:3] */
+	uint8_t mode;		/* 9h: Dynamic Routing Mode, Bits[2:0], and
+				 * Mix Setting, Bits[5:3] */
 };
 
 /* What a port received in the latest Link Partner Info VDM (7.7.11.5.1) */
@@ -240,12 +262,22 @@ struct sim_switch {
 	int nvcs;
 	struct sim_vcs vcs[SIM_MAX_VCS];
 	struct sim_drt_entry drt[SIM_MAX_DRTS][SIM_DRT_ENTRIES];
+	/*
+	 * Its RGTs (Number of RGTs, 0 for none), the one each DRT is
+	 * associated with, and their entries; and whether its CEL leaves out
+	 * Set RGT, which it then answers Unsupported
+	 */
+	uint8_t nrgts;
+	uint8_t drt_rgt[SIM_MAX_DRTS];
+	struct sim_rgt_entry rgt[SIM_MAX_RGTS][SIM_RGT_ENTRIES];
+	bool no_set_rgt;
 
 	unsigned int requests;	/* commands that reached it and passed the gate
 				 * and the faults */
 	unsigned int refused;	/* commands it answered Unsupported as it is not
 				 * the sender's */
 	unsigned int drt_writes; /* Set DRT commands it carried out */
+	unsigned int rgt_writes; /* Set RGT commands it carried out */
 	unsigned int pid_assigns; /* Configure PID Assignments it carried out */
 	unsigned int binding_reads; /* Get PID Bindings it answered Success */
 	unsigned int pid_binds;	/* Configure PID Bindings it carried out */
@@ -485,6 +517,34 @@ int sim_drt_set(struct sim_fabric *sim, int sw, int drt, uint16_t dpid,
 		uint8_t type, uint8_t target);
 
 /*
+ * Give switch @sw @nrgts RGTs (0 to SIM_MAX_RGTS; 0: none), whose entries
+ * all have Egress Port[0] 0 alone, Random: DRT n is associated with RGT n
+ * modulo @nrgts. A switch with RGTs supports the dynamic routing mode
+ * Random if it was given none ("PBR switches that implement RGTs shall
+ * support at least one of the three architected dynamic routing modes",
+ * Section 7.7.6.3). Returns 0, -1 if it cannot have that many.
+ */
+int sim_set_rgts(struct sim_fabric *sim, int sw, int nrgts);
+
+/* DRT @drt of switch @sw is associated with RGT @rgt. Returns 0 or -1. */
+int sim_drt_rgt(struct sim_fabric *sim, int sw, int drt, int rgt);
+
+/*
+ * Entry @index of RGT @rgt of switch @sw: the @n (1 to SIM_RGT_PORTS)
+ * ports of @ports, all primary, with the Dynamic Routing Mode @mode.
+ * Returns 0, -1 if there is no such entry.
+ */
+int sim_rgt_set(struct sim_fabric *sim, int sw, int rgt, int index,
+		const uint8_t *ports, int n, uint8_t mode);
+
+/*
+ * The valid ports of entry @index of RGT @rgt of switch @sw, into @ports
+ * (room for SIM_RGT_PORTS): how many, -1 if there is no such entry
+ */
+int sim_rgt_ports(const struct sim_fabric *sim, int sw, int rgt, int index,
+		  uint8_t *ports);
+
+/*
  * A record in event log @log (0 Informational to 3 Fatal) of switch @sw,
  * with the Event Record Identifier @uuid and the @len bytes at @data from
  * 30h on, where the fields of its kind start. Returns its handle, which no
@@ -545,7 +605,10 @@ const struct sim_log_entry *sim_last(const struct sim_fabric *sim);
  *   switch at its far end sends on what came in by it. It sends on nothing
  *   that is for its own PID, nor what is for the PID of the Fabric Port it
  *   came in by, which that port takes ("received by an FPort that is bound
- *   to" the vUSP or vDSP it is for, Section 7.7.6.4);
+ *   to" the vUSP or vDSP it is for, Section 7.7.6.4). A DRT entry that is
+ *   an RGT index sends it out each valid Egress Port of that RGT entry;
+ * - an RGT entry of several ports that a DRT entry of a switch of the FM
+ *   names has none that is no link (counted once for each DRT entry);
  * - each switch of the FM that the DRTs lead to from the first switch, by
  *   its PID, routes the PID of the first switch and that of the FM (the
  *   primary FM PID of the first switch) back to the first switch;

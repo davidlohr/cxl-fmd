@@ -279,7 +279,17 @@ itself, its switches and their ports, have one PID, but for Fabric Ports of
 one switch; and the PID of a port that the first switch has an entry for is
 carried to the port, not into a switch that has none for it.
 
-Not modelled yet: RGTs, Unbind vPPB (5202h), devices, Get Response
+A switch a test gives RGTs (`sim_set_rgts()`) counts them in Identify PBR
+Switch, lists them in Get Table Descriptors after its DRTs, gives each DRT
+one as its Associated RGT Index, and answers Get RGT and Set RGT, which its
+CEL lists (Set RGT not, with `no_set_rgt`; neither, with no RGT). An RGT has
+16 entries. A DRT entry that is an RGT index sends a message out Egress
+Port[0] of the entry, as static routing does (Section 7.7.6.3), and its
+forwarding dependencies are those of every valid port of the entry;
+`sim_check_invariants()` also says where such an entry of several ports
+that a switch of the FM has names a port that is no link.
+
+Not modelled yet: Unbind vPPB (5202h), devices, Get Response
 Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h),
 background operations (0002h), GFDs, and hops made with the Tunnel
 Management Command (5300h).
@@ -453,6 +463,33 @@ while it is left out, and is taken back after more re-scans than the first
 time, with no loop on the way. A link that is up and being taken back holds
 binds as one that is down does: a bind is refused, and nothing is sent
 (`test_pid_bind_isl_down`).
+
+Routing Groups over the ISLs between two switches (`test_rgt_*`): two
+switches with RGTs and two or three links, one mode with two DRTs and two
+RGTs in the second, brought up under `--pbr-manage` (`test_rgt_parallel`):
+the PID of each switch, of its edge port and of the FM goes out an RGT
+entry of every link, the PID of a Fabric Port out its own link alone,
+every Set RGT has its record and comes before a Set DRT that names its
+entry, and, byte by byte against Table 7-137, has every port of the group
+primary (Highest Primary Entry the Highest Valid Entry), a Mix Setting of 0
+and the first Dynamic Routing Mode the switch supports (Congestion
+Avoidance in the mode whose switches do not support Random), the
+invariants hold and three more re-scans write nothing; an RGT
+entry the switch has with the ports of the group in another order is
+adopted, and a DRT entry out one link of the group is written over as the
+group. A link of the group that goes down (`test_rgt_isl_down`), the tree's
+or another, is taken out of the RGT entries by the first write after it
+goes down, the routes then each out the group of what is left (one link
+alone: out that port); up again, it is in the group once it is taken back.
+Where Set RGT is not in the CEL (`test_rgt_fallback`), the requests and
+their order are those of the same fabric with no RGT, and the DRTs are
+those of one port an entry; without `--pbr-manage` nothing is written and
+no RGT is read; a Set RGT answered Invalid Input leaves that switch's
+routes each out one port, and a Get RGT answered Retry Required does not.
+A Set RGT left open by a stop ends on one Get RGT of its entry, done or
+failed, and is kept if that fails (`test_rgt_journal`). The route
+computation and checker of Routing Groups are tested apart
+(`test_route_groups`, `test_route_check_groups`).
 
 A switch of its own is asked whose it is at each re-scan. In a line of
 three under `--pbr-manage`, the simulator makes another FM the primary FM

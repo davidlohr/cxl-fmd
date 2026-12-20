@@ -27480,6 +27480,258 @@ out:
 }
 
 /*
+ * The simulator's RGTs: Identify PBR Switch counts them (Table 7-114, 9h),
+ * Get Table Descriptors lists them after the DRTs (Table 7-130, Table Type
+ * 01b), Get DRT gives the one each DRT is associated with (Table 7-132,
+ * 6h), and Get RGT and Set RGT read and write their entries (Tables 7-135
+ * to 7-138: the list at 6h of both, 0Ch bytes an entry, the Egress Ports
+ * at 0h to 7h, Highest Valid and Highest Primary Entry at 8h, Dynamic
+ * Routing Mode and Mix Setting at 9h). A switch with RGTs lists both
+ * commands in its CEL, or Get RGT alone; one with none, neither. A DRT
+ * entry that is an RGT index sends a message out Egress Port[0] of the
+ * entry, and the forwarding dependencies take each valid port of it.
+ */
+static void test_sim_rgt(void)
+{
+	uint8_t sbuf[sizeof(struct cxlmi_cmd_fmapi_set_rgt_req) + 12] = { 0 };
+	uint8_t gbuf[sizeof(struct cxlmi_cmd_fmapi_get_rgt_rsp) + 2 * 12];
+	uint8_t dbuf[sizeof(struct cxlmi_cmd_fmapi_get_drt_rsp) + 2];
+	uint8_t tbuf[sizeof(struct cxlmi_cmd_fmapi_get_table_descriptors_rsp) +
+		     8 * sizeof(struct cxlmi_cmd_fmapi_table_descriptor)];
+	struct cxlmi_cmd_fmapi_get_table_descriptors_rsp *td = (void *)tbuf;
+	struct cxlmi_cmd_fmapi_get_table_descriptors_req treq = { 0, 8 };
+	struct cxlmi_cmd_fmapi_set_rgt_req *set = (void *)sbuf;
+	struct cxlmi_cmd_fmapi_get_rgt_rsp *got = (void *)gbuf;
+	struct cxlmi_cmd_fmapi_get_drt_rsp *drt = (void *)dbuf;
+	struct cxlmi_cmd_fmapi_get_drt_req dreq = { 1, 0, 1, 0x010 };
+	struct cxlmi_cmd_fmapi_get_rgt_req get = { 0 };
+	struct cxlmi_cmd_fmapi_identify_pbr_switch_rsp ps;
+	static const uint8_t p54[] = { 5, 4 }, p5[] = { 5 }, p58[] = { 5, 8 };
+	DEFINE_CXLMI_TUNNEL(to1, { CXLMI_TUNNEL_HOP_PBR_PORT, 5 });
+	uint8_t raw[6 + 12] = { 0 }, ports[SIM_RGT_PORTS];
+	const struct sim_log_entry *e;
+	int before = failures, n, k;
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	uint16_t cel[64];
+	char why[160];
+	size_t size;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	sim = sim_line(ep, 3);
+	sim_own_all(sim);
+	CHECK(!sim_set_drts(sim, 0, 2) && !sim_port_drt(sim, 0, 5, 1) &&
+	      !sim_set_rgts(sim, 0, 2) && sim_set_rgts(sim, 0, 3) &&
+	      sim->sw[0].nrgts == 2 && sim->sw[0].drt_rgt[1] == 1 &&
+	      (sim->sw[0].modes & 0x1), "two RGTs for the first switch");
+	CHECK(!sim_set_rgts(sim, 1, 1), "an RGT for the second switch");
+
+	/* Identify PBR Switch: Number of RGTs */
+	memset(&ps, 0xa5, sizeof(ps));
+	n = cxlmi_cmd_fmapi_identify_pbr_switch(ep, CXLMI_NO_TUNNEL, &ps);
+	CHECK(!n && ps.num_drts == 2 && ps.num_rgts == 2 &&
+	      ps.routing_modes_supported == 0x1,
+	      "5700h %d: %u DRTs, %u RGTs, modes %02xh", n, ps.num_drts,
+	      ps.num_rgts, ps.routing_modes_supported);
+
+	/* Get Table Descriptors: the DRTs, then the RGTs */
+	memset(tbuf, 0xa5, sizeof(tbuf));
+	n = cxlmi_cmd_fmapi_get_table_descriptors(ep, CXLMI_NO_TUNNEL, &treq,
+						  td);
+	CHECK(!n && td->num_descriptors == 4 &&
+	      (td->table_descriptors_list[0].table_type & 0x3) == 0 &&
+	      td->table_descriptors_list[1].table_index == 1 &&
+	      (td->table_descriptors_list[2].table_type & 0x3) == 1 &&
+	      td->table_descriptors_list[2].table_index == 0 &&
+	      (td->table_descriptors_list[3].table_type & 0x3) == 1 &&
+	      td->table_descriptors_list[3].table_index == 1,
+	      "5707h %d: %u descriptor(s)", n, td->num_descriptors);
+	/* port 5 uses DRT 1, and so RGT 1; ports 0, 4 and 8 DRT 0 */
+	CHECK(!n && td->num_descriptors == 4 &&
+	      td->table_descriptors_list[3].active_port_mask[0] == 0x20 &&
+	      td->table_descriptors_list[2].active_port_mask[0] == 0x11 &&
+	      td->table_descriptors_list[2].active_port_mask[1] == 0x01,
+	      "5707h: the Active Port Mask of the RGTs");
+
+	/* Get DRT: the Associated RGT Index */
+	memset(dbuf, 0xa5, sizeof(dbuf));
+	n = cxlmi_cmd_fmapi_get_drt(ep, CXLMI_NO_TUNNEL, &dreq, drt);
+	CHECK(!n && drt->rgt_index == 1, "5708h %d: RGT %u", n,
+	      drt->rgt_index);
+
+	/* the CELs */
+	n = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(n > 0 && sim_cel_has(cel, n, 0x570a) &&
+	      sim_cel_has(cel, n, 0x570b), "a CEL with no Get or Set RGT");
+	sim->sw[0].no_set_rgt = true;
+	k = sim_cel(ep, CXLMI_NO_TUNNEL, cel, 64);
+	CHECK(k == n - 1 && sim_cel_has(cel, k, 0x570a) &&
+	      !sim_cel_has(cel, k, 0x570b), "no_set_rgt: %d command(s), not %d",
+	      k, n - 1);
+	set->rgt_index = 0;
+	set->num_entries = 1;
+	set->rgt_entry_list[0].egress_port[0] = 5;
+	n = cxlmi_cmd_fmapi_set_rgt(ep, CXLMI_NO_TUNNEL, set);
+	CHECK(n == CXLMI_RET_UNSUPPORTED && !sim->sw[0].rgt_writes,
+	      "Set RGT left out of the CEL: %d", n);
+	sim->sw[0].no_set_rgt = false;
+	k = sim_cel(ep, &to1, cel, 64);
+	CHECK(k > 0 && sim_cel_has(cel, k, 0x570a) &&
+	      sim_cel_has(cel, k, 0x570b), "the second switch's CEL");
+	k = sim_cel(ep, NULL, cel, 64);
+	sim_set_rgts(sim, 1, 0);
+	n = sim_cel(ep, &to1, cel, 64);
+	CHECK(n == k - 2 && !sim_cel_has(cel, n, 0x570a) &&
+	      !sim_cel_has(cel, n, 0x570b),
+	      "a switch with no RGT: %d command(s) in its CEL, not %d", n,
+	      k - 2);
+	get.num_entries = 1;
+	n = cxlmi_cmd_fmapi_get_rgt(ep, &to1, &get, got);
+	CHECK(n == CXLMI_RET_UNSUPPORTED, "Get RGT of a switch with none: %d",
+	      n);
+
+	/* Set RGT: entry 3 of RGT 1, ports 5 and 4, both primary, Random */
+	memset(sbuf, 0, sizeof(sbuf));
+	set->rgt_index = 1;
+	set->num_entries = 1;
+	set->start_entry = 3;
+	set->rgt_entry_list[0].egress_port[0] = 5;
+	set->rgt_entry_list[0].egress_port[1] = 4;
+	set->rgt_entry_list[0].highest_entry = 1 | 1 << 3;
+	n = cxlmi_cmd_fmapi_set_rgt(ep, CXLMI_NO_TUNNEL, set);
+	k = sim_rgt_ports(sim, 0, 1, 3, ports);
+	CHECK(!n && sim->sw[0].rgt_writes == 1 && k == 2 && ports[0] == 5 &&
+	      ports[1] == 4 && sim->sw[0].rgt[1][3].valid == 0x09,
+	      "570Bh %d: %u write(s), %d port(s)", n, sim->sw[0].rgt_writes,
+	      k);
+	e = sim_last(sim);
+	CHECK(e && e->opcode == 0x570b && e->payload_size == 6 + 12 &&
+	      e->payload[0] == 1 && e->payload[2] == 1 && e->payload[3] == 0 &&
+	      e->payload[4] == 3 && e->payload[5] == 0 && e->payload[6] == 5 &&
+	      e->payload[7] == 4 && e->payload[14] == 0x09 &&
+	      e->payload[15] == 0,
+	      "570Bh: a request of %zu byte(s)", e ? e->payload_size : 0);
+
+	/* Get RGT: entries 3 and 4 */
+	get.rgt_index = 1;
+	get.num_entries = 2;
+	get.start_entry = 3;
+	memset(gbuf, 0xa5, sizeof(gbuf));
+	n = cxlmi_cmd_fmapi_get_rgt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(!n && got->rgt_index == 1 && got->num_entries == 2 &&
+	      got->start_entry == 3 &&
+	      got->rgt_entry_list[0].egress_port[0] == 5 &&
+	      got->rgt_entry_list[0].egress_port[1] == 4 &&
+	      got->rgt_entry_list[0].highest_entry == 0x09 &&
+	      got->rgt_entry_list[0].dynamic_routing == 0 &&
+	      got->rgt_entry_list[1].egress_port[0] == 0 &&
+	      got->rgt_entry_list[1].highest_entry == 0,
+	      "570Ah %d: %u entries from %u", n, got->num_entries,
+	      got->start_entry);
+
+	/* what is refused: Invalid Input, and nothing written */
+	for (int how = 0; how < 5; how++) {
+		static const char *const what[] = {
+			"an RGT it has not", "past the last entry",
+			"a mode it does not support", "more primary than valid",
+			"a reserved mode",
+		};
+
+		memset(sbuf, 0, sizeof(sbuf));
+		set->num_entries = 1;
+		set->rgt_entry_list[0].egress_port[0] = 4;
+		switch (how) {
+		case 0:
+			set->rgt_index = 2;
+			break;
+		case 1:
+			set->start_entry = SIM_RGT_ENTRIES;
+			break;
+		case 2:
+			/* Congestion Avoidance: only Random is supported */
+			set->rgt_entry_list[0].dynamic_routing = 1;
+			break;
+		case 3:
+			set->rgt_entry_list[0].highest_entry = 1 << 3;
+			break;
+		case 4:
+			sim->sw[0].modes = 0xff;
+			set->rgt_entry_list[0].dynamic_routing = 3;
+			break;
+		}
+		n = cxlmi_cmd_fmapi_set_rgt(ep, CXLMI_NO_TUNNEL, set);
+		CHECK(n == CXLMI_RET_INPUT && sim->sw[0].rgt_writes == 1,
+		      "570Bh, %s: %d", what[how], n);
+		sim->sw[0].modes = 0x1;
+	}
+	get.rgt_index = 0;
+	get.num_entries = 2;
+	get.start_entry = SIM_RGT_ENTRIES - 1;
+	n = cxlmi_cmd_fmapi_get_rgt(ep, CXLMI_NO_TUNNEL, &get, got);
+	CHECK(n == CXLMI_RET_INPUT, "570Ah past the last entry: %d", n);
+	/* a payload of another length */
+	raw[2] = 2;
+	CHECK(sim_raw(sim, 0, 0x570b, raw, sizeof(raw), NULL) ==
+	      0x0016 && sim_raw(sim, 0, 0x570a, raw, 4, NULL) == 0x0016,
+	      "Set RGT or Get RGT of another length");
+	raw[2] = 1;
+	raw[6] = 4;
+	CHECK(sim_raw(sim, 0, 0x570b, raw, sizeof(raw), &size) == 0 &&
+	      !size && sim->sw[0].rgt_writes == 2 &&
+	      sim->sw[0].rgt[0][0].port[0] == 4, "Set RGT, raw");
+
+	/* a walk: out Egress Port[0] of the entry of the DRT's RGT */
+	CHECK(!sim_rgt_set(sim, 0, 0, 2, p5, 1, 0) &&
+	      !sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_RGT, 2) &&
+	      sim_walk(sim, 0, SIM_PID + 1) == 1,
+	      "a walk through an RGT entry: %d", sim_walk(sim, 0, SIM_PID + 1));
+	CHECK(!sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_RGT,
+			   SIM_RGT_ENTRIES) &&
+	      sim_walk(sim, 0, SIM_PID + 1) == -1,
+	      "an RGT entry past the last: %d", sim_walk(sim, 0, SIM_PID + 1));
+	sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_INVALID, 0);
+
+	/*
+	 * The second switch sends the PID of the third out a group of port
+	 * 5, to it, and port 4, to the first, which sends it back by the DRT
+	 * of its port 5: a closed loop of dependencies through the second
+	 * port alone
+	 */
+	sim_set_rgts(sim, 1, 1);
+	/* the way back from the third switch, to the first and to the FM */
+	for (int i = 1; i < 3; i++)
+		CHECK(!sim_drt_set(sim, i, 0, SIM_PID, SIM_DRT_PORT, 4) &&
+		      !sim_drt_set(sim, i, 0, SIM_FM_PID, SIM_DRT_PORT, 4),
+		      "the way back from switch %d", i);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n, "the line: %d (%s)", n, why);
+	CHECK(!sim_rgt_set(sim, 1, 0, 2, p54, 2, 0) &&
+	      !sim_drt_set(sim, 1, 0, SIM_PID + 2, SIM_DRT_RGT, 2) &&
+	      !sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5) &&
+	      !sim_drt_set(sim, 0, 1, SIM_PID + 2, SIM_DRT_PORT, 5) &&
+	      sim_walk(sim, 0, SIM_PID + 2) == 2, "a group: %d",
+	      sim_walk(sim, 0, SIM_PID + 2));
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "closed loop"),
+	      "a loop through the second port of a group: %d (%s)", n, why);
+	sim_rgt_set(sim, 1, 0, 2, p5, 1, 0);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(!n, "the group of one port: %d (%s)", n, why);
+	/* a port of a group that is no link */
+	sim_rgt_set(sim, 1, 0, 2, p58, 2, 0);
+	n = sim_check_invariants(sim, why, sizeof(why));
+	CHECK(n == 1 && strstr(why, "Egress Port"),
+	      "a group with a port that is no link: %d (%s)", n, why);
+
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	report("the simulator: Get RGT and Set RGT, and a DRT entry that is "
+	       "an RGT index", before);
+}
+
+/*
  * The simulator's Get DRT (5708h) and Set DRT (5709h): CXL r4.0 Tables
  * 7-131 to 7-134. An entry is two bytes, the Entry Type in Bits[1:0] of
  * the first and the Routing Target in the second (Table 7-133); the list
@@ -31643,7 +31895,8 @@ static unsigned int sync_writes(const struct sim_fabric *sim)
 	unsigned int n = 0;
 
 	for (int i = 0; i < sim->nsw; i++)
-		n += sim->sw[i].drt_writes + sim->sw[i].pid_assigns +
+		n += sim->sw[i].drt_writes + sim->sw[i].rgt_writes +
+		     sim->sw[i].pid_assigns +
 		     (sim->sw[i].primary_pid != SIM_PID_NONE);
 	return n;
 }
@@ -35325,6 +35578,740 @@ static unsigned int isl_drt_sets(const struct sim_fabric *sim,
 }
 
 /*
+ * Two switches of the test FM and @links (2 or 3) ISLs between them: port
+ * 4 of S0 to port 5 of S1, port 6 to port 7, port 10 to port 11. Each has
+ * one RGT, and the PID SIM_PID + its index, which the claim keeps.
+ */
+static struct sim_fabric *rgt_pair(struct cxlmi_endpoint *ep, int links)
+{
+	static const uint8_t fabric[] = { 4, 5, 6, 7, 10, 11 };
+	struct sim_fabric *sim = sim_new(ep, pbr_our_uuid);
+	bool ok = sim != NULL;
+
+	for (int i = 0; ok && i < 2; i++) {
+		ok = sim_add_switch(sim, SIM_SERIAL + i) == i &&
+		     sim_add_port(sim, i, 0, SIM_PORT_HOST_EDGE) &&
+		     sim_add_port(sim, i, 8, SIM_PORT_DS_EDGE) &&
+		     !sim_set_rgts(sim, i, 1);
+		for (size_t k = 0; ok && k < sizeof(fabric); k++)
+			ok = sim_add_port(sim, i, fabric[k], SIM_PORT_FABRIC);
+	}
+	if (!ok || sim_link(sim, 0, 4, 1, 5) || sim_link(sim, 0, 6, 1, 7) ||
+	    (links > 2 && sim_link(sim, 0, 10, 1, 11))) {
+		printf("FAIL  cannot make a simulated fabric\n");
+		exit(1);
+	}
+	for (int i = 0; i < 2; i++)
+		sim_own(sim, i, SIM_PID + i, SIM_PID_NONE, NULL);
+	return sim;
+}
+
+/* whether the @n ports at @a are those at @b, in any order */
+static bool rgt_same_ports(const uint8_t *a, int n, const uint8_t *b, int m)
+{
+	if (n != m)
+		return false;
+	for (int i = 0; i < n; i++) {
+		bool found = false;
+
+		for (int k = 0; k < m; k++)
+			found |= a[i] == b[k];
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The ports entry @pid of DRT @drt of switch @sw sends a message out, into
+ * @ports: those of the RGT entry it names, or its one port. How many; 0
+ * for none, -1 for an RGT index (with @rgt set) that names no entry.
+ */
+static int rgt_entry_ports(const struct sim_fabric *sim, int sw, int drt,
+			   uint16_t pid, uint8_t *ports, bool *rgt)
+{
+	const struct sim_switch *s = &sim->sw[sw];
+	const struct sim_drt_entry *e = &s->drt[drt][pid];
+
+	*rgt = e->type == SIM_DRT_RGT;
+	if (e->type == SIM_DRT_PORT) {
+		ports[0] = e->target;
+		return 1;
+	}
+	if (e->type != SIM_DRT_RGT)
+		return 0;
+	return sim_rgt_ports(sim, sw, s->drt_rgt[drt], e->target, ports);
+}
+
+/*
+ * sync_differs() of routes that may be out Routing Groups: a route out a
+ * group is an RGT index in each DRT, whose entry has the ports of the
+ * group (in any order), and a route out one port is that port
+ */
+static int rgt_differs(struct fmd_ctx *ctx, const struct sim_fabric *sim,
+		       char *why, size_t len)
+{
+	struct fmd_route_set set = { 0 };
+	int n = 0;
+
+	if (why && len)
+		why[0] = '\0';
+	if (fmd_route_compute(&ctx->topology, ctx->config.fm_pid, &set))
+		return -1;
+	for (int i = 0; i < sim->nsw; i++) {
+		const struct fmd_switch *sw;
+		char id[FMD_MAX_ID_LEN];
+
+		device_id(id, sizeof(id), sim->sw[i].serial);
+		sw = fmd_topology_find_switch(&ctx->topology, id);
+		for (int d = 0; d < sim->sw[i].ndrts; d++) {
+			for (int pid = 0; pid < SIM_DRT_ENTRIES; pid++) {
+				const struct fmd_pid_route *r = NULL;
+				uint8_t ports[SIM_RGT_PORTS];
+				bool rgt, ok;
+				int k;
+
+				if (sw)
+					r = fmd_route_find(&set, sw,
+							   (uint16_t)pid);
+				k = rgt_entry_ports(sim, i, d, (uint16_t)pid,
+						    ports, &rgt);
+				if (!r)
+					ok = !k && !rgt;
+				else if (r->ngroup > 1)
+					ok = rgt && rgt_same_ports(ports, k,
+							r->group, r->ngroup);
+				else
+					ok = !rgt && k == 1 &&
+					     ports[0] == r->port;
+				if (ok)
+					continue;
+				if (!n++ && why && len)
+					snprintf(why, len, "DRT %d of switch "
+						 "%d, entry %03xh: %s, %d "
+						 "port(s), the first %u; the "
+						 "route out %d, %u port(s)",
+						 d, i, (unsigned int)pid,
+						 rgt ? "an RGT index" : "a port",
+						 k, k > 0 ? ports[0] : 0,
+						 r ? r->port : -1,
+						 r ? r->ngroup : 0);
+			}
+		}
+	}
+	fmd_route_set_free(&set);
+	return n;
+}
+
+/*
+ * Whether each Set DRT from the @from-th request on that writes an RGT
+ * index comes after a Set RGT of that entry to the same switch, with no
+ * Set DRT of the switch in between that writes another
+ */
+static bool rgt_written_first(const struct sim_fabric *sim, unsigned int from)
+{
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		const struct sim_log_entry *e = &sim->log[i];
+		unsigned int n;
+
+		if (e->opcode != 0x5709 || e->sw < 0 || e->payload_size < 6)
+			continue;
+		n = e->payload[2] | e->payload[3] << 8;
+		for (unsigned int k = 0; k < n && 6 + 2 * k + 1 <
+		     e->payload_size; k++) {
+			uint8_t index = e->payload[7 + 2 * k];
+			bool before = false;
+
+			if ((e->payload[6 + 2 * k] & 0x3) != SIM_DRT_RGT)
+				continue;
+			for (unsigned int j = 0; j < i && !before; j++) {
+				const struct sim_log_entry *g = &sim->log[j];
+
+				before = g->opcode == 0x570b &&
+					 g->sw == e->sw &&
+					 g->payload_size >= 6 &&
+					 g->payload[4] == index;
+			}
+			/* or there from before: a Set RGT of this test */
+			if (!before && !sim->sw[e->sw].rgt_writes)
+				return false;
+			if (!before)
+				continue;
+		}
+	}
+	return true;
+}
+
+/* the opcode of the first write from the @from-th request on, 0 if none */
+static uint16_t rgt_first_write(const struct sim_fabric *sim,
+				unsigned int from)
+{
+	for (unsigned int i = from; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+		uint16_t op = sim->log[i].opcode;
+
+		if (op == 0x5709 || op == 0x570b || op == 0x5704 ||
+		    op == 0x0701)
+			return op;
+	}
+	return 0;
+}
+
+static unsigned int rgt_writes(const struct sim_fabric *sim)
+{
+	unsigned int n = 0;
+
+	for (int i = 0; i < sim->nsw; i++)
+		n += sim->sw[i].rgt_writes;
+	return n;
+}
+
+/*
+ * Re-scan until no ISL is left out or being taken back (isl_back()) and
+ * two re-scans in a row write nothing: how many that took, -1 if @max
+ * were not enough
+ */
+static int rgt_back(struct fmd_ctx *ctx, const struct sim_fabric *sim,
+		    int max)
+{
+	int quiet = 0;
+
+	for (int i = 0; i < max; i++) {
+		unsigned int was = sync_writes(sim);
+
+		fmd_rescan(ctx);
+		quiet = isl_back(ctx) && sync_writes(sim) == was ?
+			quiet + 1 : 0;
+		if (quiet == 2)
+			return i + 1;
+	}
+	return -1;
+}
+
+/*
+ * Policy tree+parallel on a simulated fabric (CXL r4.0 Section 7.7.6.3):
+ * two switches whose CEL lists Get RGT and Set RGT, with two or three ISLs
+ * between them. Brought up under --pbr-manage, the routes that cross them
+ * are an RGT entry of every link, each DRT entry that has one an RGT index;
+ * the PIDs of the Fabric Ports are each out the port that leads to them.
+ * Each Set RGT has its record and comes before the Set DRT that names the
+ * entry; no forwarding dependency makes a loop, and a pass after that
+ * writes nothing. Modes: 0, two links; 1, two links, and two DRTs and two
+ * RGTs in S1 (port 7 with the second: each RGT has the entry); 2, three
+ * links, and switches that support Congestion Avoidance and Advanced
+ * Congestion Avoidance but not Random. Each RGT entry written (Table
+ * 7-137) has every port of its group primary: the Highest Primary Entry
+ * the Highest Valid Entry, the Dynamic Routing Mode the first the switch
+ * supports, and the Mix Setting 0.
+ *
+ * An entry that is already there and works is adopted, as one of a DRT
+ * is: an RGT index whose entry has the ports of the group, in another
+ * order, is left as it is. One that names one link of the group alone is
+ * written over: it is not the group.
+ */
+static void test_rgt_parallel(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 3; mode++) {
+		uint8_t ports[SIM_RGT_PORTS], want[3] = { 4, 6, 10 };
+		static const uint8_t p64[] = { 6, 4 };
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s0, *s1;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[160];
+		unsigned int w0, n0;
+		int passes, n, k, recs, links = mode == 2 ? 3 : 2;
+		bool rgt;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = rgt_pair(ep, links);
+		/* Table 7-114, Bh: Bit[1] Congestion Avoidance, Bit[2]
+		 * Advanced Congestion Avoidance Supported */
+		if (mode == 2)
+			sim->sw[0].modes = sim->sw[1].modes = 0x6;
+		if (mode == 1 &&
+		    (sim_set_drts(sim, 1, 2) || sim_port_drt(sim, 1, 7, 1) ||
+		     sim_set_rgts(sim, 1, 2))) {
+			printf("FAIL  cannot give a switch two DRTs\n");
+			exit(1);
+		}
+		fmd_discover(ctx);
+		passes = sync_settle(ctx, sim, 16);
+		s0 = crawl_switch(ctx, 0);
+		s1 = crawl_switch(ctx, 1);
+		CHECK(passes >= 0 && s0 && s1 &&
+		      route_by_pid(s1, SIM_PID + 1) &&
+		      fmd_pbr_rgt_usable(s0) && fmd_pbr_rgt_usable(s1),
+		      "mode %d: not brought up: %d re-scan(s)", mode, passes);
+		if (!s0 || !s1)
+			goto next;
+		n = rgt_differs(ctx, sim, why, sizeof(why));
+		CHECK(!n, "mode %d: %d entries are not the routes (%s)", mode,
+		      n, why);
+		/* S1's PID out every link from S0; S0's and the FM's back */
+		k = rgt_entry_ports(sim, 0, 0, SIM_PID + 1, ports, &rgt);
+		CHECK(rgt && rgt_same_ports(ports, k, want, links),
+		      "mode %d: S0 sends S1's PID out %d port(s), the first "
+		      "%u", mode, k, k > 0 ? ports[0] : 0);
+		want[0] = 5;
+		want[1] = 7;
+		want[2] = 11;
+		for (int d = 0; d < sim->sw[1].ndrts; d++) {
+			k = rgt_entry_ports(sim, 1, d, SIM_PID, ports, &rgt);
+			CHECK(rgt && rgt_same_ports(ports, k, want, links),
+			      "mode %d: DRT %d of S1 sends S0's PID out %d "
+			      "port(s)", mode, d, k);
+			k = rgt_entry_ports(sim, 1, d, SIM_FM_PID, ports, &rgt);
+			CHECK(rgt && rgt_same_ports(ports, k, want, links),
+			      "mode %d: DRT %d of S1 sends the FM's PID out %d "
+			      "port(s)", mode, d, k);
+		}
+		/* the PID of port 7 of S1 out port 6 of S0 alone */
+		CHECK(route_entry(sim, 0, 0, sim_port(sim, 1, 7)->pid, 6) &&
+		      route_entry(sim, 1, 0, sim_port(sim, 0, 6)->pid, 7),
+		      "mode %d: the PID of a Fabric Port out a group", mode);
+		CHECK(rgt_written_first(sim, 0) && rgt_writes(sim) > 0 &&
+		      crawl_count(sim, 0, SIM_ANY, 0x570a, NULL) > 0,
+		      "mode %d: a Set DRT names an RGT entry before it is "
+		      "written; %u Set RGT", mode, rgt_writes(sim));
+		recs = journal_count(dir, "\"kind\":\"pbr_rgt\"");
+		CHECK(recs == (int)crawl_count(sim, 0, SIM_ANY, 0x570b, NULL) &&
+		      recs == (int)rgt_writes(sim) &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: %d record(s) for %u Set RGT, %d open", mode,
+		      recs, rgt_writes(sim), fmd_journal_open_ops(ctx));
+		/*
+		 * each Set RGT (Table 7-138) one entry, at 6h: its bytes 8h
+		 * (Highest Valid Entry at Bits[2:0], Highest Primary Entry at
+		 * Bits[5:3]) and 9h (Dynamic Routing Mode at Bits[2:0], Mix
+		 * Setting at Bits[5:3]), Bits[7:6] of both reserved
+		 */
+		for (unsigned int i = 0; i < sim->nlog && i < SIM_LOG_MAX; i++) {
+			const struct sim_log_entry *e = &sim->log[i];
+			uint8_t hv, b8, b9;
+
+			if (e->opcode != 0x570b || e->sw < 0)
+				continue;
+			b8 = e->payload[0x6 + 0x8];
+			b9 = e->payload[0x6 + 0x9];
+			hv = b8 & 0x7;
+			CHECK(e->payload_size == 0x6 + 0xc &&
+			      e->payload[0x2] == 1 && e->payload[0x3] == 0 &&
+			      hv == links - 1 && b8 == (hv | hv << 3) &&
+			      (b9 & 0x7) == (mode == 2 ? 1 : 0) &&
+			      !(b9 & 0xf8),
+			      "mode %d: Set RGT to S%d of %zu bytes, %u "
+			      "entr%s: 8h %02xh, 9h %02xh", mode, e->sw,
+			      e->payload_size, e->payload[0x2],
+			      e->payload[0x2] == 1 ? "y" : "ies", b8, b9);
+		}
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(!n && !sim_check_routed(sim, NULL, 0) && !sim->lost &&
+		      !sim->invalid,
+		      "mode %d: %d thing(s) that do not hold (%s)", mode, n,
+		      why);
+		/* in mode 1, the entry in both RGTs of S1 */
+		if (mode == 1) {
+			uint8_t q[SIM_RGT_PORTS];
+			const struct sim_drt_entry *e =
+				&sim->sw[1].drt[1][SIM_FM_PID];
+
+			k = sim_rgt_ports(sim, 1, 1, e->target, q);
+			CHECK(sim->sw[1].drt_rgt[1] == 1 &&
+			      e->type == SIM_DRT_RGT &&
+			      rgt_same_ports(q, k, want, links),
+			      "mode 1: RGT 1 of S1 has %d port(s) in entry %u",
+			      k, e->target);
+		}
+
+		/* nothing more to write */
+		w0 = sync_writes(sim);
+		for (int i = 0; i < 3; i++)
+			fmd_rescan(ctx);
+		CHECK(sync_writes(sim) == w0, "mode %d: %u write(s) after it "
+		      "was brought up", mode, sync_writes(sim) - w0);
+		if (mode)
+			goto next;
+
+		/* entry 3 of the RGT of S0, ports 6 and 4: adopted */
+		if (sim_rgt_set(sim, 0, 0, 3, p64, 2, 0) ||
+		    sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_RGT, 3)) {
+			printf("FAIL  cannot set an RGT entry\n");
+			exit(1);
+		}
+		w0 = sync_writes(sim);
+		n0 = sim->nlog;
+		for (int i = 0; i < 3; i++)
+			fmd_rescan(ctx);
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(sync_writes(sim) == w0 &&
+		      sim->sw[0].drt[0][SIM_PID + 1].type == SIM_DRT_RGT &&
+		      sim->sw[0].drt[0][SIM_PID + 1].target == 3 &&
+		      !rgt_differs(ctx, sim, NULL, 0) && !n &&
+		      route_by_pid(s1, SIM_PID + 1) &&
+		      crawl_count(sim, n0, 1, 0, NULL) > 0,
+		      "an RGT entry that works: %u write(s), %d thing(s) that "
+		      "do not hold (%s)", sync_writes(sim) - w0, n, why);
+
+		/* one link of the group alone: written over, as the group */
+		sim_drt_set(sim, 0, 0, SIM_PID + 1, SIM_DRT_PORT, 6);
+		passes = sync_settle(ctx, sim, 8);
+		k = rgt_entry_ports(sim, 0, 0, SIM_PID + 1, ports, &rgt);
+		want[0] = 4;
+		want[1] = 6;
+		n = sim_check_invariants(sim, why, sizeof(why));
+		CHECK(passes >= 0 && rgt && rgt_same_ports(ports, k, want, 2) &&
+		      !n && !rgt_differs(ctx, sim, NULL, 0),
+		      "one link of the group: %s, %d port(s); %d thing(s) "
+		      "that do not hold (%s)", rgt ? "an RGT index" : "a port",
+		      k, n, why);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: an RGT entry over the ISLs between two switches, "
+	       "or one that works adopted", before);
+}
+
+/*
+ * A link of a Routing Group that goes down (CXL r4.0 Section 7.7.11.4.1:
+ * the FM clears "any affected multi-path in a switch's RGT"): the RGT
+ * entries that have it are written without it, before any route is
+ * written round it; the routes are then the group of what is left. Mode
+ * 0: of three links, one the tree does not take (port 6 of S0) goes down,
+ * then comes back up, and is in the group again once it is taken back;
+ * then the link the tree takes (port 4) goes down. Mode 1: of two links,
+ * the one the tree takes goes down: the routes are each out the other.
+ */
+static void test_rgt_isl_down(void)
+{
+	int before = failures;
+
+	for (int mode = 0; mode < 2; mode++) {
+		uint8_t ports[SIM_RGT_PORTS];
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s[2];
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[160];
+		uint16_t p[2] = { SIM_PID, SIM_PID + 1 };
+		unsigned int n0;
+		int passes, n, k;
+		bool rgt;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ep = new_device(ctx);
+		sim = rgt_pair(ep, mode ? 2 : 3);
+		fmd_discover(ctx);
+		passes = sync_settle(ctx, sim, 16);
+		s[0] = crawl_switch(ctx, 0);
+		s[1] = crawl_switch(ctx, 1);
+		CHECK(passes >= 0 && s[0] && s[1] &&
+		      !rgt_differs(ctx, sim, NULL, 0),
+		      "mode %d: not brought up: %d re-scan(s)", mode, passes);
+		if (!s[0] || !s[1])
+			goto next;
+
+		for (int step = 0; step < (mode ? 1 : 3); step++) {
+			/* mode 0: 6 down, 6 up, 4 down; mode 1: 4 down */
+			uint8_t port = !mode && step < 2 ? 6 : 4;
+			bool up = step == 1;
+			static const uint8_t left[3][2][3] = {
+				{ { 4, 10 }, { 5, 11 } },
+				{ { 4, 6, 10 }, { 5, 7, 11 } },
+				{ { 6, 10 }, { 7, 11 } },
+			};
+			int nleft = mode ? 1 : step == 1 ? 3 : 2;
+			const uint8_t *w0 = mode ? (const uint8_t []){ 6 } :
+						   left[step][0];
+			const uint8_t *w1 = mode ? (const uint8_t []){ 7 } :
+						   left[step][1];
+			unsigned int lost = 0;
+
+			n0 = sim->nlog;
+			sim_link_set(sim, 0, port, up);
+			sim_event(sim, 0, 0, physical_switch_event,
+				  (uint8_t[2]){ port, 0x00 }, 2);
+			fmd_switch_events_poll(ctx);
+			if (up)
+				passes = rgt_back(ctx, sim, 40);
+			else
+				passes = isl_settle(ctx, sim, s, p, 2, 40);
+			/* the first write: the RGT entry without the link */
+			CHECK(up || rgt_first_write(sim, n0) == 0x570b,
+			      "mode %d step %d: the first write after port %u "
+			      "went down is %04xh", mode, step, port,
+			      rgt_first_write(sim, n0));
+			k = rgt_entry_ports(sim, 0, 0, SIM_PID + 1, ports, &rgt);
+			CHECK(passes >= 0 && rgt == (nleft > 1) &&
+			      rgt_same_ports(ports, k, w0, nleft),
+			      "mode %d step %d: %d re-scan(s); S0 sends S1's "
+			      "PID out %d port(s), the first %u", mode, step,
+			      passes, k, k > 0 ? ports[0] : 0);
+			k = rgt_entry_ports(sim, 1, 0, SIM_FM_PID, ports, &rgt);
+			CHECK(rgt == (nleft > 1) &&
+			      rgt_same_ports(ports, k, w1, nleft),
+			      "mode %d step %d: S1 sends the FM's PID out %d "
+			      "port(s), the first %u", mode, step, k,
+			      k > 0 ? ports[0] : 0);
+			n = rgt_differs(ctx, sim, why, sizeof(why));
+			CHECK(!n, "mode %d step %d: %d entries are not the "
+			      "routes (%s)", mode, step, n, why);
+			/* nothing lost but what had no way back */
+			for (unsigned int i = n0; i < sim->nlog &&
+			     i < SIM_LOG_MAX; i++)
+				lost += sim->log[i].reach == SIM_DROPPED ||
+					sim->log[i].reach == SIM_NO_ENTRY ||
+					sim->log[i].reach == SIM_NO_RETURN;
+			n = sim_check_invariants(sim, why, sizeof(why));
+			CHECK(n == (int)lost && !sim->unmatched && !sim->gated &&
+			      !fmd_journal_open_ops(ctx) &&
+			      journal_count(dir, "\"kind\":\"pbr_rgt\"") ==
+			      (int)crawl_count(sim, 0, SIM_ANY, 0x570b, NULL),
+			      "mode %d step %d: %d thing(s) that do not hold "
+			      "(%s), %u lost; %d open", mode, step, n, why,
+			      lost, fmd_journal_open_ops(ctx));
+		}
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR ISL down: a link of a Routing Group taken out of its RGT "
+	       "entries first", before);
+}
+
+/*
+ * What is sent to a switch, and what it keeps, where its RGTs are not
+ * used: the requests, in order, of a fabric of two switches with two links
+ * whose switches have no RGT (the policy of commit 24, one port an entry)
+ * are those of the same fabric where Set RGT is left out of their CELs
+ * (mode 0); none is a Get RGT or a Set RGT, and the DRTs are the same.
+ * Mode 1: without --pbr-manage nothing is written, and no RGT is read.
+ * Mode 2: the first Set RGT of each switch is answered Invalid Input:
+ * the RGTs of that switch are not used from then on, and its routes are
+ * each out one port Mode 3: a Get RGT answered Retry Required is
+ * not that: the switch is tried again later, and its routes are out
+ * Routing Groups.
+ */
+static void test_rgt_fallback(void)
+{
+	static uint16_t base_op[SIM_LOG_MAX];
+	static int8_t base_sw[SIM_LOG_MAX];
+	unsigned int nbase = 0;
+	int before = failures;
+
+	for (int mode = -1; mode < 4; mode++) {
+		struct cxlmi_endpoint *ep;
+		struct fmd_switch *s0;
+		struct sim_fabric *sim;
+		struct fmd_ctx *ctx;
+		char dir[64], why[160];
+		int passes, routes, n;
+		bool same = true;
+
+		ctx = claim_ctx(dir, sizeof(dir));
+		ctx->pbr.budget = 1000;
+		ctx->config.pbr_manage = mode != 1;
+		ep = new_device(ctx);
+		sim = rgt_pair(ep, 2);
+		for (int i = 0; i < 2; i++) {
+			if (mode < 0)
+				sim_set_rgts(sim, i, 0);
+			sim->sw[i].no_set_rgt = mode == 0;
+			if (mode == 1)
+				sim_own(sim, i, SIM_PID + i, SIM_FM_PID,
+					pbr_our_uuid);
+		}
+		for (int i = 0; mode == 2 && i < 2; i++)
+			sim_fault(sim, i, 0x570b, 1, SIM_FAULT_RC, 0x0002);
+		if (mode == 3)
+			sim_fault(sim, 0, 0x570a, 1, SIM_FAULT_RC,
+				  CXLMI_RET_RETRY);
+		fmd_discover(ctx);
+		passes = sync_settle(ctx, sim, 16);
+		s0 = crawl_switch(ctx, 0);
+		if (mode == 3) {
+			n = rgt_differs(ctx, sim, why, sizeof(why));
+			CHECK(passes >= 0 && s0 && !s0->pbr.rgt_off &&
+			      fmd_pbr_rgt_usable(s0) && !n &&
+			      sim->sw[0].drt[0][SIM_PID + 1].type ==
+			      SIM_DRT_RGT &&
+			      crawl_count(sim, 0, 0, 0x570a, NULL) > 1 &&
+			      !sim_check_invariants(sim, NULL, 0),
+			      "mode 3: %d re-scan(s), %d entries are not the "
+			      "routes (%s)", passes, n, why);
+			goto next;
+		}
+		n = sync_differs(ctx, sim, &routes, why, sizeof(why));
+		if (mode == 1) {
+			/* the two claims of sim_own(), and nothing written */
+			CHECK(passes >= 0 && s0 && sync_writes(sim) == 2 &&
+			      !sync_written(sim, 0) &&
+			      !crawl_count(sim, 0, SIM_ANY, 0x570a, NULL) &&
+			      !crawl_count(sim, 0, SIM_ANY, 0x570b, NULL),
+			      "mode 1: %u write(s), %u Get RGT",
+			      sync_written(sim, 0) +
+			      crawl_count(sim, 0, SIM_ANY, 0x570b, NULL),
+			      crawl_count(sim, 0, SIM_ANY, 0x570a, NULL));
+			goto next;
+		}
+		CHECK(passes >= 0 && s0 && !n && routes > 0 &&
+		      !sim_check_invariants(sim, NULL, 0) &&
+		      !sim_check_routed(sim, NULL, 0) &&
+		      !fmd_journal_open_ops(ctx),
+		      "mode %d: %d re-scan(s), %d entries are not the routes "
+		      "out one port (%s)", mode, passes, n, why);
+		if (mode == 2) {
+			struct fmd_switch *s1 = crawl_switch(ctx, 1);
+
+			CHECK(s0 && s0->pbr.rgt_off && !fmd_pbr_rgt_usable(s0) &&
+			      s1 && s1->pbr.rgt_off &&
+			      crawl_count(sim, 0, 0, 0x570b, NULL) == 1 &&
+			      crawl_count(sim, 0, 1, 0x570b, NULL) == 1 &&
+			      !rgt_writes(sim) &&
+			      journal_count(dir, "\"kind\":\"pbr_rgt\"") == 2 &&
+			      journal_count(dir, "\"result\":\"failed\"") >= 2,
+			      "mode 2: %u and %u Set RGT, %d record(s)",
+			      crawl_count(sim, 0, 0, 0x570b, NULL),
+			      crawl_count(sim, 0, 1, 0x570b, NULL),
+			      journal_count(dir, "\"kind\":\"pbr_rgt\""));
+			goto next;
+		}
+		CHECK(!crawl_count(sim, 0, SIM_ANY, 0x570a, NULL) &&
+		      !crawl_count(sim, 0, SIM_ANY, 0x570b, NULL) &&
+		      !journal_count(dir, "\"kind\":\"pbr_rgt\""),
+		      "mode %d: a Get RGT or a Set RGT", mode);
+		if (mode < 0) {
+			nbase = sim->nlog;
+			for (unsigned int i = 0; i < sim->nlog &&
+			     i < SIM_LOG_MAX; i++) {
+				base_op[i] = sim->log[i].opcode;
+				base_sw[i] = (int8_t)sim->log[i].sw;
+			}
+			goto next;
+		}
+		for (unsigned int i = 0; i < nbase && i < sim->nlog &&
+		     i < SIM_LOG_MAX; i++)
+			same &= base_op[i] == sim->log[i].opcode &&
+				base_sw[i] == sim->log[i].sw;
+		CHECK(same && nbase == sim->nlog,
+		      "mode 0: %u request(s), %u with no RGT, not the same",
+		      sim->nlog, nbase);
+next:
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR routes: each out one port where Set RGT is not there, "
+	       "or fails", before);
+}
+
+/*
+ * A Set RGT has its record (fmd_journal_pbr_rgt()): the request of Table
+ * 7-138 for one entry, and the entry it replaces. One left open by a stop
+ * holds nothing: the entry is read once (Get RGT, Table 7-135: the RGT
+ * Index at 0h, the Number of Entries at 2h and the Start Entry at 4h), and
+ * the record ends done if the entry is the one it was to write (shows 0),
+ * failed if not (shows 1), and is kept if Get RGT fails (shows 2). Nothing
+ * is written from it.
+ */
+static void test_rgt_journal(void)
+{
+	struct cxlmi_cmd_fmapi_rgt_entry want = {
+		.egress_port = { 5, 4 }, .highest_entry = 0x09 }, had = { 0 };
+	static const uint8_t p54[] = { 5, 4 };
+	int before = failures;
+
+	for (int shows = 0; shows < 3; shows++) {
+		char dir[64], id[FMD_TASK_ID_LEN], text[8192], log[4096];
+		const struct sim_log_entry *e;
+		struct cxlmi_endpoint *ep;
+		struct sim_fabric *sim;
+		struct fmd_switch *s1;
+		struct fmd_ctx *ctx;
+		unsigned int n0;
+		int rc, open;
+
+		journal_tmpdir(dir, sizeof(dir));
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_set_rgts(sim, 1, 1);
+		sim_own_all(sim);
+		fmd_discover(ctx);
+		s1 = crawl_switch(ctx, 1);
+		if (!s1) {
+			CHECK(0, "shows %d: no switch", shows);
+			sim_free(sim);
+			fmd_ctx_free(ctx);
+			journal_rmdir(dir);
+			continue;
+		}
+		fmd_op_id(ctx, id, sizeof(id));
+		rc = fmd_journal_pbr_rgt(ctx, id, s1, 0, 2, &want, &had);
+		journal_size(dir, text, sizeof(text));
+		CHECK(rc == 0 && fmd_journal_open_ops(ctx) == 1 &&
+		      strstr(text, "\"kind\":\"pbr_rgt\"") &&
+		      strstr(text, s1->base.id) &&
+		      strstr(text, "\"scope\":{\"path\":\"PBR_PORT 5\","
+			     "\"rgt\":0,\"start\":2,\"entry\":{\"ports\":"
+			     "[5,4,0,0,0,0,0,0],\"highest\":9,\"routing\":0},"
+			     "\"replaced\":{\"ports\":[0,0,0,0,0,0,0,0],"
+			     "\"highest\":0,\"routing\":0}}"),
+		      "shows %d: the record: %d, %d open: %s", shows, rc,
+		      fmd_journal_open_ops(ctx), text);
+		/* cxl-fmd stops: the Set RGT was sent, or it was not */
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+
+		ctx = pbr_journal_ctx(dir);
+		ep = new_device(ctx);
+		sim = sim_line(ep, 2);
+		sim_set_rgts(sim, 1, 1);
+		sim_own_all(sim);
+		if (shows != 1)
+			sim_rgt_set(sim, 1, 0, 2, p54, 2, 0);
+		fmd_discover(ctx);
+		if (shows == 2)
+			sim_fault(sim, 1, 0x570a, 1, SIM_FAULT_RC,
+				  CXLMI_RET_INTERNAL);
+		n0 = sim->nlog;
+		recover_logged(ctx, log, sizeof(log));
+		open = fmd_journal_open_ops(ctx);
+		journal_size(dir, text, sizeof(text));
+		e = sim_last(sim);
+		CHECK(sim->nlog - n0 == 1 && e && e->opcode == 0x570a &&
+		      e->sw == 1 && e->payload_size == 6 &&
+		      e->payload[0] == 0 && e->payload[1] == 0 &&
+		      e->payload[2] == 1 && e->payload[3] == 0 &&
+		      e->payload[4] == 2 && e->payload[5] == 0 &&
+		      !sim->sw[1].rgt_writes,
+		      "shows %d: %u command(s), the last %04xh: not one Get RGT",
+		      shows, sim->nlog - n0, e ? e->opcode : 0);
+		if (shows < 2)
+			CHECK(open == 0 && !strstr(text, "pbr_rgt") &&
+			      strstr(log, shows ? ": failed" : ": done"),
+			      "shows %d: %d open: %s", shows, open, log);
+		else
+			CHECK(open == 1 && strstr(text, "\"kind\":\"pbr_rgt\"") &&
+			      strstr(log, "kept for the next start") &&
+			      !strstr(log, "is not known"),
+			      "shows %d: %d open: %s", shows, open, log);
+		sim_free(sim);
+		fmd_ctx_free(ctx);
+		journal_rmdir(dir);
+	}
+	report("PBR journal: a Set RGT left open ends on what Get RGT shows",
+	       before);
+}
+
+/*
  * The PID binding an ISL that goes down was on is unbound, under
  * --pbr-manage, once the routes go round it. The fabric of sim_bound(),
  * with a second ISL, port 6 of S0 to port 6 of S1, which the tree does not
@@ -36675,6 +37662,7 @@ static void test_pbr_sim(void)
 	test_sim_faults();
 	test_sim_switch();
 	test_sim_drt();
+	test_sim_rgt();
 	test_sim_invariants();
 	test_sim_knobs();
 	test_sim_events();
@@ -36752,6 +37740,10 @@ static void test_pbr_sim(void)
 	test_isl_unbind();
 	test_isl_partition();
 	test_isl_flap();
+	test_rgt_parallel();
+	test_rgt_isl_down();
+	test_rgt_fallback();
+	test_rgt_journal();
 	test_rescan_lost();
 	test_rescan_lost_task();
 	test_rescan_reset();
@@ -37636,6 +38628,414 @@ static void test_route_check(void)
 	rt_done(&rt);
 
 	report("routes: what the checker refuses", before);
+}
+
+/*
+ * Switch @i of @rt uses Routing Group Tables (fmd_pbr_rgt_usable()): its
+ * CEL lists Get RGT and Set RGT, Identify PBR Switch counts one DRT and
+ * one RGT and says Random is supported (Table 7-114, Bit[0] of Bh), and
+ * Get Table Descriptors lists both tables (Table 7-130)
+ */
+static void rt_rgt(struct rt *rt, int i)
+{
+	struct fmd_switch *sw = rt->sw[i];
+	struct fmd_table_desc *t;
+	int bit;
+
+	sw->pbr.cel_valid = true;
+	bit = fmd_pbr_cel_bit(0x570a);
+	sw->pbr.cel_pbr[bit / 16] |= (uint16_t)(1u << (bit % 16));
+	bit = fmd_pbr_cel_bit(0x570b);
+	sw->pbr.cel_pbr[bit / 16] |= (uint16_t)(1u << (bit % 16));
+	sw->pbr.ident_valid = true;
+	sw->pbr.ident.num_drts = 1;
+	sw->pbr.ident.num_rgts = 1;
+	sw->pbr.ident.routing_modes_supported = 0x1;
+	t = calloc(2, sizeof(*t));
+	if (!t) {
+		printf("FAIL  cannot add the tables of a switch\n");
+		exit(1);
+	}
+	t[0].type = FMD_TABLE_DRT;
+	t[1].type = FMD_TABLE_RGT;
+	free(sw->pbr.tables);
+	sw->pbr.tables = t;
+	sw->pbr.ntables = 2;
+	sw->pbr.tables_valid = true;
+}
+
+/*
+ * The ports switch @i sends @pid out, as text: "2 4 6" for a Routing
+ * Group, "2" for one port, "-" for no route
+ */
+static const char *rt_group(const struct rt *rt, int i, uint16_t pid,
+			    char *buf, size_t len)
+{
+	const struct fmd_pid_route *r = fmd_route_find(&rt->set, rt->sw[i], pid);
+	size_t at = 0;
+
+	if (!r) {
+		snprintf(buf, len, "-");
+		return buf;
+	}
+	if (!r->ngroup) {
+		snprintf(buf, len, "%u", r->port);
+		return buf;
+	}
+	buf[0] = '\0';
+	for (int k = 0; k < r->ngroup && at < len; k++)
+		at += (size_t)snprintf(buf + at, len - at, "%s%u", k ? " " : "",
+				       r->group[k]);
+	/* the first is the port: what is routed statically goes out by it */
+	if (r->group[0] != r->port)
+		snprintf(buf, len, "port %u, group from %u", r->port,
+			 r->group[0]);
+	return buf;
+}
+
+static bool rt_is(const struct rt *rt, int i, uint16_t pid, const char *want)
+{
+	char buf[64];
+
+	return !strcmp(rt_group(rt, i, pid, buf, sizeof(buf)), want);
+}
+
+/*
+ * Policy tree+parallel: the routes of a switch that uses Routing Group
+ * Tables go out a Routing Group where the tree sends them over one of
+ * several links to the same switch (CXL r4.0 Section 7.7.6.3: "DRT entries
+ * that contain an RGT index are required when multiple egress ports need
+ * to be specified for use with dynamic routing"): the port of the tree
+ * first, as "Cases that require static routing must always use the first
+ * list entry", then the other links to that switch. Links between the same
+ * two switches go the same way, so the tree is as it was and the checker
+ * has nothing against the routes. The PID of a Fabric Port is never
+ * routed so: what is for it has to come in by a port that has it
+ * (Section 7.7.6.4). A switch that does not use RGTs routes as before.
+ */
+static void test_route_groups(void)
+{
+	int before = failures, n, m;
+	char a[64], b[64];
+	struct rt rt;
+
+	/* three links between rs0 and rs1: ports 2, 4 and 6 of rs0 to 1, 3, 5 */
+	for (int both = 0; both < 2; both++) {
+		rt_fabric(&rt, 2);
+		rt_link(&rt, 0, 2, 1, 1);
+		rt_link(&rt, 0, 4, 1, 3);
+		rt_link(&rt, 0, 6, 1, 5);
+		rt_rgt(&rt, 0);
+		if (both)
+			rt_rgt(&rt, 1);
+		rt_sound(&rt, "three links");
+		n = rt_common(&rt, "three links");
+		CHECK(rt_behind(&rt, 1, 0, 1, 2, 1),
+		      "%d: the tree has the first link", both);
+		CHECK(rt_is(&rt, 0, RT_SW_PID(1), "2 4 6") &&
+		      rt_is(&rt, 0, RT_EDGE_PID(1), "2 4 6"),
+		      "%d: rs0 sends rs1's PIDs out %s and %s", both,
+		      rt_group(&rt, 0, RT_SW_PID(1), a, sizeof(a)),
+		      rt_group(&rt, 0, RT_EDGE_PID(1), b, sizeof(b)));
+		/* its own edge ports, and the Fabric Ports, out one port */
+		CHECK(rt_is(&rt, 0, RT_EDGE_PID(0), "8") &&
+		      rt_is(&rt, 0, RT_HOST_PID, "0") &&
+		      rt_is(&rt, 0, RT_FPORT_PID(1, 1), "2") &&
+		      rt_is(&rt, 0, RT_FPORT_PID(1, 3), "4") &&
+		      rt_is(&rt, 0, RT_FPORT_PID(1, 5), "6") &&
+		      rt_is(&rt, 0, RT_FPORT_PID(0, 4), "2") &&
+		      rt_is(&rt, 0, RT_FPORT_PID(0, 6), "2"),
+		      "%d: rs0 sends its edge PID out %s, the PID of port 3 "
+		      "of rs1 out %s, of its own port 4 out %s", both,
+		      rt_group(&rt, 0, RT_EDGE_PID(0), a, sizeof(a)),
+		      rt_group(&rt, 0, RT_FPORT_PID(1, 3), b, sizeof(b)),
+		      rt_group(&rt, 0, RT_FPORT_PID(0, 4), b, sizeof(b)));
+		/* rs1 only if it uses RGTs */
+		CHECK(both ? rt_is(&rt, 1, RT_SW_PID(0), "1 3 5") &&
+			     rt_is(&rt, 1, RT_EDGE_PID(0), "1 3 5") &&
+			     rt_is(&rt, 1, RT_HOST_PID, "1 3 5") &&
+			     rt_is(&rt, 1, RT_FM_PID, "1 3 5") :
+			     rt_is(&rt, 1, RT_SW_PID(0), "1") &&
+			     rt_is(&rt, 1, RT_EDGE_PID(0), "1") &&
+			     rt_is(&rt, 1, RT_HOST_PID, "1") &&
+			     rt_is(&rt, 1, RT_FM_PID, "1"),
+		      "%d: rs1 sends rs0's PID out %s, the FM's out %s", both,
+		      rt_group(&rt, 1, RT_SW_PID(0), a, sizeof(a)),
+		      rt_group(&rt, 1, RT_FM_PID, b, sizeof(b)));
+		CHECK(rt_is(&rt, 1, RT_EDGE_PID(1), "8") &&
+		      rt_is(&rt, 1, RT_FPORT_PID(0, 2), "1") &&
+		      rt_is(&rt, 1, RT_FPORT_PID(0, 4), "3") &&
+		      rt_is(&rt, 1, RT_FPORT_PID(1, 3), "1"),
+		      "%d: rs1 sends the PID of port 4 of rs0 out %s", both,
+		      rt_group(&rt, 1, RT_FPORT_PID(0, 4), a, sizeof(a)));
+		/* as many routes as with no group */
+		CHECK(rt.set.nroutes == n + 10, "%d: %d routes, not %d", both,
+		      rt.set.nroutes, n + 10);
+		rt_done(&rt);
+	}
+
+	/*
+	 * What a switch has to be for its routes to go out Routing Groups:
+	 * each of these takes one thing away
+	 */
+	for (int how = 0; how < 7; how++) {
+		static const char *const what[] = {
+			"no Set RGT in the CEL", "no Get RGT in the CEL",
+			"no RGT counted", "no architected mode",
+			"no RGT listed", "RGTs found unusable",
+			"no CEL read",
+		};
+		struct fmd_switch *sw;
+		int bit;
+
+		rt_fabric(&rt, 2);
+		rt_link(&rt, 0, 2, 1, 1);
+		rt_link(&rt, 0, 4, 1, 3);
+		rt_rgt(&rt, 0);
+		rt_rgt(&rt, 1);
+		sw = rt.sw[0];
+		switch (how) {
+		case 0:
+		case 1:
+			bit = fmd_pbr_cel_bit(how ? 0x570a : 0x570b);
+			sw->pbr.cel_pbr[bit / 16] &= (uint16_t)~(1u << (bit % 16));
+			break;
+		case 2:
+			sw->pbr.ident.num_rgts = 0;
+			break;
+		case 3:
+			/* the two vendor-specific modes alone */
+			sw->pbr.ident.routing_modes_supported = 0xc0;
+			break;
+		case 4:
+			sw->pbr.tables[1].type = FMD_TABLE_DRT;
+			sw->pbr.tables[1].index = 1;
+			break;
+		case 5:
+			sw->pbr.rgt_off = true;
+			break;
+		case 6:
+			sw->pbr.cel_valid = false;
+			break;
+		}
+		CHECK(!fmd_pbr_rgt_usable(sw) && fmd_pbr_rgt_usable(rt.sw[1]),
+		      "%s: usable", what[how]);
+		rt_sound(&rt, what[how]);
+		CHECK(rt_is(&rt, 0, RT_SW_PID(1), "2") &&
+		      rt_is(&rt, 0, RT_EDGE_PID(1), "2") &&
+		      rt_is(&rt, 1, RT_SW_PID(0), "1 3"),
+		      "%s: rs0 sends rs1's PID out %s, rs1 rs0's out %s",
+		      what[how], rt_group(&rt, 0, RT_SW_PID(1), a, sizeof(a)),
+		      rt_group(&rt, 1, RT_SW_PID(0), b, sizeof(b)));
+		rt_done(&rt);
+	}
+
+	/*
+	 * A link of three down: the group is the other two. The first down:
+	 * the tree takes the next, which is the first of the group. Of two,
+	 * one down: the one left, alone.
+	 */
+	for (int down = 0; down < 3; down++) {
+		static const char *const want0[] = { "4 6", "2 6", "2" };
+		static const char *const want1[] = { "3 5", "1 5", "1" };
+		static const uint8_t port[] = { 2, 4, 4 };
+
+		rt_fabric(&rt, 2);
+		rt_link(&rt, 0, 2, 1, 1);
+		rt_link(&rt, 0, 4, 1, 3);
+		if (down < 2)
+			rt_link(&rt, 0, 6, 1, 5);
+		rt_rgt(&rt, 0);
+		rt_rgt(&rt, 1);
+		fmd_switch_find_port(rt.sw[0], port[down])->link_status =
+			FMD_LINK_DOWN;
+		rt_sound(&rt, "a link down");
+		CHECK(rt_is(&rt, 0, RT_SW_PID(1), want0[down]) &&
+		      rt_is(&rt, 0, RT_EDGE_PID(1), want0[down]) &&
+		      rt_is(&rt, 1, RT_SW_PID(0), want1[down]) &&
+		      rt_is(&rt, 1, RT_FM_PID, want1[down]),
+		      "port %u of rs0 down: rs0 sends rs1's PID out %s, rs1 "
+		      "the FM's out %s", port[down],
+		      rt_group(&rt, 0, RT_SW_PID(1), a, sizeof(a)),
+		      rt_group(&rt, 1, RT_FM_PID, b, sizeof(b)));
+		rt_done(&rt);
+	}
+
+	/*
+	 * A line, rs0 - rs1 = rs2, two links between rs1 and rs2 (ports 2
+	 * and 4 of rs1 to 1 and 3 of rs2): a group where the tree crosses
+	 * them, one port elsewhere
+	 */
+	rt_fabric(&rt, 3);
+	rt_link(&rt, 0, 2, 1, 1);
+	rt_link(&rt, 1, 2, 2, 1);
+	rt_link(&rt, 1, 4, 2, 3);
+	for (int i = 0; i < 3; i++)
+		rt_rgt(&rt, i);
+	rt_sound(&rt, "a line with two links");
+	m = rt_common(&rt, "a line with two links");
+	CHECK(rt_is(&rt, 0, RT_SW_PID(2), "2") &&
+	      rt_is(&rt, 0, RT_EDGE_PID(2), "2") &&
+	      rt_is(&rt, 1, RT_SW_PID(2), "2 4") &&
+	      rt_is(&rt, 1, RT_EDGE_PID(2), "2 4") &&
+	      rt_is(&rt, 1, RT_SW_PID(0), "1") &&
+	      rt_is(&rt, 1, RT_FM_PID, "1") &&
+	      rt_is(&rt, 2, RT_SW_PID(0), "1 3") &&
+	      rt_is(&rt, 2, RT_SW_PID(1), "1 3") &&
+	      rt_is(&rt, 2, RT_HOST_PID, "1 3") &&
+	      rt_is(&rt, 2, RT_FM_PID, "1 3"),
+	      "a line: rs0 sends rs2's PID out %s, rs1 out %s, rs2 the FM's "
+	      "out %s", rt_group(&rt, 0, RT_SW_PID(2), a, sizeof(a)),
+	      rt_group(&rt, 1, RT_SW_PID(2), b, sizeof(b)),
+	      rt_group(&rt, 2, RT_FM_PID, b, sizeof(b)));
+	/* the PID of port 3 of rs2, which is not of the tree: out 4 alone */
+	CHECK(rt_is(&rt, 1, RT_FPORT_PID(2, 3), "4") &&
+	      rt_is(&rt, 0, RT_FPORT_PID(2, 3), "2") &&
+	      rt_is(&rt, 2, RT_FPORT_PID(1, 4), "3"),
+	      "a line: the PID of port 3 of rs2, from rs1, out %s",
+	      rt_group(&rt, 1, RT_FPORT_PID(2, 3), a, sizeof(a)));
+	CHECK(m > 0, "a line: %d routes in common", m);
+	rt_done(&rt);
+
+	report("routes: a Routing Group over the links between two switches, "
+	       "for a switch that uses RGTs", before);
+}
+
+/*
+ * The checker takes a route out a Routing Group for each of its ports: a
+ * message may go out any of them (CXL r4.0 Section 7.7.6.3). Each has to
+ * arrive, none may be the port of a Fabric Port whose PID it is, and the
+ * forwarding dependencies of each count. A group of ports to two switches
+ * is not refused as such: only if it is not safe.
+ */
+static void test_route_check_groups(void)
+{
+	static const uint8_t g24[] = { 2, 4 }, g42[] = { 4, 2 },
+			     g29[] = { 2, 9 }, g12[] = { 1, 2 },
+			     g21[] = { 2, 1 };
+	int before = failures, rc;
+	struct fmd_route_result res;
+	struct rt rt;
+
+	/* put, find, change; a group of no port or of too many */
+	rt_fabric(&rt, 2);
+	CHECK(!fmd_route_put_group(&rt.set, rt.sw[0], 0x123, g24, 2) &&
+	      rt_is(&rt, 0, 0x123, "2 4") &&
+	      !fmd_route_put_group(&rt.set, rt.sw[0], 0x123, g42, 2) &&
+	      rt_is(&rt, 0, 0x123, "4 2") &&
+	      !fmd_route_put(&rt.set, rt.sw[0], 0x123, 7) &&
+	      rt_is(&rt, 0, 0x123, "7") &&
+	      !fmd_route_put_group(&rt.set, rt.sw[0], 0x124, g24, 1) &&
+	      rt_is(&rt, 0, 0x124, "2") && rt.set.nroutes == 2,
+	      "put a group: %d routes", rt.set.nroutes);
+	CHECK(fmd_route_put_group(&rt.set, rt.sw[0], 0x125, g24, 0) == -EINVAL &&
+	      fmd_route_put_group(&rt.set, rt.sw[0], 0x125, g24,
+				  FMD_RGT_PORTS + 1) == -EINVAL &&
+	      rt.set.nroutes == 2, "a group of no port, or of nine");
+	rt_done(&rt);
+
+	/* three links between rs0 and rs1, both with RGTs */
+	rt_fabric(&rt, 2);
+	rt_link(&rt, 0, 2, 1, 1);
+	rt_link(&rt, 0, 4, 1, 3);
+	rt_link(&rt, 0, 6, 1, 5);
+	rt_rgt(&rt, 0);
+	rt_rgt(&rt, 1);
+	rt_sound(&rt, "three links");
+	/* a group out a port that is no link: lost there */
+	CHECK(!fmd_route_put_group(&rt.set, rt.sw[0], RT_SW_PID(1), g29, 2),
+	      "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_UNREACHABLE && res.sw == rt.sw[0] &&
+	      res.pid == RT_SW_PID(1),
+	      "a group with a port that is no link: %d for %03xh", rc,
+	      res.pid);
+	/* one out the port of a Fabric Port whose PID it is */
+	CHECK(!fmd_route_put_group(&rt.set, rt.sw[0], RT_SW_PID(1), g24, 2) &&
+	      rt_check(&rt, &res) == 0, "the group of two links");
+	CHECK(!fmd_route_put_group(&rt.set, rt.sw[0], RT_FPORT_PID(0, 4), g24,
+				   2), "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_FPORT && res.sw == rt.sw[0] &&
+	      res.pid == RT_FPORT_PID(0, 4) && res.port == 4,
+	      "a Fabric Port's PID out a group that has its port: %d, port %u",
+	      rc, res.port);
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], RT_FPORT_PID(0, 4), 2) &&
+	      rt_check(&rt, &res) == 0, "the route put back");
+	/* a group whose first is not the port of the route */
+	for (int i = 0; i < rt.set.nroutes; i++) {
+		struct fmd_pid_route *r = &rt.set.routes[i];
+
+		if (r->sw == rt.sw[1] && r->pid == RT_FM_PID && r->ngroup)
+			r->port = r->group[1];
+	}
+	CHECK(rt_check(&rt, &res) == -EINVAL && res.fault == FMD_ROUTE_OK,
+	      "a group whose first port is not the route's");
+	rt_done(&rt);
+
+	/*
+	 * Three switches in a ring, port 2 of each to port 1 of the next. rs0
+	 * reaches rs1 out a group of port 2 and of port 1, to rs2: rs2 sends
+	 * it back to rs0 (its port 2, of the tree), which sends it out the
+	 * group again
+	 */
+	rt_fabric(&rt, 3);
+	for (int i = 0; i < 3; i++)
+		rt_link(&rt, i, 2, (i + 1) % 3, 1);
+	rt_compute(&rt);
+	CHECK(rt_check(&rt, &res) == 0 && rt_is(&rt, 2, RT_SW_PID(1), "2") &&
+	      rt_is(&rt, 0, RT_SW_PID(1), "2"),
+	      "the ring: rs2 sends rs1's PID out %d", rt_port(&rt, 2,
+							     RT_SW_PID(1)));
+	CHECK(!fmd_route_put_group(&rt.set, rt.sw[0], RT_SW_PID(1), g21, 2),
+	      "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_LOOP && res.pid == RT_SW_PID(1),
+	      "a group with a port that leads back: %d for %03xh", rc,
+	      res.pid);
+	/* rs2 reaches rs1 both through rs0 and straight: safe */
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], RT_SW_PID(1), 2) &&
+	      !fmd_route_put_group(&rt.set, rt.sw[2], RT_SW_PID(1), g21, 2) &&
+	      rt_check(&rt, &res) == 0,
+	      "a safe group to two switches: fault %d for %03xh at %s",
+	      res.fault, res.pid, res.sw ? res.sw->base.id : "-");
+	rt_done(&rt);
+
+	/*
+	 * The ring the long way round of test_route_check(), with the loop
+	 * opened: rs0 reaches rs2 straight. Out a group of that port and of
+	 * the long way, the closed loop of dependencies is there again,
+	 * through the second port of the group alone.
+	 */
+	rt_fabric(&rt, 3);
+	for (int i = 0; i < 3; i++)
+		rt_link(&rt, i, 2, (i + 1) % 3, 1);
+	for (int i = 0; i < 3; i++) {
+		int next = (i + 1) % 3, prev = (i + 2) % 3;
+
+		rc = fmd_route_put(&rt.set, rt.sw[i], RT_SW_PID(next), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_SW_PID(prev), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_EDGE_PID(next), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_EDGE_PID(prev), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_EDGE_PID(i), 8) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_HOST_PID, i ? 2 : 0) ||
+		     (i && fmd_route_put(&rt.set, rt.sw[i], RT_FM_PID, 2)) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_FPORT_PID(next, 1), 2) ||
+		     fmd_route_put(&rt.set, rt.sw[i], RT_FPORT_PID(prev, 2), 1);
+		CHECK(!rc, "put");
+	}
+	CHECK(!fmd_route_put(&rt.set, rt.sw[0], RT_SW_PID(2), 1) &&
+	      !fmd_route_put(&rt.set, rt.sw[0], RT_EDGE_PID(2), 1) &&
+	      rt_check(&rt, &res) == 0, "the loop opened: fault %d for %03xh",
+	      res.fault, res.pid);
+	CHECK(!fmd_route_put_group(&rt.set, rt.sw[0], RT_SW_PID(2), g12, 2),
+	      "put");
+	rc = rt_check(&rt, &res);
+	CHECK(rc == FMD_ROUTE_CYCLE && res.fault == FMD_ROUTE_CYCLE,
+	      "a closed loop through the second port of a group: %d", rc);
+	rt_done(&rt);
+
+	report("routes: what the checker refuses of a Routing Group", before);
 }
 
 /*
@@ -38585,6 +39985,8 @@ int main(int argc, char **argv)
 	test_route_parallel();
 	test_route_graph();
 	test_route_check();
+	test_route_groups();
+	test_route_check_groups();
 	test_pbr_claim_pid();
 	test_pbr_pid_conflict();
 	test_pbr_pid_map_read();

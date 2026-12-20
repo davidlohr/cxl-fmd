@@ -2746,6 +2746,16 @@ require a task to outlive a restart.
     entries next to one another, and its record has them all. The record is kept for the next
     start if the switch is not found, is not read as a PBR switch of
     cxl-fmd's, or does not answer.
+  - a Set RGT (570Bh, sent only with `--pbr-manage`; a record of kind
+    `pbr_rgt`, with the switch, its path, the RGT (`rgt`), the entry
+    (`start`), the entry written and the one it replaces, each as its
+    Egress Ports, the byte at 8h (`highest`: Highest Valid and Highest
+    Primary Entry) and the byte at 9h (`routing`: Dynamic Routing Mode
+    and Mix Setting) of Table 7-137) holds nothing, and ends as a Set
+    DRT does. For a record left open the entry is read (Get RGT,
+    570Ah), and the record ends `done` if it is the one it was to write
+    and `failed` if not. It is never sent again from its record, and is
+    kept for the next start as a Set DRT is.
   - a Configure PID Assignment (5704h, sent only with `--pbr-manage`; a
     record of kind `pbr_pids`, with the switch, its path, the Operation,
     which is 0, Assign PID, and the assignments, each as `[PID, Target
@@ -3347,7 +3357,41 @@ In summary:
     received by an FPort" (Section 7.7.6.4), so it has to come in by
     that port. A link that is not of the tree thus carries nothing but
     what is for the Fabric Port at its far end, and the switches on a
-    port's own side of a link of the tree have no route to its PID. The
+    port's own side of a link of the tree have no route to its PID; but
+    for the links between two switches the tree takes one of. A switch
+    whose CEL lists Get RGT and Set RGT (570Ah, 570Bh, which are
+    Optional on a switch's MCTP CCI, Table 8-397), whose Identify PBR
+    Switch counts an RGT and supports a dynamic routing mode of Table
+    7-87, and whose Get Table Descriptors lists an RGT, sends what the
+    tree has it send over one of those links out a Routing Group of all
+    of them (up to 8), that one first: "DRT entries that contain an RGT
+    index are required when multiple egress ports need to be specified
+    for use with dynamic routing", and "Cases that require static
+    routing must always use the first list entry" (Section 7.7.6.3).
+    The links all lead to one switch, in the same direction, so the
+    forwarding dependencies are those of the tree (the checker follows
+    every port of a group, and counts the dependencies of each). The
+    PID of a Fabric Port is never routed out a group. Each group has
+    one entry, the same in every RGT the DRTs of the switch are
+    associated with (Get DRT, Associated RGT Index): the first that the
+    DRTs name for the PIDs of that group and for no other, kept as it is
+    if it has the ports of the group in any order, and written
+    otherwise; or else the first that no entry read names. The RGTs are
+    read (Get RGT) from entry 0 as far as that takes: no command says
+    how many entries an RGT has. An entry cxl-fmd writes has every port
+    primary ("all suitable egress ports should be specified as
+    primary"), and the first of Random, Congestion Avoidance and
+    Advanced Congestion Avoidance the switch supports; its Set RGT is
+    sent, and recorded, before the Set DRT that names it. A DRT entry
+    that names an RGT entry is kept as another valid entry is if each
+    of its ports leads to a switch of the fabric (and the routes with
+    it are still free of loops), but not if those are some of the links
+    of the group, or the entry is one cxl-fmd wrote. A switch that
+    answers Get RGT or Set RGT Unsupported or Invalid Input, or one of
+    whose DRTs is associated with an RGT it does not list, has its RGTs
+    left alone and its routes each out one port, until it is read
+    again; one whose CEL does not list both commands is sent neither,
+    and routed as one with no RGT. The
     switches are taken far side first, the farthest from the switch on
     the endpoint before the nearer ones. Of each, the entries of those
     PIDs are read in every DRT (Get DRT, as many entries in one command
@@ -3401,7 +3445,12 @@ In summary:
     again, the routes are written as before. With `--pbr-manage` and an
     operation journal it is resolved (Section 7.7.11.4.1, "The FM is
     responsible for resolving the ISL Down event for all involved VHs").
-    The PID bindings on it are listed first, from the routes as they
+    An RGT entry of cxl-fmd's routes that has the link, and another port
+    that is up, is written without it first ("clear any affected
+    multi-path in a switch's RGT"), before anything else is written:
+    what it routes still leads where it did. A binding whose route goes
+    out such a group is not on the link. The PID bindings on it are
+    listed first, from the routes as they
     were last written ("The FM requires an inventory of users of an ISL
     to correctly resolve an ISL Down event"); if they cannot be, nothing
     is written. Then the routes go round it: a switch cut off is found
@@ -3434,10 +3483,11 @@ In summary:
     free of a closed loop of forwarding dependencies, but a fabric with
     some of each may not be (Section 7.7.5.1); messages to those PIDs
     are dropped meanwhile, and `#Cxl.BindPID` is `503`. Then the
-    switches are found again and routed as after a link goes down. Not
-    done: the DPC clear (Clear DPC Trigger, 5103h) the FM may need
-    after an ISL Down, any RGT (Routing Group Table) entry, and GFD
-    access vectors (GFDs are not managed). A
+    switches are found again and routed as after a link goes down. A
+    Routing Group to the switch at the far end of the link is not
+    changed by that: it has the link again once the link is taken back.
+    Not done: the DPC clear (Clear DPC Trigger, 5103h) the FM may need
+    after an ISL Down, and GFD access vectors (GFDs are not managed). A
     switch assigned its PID by a discovery or re-scan
     is routed by the next. A discovery or
     re-scan sends about 64 commands to find and read new switches, and

@@ -32,6 +32,19 @@
  *   written then. The reserved bits of an entry are not looked at, a
  *   Routing Target is not checked to be a port the switch has, and the
  *   Associated RGT Index of a switch with no RGT is 0.
+ * - An RGT has SIM_RGT_ENTRIES entries: no command says how many. Get RGT
+ *   and Set RGT of an RGT the switch has not, or of entries past those,
+ *   fail with Invalid Input, and so does a Set RGT with an entry whose
+ *   Highest Primary Entry is above its Highest Valid Entry, or whose
+ *   Dynamic Routing Mode is reserved (011b to 101b: 100b is not listed in
+ *   Table 7-137 either) or one Identify PBR Switch does not say is
+ *   supported: none of its entries is written then. The Mix Setting and
+ *   the Egress Ports are not checked. A switch with no RGT answers both
+ *   Unsupported, as one does Set RGT if its CEL leaves it out.
+ * - A message that a DRT entry sends to an RGT entry goes out Egress
+ *   Port[0], as one that "require[s] static routing" does (Section
+ *   7.7.6.3): which of the others a dynamic one would take is not
+ *   modelled. An RGT index past the entries of the RGT is no route.
  * - A switch takes a request whose Message Payload is no longer than its
  *   Maximum Supported Message Size (Identify), and answers Invalid Payload
  *   Length for a longer one, as Table 8-216 has it; so does a switch that
@@ -185,6 +198,8 @@ static const uint16_t sim_opcodes[] = {
 	0x5706,		/* Configure PID Binding */
 	0x0002,		/* Background Operation Status */
 	0x5201,		/* Bind vPPB */
+	0x570a,		/* Get RGT: of a switch with RGTs */
+	0x570b,		/* Set RGT: of one with RGTs, but for no_set_rgt */
 };
 #define SIM_NOPCODES (sizeof(sim_opcodes) / sizeof(sim_opcodes[0]))
 
@@ -317,6 +332,42 @@ static void sim_vdms(struct sim_fabric *sim)
 	}
 }
 
+/*
+ * The ports switch @s sends a message out by entry @e of DRT @drt, into
+ * @ports (room for SIM_RGT_PORTS): how many, 0 for none. Those of an RGT
+ * entry are its valid Egress Ports, Egress Port[0] first.
+ */
+static int entry_ports(const struct sim_switch *s, int drt,
+		       const struct sim_drt_entry *e, uint8_t *ports)
+{
+	const struct sim_rgt_entry *r;
+	int n;
+
+	if (e->type == SIM_DRT_PORT) {
+		ports[0] = e->target;
+		return 1;
+	}
+	if (e->type != SIM_DRT_RGT || !s->nrgts ||
+	    e->target >= SIM_RGT_ENTRIES)
+		return 0;
+	r = &s->rgt[s->drt_rgt[drt]][e->target];
+	n = (r->valid & 0x7) + 1;
+	memcpy(ports, r->port, n);
+	return n;
+}
+
+/*
+ * The port switch @s sends a message out by entry @e of DRT @drt: the only
+ * one, or Egress Port[0] of an RGT entry. -1 for none.
+ */
+static int entry_port(const struct sim_switch *s, int drt,
+		      const struct sim_drt_entry *e)
+{
+	uint8_t ports[SIM_RGT_PORTS];
+
+	return entry_ports(s, drt, e, ports) ? ports[0] : -1;
+}
+
 int sim_walk(const struct sim_fabric *sim, int from, uint16_t dpid)
 {
 	int cur = from, drt = 0;
@@ -329,14 +380,15 @@ int sim_walk(const struct sim_fabric *sim, int from, uint16_t dpid)
 		const struct sim_switch *s = &sim->sw[cur];
 		const struct sim_drt_entry *e = &s->drt[drt][dpid];
 		const struct sim_port *out, *in;
+		int port;
 
 		/* its own PID, in a message that came in a port */
 		if (n && s->pid == dpid)
 			return cur;
-		/* an RGT index is no route here: a switch has no RGT */
-		if (e->type != SIM_DRT_PORT)
+		port = entry_port(s, drt, e);
+		if (port < 0)
 			return n ? WALK_DROPPED : WALK_NO_ENTRY;
-		out = find_port(s, e->target);
+		out = find_port(s, port);
 		if (!port_linked(out))
 			return WALK_DROPPED;
 		cur = out->peer_sw;
@@ -556,10 +608,31 @@ static uint16_t cmd_identify(const struct sim_switch *s, uint8_t *out,
 	return RC_SUCCESS;
 }
 
-/* how many commands the CEL of a switch has for the FM that asks */
-static size_t cel_entries(bool primary)
+/* whether the CEL of @s lists @opcode, for its primary FM */
+static bool cel_lists(const struct sim_switch *s, uint16_t opcode)
 {
-	return primary ? SIM_NOPCODES : SIM_NOPEN;
+	if (opcode == 0x570a || opcode == 0x570b)
+		return s->nrgts && !(opcode == 0x570b && s->no_set_rgt);
+	return true;
+}
+
+/*
+ * The commands the CEL of switch @s has for the FM that asks, into
+ * @opcodes (room for SIM_NOPCODES) if that is not NULL: how many
+ */
+static size_t cel_entries(const struct sim_switch *s, bool primary,
+			  uint16_t *opcodes)
+{
+	size_t n = 0;
+
+	for (size_t i = 0; i < (primary ? SIM_NOPCODES : SIM_NOPEN); i++) {
+		if (!cel_lists(s, sim_opcodes[i]))
+			continue;
+		if (opcodes)
+			opcodes[n] = sim_opcodes[i];
+		n++;
+	}
+	return n;
 }
 
 /*
@@ -567,12 +640,13 @@ static size_t cel_entries(bool primary)
  * only advertise support for the CEL" to an FM that is not its primary FM;
  * the simulator has no other log for its primary FM either.
  */
-static uint16_t cmd_supported_logs(bool primary, uint8_t *out,
-				   size_t *out_size)
+static uint16_t cmd_supported_logs(const struct sim_switch *s, bool primary,
+				   uint8_t *out, size_t *out_size)
 {
 	put16(out + 0x00, 1);		/* Number of Supported Log Entries */
 	memcpy(out + 0x08, cel_uuid, 0x10);		/* Log Identifier */
-	put32(out + 0x18, 4 * cel_entries(primary));	/* Log Size */
+	/* Log Size */
+	put32(out + 0x18, 4 * cel_entries(s, primary, NULL));
 	*out_size = 0x08 + 0x14;
 	return RC_SUCCESS;
 }
@@ -582,10 +656,12 @@ static uint16_t cmd_supported_logs(bool primary, uint8_t *out,
  * an Opcode and a Command Effect of 2 bytes each (Table 8-254). No command
  * is given an effect bit here.
  */
-static uint16_t cmd_get_log(bool primary, const uint8_t *in, size_t in_size,
-			    uint8_t *out, size_t *out_size)
+static uint16_t cmd_get_log(const struct sim_switch *s, bool primary,
+			    const uint8_t *in, size_t in_size, uint8_t *out,
+			    size_t *out_size)
 {
-	size_t size = 4 * cel_entries(primary);
+	uint16_t opcodes[SIM_NOPCODES];
+	size_t n = cel_entries(s, primary, opcodes), size = 4 * n;
 	uint8_t cel[4 * SIM_NOPCODES] = { 0 };
 	uint32_t offset, length;
 
@@ -599,8 +675,8 @@ static uint16_t cmd_get_log(bool primary, const uint8_t *in, size_t in_size,
 	 * of the log" */
 	if (offset > size || length > size - offset)
 		return RC_INVALID_INPUT;
-	for (size_t i = 0; i < cel_entries(primary); i++)
-		put16(cel + 4 * i, sim_opcodes[i]);
+	for (size_t i = 0; i < n; i++)
+		put16(cel + 4 * i, opcodes[i]);
 	memcpy(out, cel + offset, length);
 	*out_size = length;
 	return RC_SUCCESS;
@@ -694,7 +770,7 @@ static uint16_t cmd_identify_switch(const struct sim_switch *s, uint8_t *out,
 {
 	put64(out + 0x0, s->gae_map);	/* GAE Support Map */
 	out[0x8] = s->ndrts;		/* Number of DRTs */
-	out[0x9] = 0;			/* Number of RGTs */
+	out[0x9] = s->nrgts;		/* Number of RGTs */
 	out[0xb] = s->modes;		/* dynamic routing modes supported */
 	*out_size = 0xc;
 	return RC_SUCCESS;
@@ -873,6 +949,18 @@ static uint16_t cmd_table_descs(const struct sim_switch *s, const uint8_t *in,
 		 * port number" */
 		for (int j = 0; j < s->nports; j++)
 			if (s->port[j].drt == i)
+				d[0x3 + s->port[j].num / 8] |=
+					1 << (s->port[j].num % 8);
+	}
+	/* then the RGTs, Table Type 01b: a port uses that of its DRT */
+	for (unsigned int i = start > s->ndrts ? start - s->ndrts : 0;
+	     i < s->nrgts && n < max; i++, n++) {
+		uint8_t *d = out + 0x4 + n * 0x27;
+
+		d[0x0] = 1;			/* Table Type: RGT */
+		put16(d + 0x1, i);		/* Table Index */
+		for (int j = 0; j < s->nports; j++)
+			if (s->drt_rgt[s->port[j].drt] == i)
 				d[0x3 + s->port[j].num / 8] |=
 					1 << (s->port[j].num % 8);
 	}
@@ -1241,7 +1329,7 @@ static uint16_t cmd_get_drt(const struct sim_switch *s, const uint8_t *in,
 	out[0x0] = drt;				/* DRT Index */
 	put16(out + 0x2, n);			/* Number of Entries */
 	put16(out + 0x4, start);		/* Start Entry */
-	out[0x6] = 0;				/* Associated RGT Index */
+	out[0x6] = s->nrgts ? s->drt_rgt[drt] : 0; /* Associated RGT Index */
 	for (unsigned int i = 0; i < n; i++) {
 		const struct sim_drt_entry *e = &s->drt[drt][start + i];
 
@@ -1278,6 +1366,86 @@ static uint16_t cmd_set_drt(struct sim_fabric *sim, struct sim_switch *s,
 		sim->routed[dpid / 64] |= 1ULL << (dpid % 64);
 	}
 	s->drt_writes++;
+	return RC_SUCCESS;
+}
+
+/* Get RGT (570Ah): Tables 7-135, 7-136 and 7-137 */
+static uint16_t cmd_get_rgt(const struct sim_switch *s, const uint8_t *in,
+			    size_t in_size, uint8_t *out, size_t *out_size)
+{
+	unsigned int rgt, n, start;
+
+	if (!s->nrgts)
+		return RC_UNSUPPORTED;
+	if (in_size != 0x6)
+		return RC_INVALID_PAYLOAD_LEN;
+	rgt = in[0x0];				/* RGT Index */
+	n = get16(in + 0x2);			/* Number of Entries */
+	start = get16(in + 0x4);		/* Start Entry */
+	if (rgt >= s->nrgts || start + n > SIM_RGT_ENTRIES)
+		return RC_INVALID_INPUT;
+	out[0x0] = rgt;				/* RGT Index */
+	put16(out + 0x2, n);			/* Number of Entries */
+	put16(out + 0x4, start);		/* Start Entry */
+	for (unsigned int i = 0; i < n; i++) {
+		const struct sim_rgt_entry *e = &s->rgt[rgt][start + i];
+		uint8_t *o = out + 0x6 + 0xc * i;
+
+		memcpy(o, e->port, SIM_RGT_PORTS);	/* Egress Port[0-7] */
+		o[0x8] = e->valid;
+		o[0x9] = e->mode;
+	}
+	*out_size = 0x6 + 0xc * n;
+	return RC_SUCCESS;
+}
+
+/*
+ * Whether @s takes the Dynamic Routing Mode @mode (Table 7-137): one of
+ * the three architected ones, or a vendor-specific one, that Identify
+ * PBR Switch says it supports (Table 7-114, byte Bh: Bit[0] to Bit[2],
+ * and the values 6 and 7 by Bits[6] and [7])
+ */
+static bool rgt_mode_ok(const struct sim_switch *s, unsigned int mode)
+{
+	if (mode >= 3 && mode <= 5)
+		return false;
+	return s->modes & (1u << mode);
+}
+
+/* Set RGT (570Bh): Tables 7-138 and 7-137. It has no output payload. */
+static uint16_t cmd_set_rgt(struct sim_switch *s, const uint8_t *in,
+			    size_t in_size)
+{
+	unsigned int rgt, n, start;
+
+	if (!s->nrgts || s->no_set_rgt)
+		return RC_UNSUPPORTED;
+	if (in_size < 0x6)
+		return RC_INVALID_PAYLOAD_LEN;
+	rgt = in[0x0];				/* RGT Index */
+	n = get16(in + 0x2);			/* Number of Entries */
+	start = get16(in + 0x4);		/* Start Entry */
+	if (in_size != 0x6 + 0xc * (size_t)n)
+		return RC_INVALID_PAYLOAD_LEN;
+	if (rgt >= s->nrgts || start + n > SIM_RGT_ENTRIES)
+		return RC_INVALID_INPUT;
+	for (unsigned int i = 0; i < n; i++) {
+		const uint8_t *e = in + 0x6 + 0xc * i;
+
+		/* Highest Primary Entry, Bits[5:3], over Highest Valid */
+		if (((e[0x8] >> 3) & 0x7) > (e[0x8] & 0x7) ||
+		    !rgt_mode_ok(s, e[0x9] & 0x7))
+			return RC_INVALID_INPUT;
+	}
+	for (unsigned int i = 0; i < n; i++) {
+		const uint8_t *e = in + 0x6 + 0xc * i;
+		struct sim_rgt_entry *r = &s->rgt[rgt][start + i];
+
+		memcpy(r->port, e, SIM_RGT_PORTS);
+		r->valid = e[0x8];
+		r->mode = e[0x9];
+	}
+	s->rgt_writes++;
 	return RC_SUCCESS;
 }
 
@@ -1384,9 +1552,9 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 	case 0x0001:
 		return cmd_identify(s, out, out_size);
 	case 0x0400:
-		return cmd_supported_logs(primary, out, out_size);
+		return cmd_supported_logs(s, primary, out, out_size);
 	case 0x0401:
-		return cmd_get_log(primary, in, in_size, out, out_size);
+		return cmd_get_log(s, primary, in, in_size, out, out_size);
 	case 0x0700:
 		return cmd_identify_pbr(s, out, out_size);
 	case 0x0701:
@@ -1419,6 +1587,10 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_get_drt(s, in, in_size, out, out_size);
 	case 0x5709:
 		return cmd_set_drt(sim, s, in, in_size);
+	case 0x570a:
+		return cmd_get_rgt(s, in, in_size, out, out_size);
+	case 0x570b:
+		return cmd_set_rgt(s, in, in_size);
 	case 0x0100:
 		return cmd_get_events(s, in, in_size, out, out_size);
 	case 0x0101:
@@ -1921,6 +2093,63 @@ int sim_drt_set(struct sim_fabric *sim, int sw, int drt, uint16_t dpid,
 	return 0;
 }
 
+int sim_set_rgts(struct sim_fabric *sim, int sw, int nrgts)
+{
+	struct sim_switch *s = sim_sw(sim, sw);
+
+	if (!s || nrgts < 0 || nrgts > SIM_MAX_RGTS)
+		return -1;
+	s->nrgts = nrgts;
+	memset(s->rgt, 0, sizeof(s->rgt));
+	for (int d = 0; d < SIM_MAX_DRTS; d++)
+		s->drt_rgt[d] = nrgts ? d % nrgts : 0;
+	if (nrgts && !(s->modes & 0x7))
+		s->modes |= 0x1;
+	return 0;
+}
+
+int sim_drt_rgt(struct sim_fabric *sim, int sw, int drt, int rgt)
+{
+	struct sim_switch *s = sim_sw(sim, sw);
+
+	if (!s || drt < 0 || drt >= s->ndrts || rgt < 0 || rgt >= s->nrgts)
+		return -1;
+	s->drt_rgt[drt] = rgt;
+	return 0;
+}
+
+int sim_rgt_set(struct sim_fabric *sim, int sw, int rgt, int index,
+		const uint8_t *ports, int n, uint8_t mode)
+{
+	struct sim_switch *s = sim_sw(sim, sw);
+	struct sim_rgt_entry *e;
+
+	if (!s || rgt < 0 || rgt >= s->nrgts || index < 0 ||
+	    index >= SIM_RGT_ENTRIES || n < 1 || n > SIM_RGT_PORTS)
+		return -1;
+	e = &s->rgt[rgt][index];
+	memset(e, 0, sizeof(*e));
+	memcpy(e->port, ports, n);
+	e->valid = (n - 1) | (n - 1) << 3;
+	e->mode = mode & 0x7;
+	return 0;
+}
+
+int sim_rgt_ports(const struct sim_fabric *sim, int sw, int rgt, int index,
+		  uint8_t *ports)
+{
+	const struct sim_rgt_entry *e;
+	int n;
+
+	if (sw < 0 || sw >= sim->nsw || rgt < 0 || rgt >= sim->sw[sw].nrgts ||
+	    index < 0 || index >= SIM_RGT_ENTRIES)
+		return -1;
+	e = &sim->sw[sw].rgt[rgt][index];
+	n = (e->valid & 0x7) + 1;
+	memcpy(ports, e->port, n);
+	return n;
+}
+
 uint16_t sim_event(struct sim_fabric *sim, int sw, int log,
 		   const uint8_t uuid[16], const uint8_t *data, size_t len)
 {
@@ -2003,12 +2232,14 @@ static bool walk_to_fm(const struct sim_fabric *sim, int from)
 		const struct sim_switch *s = &sim->sw[cur];
 		const struct sim_drt_entry *e = &s->drt[drt][dpid];
 		const struct sim_port *out, *in;
+		int port;
 
 		if (!cur)
 			return true;
-		if (e->type != SIM_DRT_PORT)
+		port = entry_port(s, drt, e);
+		if (port < 0)
 			return false;
-		out = find_port(s, e->target);
+		out = find_port(s, port);
 		if (!port_linked(out))
 			return false;
 		cur = out->peer_sw;
@@ -2027,7 +2258,9 @@ static bool walk_to_fm(const struct sim_fabric *sim, int from)
  * DPID out the first, and the switch at its far end, which does not take
  * that message, sends it on out the second, by the DRT of the port it came
  * in. A switch takes what is for its PID, and for the PID of the Fabric
- * Port it came in by. The first of a loop is in @sw and @port.
+ * Port it came in by. An entry that is an RGT index sends it out each
+ * valid Egress Port of the RGT entry. The first of a loop is in @sw and
+ * @port.
  */
 static bool drt_cycle(const struct sim_fabric *sim, int *sw, uint8_t *port)
 {
@@ -2043,35 +2276,46 @@ static bool drt_cycle(const struct sim_fabric *sim, int *sw, uint8_t *port)
 
 		for (int d = 0; d < s->ndrts; d++) {
 			for (int pid = 0; pid < SIM_PID_NONE; pid++) {
-				const struct sim_drt_entry *e = &s->drt[d][pid];
-				const struct sim_port *out, *in, *on;
-				const struct sim_switch *x;
+				uint8_t yp[SIM_RGT_PORTS], xp[SIM_RGT_PORTS];
+				int ny, nx;
 
-				if (e->type != SIM_DRT_PORT || s->pid == pid)
+				if (s->pid == pid)
 					continue;
-				out = find_port(s, e->target);
-				if (!port_linked(out))
-					continue;
-				x = &sim->sw[out->peer_sw];
-				in = find_port(x, out->peer_port);
-				/*
-				 * taken there: its own PID, the FM's, or
-				 * that of the Fabric Port it comes in by
-				 * ("received by an FPort that is bound to"
-				 * the vUSP or vDSP it is for, Section 7.7.6.4)
-				 */
-				if (!in || x->pid == pid || in->pid == pid ||
-				    (!out->peer_sw && pid == fm_pid))
-					continue;
-				e = &x->drt[in->drt][pid];
-				if (e->type != SIM_DRT_PORT)
-					continue;
-				on = find_port(x, e->target);
-				if (!port_linked(on))
-					continue;
-				dep[y * SIM_MAX_PORTS + (out - s->port)]
-				   [out->peer_sw * SIM_MAX_PORTS +
-				    (on - x->port)] = 1;
+				ny = entry_ports(s, d, &s->drt[d][pid], yp);
+				for (int i = 0; i < ny; i++) {
+					const struct sim_port *out, *in, *on;
+					const struct sim_switch *x;
+
+					out = find_port(s, yp[i]);
+					if (!port_linked(out))
+						continue;
+					x = &sim->sw[out->peer_sw];
+					in = find_port(x, out->peer_port);
+					/*
+					 * taken there: its own PID, the FM's,
+					 * or that of the Fabric Port it comes
+					 * in by ("received by an FPort that is
+					 * bound to" the vUSP or vDSP it is
+					 * for, Section 7.7.6.4)
+					 */
+					if (!in || x->pid == pid ||
+					    in->pid == pid ||
+					    (!out->peer_sw && pid == fm_pid))
+						continue;
+					nx = entry_ports(x, in->drt,
+							 &x->drt[in->drt][pid],
+							 xp);
+					for (int k = 0; k < nx; k++) {
+						on = find_port(x, xp[k]);
+						if (!port_linked(on))
+							continue;
+						dep[y * SIM_MAX_PORTS +
+						    (out - s->port)]
+						   [out->peer_sw *
+						    SIM_MAX_PORTS +
+						    (on - x->port)] = 1;
+					}
+				}
 			}
 		}
 	}
@@ -2217,15 +2461,17 @@ static int port_walk(const struct sim_fabric *sim, int from, int sw,
 		const struct sim_switch *s = &sim->sw[cur];
 		const struct sim_drt_entry *e = &s->drt[drt][p->pid];
 		const struct sim_port *out;
+		int port;
 
 		if (fport && cur == sw && in && in->type == SIM_PORT_FABRIC &&
 		    in->pid == p->pid)
 			return sw;
-		if (e->type != SIM_DRT_PORT)
+		port = entry_port(s, drt, e);
+		if (port < 0)
 			return n ? WALK_DROPPED : WALK_NO_ENTRY;
 		if (!fport && cur == sw)
-			return e->target == p->num ? sw : WALK_DROPPED;
-		out = find_port(s, e->target);
+			return port == p->num ? sw : WALK_DROPPED;
+		out = find_port(s, port);
 		if (!port_linked(out))
 			return WALK_DROPPED;
 		cur = out->peer_sw;
@@ -2312,6 +2558,36 @@ int sim_check_invariants(const struct sim_fabric *sim, char *why, size_t len)
 	if (drt_cycle(sim, &sw, &port))
 		n = broken(n, why, len, "the forwarding dependencies form a "
 			   "closed loop, through port %u of switch %d", port, sw);
+	/*
+	 * an RGT entry of several ports that a DRT entry of the FM's names:
+	 * each is a link, to spread over
+	 */
+	for (int i = 0; i < sim->nsw; i++) {
+		const struct sim_switch *s = &sim->sw[i];
+
+		if (!sim_is_primary(sim, s) || !s->nrgts)
+			continue;
+		for (int d = 0; d < s->ndrts; d++) {
+			for (int pid = 0; pid < SIM_PID_NONE; pid++) {
+				const struct sim_drt_entry *e = &s->drt[d][pid];
+				uint8_t ports[SIM_RGT_PORTS];
+				int k = entry_ports(s, d, e, ports);
+
+				if (e->type != SIM_DRT_RGT || k < 2)
+					continue;
+				for (int j = 0; j < k; j++) {
+					if (port_linked(find_port(s, ports[j])))
+						continue;
+					n = broken(n, why, len, "Egress Port "
+						   "%u of entry %u of RGT %u of "
+						   "switch %d, for %03xh, is no "
+						   "link", ports[j], e->target,
+						   s->drt_rgt[d], i, pid);
+					break;
+				}
+			}
+		}
+	}
 	/* one PID for two of the FM's: once, however many pairs there are */
 	if (pid_duplicates(sim, &a, &b))
 		n = broken(n, why, len, "the PID %03xh is that of %s and of %s",

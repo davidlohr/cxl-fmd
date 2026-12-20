@@ -720,6 +720,12 @@ struct fmd_pid_try {
 };
 
 /*
+ * "Egress Port[0]" to "Egress Port[7]" of an entry of a Routing Group
+ * Table (CXL r4.0 Table 7-137): the most ports a Routing Group has
+ */
+#define FMD_RGT_PORTS 8
+
+/*
  * An entry of the DPID Routing Tables of a switch that is not what cxl-fmd
  * would write, and is kept: the PID, and the port every DRT of the switch
  * has it out. See fmd_pbr_sync().
@@ -727,6 +733,12 @@ struct fmd_pid_try {
 struct fmd_drt_kept {
 	uint16_t pid;
 	uint8_t port;
+	/*
+	 * an RGT index: the ngroup ports of the Routing Group Table entry
+	 * it names, port first (0: a physical port, Table 7-133)
+	 */
+	uint8_t ngroup;
+	uint8_t group[FMD_RGT_PORTS];
 };
 
 /*
@@ -738,7 +750,25 @@ struct fmd_drt_kept {
 struct fmd_drt_wrote {
 	uint16_t pid;
 	uint8_t drt;
-	uint8_t port;
+	uint8_t port;		/* or the RGT entry, if rgt */
+	bool rgt;
+};
+
+/*
+ * An entry of a Routing Group Table of a switch that cxl-fmd has the DRT
+ * entries of a Routing Group name (fmd_pbr_sync()): the RGT, the entry,
+ * and the n valid ports it has, as last read or written. One of those
+ * whose ISL goes down is taken out of it before any route is written
+ * round the link.
+ */
+struct fmd_rgt_had {
+	uint8_t rgt;		/* RGT Index */
+	uint8_t index;		/* the entry */
+	uint8_t n;
+	uint8_t port[FMD_RGT_PORTS];
+	uint8_t highest;	/* 8h: Highest Valid and Primary Entry */
+	uint8_t routing;	/* 9h: Dynamic Routing Mode, Mix Setting */
+	bool wrote;		/* cxl-fmd wrote it: never kept as another's */
 };
 
 /*
@@ -1004,6 +1034,16 @@ struct fmd_switch {
 		int ndrt_kept;
 		struct fmd_drt_wrote *drt_wrote;
 		int ndrt_wrote;
+		/*
+		 * Its Routing Group Tables (fmd_pbr_sync()): the entries the
+		 * Routing Groups of its routes have (allocated); and whether
+		 * they are not used, as one of them could not be read or
+		 * written as the switch said it could (rgt_off): its routes
+		 * are then each out one port, until it is read again
+		 */
+		struct fmd_rgt_had *rgt_had;
+		int nrgt_had;
+		bool rgt_off;
 		/*
 		 * What fmd_pbr_switch_read() read last, of a switch whose
 		 * primary FM is this one; none of it otherwise. (Of such a
@@ -3272,6 +3312,18 @@ int fmd_journal_pbr_drt(struct fmd_ctx *ctx, const char *id,
 			const struct cxlmi_cmd_fmapi_drt_entry *entries,
 			const struct cxlmi_cmd_fmapi_drt_entry *replaced);
 /*
+ * Set RGT (570Bh) of @sw, about to be sent along the switch's path: entry
+ * @index of its Routing Group Table @rgt becomes @entry, and was
+ * @replaced as last read (Table 7-137). It ends FMD_DRT_DONE if the switch
+ * returned Success, FMD_DRT_FAILED if it returned anything else, and
+ * FMD_DRT_UNKNOWN if no response was read: the entry is read again before
+ * anything more is made of it (fmd_pbr_sync()).
+ */
+int fmd_journal_pbr_rgt(struct fmd_ctx *ctx, const char *id,
+			const struct fmd_switch *sw, uint8_t rgt, uint8_t index,
+			const struct cxlmi_cmd_fmapi_rgt_entry *entry,
+			const struct cxlmi_cmd_fmapi_rgt_entry *replaced);
+/*
  * Configure PID Assignment (5704h) of @sw, about to be sent along the
  * switch's path: an Assign PID of the @n entries of @list, each to a target
  * that has no PID. It ends on what Get PID Target List (5703h), read after
@@ -3867,6 +3919,27 @@ void fmd_pbr_isl_down(struct fmd_ctx *ctx, struct fmd_switch *sw);
  * something of that is left, and the next such pass goes on with the
  * switch after the last (pbr.drt_cursor).
  *
+ * A route out a Routing Group (fmd_pbr_rgt_usable(), see
+ * fmd_route_compute()) is an RGT index (Entry Type 10b, Table 7-133) in
+ * every DRT, naming one entry of each RGT the DRTs are associated with
+ * (Get DRT, Associated RGT Index): the first the DRTs name for the PIDs of
+ * that group and no other, or else the first no entry read names. Those
+ * RGTs are read from entry 0 as far as that takes (Get RGT, 570Ah: no
+ * command says how many entries an RGT has). An entry with the ports of
+ * the group, in any order, is left (adopted); another is written (Set
+ * RGT, 570Bh, with its record: fmd_journal_pbr_rgt()) before the Set DRT
+ * that names it, every port primary, in the first of the architected
+ * modes the switch supports (Table 7-114, Bh). A DRT
+ * entry that names an RGT entry is kept as above if its ports are links
+ * both ends agree on, unless they are some of those of the group, or
+ * cxl-fmd wrote that RGT entry (pbr.rgt_had). A switch that answers Get RGT
+ * or Set RGT Unsupported or Invalid Input, or whose DRT is associated with
+ * an RGT it does not list, has pbr.rgt_off: its routes are each out one
+ * port from the next pass on. Before anything is written in a pass, an RGT
+ * entry of pbr.rgt_had that has a port that is down, and another that is
+ * up, is written without it (CXL r4.0 Section 7.7.11.4.1: "clear any
+ * affected multi-path in a switch's RGT").
+ *
  * A pass spends FMD_PBR_PASS_BUDGET at the most (see there), and the next
  * one goes on with the port after the last this one looked at, around to
  * the first. Returns how many switches it added.
@@ -3895,11 +3968,24 @@ bool fmd_pbr_path_answers(struct fmd_ctx *ctx, struct fmd_switch *sw);
 /*
  * Get DRT (5708h, CXL r4.0 Tables 7-131 to 7-133) of @sw, along its path:
  * the @n entries from @start of its DPID Routing Table @drt, into @entries,
- * in as many commands as the switch's Message Payload limit asks for.
+ * in as many commands as the switch's Message Payload limit asks for, and
+ * its Associated RGT Index ("Index of RGT used by this DRT") into @rgt if
+ * that is not NULL.
  * Returns what libcxlmi returned of the first that failed, 0 if none did.
  */
 int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
-		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries);
+		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries,
+		    uint8_t *rgt);
+
+/*
+ * Get RGT (570Ah, CXL r4.0 Tables 7-135 to 7-137) of @sw, along its path:
+ * the @n entries from @start of its Routing Group Table @rgt, into
+ * @entries, in as many commands as the switch's Message Payload limit asks
+ * for. Returns what libcxlmi returned of the first that failed, 0 if none
+ * did.
+ */
+int fmd_pbr_rgt_get(struct fmd_switch *sw, uint8_t rgt, uint16_t start,
+		    unsigned int n, struct cxlmi_cmd_fmapi_rgt_entry *entries);
 
 /*
  * Whether @sw, a switch of the topology, is still where its path leads:
@@ -4047,6 +4133,17 @@ struct fmd_pid_route {
 	const struct fmd_switch *sw;
 	uint16_t pid;		/* the DPID */
 	uint8_t port;		/* physical port number of the egress port */
+	/*
+	 * A Routing Group, if ngroup is not 0: the switch sends the message
+	 * out any of the ngroup (2 to FMD_RGT_PORTS) ports of group, of
+	 * which group[0] is port. "DRT entries that contain an RGT index
+	 * are required when multiple egress ports need to be specified for
+	 * use with dynamic routing", and "Cases that require static routing
+	 * must always use the first list entry" (Section 7.7.6.3): port is
+	 * the one a message that is routed statically goes out by.
+	 */
+	uint8_t ngroup;
+	uint8_t group[FMD_RGT_PORTS];
 };
 
 /*
@@ -4085,6 +4182,14 @@ struct fmd_route_set {
  */
 int fmd_route_put(struct fmd_route_set *set, const struct fmd_switch *sw,
 		  uint16_t pid, uint8_t port);
+/*
+ * The route of @sw for @pid is out the @n ports of @ports, a Routing
+ * Group with @ports[0] first (n 1: out that port alone): added, or
+ * changed if there is one. Returns 0, -ENOMEM, or -EINVAL for @n 0 or
+ * over FMD_RGT_PORTS.
+ */
+int fmd_route_put_group(struct fmd_route_set *set, const struct fmd_switch *sw,
+			uint16_t pid, const uint8_t *ports, int n);
 /* The route of @sw for @pid, NULL if there is none */
 const struct fmd_pid_route *fmd_route_find(const struct fmd_route_set *set,
 				       const struct fmd_switch *sw,
@@ -4137,6 +4242,17 @@ void fmd_route_set_free(struct fmd_route_set *set);
  * conflicts. The Fabric Ports of one switch may share a PID ("A fabric
  * port may be assigned one PID that can be shared among multiple fabric
  * ports", Section 7.7.13.4).
+ *
+ * Policy tree+parallel: a switch whose Routing Group Tables cxl-fmd uses
+ * (fmd_pbr_rgt_usable()) sends a message to the PID of another switch, of
+ * an edge port of another, or of the FM, which the tree has it send to a
+ * switch N over a link, out a Routing Group (struct fmd_pid_route): that
+ * port first, then each other port of it that is a link to N, by number,
+ * FMD_RGT_PORTS at the most. Links between the same two switches go the
+ * same way, so the routes, and the forwarding dependencies of each, follow
+ * the tree as they did. A PID of Fabric Ports is not routed so: a message
+ * to it has to come in by a port that has it, and one of a vDSP/vUSP
+ * binding "always uses static routing" anyway (Section 7.7.6.4).
  */
 int fmd_route_compute(struct fmd_topology *topo, uint16_t fm_pid,
 		      struct fmd_route_set *set);
@@ -4204,9 +4320,11 @@ struct fmd_route_result {
  * route the fabric by. The switches, links, trees and PIDs are taken as
  * fmd_route_compute() takes them, and a route of any other switch is not
  * looked at. Returns 0 if it is, a negative errno (-ENOMEM, or -EINVAL for
- * a set that has two different routes of one switch for one PID, or one for
- * FFFh), or the first fault found, which is also in @res (may be NULL) with
- * where:
+ * a set that has two different routes of one switch for one PID, one for
+ * FFFh, or a Routing Group whose first port is not the route's port or
+ * that has more than FMD_RGT_PORTS), or the first fault found, which is
+ * also in @res (may be NULL) with where. A route out a Routing Group is
+ * taken for each of its ports, as the switch may send a message out any:
  *
  *  - no switch sends a PID of its Fabric Ports out one of the ports that
  *    have it (FMD_ROUTE_FPORT);
@@ -4229,6 +4347,16 @@ struct fmd_route_result {
 int fmd_route_check(struct fmd_topology *topo, uint16_t fm_pid,
 		    const struct fmd_route_set *set,
 		    struct fmd_route_result *res);
+
+/*
+ * Whether the routes of @sw go out Routing Groups where they can
+ * (fmd_route_compute()): its primary FM is this one, the CEL it gave lists
+ * Get RGT (570Ah) and Set RGT (570Bh), Identify PBR Switch counts RGTs
+ * and says that a dynamic routing mode of Table 7-87 is supported, Get
+ * Table Descriptors lists an RGT a Set RGT can name, and none of them was
+ * found not to be what the switch said it is (pbr.rgt_off).
+ */
+bool fmd_pbr_rgt_usable(const struct fmd_switch *sw);
 
 /*
  * A switch cxl-fmd only observes: a PBR switch whose primary FM it is not,
