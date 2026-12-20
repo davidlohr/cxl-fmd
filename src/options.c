@@ -686,5 +686,12 @@ int fmd_opts_parse(struct fmd_opts *o, int argc, char **argv)
 				return -1;
 		}
 	}
+	/* no operand is taken: one left over is not ignored */
+	if (optind < argc) {
+		fprintf(stderr, "cxl-fmd: unexpected argument: %s\n",
+			argv[optind]);
+		print_usage(argv[0]);
+		return -1;
+	}
 	return fmd_opts_finish(o);
 }

@@ -799,7 +799,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_manpage.py` | The man page against `--help`, the settings of the configuration file in its CONFIGURATION FILE section, and the README's table of options against `--help` | 7 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
 | `test_journal.py` | The operation journal: a bind under way served again under its Task Id after a restart, one daemon per state directory, a journal of another version refused | 5 |
-| `test_config_file.py` | The configuration file: its port served, the command line overriding it, every setting taken and the set of settings that of `--help`, unknown keys, command-line-only keys, wrong types, values out of range refused with the command line's message, the two ends of the `--event-poll` range taken and a value past it, or past a long, named, syntax errors and duplicate keys placed, a file `--config` names that is not there, a default one that need not be, files others can write, of another owner or that are not regular refused, an unknown option reported once, the last `--config` the one read, the transports of the command line replacing the file's, the checks across options on the two together, `--pbr-manage`, `lock-file` and `state-dir` of the file used, relative paths refused, `--help` not reading it, `--check` reporting it, and `docs/cxl-fmd.conf.example` naming every setting and valid | 111 |
+| `test_config_file.py` | The configuration file: its port served, the command line overriding it, every setting taken and the set of settings that of `--help`, unknown keys, command-line-only keys, wrong types, values out of range refused with the command line's message, the two ends of the `--event-poll` range taken and a value past it, or past a long, named, syntax errors and duplicate keys placed, a file `--config` names that is not there, a default one that need not be, files others can write, of another owner or that are not regular refused, an unknown option reported once, an argument that is no option refused, the last `--config` the one read, the transports of the command line replacing the file's, the checks across options on the two together, `--pbr-manage`, `lock-file` and `state-dir` of the file used, relative paths refused, `--help` not reading it, `--check` reporting it, and `docs/cxl-fmd.conf.example` naming every setting and valid | 115 |
 | `test_pbr_options.py` | `--pbr-manage`, `--fm-pid`, `--pbr-pids` and `--no-pbr`: the values refused, `--check` managing nothing, and the FM UUID drawn once, kept across restarts, and a malformed one refusing the start | 83 |
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
@@ -815,7 +815,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1398** |
+| **Total** | | **1402** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

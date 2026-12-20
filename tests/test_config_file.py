@@ -403,6 +403,22 @@ def test_an_unknown_option_is_reported_once(cxl_fmd_executable, tmp_path):
     assert proc.stderr.count("invalid option") == 1, proc.stderr
 
 
+@pytest.mark.parametrize("args", [["foo"], ["foo", "-c"], ["--", "extra"],
+                                  ["-C", "CONF", "--", "extra"]])
+def test_an_argument_that_is_no_option_is_refused(cxl_fmd_executable,
+                                                  tmp_path, args):
+    """cxl-fmd takes no operand: one left over is an error, not ignored"""
+    conf = write(tmp_path / "c.conf", {"port": 8080})
+    args = [str(conf) if a == "CONF" else a for a in args]
+    proc = run(cxl_fmd_executable, "-M", MOCK, "-c", *args)
+    assert proc.returncode == 1, proc
+    stray = args[-1] if args[-1] != "-c" else args[0]
+    assert f"cxl-fmd: unexpected argument: {stray}\n" in proc.stderr, \
+        proc.stderr
+    assert proc.stdout.startswith("Usage: "), proc.stdout
+    assert "Discovered" not in proc.stdout + proc.stderr, proc
+
+
 @pytest.mark.parametrize("what", ["directory", "fifo", "dev-null"])
 def test_a_file_that_is_not_regular_is_refused(cxl_fmd_executable, tmp_path,
                                                what):
