@@ -2,188 +2,58 @@
 /*
  * MCTP Event Notification (CXL r4.0 Section 8.2.10.2.8) receive path.
  *
- * Devices send Event Notification requests to the EID that enabled them with
- * Set MCTP Event Interrupt Policy. AF_MCTP only delivers inbound requests to a
- * socket bound to the message type, so the daemon binds one listener for MCTP
- * message type 08h, the CXL CCI type a memory device is opened with, and one
- * for type 07h (CXL FM-API), the type a switch CCI is opened with.
+ * A component sends its Event Notifications to the requester of its last Set
+ * MCTP Event Interrupt Policy (Section 8.2.10.2.7). libcxlmi listens for them
+ * on each endpoint cxl-fmd has asked (cxlmi_notify_enable(), from
+ * fmd_event_interrupts_enable()), with a socket bound to that endpoint alone,
+ * acknowledges each, and hands it to fmd_on_notification() from
+ * cxlmi_notify_process(), which the main loop calls when the endpoint's fd
+ * is readable.
  */
 
 #include <errno.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <sys/socket.h>
-#include <linux/mctp.h>
 
 #include "cxl-fmd.h"
 
-#define MCTP_TYPE_CXL_FMAPI	0x7
-#define MCTP_TYPE_CXL_CCI	0x8
+/* Event Notification, Table 8-215 */
+#define CCI_OPCODE_EVENT_NOTIFICATION	0x0106
 
-#define CCI_CATEGORY_REQ	0
-#define CCI_CATEGORY_RSP	1
-#define CCI_CMDSET_EVENTS	0x01
-#define CCI_CMD_EVENT_NOTIFY	0x06
-
-static int bind_listener(struct fmd_ctx *ctx, uint8_t type)
+void fmd_on_notification(struct cxlmi_endpoint *ep,
+			 const struct cxlmi_notification *n, void *userdata)
 {
-	struct sockaddr_mctp addr = {
-		.smctp_family = AF_MCTP,
-		.smctp_network = MCTP_NET_ANY,
-		.smctp_addr.s_addr = MCTP_ADDR_ANY,
-		.smctp_type = type,
-		.smctp_tag = MCTP_TAG_OWNER,
-	};
-	int sd;
+	/* a field that ends beyond @n->size is not there */
+	if (n->size < offsetof(struct cxlmi_notification, events) +
+		      sizeof(n->events) ||
+	    n->opcode != CCI_OPCODE_EVENT_NOTIFICATION)
+		return;
 
-	sd = socket(AF_MCTP, SOCK_DGRAM, 0);
-	if (sd < 0) {
-		fmd_dbg(ctx, "AF_MCTP socket: %s", strerror(errno));
-		return -errno;
-	}
-
-	if (bind(sd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		int rc = -errno;
-
-		if (rc == -EADDRINUSE)
-			fmd_warn(ctx, "MCTP type 0x%02x already bound by another process; "
-				 "event notifications disabled", type);
-		else
-			fmd_warn(ctx, "bind MCTP type 0x%02x: %s", type, strerror(-rc));
-		close(sd);
-		return rc;
-	}
-
-	return sd;
-}
-
-int fmd_events_init(struct fmd_ctx *ctx)
-{
-	ctx->notify_sd[0] = bind_listener(ctx, MCTP_TYPE_CXL_CCI);
-	ctx->notify_sd[1] = bind_listener(ctx, MCTP_TYPE_CXL_FMAPI);
-
-	if (ctx->notify_sd[0] < 0 && ctx->notify_sd[1] < 0)
-		return -1;
-
-	fmd_info(ctx, "Listening for MCTP event notifications");
-	return 0;
-}
-
-void fmd_events_cleanup(struct fmd_ctx *ctx)
-{
-	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
-		if (ctx->notify_sd[i] >= 0)
-			close(ctx->notify_sd[i]);
-		ctx->notify_sd[i] = -1;
-	}
+	fmd_events_route(userdata, ep, n->events);
 }
 
 /*
- * The address an acknowledgement of a request from @from goes to. A request
- * is received with MCTP_TAG_OWNER set in smctp_tag, its Tag Owner bit, and
- * the kernel sends a message addressed with it set as a new request, with a
- * tag of its own; with it clear, as a response with the tag given: sockets
- * "may only respond (with TO=0) to requests they have received" (Linux
- * Documentation/networking/mctp.rst). The device's tag is kept.
+ * An Event Notification says only which logs have records; the endpoint it
+ * came on says who sent it: the logs read are those of the component on
+ * that endpoint. One whose endpoint has no component whose logs are read
+ * has every log read, as all of them are when the timer is due. One whose
+ * component was read and failed does not: the others did not send it.
  */
-void fmd_events_ack_addr(const struct sockaddr_mctp *from, struct sockaddr_mctp *to)
-{
-	*to = *from;
-	to->smctp_tag = from->smctp_tag & MCTP_TAG_MASK;
-}
-
-static void handle_notification(struct fmd_ctx *ctx, int sd)
-{
-	uint8_t buf[sizeof(struct cxlmi_cci_msg) +
-		    sizeof(struct cxlmi_cmd_event_notification_req)];
-	struct cxlmi_cci_msg *msg = (struct cxlmi_cci_msg *)buf;
-	struct cxlmi_cmd_event_notification_req *pl;
-	struct sockaddr_mctp from, to;
-	socklen_t fromlen = sizeof(from);
-	struct cxlmi_cci_msg rsp;
-	uint16_t events;
-	ssize_t len;
-
-	len = recvfrom(sd, buf, sizeof(buf), MSG_TRUNC,
-		       (struct sockaddr *)&from, &fromlen);
-	if (len < (ssize_t)sizeof(*msg))
-		return;
-
-	if (msg->category != CCI_CATEGORY_REQ ||
-	    msg->command_set != CCI_CMDSET_EVENTS ||
-	    msg->command != CCI_CMD_EVENT_NOTIFY) {
-		fmd_dbg(ctx, "ignoring unsolicited CCI message %02x%02x from EID %u",
-			msg->command_set, msg->command, from.smctp_addr.s_addr);
-		return;
-	}
-
-	/*
-	 * "The recipient of this message may optionally acknowledge a
-	 * notification by returning a response" (Section 8.2.10.2.8), and
-	 * Section 8.2.10.2.7 speaks of "the retransmission of Event
-	 * Notification requests that have not been acknowledged": acknowledge
-	 * it, as a response to that request.
-	 */
-	rsp = (struct cxlmi_cci_msg) {
-		.category = CCI_CATEGORY_RSP,
-		.tag = msg->tag,
-		.command = msg->command,
-		.command_set = msg->command_set,
-	};
-	fmd_events_ack_addr(&from, &to);
-	if (sendto(sd, &rsp, sizeof(rsp), 0, (struct sockaddr *)&to,
-		   sizeof(to)) < 0)
-		fmd_warn(ctx, "event notification ack: %s", strerror(errno));
-
-	if (len < (ssize_t)sizeof(buf))
-		return;
-
-	pl = (struct cxlmi_cmd_event_notification_req *)msg->payload;
-	memcpy(&events, &pl->event, sizeof(events));
-	events = le16toh(events);
-
-	fmd_events_route(ctx, from.smctp_network, from.smctp_addr.s_addr, events);
-}
-
-/*
- * The endpoint at @net:@eid, if cxl-fmd has one there. One opened on
- * MCTP_NET_ANY reports network 0, and its messages come from whichever
- * network the kernel chose: 0 matches any.
- */
-static struct cxlmi_endpoint *endpoint_at(struct fmd_ctx *ctx, unsigned int net,
-					  uint8_t eid)
-{
-	struct cxlmi_endpoint *ep;
-
-	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
-		unsigned int n;
-		uint8_t e;
-
-		if (cxlmi_endpoint_get_mctp_addr(ep, &n, &e) == 0 &&
-		    (n == net || n == MCTP_NET_ANY) && e == eid)
-			return ep;
-	}
-	return NULL;
-}
-
-/*
- * An Event Notification carries nothing that names its sender but the
- * MCTP address it came from: the logs read are those of the component on
- * that endpoint. A notification from an address that is no endpoint of
- * cxl-fmd's, or from one with no component whose logs are read, has every
- * log read, as all of them are when the timer is due. One whose component
- * was read and failed does not: the others did not send it.
- */
-void fmd_events_route(struct fmd_ctx *ctx, unsigned int net, uint8_t eid,
+void fmd_events_route(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		      uint16_t events)
 {
-	struct cxlmi_endpoint *ep = endpoint_at(ctx, net, eid);
+	unsigned int net = 0;
+	uint8_t eid = 0;
 	int read = 0;
 
-	fmd_dbg(ctx, "event notification from network %u EID %u: logs 0x%04x%s",
-		net, eid, events, ep ? "" : ", from no endpoint of ours");
+	if (ep && cxlmi_endpoint_get_mctp_addr(ep, &net, &eid) == 0)
+		fmd_dbg(ctx, "event notification from network %u EID %u: logs "
+			"0x%04x", net, eid, events);
+	else
+		fmd_dbg(ctx, "event notification: logs 0x%04x", events);
 
 	if (events & CXLMI_EVENT_NOTIFY_DCD) {
 		read = ep ? fmd_dcd_poll_events_ep(ctx, ep) : 0;
@@ -263,11 +133,56 @@ static void rescan_if_due(struct fmd_ctx *ctx, int64_t now)
 	ctx->next_rescan_ms = fmd_mono_ms() + interval;
 }
 
+/*
+ * The fds of the endpoints libcxlmi listens to, in ctx->notify_fds, and the
+ * endpoints in ctx->notify_eps: made again on every call, after a re-scan,
+ * which is where an endpoint is opened or closed. Return how many.
+ */
+static size_t notify_fds(struct fmd_ctx *ctx)
+{
+	struct cxlmi_endpoint *ep;
+	size_t n = 0;
+
+	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
+		int fd = cxlmi_notify_get_fd(ep);
+
+		if (fd < 0)
+			continue;
+		if (n == ctx->notify_cap) {
+			size_t cap = ctx->notify_cap ? 2 * ctx->notify_cap : 8;
+			struct pollfd *fds;
+			struct cxlmi_endpoint **eps;
+
+			fds = realloc(ctx->notify_fds, cap * sizeof(*fds));
+			if (!fds)
+				break;
+			ctx->notify_fds = fds;
+			eps = realloc(ctx->notify_eps, cap * sizeof(*eps));
+			if (!eps)
+				break;
+			ctx->notify_eps = eps;
+			ctx->notify_cap = cap;
+		}
+		ctx->notify_fds[n] = (struct pollfd) { .fd = fd, .events = POLLIN };
+		ctx->notify_eps[n++] = ep;
+	}
+	return n;
+}
+
+void fmd_events_free(struct fmd_ctx *ctx)
+{
+	free(ctx->notify_fds);
+	free(ctx->notify_eps);
+	ctx->notify_fds = NULL;
+	ctx->notify_eps = NULL;
+	ctx->notify_cap = 0;
+}
+
 int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 {
-	struct pollfd fds[2];
 	int64_t now = fmd_mono_ms();
-	int n = 0, rc;
+	size_t n;
+	int rc;
 
 	poll_dc_events_if_due(ctx, now);
 	rescan_if_due(ctx, now);
@@ -279,26 +194,27 @@ int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 	if (timeout_ms < 0)
 		timeout_ms = 0;
 
-	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
-		if (ctx->notify_sd[i] < 0)
-			continue;
-		fds[n].fd = ctx->notify_sd[i];
-		fds[n].events = POLLIN;
-		n++;
-	}
-
+	n = ctx->cxlmi ? notify_fds(ctx) : 0;
 	if (n == 0) {
 		usleep(timeout_ms * 1000);
 		return 0;
 	}
 
-	rc = poll(fds, n, timeout_ms);
+	rc = poll(ctx->notify_fds, n, timeout_ms);
 	if (rc <= 0)
 		return rc < 0 && errno != EINTR ? -errno : 0;
 
-	for (int i = 0; i < n; i++) {
-		if (fds[i].revents & POLLIN)
-			handle_notification(ctx, fds[i].fd);
+	/*
+	 * Not under fabric_lock: the reads a notification starts take it
+	 * themselves (fmd_dcd_poll_events_ep(), fmd_switch_events_poll_ep()).
+	 * Endpoints are enabled on this thread only (discovery and re-scans),
+	 * so no enable runs while one of them is processed.
+	 */
+	for (size_t i = 0; i < n; i++) {
+		if (!(ctx->notify_fds[i].revents & POLLIN))
+			continue;
+		if (cxlmi_notify_process(ctx->notify_eps[i], ctx) < 0)
+			fmd_dbg(ctx, "event notifications: %s", strerror(errno));
 	}
 
 	return 0;

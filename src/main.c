@@ -163,7 +163,6 @@ struct fmd_ctx *fmd_ctx_new(void)
 	ctx->config.pid_last = FMD_PBR_PID_LAST;
 	ctx->config.pbr_probe = true;
 	ctx->log_level = FMD_LOG_INFO;
-	ctx->notify_sd[0] = ctx->notify_sd[1] = -1;
 	pthread_mutex_init(&ctx->dcd_lock, NULL);
 	pthread_rwlockattr_init(&attr);
 	pthread_rwlockattr_setkind_np(&attr,
@@ -194,7 +193,7 @@ void fmd_ctx_free(struct fmd_ctx *ctx)
 		return;
 
 	fmd_redfish_stop(ctx);
-	fmd_events_cleanup(ctx);
+	fmd_events_free(ctx);
 
 	/* what is under way is not ended: the next start looks at it */
 	fmd_tasks_free(ctx);
@@ -401,13 +400,13 @@ int main(int argc, char *argv[])
 	 */
 	fmd_journal_recover(ctx);
 
-	if (!mock_path && opts.mctp)
-		fmd_events_init(ctx);
-
 	/*
-	 * Read the event logs once now: a log that already has records when
-	 * notifications are enabled sends none until it has been emptied, and
-	 * the timer, if there is one, is not due for an interval.
+	 * Read the event logs once now, after discovery has asked for the
+	 * notifications and libcxlmi listens for them: only events after Set
+	 * MCTP Event Interrupt Policy are notified, a log that already has
+	 * records sends none until it has been emptied, and the timer, if
+	 * there is one, is not due for an interval. A notification that came
+	 * meanwhile waits for the main loop, and only has a log read again.
 	 */
 	if (!mock_path) {
 		fmd_dcd_poll_events(ctx);

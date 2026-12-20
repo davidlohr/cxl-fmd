@@ -42,7 +42,6 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <microhttpd.h>
-#include <linux/mctp.h>
 
 #include <libcxlmi.h>
 #include <cxlmi/test.h>
@@ -5406,8 +5405,9 @@ static void test_switch_events(void)
 	struct fmd_fabric *root = ctx->topology.root;
 	uint8_t ports[4 + 16] = { 0 }, pl[8] = { 0 }, set = 0, cmd = 0;
 	size_t size = sizeof(pl);
-	int before = failures, nports, rc;
+	int before = failures, nports, rc, fd;
 	char sw_id[FMD_MAX_ID_LEN], id[FMD_MAX_ID_LEN + 16], cid[FMD_CONN_ID_LEN];
+	unsigned int sent;
 	struct fmd_bind_key key;
 	struct fmd_switch *sw;
 	struct fmd_task *task;
@@ -5444,12 +5444,22 @@ static void test_switch_events(void)
 	CHECK(last_policy_set(ep) == 0x800f,
 	      "a switch policy already set: %04x set", last_policy_set(ep));
 
-	/* a Set reported as failed is read back */
+	/*
+	 * libcxlmi listens to the switch; a Set that fails again leaves it
+	 * listening as it was, and is not read back: libcxlmi takes Set's
+	 * output payload.
+	 */
+	fd = cxlmi_notify_get_fd(ep);
+	CHECK(fd >= 0, "no listener for the switch's notifications");
+	sent = commands_sent(ep);
 	answer(ep, 0x0104, (uint8_t[2]){ 0x00, 0x00 }, 2);
 	answer_rc(ep, 0x0105, CXLMI_RET_INTERNAL);
-	answer(ep, 0x0104, (uint8_t[2]){ 0x0f, 0x80 }, 2);
 	fmd_switch_events_enable(ctx, sw);
-	CHECK(last_opcode(ep) == 0x0104, "the switch policy was not read back");
+	CHECK(commands_sent(ep) - sent == 2 && last_opcode(ep) == 0x0105 &&
+	      cxlmi_notify_get_fd(ep) == fd,
+	      "a Set that failed: %u commands, the last %04xh, fd %d (was %d)",
+	      commands_sent(ep) - sent, last_opcode(ep),
+	      cxlmi_notify_get_fd(ep), fd);
 
 	/*
 	 * A Physical Switch Event Record (Table 7-79) for port 4, in the
@@ -6296,6 +6306,7 @@ static void test_device_notifications(void)
 	char id[FMD_MAX_ID_LEN + 16], sw_id[FMD_MAX_ID_LEN];
 	struct fmd_component *sld, *dcd, *mld;
 	unsigned int sent;
+	int fd;
 
 	answer_identify(sld_ep, 0xe5, 0x03);
 	answer_memdev_identify(sld_ep, 64, 64, 0);
@@ -6323,6 +6334,14 @@ static void test_device_notifications(void)
 	if (!sld || !dcd || !mld)
 		goto out;
 
+	/* a first Set that fails: libcxlmi does not listen to the device */
+	answer(sld_ep, 0x0104, (uint8_t[2]){ 0x00, 0x00 }, 2);
+	answer_rc(sld_ep, 0x0105, CXLMI_RET_INTERNAL);
+	fmd_device_events_enable(ctx, sld);
+	CHECK(last_opcode(sld_ep) == 0x0105 && cxlmi_notify_get_fd(sld_ep) < 0,
+	      "a first Set that failed: the last command %04xh, fd %d",
+	      last_opcode(sld_ep), cxlmi_notify_get_fd(sld_ep));
+
 	/* Bit[15] already set stays; reserved Bit[5] is cleared */
 	answer(sld_ep, 0x0104, (uint8_t[2]){ 0x20, 0x80 }, 2);
 	answer_rc(sld_ep, 0x0105, CXLMI_RET_SUCCESS);
@@ -6349,14 +6368,24 @@ static void test_device_notifications(void)
 	      last_policy_set(dcd_ep));
 
 	/*
-	 * A Set reported as failed, the policy read back set: a libcxlmi
-	 * that does not take Set's response payload says that.
+	 * libcxlmi listens to each; a Set that fails again leaves the
+	 * listener as it was, and is not read back: libcxlmi takes Set's
+	 * output payload.
 	 */
+	fd = cxlmi_notify_get_fd(sld_ep);
+	CHECK(fd >= 0 && cxlmi_notify_get_fd(dcd_ep) >= 0,
+	      "no listener for the notifications: SLD %d, DCD %d", fd,
+	      cxlmi_notify_get_fd(dcd_ep));
+	sent = commands_sent(sld_ep);
 	answer(sld_ep, 0x0104, (uint8_t[2]){ 0x00, 0x00 }, 2);
 	answer_rc(sld_ep, 0x0105, CXLMI_RET_INTERNAL);
-	answer(sld_ep, 0x0104, (uint8_t[2]){ 0x0f, 0x00 }, 2);
 	fmd_device_events_enable(ctx, sld);
-	CHECK(last_opcode(sld_ep) == 0x0104, "the policy was not read back");
+	CHECK(commands_sent(sld_ep) - sent == 2 &&
+	      last_opcode(sld_ep) == 0x0105 &&
+	      cxlmi_notify_get_fd(sld_ep) == fd,
+	      "a Set that failed: %u commands, the last %04xh, fd %d (was %d)",
+	      commands_sent(sld_ep) - sent, last_opcode(sld_ep),
+	      cxlmi_notify_get_fd(sld_ep), fd);
 
 	/* an MLD behind a switch has no way to notify the FM: not asked */
 	sent = commands_sent(sw_ep);
@@ -8868,15 +8897,15 @@ next:
 
 /*
  * An Event Notification says only which logs have records; who sent it is
- * the MCTP address it came from. The logs read are those of the component
- * on that endpoint, and every component's for an address that is none of
- * cxl-fmd's endpoints.
+ * the endpoint it came on. The logs read are those of the component on that
+ * endpoint, and every component's for an endpoint with none.
  */
 static void test_notification_route(void)
 {
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *sw = new_switch(ctx, 0x5013);
 	struct cxlmi_endpoint *sld = new_device(ctx), *dcd = new_device(ctx);
+	struct cxlmi_endpoint *other;
 	uint8_t info[0x54] = { 0 };
 	unsigned int s0, d0, c0;
 	int before = failures;
@@ -8893,10 +8922,8 @@ static void test_notification_route(void)
 	put64(info + 0x14, 1ULL << 28);
 	answer(dcd, 0x5600, info, sizeof(info));
 	fmd_discover(ctx);
-
-	cxlmi_mock_set_mctp_addr(sw, 1, 10);
-	cxlmi_mock_set_mctp_addr(sld, 1, 11);
-	cxlmi_mock_set_mctp_addr(dcd, 1, 12);
+	/* opened after discovery: no component is on it */
+	other = new_device(ctx);
 
 #define SENT() do { s0 = commands_sent(sw); d0 = commands_sent(sld); \
 		     c0 = commands_sent(dcd); } while (0)
@@ -8904,14 +8931,14 @@ static void test_notification_route(void)
 
 	/* from the SLD: its logs, no one else's */
 	SENT();
-	fmd_events_route(ctx, 1, 11, 0x0001);
+	fmd_events_route(ctx, sld, 0x0001);
 	CHECK(READ(sld, d0) && !READ(sw, s0) && !READ(dcd, c0),
 	      "from the SLD: SLD %d, switch %d, DCD %d", READ(sld, d0),
 	      READ(sw, s0), READ(dcd, c0));
 
 	/* from the switch: its logs alone */
 	SENT();
-	fmd_events_route(ctx, 1, 10, 0x0002);
+	fmd_events_route(ctx, sw, 0x0002);
 	CHECK(READ(sw, s0) && !READ(sld, d0) && !READ(dcd, c0),
 	      "from the switch: switch %d, SLD %d, DCD %d", READ(sw, s0),
 	      READ(sld, d0), READ(dcd, c0));
@@ -8922,7 +8949,7 @@ static void test_notification_route(void)
 	 * again, its own included.
 	 */
 	SENT();
-	fmd_events_route(ctx, 1, 12, 0x0010);
+	fmd_events_route(ctx, dcd, 0x0010);
 	CHECK(READ(dcd, c0) && !READ(sw, s0) && !READ(sld, d0),
 	      "DC log from the DCD: DCD %d, switch %d, SLD %d", READ(dcd, c0),
 	      READ(sw, s0), READ(sld, d0));
@@ -8930,28 +8957,16 @@ static void test_notification_route(void)
 	      "%u commands to a DCD whose drain failed: it was read again",
 	      commands_sent(dcd) - c0);
 
-	/* the same address on another network is none of ours: everyone's */
+	/* from an endpoint with no component on it: everyone's */
 	SENT();
-	fmd_events_route(ctx, 2, 11, 0x0001);
+	fmd_events_route(ctx, other, 0x0001);
 	CHECK(READ(sw, s0) && READ(sld, d0) && READ(dcd, c0),
-	      "from no endpoint of ours: switch %d, SLD %d, DCD %d",
+	      "from an endpoint with no component: switch %d, SLD %d, DCD %d",
 	      READ(sw, s0), READ(sld, d0), READ(dcd, c0));
-
-	/*
-	 * An endpoint opened on MCTP_NET_ANY reports network 0, and its
-	 * notifications come from whichever network the kernel chose.
-	 */
-	cxlmi_mock_set_mctp_addr(sld, 0, 11);
-	SENT();
-	fmd_events_route(ctx, 5, 11, 0x0001);
-	CHECK(READ(sld, d0) && !READ(sw, s0) && !READ(dcd, c0),
-	      "from an endpoint on any network: SLD %d, switch %d, DCD %d",
-	      READ(sld, d0), READ(sw, s0), READ(dcd, c0));
-	cxlmi_mock_set_mctp_addr(sld, 1, 11);
 
 	/* the DC log from a device that is no DCD: every DCD's */
 	SENT();
-	fmd_events_route(ctx, 1, 11, 0x0010);
+	fmd_events_route(ctx, sld, 0x0010);
 	CHECK(READ(dcd, c0), "a DC log notification read no DC log");
 #undef SENT
 #undef READ
@@ -8961,33 +8976,283 @@ static void test_notification_route(void)
 }
 
 /*
- * An Event Notification is a request, received with its Tag Owner bit set
- * (MCTP_TAG_OWNER in smctp_tag). Its acknowledgement is a response to it:
- * to its sender, with that bit clear and the device's tag, or the kernel
- * sends a new request with a tag of its own.
+ * An Event Notification request (0106h), as a component sends it: the CCI
+ * message of Table 7-16, Message Category 0h (Request), Command Opcode
+ * 0106h at offset 3h, a Message Payload Length of 2, and the Event of
+ * Table 8-237.
  */
-static void test_notification_ack(void)
+static void notification_msg(uint8_t msg[0xe], uint8_t tag, uint16_t events)
 {
-	struct sockaddr_mctp from = {
-		.smctp_family = AF_MCTP,
-		.smctp_network = 3,
-		.smctp_addr.s_addr = 42,
-		.smctp_type = 0x08,
-		.smctp_tag = MCTP_TAG_OWNER | 5,
-	}, to;
+	memset(msg, 0, 0xe);
+	msg[0x0] = 0x0;			/* Request */
+	msg[0x1] = tag;
+	put16(msg + 0x3, 0x0106);	/* Command Opcode */
+	put16(msg + 0x5, 2);		/* Message Payload Length[15:0] */
+	put16(msg + 0xc, events);	/* Event, Table 8-237 */
+}
+
+/*
+ * A memory device asked for its notifications (Set MCTP Event Interrupt
+ * Policy, 0105h) sends them to cxl-fmd: one of its Informational log is
+ * acknowledged, and has that device's logs read, no one else's.
+ */
+static void test_notification_received(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *sw_ep = new_switch(ctx, 0x5014);
+	struct cxlmi_endpoint *sld_ep = new_device(ctx), *dcd_ep = new_device(ctx);
+	uint8_t info[0x54] = { 0 }, msg[0xe], ack[0x20];
+	unsigned int s0, d0, c0, acks = 0;
+	char id[FMD_MAX_ID_LEN + 16];
+	size_t ack_len = sizeof(ack);
+	uint8_t ack_type = 0, ack_tag = 0xff;
+	struct fmd_component *sld;
+	struct fmd_switch *sw;
+	int before = failures, rc;
+
+	answer_identify(sld_ep, 0xed, 0x03);
+	answer_memdev_identify(sld_ep, 64, 64, 0);
+	answer_identify(dcd_ep, 0xee, 0x03);
+	answer_memdev_identify(dcd_ep, 64, 64, 0);
+	info[0x00] = 1;
+	info[0x01] = 1;
+	put16(info + 0x04, 0x07);
+	put16(info + 0x08, 0x03);
+	put64(info + 0x0c, 4);
+	put64(info + 0x14, 1ULL << 28);
+	answer(dcd_ep, 0x5600, info, sizeof(info));
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xed);
+	sld = fmd_topology_find(&ctx->topology, id);
+	CHECK(sld, "no SLD %s", id);
+	if (!sld)
+		goto out;
+
+	answer(sld_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(sld_ep, 0x0105, CXLMI_RET_SUCCESS);
+	fmd_device_events_enable(ctx, sld);
+
+	/* Informational Event Log has uncleared records, MCTP tag 3 */
+	notification_msg(msg, 0x2a, CXLMI_EVENT_NOTIFY_INFO);
+	rc = cxlmi_mock_inject_request(sld_ep, 0x08, 3, msg, sizeof(msg));
+	CHECK(rc == 0, "no listener of the SLD took the notification: %d (%s)",
+	      rc, rc ? strerror(errno) : "");
+
+	s0 = commands_sent(sw_ep);
+	d0 = commands_sent(sld_ep);
+	c0 = commands_sent(dcd_ep);
+	fmd_events_poll(ctx, 0);
+	CHECK(commands_sent(sld_ep) != d0 && commands_sent(sw_ep) == s0 &&
+	      commands_sent(dcd_ep) == c0,
+	      "a notification of the SLD's: SLD %u, switch %u, DCD %u commands",
+	      commands_sent(sld_ep) - d0, commands_sent(sw_ep) - s0,
+	      commands_sent(dcd_ep) - c0);
+
+	/*
+	 * Acknowledged, as a response to it (Section 8.2.10.2.8): Message
+	 * Category 1h, the request's Message Tag and opcode, on its MCTP type
+	 */
+	cxlmi_mock_get_last_ack(sld_ep, &acks, &ack_type, &ack_tag, ack,
+				&ack_len);
+	CHECK(acks == 1 && ack_type == 0x08 && ack_tag == 3 && ack_len >= 0xc &&
+	      ack[0] == 0x1 && ack[1] == 0x2a && ack[3] == 0x06 &&
+	      ack[4] == 0x01,
+	      "%u acknowledgements, type %02xh tag %u, %zu bytes", acks,
+	      ack_type, ack_tag, ack_len);
+
+	/*
+	 * Which MCTP message type a component sends 0106h on is left to the
+	 * DMTF bindings: on an endpoint with FM-API, such as a switch's, it
+	 * is listened for on 07h (CXL FM-API) as well as on 08h, as the
+	 * listener cxl-fmd had of its own was.
+	 */
+	device_id(id, sizeof(id), 0x5014);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sw, "no switch %s", id);
+	if (!sw)
+		goto out;
+	answer(sw_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(sw_ep, 0x0105, CXLMI_RET_SUCCESS);
+	fmd_switch_events_enable(ctx, sw);
+	notification_msg(msg, 0x2b, CXLMI_EVENT_NOTIFY_WARN);
+	rc = cxlmi_mock_inject_request(sw_ep, 0x07, 5, msg, sizeof(msg));
+	CHECK(rc == 0, "no listener of the switch took a notification on "
+	      "07h: %d (%s)", rc, rc ? strerror(errno) : "");
+	s0 = commands_sent(sw_ep);
+	d0 = commands_sent(sld_ep);
+	c0 = commands_sent(dcd_ep);
+	fmd_events_poll(ctx, 0);
+	CHECK(commands_sent(sw_ep) != s0 && commands_sent(sld_ep) == d0 &&
+	      commands_sent(dcd_ep) == c0,
+	      "a notification of the switch's on 07h: switch %u, SLD %u, DCD "
+	      "%u commands", commands_sent(sw_ep) - s0,
+	      commands_sent(sld_ep) - d0, commands_sent(dcd_ep) - c0);
+	acks = 0;
+	ack_len = sizeof(ack);
+	cxlmi_mock_get_last_ack(sw_ep, &acks, &ack_type, &ack_tag, ack,
+				&ack_len);
+	CHECK(acks == 1 && ack_type == 0x07 && ack_tag == 5 && ack[1] == 0x2b,
+	      "the switch's: %u acknowledgements, type %02xh tag %u", acks,
+	      ack_type, ack_tag);
+out:
+	fmd_ctx_free(ctx);
+	report("an event notification is acknowledged, and has its sender's "
+	       "logs read", before);
+}
+
+/*
+ * The handler is given what a component sent, and must ignore an opcode
+ * it does not know (struct cxlmi_notification), and a field beyond the
+ * size the library gave: neither has a log read.
+ */
+static void test_notification_ignored(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *sw_ep = new_switch(ctx, 0x5015);
+	struct cxlmi_endpoint *sld_ep = new_device(ctx);
+	uint8_t pl[2] = { CXLMI_EVENT_NOTIFY_INFO, 0 };
+	struct cxlmi_notification n = {
+		.size = sizeof(n),
+		.opcode = 0x0107,
+		.events = CXLMI_EVENT_NOTIFY_INFO,
+		.mctp_type = 0x08,
+		.payload = pl,
+		.payload_len = sizeof(pl),
+	};
+	unsigned int s0, d0;
 	int before = failures;
 
-	memset(&to, 0xff, sizeof(to));
-	fmd_events_ack_addr(&from, &to);
-	CHECK(to.smctp_tag == 5, "acknowledged with tag %#x, not as a response "
-	      "with tag 5", to.smctp_tag);
-	CHECK(to.smctp_family == AF_MCTP && to.smctp_network == 3 &&
-	      to.smctp_addr.s_addr == 42 && to.smctp_type == 0x08,
-	      "acknowledged to network %u EID %u type %#x", to.smctp_network,
-	      to.smctp_addr.s_addr, to.smctp_type);
+	answer_identify(sld_ep, 0xef, 0x03);
+	answer_memdev_identify(sld_ep, 64, 64, 0);
+	fmd_discover(ctx);
 
-	report("event notifications acknowledged as responses", before);
+	s0 = commands_sent(sw_ep);
+	d0 = commands_sent(sld_ep);
+	fmd_on_notification(sld_ep, &n, ctx);
+	CHECK(commands_sent(sw_ep) == s0 && commands_sent(sld_ep) == d0,
+	      "a request of opcode %04xh: switch %u, SLD %u commands", n.opcode,
+	      commands_sent(sw_ep) - s0, commands_sent(sld_ep) - d0);
+
+	/* a library whose notification ends before its Event */
+	n.opcode = 0x0106;
+	n.size = offsetof(struct cxlmi_notification, events);
+	fmd_on_notification(sld_ep, &n, ctx);
+	CHECK(commands_sent(sw_ep) == s0 && commands_sent(sld_ep) == d0,
+	      "a notification of %zu bytes: switch %u, SLD %u commands", n.size,
+	      commands_sent(sw_ep) - s0, commands_sent(sld_ep) - d0);
+
+	/* and one that has it is acted on */
+	n.size = sizeof(n);
+	fmd_on_notification(sld_ep, &n, ctx);
+	CHECK(commands_sent(sld_ep) != d0, "an Event Notification read no log");
+
+	fmd_ctx_free(ctx);
+	report("a request that is no Event Notification has no log read",
+	       before);
 }
+
+#ifdef FMD_HAVE_MOCK_HANDLER
+static int discover_logged(struct fmd_ctx *ctx, char *buf, size_t len);
+
+/*
+ * Set MCTP Event Interrupt Policy fails with the errno at @priv, or
+ * EOPNOTSUPP as on a kernel before Linux 6.17
+ */
+static void enable_unsupported(struct cxlmi_endpoint *ep,
+			       const struct cxlmi_mock_req *req,
+			       struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	(void)ep;
+	if (req->command_set == 0x01 && req->command == 0x05) {
+		rsp->action = CXLMI_MOCK_LOST;
+		rsp->err = priv ? *(int *)priv : EOPNOTSUPP;
+	}
+}
+
+static unsigned int occurrences(const char *s, const char *what)
+{
+	unsigned int n = 0;
+
+	for (; (s = strstr(s, what)); s += strlen(what))
+		n++;
+	return n;
+}
+
+/*
+ * A kernel whose AF_MCTP has no connect() (before Linux 6.17) cannot
+ * listen to one endpoint: cxlmi_notify_enable() fails with EOPNOTSUPP.
+ * That is said once, and is no failure of discovery: the logs are read on
+ * the timer. There the listener fails to open and no 0105h is sent; a mock
+ * listener always opens, so here it is the 0105h that fails, with the same
+ * errno.
+ */
+static void test_notification_unsupported(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep[2] = { new_device(ctx), new_device(ctx) };
+	char log[8192];
+	int before = failures, rc;
+
+	for (int i = 0; i < 2; i++) {
+		answer_identify(ep[i], 0xf0 + i, 0x03);
+		answer_memdev_identify(ep[i], 64, 64, 0);
+		answer(ep[i], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		cxlmi_mock_set_mctp_addr(ep[i], 1, 20 + i);
+		cxlmi_mock_set_handler(ep[i], enable_unsupported, NULL);
+	}
+	rc = discover_logged(ctx, log, sizeof(log));
+	CHECK(rc == 2, "fmd_discover: %d", rc);
+	CHECK(occurrences(log, "Linux 6.17") == 1,
+	      "said %u times that the kernel has no notifications:\n%s",
+	      occurrences(log, "Linux 6.17"), log);
+	for (int i = 0; i < 2; i++)
+		CHECK(cxlmi_notify_get_fd(ep[i]) < 0,
+		      "device %d: a listener with none enabled", i);
+
+	fmd_ctx_free(ctx);
+	report("event notifications on a kernel before Linux 6.17: said once, "
+	       "and the logs read on the timer", before);
+}
+
+/*
+ * No CAP_NET_BIND_SERVICE (EACCES), and an endpoint another socket listens
+ * to already (EADDRINUSE): each is warned of once, whatever the number of
+ * endpoints, and is no failure of discovery.
+ */
+static void test_notification_denied(void)
+{
+	static int errs[] = { EACCES, EADDRINUSE };
+	static const char *said[] = { "CAP_NET_BIND_SERVICE",
+				      "another socket listens" };
+	int before = failures;
+
+	for (size_t e = 0; e < ARRAY_SIZE(errs); e++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep[2] = { new_device(ctx),
+						 new_device(ctx) };
+		char log[8192];
+		int rc;
+
+		for (int i = 0; i < 2; i++) {
+			answer_identify(ep[i], 0xf2 + i, 0x03);
+			answer_memdev_identify(ep[i], 64, 64, 0);
+			answer(ep[i], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+			cxlmi_mock_set_mctp_addr(ep[i], 1, 22 + i);
+			cxlmi_mock_set_handler(ep[i], enable_unsupported,
+					       &errs[e]);
+		}
+		rc = discover_logged(ctx, log, sizeof(log));
+		CHECK(rc == 2, "%s: fmd_discover: %d", strerror(errs[e]), rc);
+		CHECK(occurrences(log, said[e]) == 1,
+		      "%s: said %u times:\n%s", strerror(errs[e]),
+		      occurrences(log, said[e]), log);
+		fmd_ctx_free(ctx);
+	}
+	report("no notifications for want of a capability, or of a free "
+	       "endpoint: said once", before);
+}
+#endif
 
 /*
  * A Volatile chunk of an SLD with partitionable capacity moves its
@@ -40196,8 +40461,13 @@ int main(int argc, char **argv)
 	test_dc_pending_unread();
 	test_rescan_reads_new_logs();
 	test_notification_route();
+	test_notification_received();
+	test_notification_ignored();
+#ifdef FMD_HAVE_MOCK_HANDLER
+	test_notification_unsupported();
+	test_notification_denied();
+#endif
 	test_chunk_delete_partition_refused();
-	test_notification_ack();
 	test_log_ring();
 	test_mock_fabric_port();
 	test_mld_ld_info_not_read();

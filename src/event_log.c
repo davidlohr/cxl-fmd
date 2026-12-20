@@ -36,6 +36,7 @@
  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -534,13 +535,78 @@ bool fmd_device_logs_read(struct fmd_ctx *ctx, struct fmd_component *dev)
 	return fmd_first_child_type(dev, FMD_COMPONENT_LD) != NULL;
 }
 
-int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want)
+/* When the event logs are read with no notification */
+static const char *timer_said(const struct fmd_ctx *ctx)
 {
-	struct cxlmi_cmd_get_mctp_event_interrupt_policy_rsp cur = { 0 };
-	struct cxlmi_cmd_set_mctp_event_interrupt_policy_req pol = { 0 };
-	int rc;
+	return ctx->config.event_poll_sec ? "on the --event-poll timer" :
+	       "at the start and after a re-scan that finds something "
+	       "(--event-poll 0)";
+}
 
-	rc = cxlmi_cmd_get_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL, &cur);
+/*
+ * Why no notification of @ep is received, when it is one that holds for
+ * other endpoints too: said once
+ */
+static void notify_failed(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			       int err)
+{
+	unsigned int net;
+	uint8_t eid;
+
+	switch (err) {
+	case EOPNOTSUPP:
+		/* an endpoint reached over MCTP, and not through the kernel's mailbox */
+		if (ctx->notify_unsupported ||
+		    cxlmi_endpoint_get_mctp_addr(ep, &net, &eid))
+			break;
+		ctx->notify_unsupported = true;
+		if (ctx->config.event_poll_sec)
+			fmd_info(ctx, "no MCTP event notifications: a socket "
+				 "that listens to one MCTP endpoint needs Linux "
+				 "6.17 or later; the event logs are read every "
+				 "%u s", ctx->config.event_poll_sec);
+		else
+			fmd_info(ctx, "no MCTP event notifications: a socket "
+				 "that listens to one MCTP endpoint needs Linux "
+				 "6.17 or later; with --event-poll 0 the event "
+				 "logs are read at the start and after a re-scan "
+				 "that finds something");
+		break;
+	case EACCES:
+		if (ctx->notify_denied)
+			break;
+		ctx->notify_denied = true;
+		fmd_warn(ctx, "no MCTP event notifications: binding an AF_MCTP "
+			 "socket needs CAP_NET_BIND_SERVICE; the event logs are "
+			 "read %s", timer_said(ctx));
+		break;
+	case EADDRINUSE:
+		if (ctx->notify_in_use ||
+		    cxlmi_endpoint_get_mctp_addr(ep, &net, &eid))
+			break;
+		ctx->notify_in_use = true;
+		/* in this process or another: libcxlmi cannot tell */
+		fmd_warn(ctx, "network %u EID %u: another socket listens for its "
+			 "MCTP event notifications, and cxl-fmd gets none; its "
+			 "event logs are read %s (said for the first such "
+			 "endpoint only)", net, eid, timer_said(ctx));
+		break;
+	default:
+		break;
+	}
+}
+
+int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+				uint16_t want)
+{
+	struct cxlmi_notify_config cfg = {
+		.size = sizeof(cfg),
+		.handler = fmd_on_notification,
+	};
+	uint16_t cur = 0;
+	int rc, err;
+
+	rc = cxlmi_notify_get_enabled(ep, &cur);
 	if (rc)
 		return rc;
 	/*
@@ -551,19 +617,27 @@ int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want)
 	 *
 	 * "message reserved bits should be cleared to 0 by the sender"
 	 * (Reserved, Table 1-1)
+	 *
+	 * libcxlmi listens to the endpoint before it sends the Set, so that
+	 * no notification comes before there is a socket to take it.
 	 */
-	pol.event_interrupt_settings = (cur.event_interrupt_settings | want) &
-				       CXLMI_EVENT_NOTIFY_DEFINED;
-	rc = cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL, &pol);
-
+	cfg.events = (cur | want) & CXLMI_EVENT_NOTIFY_DEFINED;
 	/*
-	 * Read it back: a libcxlmi that does not take Set's response payload
-	 * reports a failure when the device has set the policy.
+	 * Which MCTP message type a component sends Event Notification on is
+	 * the DMTF bindings' to say, and the CXL text does not: on an
+	 * endpoint with FM-API, such as a switch's, it is listened for on 07h
+	 * (CXL FM-API) as well as on 08h (CXL CCI), the type 0105h is sent
+	 * on. Whether an endpoint has FM-API is known from when it is opened,
+	 * so every enable of it asks for the same types, as a second must.
 	 */
-	if (rc && cxlmi_cmd_get_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL,
-							   &cur) == 0 &&
-	    (cur.event_interrupt_settings & want) == want)
-		rc = 0;
+	if (cxlmi_endpoint_has_fmapi(ep))
+		cfg.flags |= CXLMI_NOTIFY_FMAPI_TYPE;
+	rc = cxlmi_notify_enable(ep, &cfg);
+	if (rc < 0) {
+		err = errno;
+		notify_failed(ctx, ep, err);
+		errno = err;
+	}
 	return rc;
 }
 
@@ -573,9 +647,14 @@ int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want)
  * Table 8-236): Bits[3:0] for the four logs it keeps, Bit[4] for the
  * Dynamic Capacity Event Log of a DCD. The bits already set stay set.
  *
- * Only a device on an MCTP endpoint of its own: one reached through a
- * switch's tunnel has no defined way to send the FM a notification, as the
- * requester it would answer is the switch. Its logs are read on the timer.
+ * Only a device on an MCTP endpoint of its own. One reached through the
+ * tunnel of an HBR switch has no defined way to send the FM a notification,
+ * as the requester it would answer is the switch. Through a PBR switch the
+ * FM's PID "is used to direct transactions to the FM, such as Event
+ * Notifications generated by components owned by the FM" (Section 7.7.6.5),
+ * and the 4.0 text says neither which MCTP EID nor which message type they
+ * come from, so cxl-fmd does not ask for them. The logs of both are read on
+ * the timer.
  */
 void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 {
@@ -594,9 +673,10 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 	if (!want)
 		return;
 
-	rc = fmd_event_interrupts_enable(dev->ep, want);
+	rc = fmd_event_interrupts_enable(ctx, dev->ep, want);
 	if (rc)
-		fmd_dbg(ctx, "%s: no MCTP event notifications (%d)", dev->id, rc);
+		fmd_dbg(ctx, "%s: no MCTP event notifications (%d%s%s)", dev->id,
+			rc, rc < 0 ? ": " : "", rc < 0 ? strerror(errno) : "");
 	else
 		fmd_dbg(ctx, "%s: MCTP event notifications for logs %#x", dev->id,
 			want);

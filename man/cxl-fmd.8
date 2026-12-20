@@ -171,6 +171,11 @@ The logs are read once when
 starts, and those of a component when it sends an MCTP Event Notification,
 which switches and memory devices on MCTP endpoints of their own are asked to
 send.
+Receiving them needs Linux 6.17 or later, which can listen to one MCTP
+endpoint, and CAP_NET_BIND_SERVICE; without either, the logs are read on
+this timer alone, and
+.B cxl-fmd
+says so once.
 .TP
 .BI \-r\  secs \fR,\ \fB\-\-rescan\  secs
 Look at the whole fabric again every

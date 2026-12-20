@@ -44,6 +44,7 @@
  * switch whose logs are never read fills them and loses what comes after.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -292,7 +293,9 @@ void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	    fmd_path_len(&sw->path) || fmd_pbr_observe_only(sw))
 		return;
 
-	rc = fmd_event_interrupts_enable(sw->base.ep, want);
+	rc = fmd_event_interrupts_enable(ctx, sw->base.ep, want);
 	if (rc)
-		fmd_dbg(ctx, "%s: no MCTP event notifications (%d)", sw->base.id, rc);
+		fmd_dbg(ctx, "%s: no MCTP event notifications (%d%s%s)",
+			sw->base.id, rc, rc < 0 ? ": " : "",
+			rc < 0 ? strerror(errno) : "");
 }

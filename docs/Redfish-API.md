@@ -474,10 +474,25 @@ does allow one under each `CXLLogicalDevice`, and this is cxl-fmd's mapping:
   the path too (Background Operation Status, 0002h), and not on one that
   is no longer where it was found: its `Task` is `Interrupted` (see "Binds
   and unbinds in the background").
-- A notification says only which logs have records; the MCTP address it came
-  from says who sent it. The logs read are those of the switch or memory
-  device on that endpoint, and every component's when the address is none of
-  cxl-fmd's endpoints.
+- A notification says only which logs have records; the endpoint it came
+  on says who sent it. libcxlmi listens to each endpoint cxl-fmd asks for
+  notifications, from before the Set MCTP Event Interrupt Policy is sent,
+  with an AF_MCTP socket bound to that endpoint alone, and acknowledges each
+  notification (Section 8.2.10.2.8). The logs read are those of the switch
+  or memory device on that endpoint, and every component's when no
+  component whose logs are read is on it. Listening to one endpoint needs
+  Linux 6.17 or later (and CAP_NET_BIND_SERVICE): on an older kernel no
+  notification is received, the component is not asked for any, and
+  cxl-fmd says so once; the logs are then read on the `--event-poll` timer.
+  libcxlmi listens on MCTP message type 08h (CXL CCI), the type it sends Set
+  MCTP Event Interrupt Policy on, and, on an endpoint with FM-API such as a
+  switch's, on 07h (CXL FM-API) too: which type a component sends Event
+  Notification on is the DMTF bindings' to say. A notification from an
+  endpoint cxl-fmd did not ask is not received. A component behind a switch
+  is not asked: through an HBR switch it has no defined way to send one, and
+  through a PBR switch the FM's PID directs them to the FM (Section 7.7.6.5)
+  but the specification says neither from which MCTP EID nor on which type;
+  its logs are read on the timer.
 
 ---
 

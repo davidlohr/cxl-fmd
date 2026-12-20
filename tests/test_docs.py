@@ -132,6 +132,24 @@ def test_trust_boundary_gaps_are_listed():
     assert "there is no TLS or authentication; adding them has been deferred" in man
 
 
+def test_event_notifications_kernel_is_stated():
+    """libcxlmi receives the Event Notifications of an endpoint on an AF_MCTP
+    socket bound to that endpoint alone, which Linux has from 6.17: the docs
+    say that on an older kernel none is received and the logs are read on
+    the timer, and no longer that one from an address that is none of
+    cxl-fmd's endpoints has every log read."""
+    redfish = flat((DOCS / "Redfish-API.md").read_text())
+    assert "Listening to one endpoint needs Linux 6.17 or later" in redfish
+    assert "the logs are then read on the `--event-poll` timer" in redfish
+    assert "none of cxl-fmd's endpoints" not in redfish
+    man = flat((DOCS.parent / "man" / "cxl-fmd.8").read_text())
+    assert "Receiving them needs Linux 6.17 or later" in man
+    readme = (DOCS.parent / "README.md").read_text()
+    assert readme.count("Linux 6.17 or later") == 2
+    # the type of an endpoint with FM-API is listened on too
+    assert "on 07h (CXL FM-API) too" in redfish
+
+
 def test_the_lock_file_fences_one_host_only():
     """The lock file keeps a second cxl-fmd off one host (review F13.C6b):
     the Known Gaps say it fences nothing more, and why, with the

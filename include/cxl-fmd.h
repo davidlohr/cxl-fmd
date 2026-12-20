@@ -2329,8 +2329,17 @@ struct fmd_ctx {
 	/* Runtime state */
 	enum fmd_log_level log_level;
 
-	/* AF_MCTP listeners for Event Notification: CXL CCI, FM-API (-1 if unbound) */
-	int notify_sd[2];
+	/*
+	 * The fds of the endpoints libcxlmi listens to for Event
+	 * Notifications, and those endpoints (src/events.c): notify_cap of each
+	 */
+	struct pollfd *notify_fds;
+	struct cxlmi_endpoint **notify_eps;
+	size_t notify_cap;
+	/* the kernel cannot listen to one endpoint (Linux before 6.17): said */
+	bool notify_unsupported;
+	/* no CAP_NET_BIND_SERVICE, an endpoint another process listens to: said */
+	bool notify_denied, notify_in_use;
 	int64_t next_dc_poll_ms;	/* CLOCK_MONOTONIC, 0 = not armed */
 	int64_t next_rescan_ms;		/* likewise, for fmd_rescan() */
 
@@ -4928,15 +4937,18 @@ int fmd_switch_events_poll_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);
 int fmd_dcd_poll_events_ep(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);
 
 /*
- * Where the acknowledgement of a request received from @from is sent: to
- * its sender, as a response with its tag (src/events.c)
+ * An Event Notification that came on @ep, saying logs @events have
+ * records (src/events.c). NULL is from no endpoint: every log is read.
  */
-struct sockaddr_mctp;
-void fmd_events_ack_addr(const struct sockaddr_mctp *from, struct sockaddr_mctp *to);
-
-/* An Event Notification from @net:@eid saying logs @events have records */
-void fmd_events_route(struct fmd_ctx *ctx, unsigned int net, uint8_t eid,
+void fmd_events_route(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		      uint16_t events);
+
+/*
+ * The handler libcxlmi calls with each notification of an endpoint
+ * fmd_event_interrupts_enable() enabled; @userdata is the fmd_ctx
+ */
+void fmd_on_notification(struct cxlmi_endpoint *ep,
+			 const struct cxlmi_notification *n, void *userdata);
 
 /* Whether @comp is the component on @ep that sends its notifications */
 bool fmd_component_on_ep(struct fmd_component *comp, struct cxlmi_endpoint *ep);
@@ -5003,10 +5015,12 @@ void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
 void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 
 /*
- * Set the MCTP Event Interrupt Policy (0105h) of @ep to its bits and @want:
- * 0, or the return code of the Get or Set that failed
+ * Set the MCTP Event Interrupt Policy (0105h) of @ep to its bits and @want,
+ * with libcxlmi listening for the notifications (cxlmi_notify_enable()):
+ * 0, or the return code of the Get or Set that failed, or -1 with errno
  */
-int fmd_event_interrupts_enable(struct cxlmi_endpoint *ep, uint16_t want);
+int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+				uint16_t want);
 
 /* The log of a kept record that came from the Dynamic Capacity Event Log */
 #define FMD_LOG_DYNAMIC_CAPACITY	4
@@ -5505,10 +5519,12 @@ int fmd_dcd_poll_events(struct fmd_ctx *ctx);
  */
 int fmd_dcd_retry_stale(struct fmd_ctx *ctx);
 
-/* MCTP Event Notification listeners (src/events.c) */
-int fmd_events_init(struct fmd_ctx *ctx);
-void fmd_events_cleanup(struct fmd_ctx *ctx);
+/*
+ * The timers of the event logs and of the re-scan, and the Event
+ * Notifications of the endpoints libcxlmi listens to (src/events.c)
+ */
 int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms);
+void fmd_events_free(struct fmd_ctx *ctx);
 
 /* Refresh one host's regions and extents, and the tag list (hardware only) */
 int fmd_dcd_refresh(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id);
