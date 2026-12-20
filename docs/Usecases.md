@@ -1988,7 +1988,11 @@ Service. cxl-fmd stops a second instance only on the same node, and only
 through its lock file: a container's `/run` is its own, so the example
 mounts the node's `/run/cxl-fmd` for two pods on one node to share it. A
 pod on another node is not stopped; keeping it to one is the deployment's
-job.
+job. Settings the container would otherwise take as arguments, such as
+`--fm-pid`, can instead be a ConfigMap mounted at `/etc/cxl-fmd.conf`,
+which cxl-fmd reads at start (see "Configuration File" in the README): a
+ConfigMap's files are root's and not writable by others, as cxl-fmd
+requires, behind a symbolic link it follows.
 
 ```yaml
 apiVersion: apps/v1

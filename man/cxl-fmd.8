@@ -4,6 +4,8 @@
 cxl-fmd \- CXL Fabric Manager daemon with a Redfish API
 .SH SYNOPSIS
 .B cxl-fmd
+.RB [ \-C
+.IR file ]
 .RB [ \-p
 .IR port ]
 .RB [ \-m ]
@@ -33,6 +35,8 @@ cxl-fmd \- CXL Fabric Manager daemon with a Redfish API
 .B \-M
 .I file
 .RB [ \-c ]
+.RB [ \-C
+.IR file ]
 .RB [ \-p
 .IR port ]
 .RB [ \-N
@@ -126,7 +130,32 @@ serving it.
 With
 .B \-M
 this checks a topology file.
+The configuration file, if one is read, is checked first, and reported as
+valid on a line of its own.
 The exit status is 0 if the topology is valid.
+.TP
+.BI \-C\  file \fR,\ \fB\-\-config\  file
+Read the settings of the configuration file
+.I file
+in place of the default one,
+.I cxl\-fmd.conf
+in the system configuration directory of the build
+.RI ( /etc/cxl\-fmd.conf
+for a prefix of
+.IR /usr ),
+which
+.B \-h
+prints.
+.B cxl-fmd
+exits with status 1 if
+.I file
+cannot be opened, even because it is not there.
+Given more than once, the last
+.B \-C
+is the file read, and only that one.
+See
+.B CONFIGURATION FILE
+below.
 .TP
 .BI \-e\  secs \fR,\ \fB\-\-event\-poll\  secs
 Read the event logs every
@@ -311,6 +340,164 @@ Print a summary of the options and exit.
 .TP
 .BR \-V ", " \-\-version
 Print the version and exit.
+.SH CONFIGURATION FILE
+.B cxl-fmd
+reads its settings from a configuration file, then from the command line,
+which overrides them.
+The file is the one
+.B \-C
+names (the last, if more than one does), or else
+.I cxl\-fmd.conf
+in the system configuration directory of the build
+.RI ( /etc/cxl\-fmd.conf
+for a prefix of
+.IR /usr ),
+which
+.B \-h
+prints.
+A default file that is not there is no configuration at all; any other
+reason it cannot be read stops
+.BR cxl-fmd .
+With
+.B \-M
+the default file is not read, as no lock file and no state directory are
+used unless one is named: a host's settings are kept out of tests.
+Nor is any file read for
+.B \-h
+or
+.BR \-V .
+The file is read once, when
+.B cxl-fmd
+starts, and never written; what is kept across a restart is in the state
+directory.
+.PP
+The file holds one JSON object.
+Each of its members is a setting, named as its long option without the
+dashes, and checked as the option is: the same values are refused, with the
+same message, after the file and the setting.
+A setting that takes a number is a JSON integer, or a string written as on
+the command line, so that a PID can be given in hexadecimal; a flag is
+.B true
+or
+.BR false ,
+and
+.B false
+is the flag not given.
+A member that is not a setting, a value of another type, a key given twice
+and a file that is not JSON are refused, and so is a path that is not
+absolute.
+.PP
+The settings are:
+.TP
+.B port
+As
+.BR \-\-port .
+.TP
+.B mctp
+As
+.BR \-\-mctp .
+.TP
+.B ioctl
+As
+.BR \-\-ioctl .
+.TP
+.B event\-poll
+As
+.BR \-\-event\-poll .
+.TP
+.B rescan
+As
+.BR \-\-rescan .
+.TP
+.B threads
+As
+.BR \-\-threads .
+.TP
+.B allow\-mctp\-restricted
+As
+.BR \-\-allow\-mctp\-restricted .
+.TP
+.B lock\-file
+As
+.BR \-\-lock\-file ;
+an absolute path.
+.TP
+.B state\-dir
+As
+.BR \-\-state\-dir ;
+an absolute path.
+.TP
+.B pbr\-manage
+As
+.BR \-\-pbr\-manage .
+.TP
+.B fm\-pid
+As
+.BR \-\-fm\-pid .
+.TP
+.B pbr\-pids
+As
+.BR \-\-pbr\-pids .
+.TP
+.B no\-pbr
+As
+.BR \-\-no\-pbr .
+.TP
+.B pbr\-isl\-latency\-ns
+As
+.BR \-\-pbr\-isl\-latency\-ns .
+.TP
+.B verbose
+As one
+.BR \-v .
+.PP
+.BR \-\-mock ,
+.BR \-\-check ,
+.B \-\-config
+and the options that only print are of the command line only, and refused
+in the file.
+.PP
+A value of the command line replaces the file's.
+A flag set in the file stays set whatever the command line gives: to run
+without one, name another file with
+.BR \-C .
+The transports are the exception: if
+.B \-m
+or
+.B \-i
+is given, the command line's replace the file's.
+If neither the file nor the command line names one, MCTP is used; so is it
+with
+.B \(dqmctp\(dq: false
+alone.
+The checks across options, such as
+.B \-\-pbr\-manage
+without
+.BR \-\-fm\-pid ,
+are made on what the file and the command line give together, and their
+messages then name the file.
+.PP
+The file can turn on
+.BR \-\-pbr\-manage ,
+which cannot be undone, and names the lock file, which is truncated:
+it is refused unless it is a regular file (a symbolic link to one is
+followed), owned by root or by the user
+.B cxl-fmd
+runs as, and writable by neither its group nor others.
+.PP
+An example:
+.PP
+.RS 4
+.EX
+{
+    "port": 8080,
+    "event\-poll": 10,
+    "state\-dir": "/var/lib/cxl\-fmd",
+    "pbr\-manage": true,
+    "fm\-pid": "0x010"
+}
+.EE
+.RE
 .SH MOCK MODE
 With
 .B \-M
@@ -1085,10 +1272,40 @@ or
 was given.
 .TP
 .B 1
-An option is invalid, the lock file is held by another process or could not
+An option is invalid, the configuration file could not be read or is
+invalid, the lock file is held by another process or could not
 be made, the state directory could not be made or locked or its journal
 or its FM UUID could not be read, the topology file could not be read or is not a valid fabric,
 discovery failed, or the HTTP port could not be opened.
+.SH FILES
+.TP
+.I sysconfdir/cxl\-fmd.conf
+The configuration file, read if it is there: in the system configuration
+directory of the build,
+.I /etc
+for a prefix of
+.I /usr
+(see
+.B \-h
+and
+.B CONFIGURATION FILE
+above).
+.TP
+.I /run/cxl\-fmd/cxl\-fmd.lock
+The lock file, unless
+.B \-\-lock\-file
+or
+.B $RUNTIME_DIRECTORY
+says otherwise.
+.TP
+.I /var/lib/cxl\-fmd
+The state directory, which holds the operation journal and
+.IR fm\-uuid ,
+unless
+.B \-\-state\-dir
+or
+.B $STATE_DIRECTORY
+says otherwise.
 .SH SECURITY
 .B cxl-fmd
 serves plain HTTP on every interface and does not authenticate clients.
@@ -1104,6 +1321,14 @@ same devices (see
 above).
 Run it on a management network, or behind a reverse proxy that provides TLS
 and authentication.
+.PP
+The configuration file holds nothing secret, and may be readable by all;
+it is refused if anyone but its owner, root or the user
+.B cxl-fmd
+runs as, can write to it (see
+.B CONFIGURATION FILE
+above).
+The permissions of the directories above it are not checked.
 .SH EXAMPLES
 Serve the devices found on MCTP on port 8080:
 .PP
@@ -1119,6 +1344,14 @@ times as many threads and more logging:
 .RS 4
 .EX
 cxl-fmd \-m \-i \-p 8443 \-N 64 \-v
+.EE
+.RE
+.PP
+Check a configuration file, without sending anything to a device:
+.PP
+.RS 4
+.EX
+cxl-fmd \-C /etc/cxl\-fmd.conf \-M mock/single\-sld.json \-c
 .EE
 .RE
 .PP

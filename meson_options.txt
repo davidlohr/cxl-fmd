@@ -7,3 +7,6 @@ option('validator', type: 'feature', value: 'auto',
        description: 'Run the DMTF Redfish Service Validator and Redfish-Protocol-Validator ' +
                     'over mock topologies: they are installed in .venv-validator the first ' +
                     'time, which needs network')
+option('config_file', type: 'string', value: '',
+       description: 'The configuration file cxl-fmd reads when --config does not name one ' +
+                    '(default: cxl-fmd.conf in sysconfdir)')

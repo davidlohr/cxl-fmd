@@ -38,6 +38,16 @@ def run(executable, *args, env=None):
                           text=True, timeout=30, env=env)
 
 
+def no_config(tmp_path):
+    """An empty configuration file: a run without --mock reads the
+    default one, and the host's settings are kept out of the test"""
+    conf = tmp_path / "empty.conf"
+    if not conf.exists():
+        conf.write_text("{}")
+        os.chmod(conf, 0o644)
+    return str(conf)
+
+
 def check(executable, *args):
     """--check of a mock topology: the options are read, nothing is served."""
     return run(executable, "-M", MOCK, "-c", *args)
@@ -81,7 +91,8 @@ def test_pbr_manage_needs_an_fm_pid_on_hardware(cxl_fmd_executable, tmp_path):
     is made, nothing is discovered."""
     (tmp_path / "run").mkdir()
     proc = run(cxl_fmd_executable, "-i", "--pbr-manage", "-p",
-               str(_find_free_port()), env=hardware_env(tmp_path))
+               str(_find_free_port()), "-C", no_config(tmp_path),
+               env=hardware_env(tmp_path))
     assert proc.returncode == 1, proc
     assert "--pbr-manage needs --fm-pid PID" in proc.stderr, proc.stderr
     assert "Discovering" not in proc.stderr + proc.stdout, proc.stderr
@@ -196,7 +207,7 @@ def test_check_manages_nothing(cxl_fmd_executable, tmp_path):
 def test_check_on_hardware_asks_for_no_fm_pid(cxl_fmd_executable, tmp_path):
     (tmp_path / "run").mkdir()
     proc = run(cxl_fmd_executable, "-i", "-c", "--pbr-manage",
-               env=hardware_env(tmp_path))
+               "-C", no_config(tmp_path), env=hardware_env(tmp_path))
     assert "needs --fm-pid" not in proc.stderr, proc.stderr
     assert "--pbr-manage is ignored with --check" in proc.stderr, proc.stderr
     assert not (tmp_path / "state").exists()

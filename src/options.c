@@ -2,15 +2,25 @@
 /*
  * CXL Fabric Manager Daemon - the options
  *
- * One table names every option. The command line is parsed from it, and
- * fmd_opt_apply() checks each value and keeps it.
+ * One table names every option. The command line is parsed from it, the
+ * configuration file takes the settings it marks, by the same names, and
+ * fmd_opt_apply() checks each value and keeps it, whichever gave it.
+ *
+ * The configuration file is read first, and the command line after it,
+ * so that the command line wins: getopt_long() goes over the command line
+ * twice, the first time only for the file to read.
  */
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
 #include <limits.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include "config.h"
 #include "cxl-fmd.h"
@@ -28,30 +38,51 @@ enum {
 	OPT_PBR_ISL_LATENCY_NS,
 };
 
+/* What a setting of the configuration file is in JSON */
+enum fmd_opt_kind {
+	FMD_OPT_FLAG,		/* true or false */
+	FMD_OPT_NUMBER,		/* an integer, or a string as on the command line */
+	FMD_OPT_STRING,		/* a string */
+};
+
 static const struct fmd_opt {
 	const char *name;
 	int has_arg;		/* no_argument or required_argument */
 	int id;			/* the short option, or OPT_* */
+	bool in_file;		/* a setting of the configuration file */
+	enum fmd_opt_kind kind;
 } fmd_opt_table[] = {
-	{ "port",			required_argument, 'p' },
-	{ "mock",			required_argument, 'M' },
-	{ "check",			no_argument,	   'c' },
-	{ "threads",			required_argument, 'N' },
-	{ "rescan",			required_argument, 'r' },
-	{ "mctp",			no_argument,	   'm' },
-	{ "ioctl",			no_argument,	   'i' },
-	{ "event-poll",			required_argument, 'e' },
-	{ "allow-mctp-restricted",	no_argument,	   OPT_ALLOW_MCTP_RESTRICTED },
-	{ "lock-file",			required_argument, OPT_LOCK_FILE },
-	{ "state-dir",			required_argument, OPT_STATE_DIR },
-	{ "pbr-manage",			no_argument,	   OPT_PBR_MANAGE },
-	{ "fm-pid",			required_argument, OPT_FM_PID },
-	{ "pbr-pids",			required_argument, OPT_PBR_PIDS },
-	{ "no-pbr",			no_argument,	   OPT_NO_PBR },
-	{ "pbr-isl-latency-ns",		required_argument, OPT_PBR_ISL_LATENCY_NS },
-	{ "verbose",			no_argument,	   'v' },
-	{ "help",			no_argument,	   'h' },
-	{ "version",			no_argument,	   'V' },
+	{ "port",		required_argument, 'p', true, FMD_OPT_NUMBER },
+	/*
+	 * Not in the file: a fake fabric served from /etc is a hazard, and
+	 * --mock decides whether the default file is read at all
+	 */
+	{ "mock",		required_argument, 'M', false, FMD_OPT_STRING },
+	{ "check",		no_argument,	   'c', false, FMD_OPT_FLAG },
+	{ "config",		required_argument, 'C', false, FMD_OPT_STRING },
+	{ "threads",		required_argument, 'N', true, FMD_OPT_NUMBER },
+	{ "rescan",		required_argument, 'r', true, FMD_OPT_NUMBER },
+	{ "mctp",		no_argument,	   'm', true, FMD_OPT_FLAG },
+	{ "ioctl",		no_argument,	   'i', true, FMD_OPT_FLAG },
+	{ "event-poll",		required_argument, 'e', true, FMD_OPT_NUMBER },
+	{ "allow-mctp-restricted", no_argument,	   OPT_ALLOW_MCTP_RESTRICTED,
+	  true, FMD_OPT_FLAG },
+	{ "lock-file",		required_argument, OPT_LOCK_FILE,
+	  true, FMD_OPT_STRING },
+	{ "state-dir",		required_argument, OPT_STATE_DIR,
+	  true, FMD_OPT_STRING },
+	{ "pbr-manage",		no_argument,	   OPT_PBR_MANAGE,
+	  true, FMD_OPT_FLAG },
+	{ "fm-pid",		required_argument, OPT_FM_PID,
+	  true, FMD_OPT_NUMBER },
+	{ "pbr-pids",		required_argument, OPT_PBR_PIDS,
+	  true, FMD_OPT_STRING },
+	{ "no-pbr",		no_argument,	   OPT_NO_PBR, true, FMD_OPT_FLAG },
+	{ "pbr-isl-latency-ns",	required_argument, OPT_PBR_ISL_LATENCY_NS,
+	  true, FMD_OPT_NUMBER },
+	{ "verbose",		no_argument,	   'v', true, FMD_OPT_FLAG },
+	{ "help",		no_argument,	   'h', false, FMD_OPT_FLAG },
+	{ "version",		no_argument,	   'V', false, FMD_OPT_FLAG },
 };
 
 #define FMD_NOPTS (sizeof(fmd_opt_table) / sizeof(fmd_opt_table[0]))
@@ -88,6 +119,9 @@ static void print_usage(const char *prog)
 	       "  -p, --port PORT       HTTP port (default: %d)\n"
 	       "  -M, --mock FILE       Use mock topology from JSON file\n"
 	       "  -c, --check           Check the topology is a valid CXL fabric and exit\n"
+	       "  -C, --config FILE     Read the settings of the JSON file FILE, which\n"
+	       "                        the command line overrides (default:\n"
+	       "                        %s; none with --mock)\n"
 	       "  -m, --mctp            Enable MCTP device scanning\n"
 	       "  -i, --ioctl           Enable ioctl device scanning\n"
 	       "  -e, --event-poll SECS Read the event logs every SECS seconds\n"
@@ -137,7 +171,7 @@ static void print_usage(const char *prog)
 	       "  the JSON topology file instead of scanning for real hardware.\n"
 	       "  This is useful for testing and development.\n"
 	       "\n",
-	       prog, FMD_DEFAULT_PORT, FMD_DEFAULT_EVENT_POLL_SEC,
+	       prog, FMD_DEFAULT_PORT, FMD_CONFIG_PATH, FMD_DEFAULT_EVENT_POLL_SEC,
 	       FMD_DEFAULT_RESCAN_SEC,
 	       FMD_MAX_HTTP_THREADS, FMD_DEFAULT_HTTP_THREADS, FMD_LOCK_DIR,
 	       FMD_STATE_DIR, FMD_PBR_PID_FIRST, FMD_PBR_PID_LAST);
@@ -147,6 +181,8 @@ static void print_version(void)
 {
 	printf("%s version %s\n", FMD_NAME, FMD_VERSION);
 }
+
+const char *fmd_config_default = FMD_CONFIG_PATH;
 
 void fmd_opts_init(struct fmd_opts *o)
 {
@@ -168,7 +204,9 @@ void fmd_opts_free(struct fmd_opts *o)
 	free(o->state_dir);
 	free(o->pbr_pids);
 	free(o->mock_path);
+	free(o->config_path);
 	o->lock_path = o->state_dir = o->pbr_pids = o->mock_path = NULL;
+	o->config_path = NULL;
 }
 
 /* *@field set to a copy of @str, in place of what it held */
@@ -183,6 +221,40 @@ static int set_string(char **field, const char *str)
 	free(*field);
 	*field = copy;
 	return 0;
+}
+
+/*
+ * Why a value is refused: as it is on the command line, after
+ * "cxl-fmd: FILE: \"key\": " for one of the configuration file (@where)
+ */
+__attribute__((format(printf, 2, 3)))
+static void opt_error(const char *where, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (where)
+		fprintf(stderr, "cxl-fmd: %s", where);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+
+/*
+ * A path of the configuration file is absolute: relative to the working
+ * directory, it would mean nothing for a file in /etc (a service's is /)
+ */
+static int opt_path(char **field, const char *what, const char *arg,
+		    const char *where)
+{
+	if (!*arg) {
+		opt_error(where, "Invalid %s: an empty path\n", what);
+		return -1;
+	}
+	if (where && *arg != '/') {
+		opt_error(where, "an absolute path is expected\n");
+		return -1;
+	}
+	return set_string(field, arg);
 }
 
 /* Whether @str is a whole decimal number from @min to @max, into @val */
@@ -238,7 +310,8 @@ static bool parse_pid_range(const char *str, uint16_t *first, uint16_t *last)
 	       parse_pid(dash + 1, strlen(dash + 1), last) && *first <= *last;
 }
 
-int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg)
+int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg,
+		  const char *where)
 {
 	uint16_t first, last;
 	long val;
@@ -246,7 +319,7 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg)
 	switch (id) {
 	case 'p':
 		if (!parse_long(arg, 1, 65535, &val)) {
-			fprintf(stderr, "Invalid port: %s\n", arg);
+			opt_error(where, "Invalid port: %s\n", arg);
 			return -1;
 		}
 		o->port = (int)val;
@@ -258,28 +331,37 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg)
 		break;
 	case 'r':
 		if (!parse_long(arg, 0, 86400, &val)) {
-			fprintf(stderr, "Invalid re-scan interval: %s\n", arg);
+			opt_error(where, "Invalid re-scan interval: %s\n", arg);
 			return -1;
 		}
 		o->rescan_sec = (unsigned int)val;
 		break;
 	case 'N':
 		if (!parse_long(arg, 1, FMD_MAX_HTTP_THREADS, &val)) {
-			fprintf(stderr, "Invalid number of threads: %s "
+			opt_error(where, "Invalid number of threads: %s "
 				"(1 to %d)\n", arg, FMD_MAX_HTTP_THREADS);
 			return -1;
 		}
 		o->http_threads = (unsigned int)val;
 		break;
 	case 'm':
-		o->mctp = true;
-		break;
 	case 'i':
-		o->ioctl = true;
+		/*
+		 * The transports of the command line replace those of the
+		 * configuration file, rather than being added to them
+		 */
+		if (!where && !o->transport_cli) {
+			o->mctp = o->ioctl = false;
+			o->transport_cli = true;
+		}
+		if (id == 'm')
+			o->mctp = true;
+		else
+			o->ioctl = true;
 		break;
 	case 'e':
 		if (!parse_long(arg, 0, LONG_MAX, &val)) {
-			fprintf(stderr, "Invalid event poll interval: %s\n", arg);
+			opt_error(where, "Invalid event poll interval: %s\n", arg);
 			return -1;
 		}
 		o->event_poll_sec = (unsigned int)val;
@@ -288,30 +370,22 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg)
 		o->allow_mctp_restricted = true;
 		break;
 	case OPT_LOCK_FILE:
-		if (!*arg) {
-			fprintf(stderr, "Invalid lock file: an empty path\n");
-			return -1;
-		}
-		return set_string(&o->lock_path, arg);
+		return opt_path(&o->lock_path, "lock file", arg, where);
 	case OPT_STATE_DIR:
-		if (!*arg) {
-			fprintf(stderr, "Invalid state directory: an empty path\n");
-			return -1;
-		}
-		return set_string(&o->state_dir, arg);
+		return opt_path(&o->state_dir, "state directory", arg, where);
 	case OPT_PBR_MANAGE:
 		o->pbr_manage = true;
 		break;
 	case OPT_FM_PID:
 		if (!parse_pid(arg, strlen(arg), &o->fm_pid)) {
-			fprintf(stderr, "Invalid FM PID: %s (0x000 to 0xffe; "
+			opt_error(where, "Invalid FM PID: %s (0x000 to 0xffe; "
 				"0xfff is reserved)\n", arg);
 			return -1;
 		}
 		break;
 	case OPT_PBR_PIDS:
 		if (!parse_pid_range(arg, &first, &last)) {
-			fprintf(stderr, "Invalid PID range: %s (FIRST-LAST, "
+			opt_error(where, "Invalid PID range: %s (FIRST-LAST, "
 				"each 0x000 to 0xffe)\n", arg);
 			return -1;
 		}
@@ -323,7 +397,7 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg)
 		break;
 	case OPT_PBR_ISL_LATENCY_NS:
 		if (!parse_long(arg, 1, 1000000, &val)) {
-			fprintf(stderr, "Invalid ISL latency: %s (1 to "
+			opt_error(where, "Invalid ISL latency: %s (1 to "
 				"1000000 ns)\n", arg);
 			return -1;
 		}
@@ -338,9 +412,184 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg)
 	return 0;
 }
 
+/* The entry of the table whose long option is @name, or NULL */
+static const struct fmd_opt *opt_by_name(const char *name)
+{
+	for (size_t i = 0; i < FMD_NOPTS; i++) {
+		if (!strcmp(fmd_opt_table[i].name, name))
+			return &fmd_opt_table[i];
+	}
+	return NULL;
+}
+
+/*
+ * One setting, @key: @value, of the configuration file @path. The value
+ * is given to fmd_opt_apply() as the command line's would be: a string as
+ * it is, an integer written in decimal (so one out of range is refused by
+ * the same check), and true as the flag given. false is a flag not given.
+ */
+static int config_setting(struct fmd_opts *o, const char *path,
+			  const char *key, json_t *value)
+{
+	const struct fmd_opt *t = opt_by_name(key);
+	char where[PATH_MAX + 128];
+	char num[32];
+	const char *arg;
+
+	if (!t) {
+		fprintf(stderr, "cxl-fmd: %s: \"%s\" is not a setting\n",
+			path, key);
+		return -1;
+	}
+	if (!t->in_file) {
+		fprintf(stderr, "cxl-fmd: %s: \"%s\" is not a setting: it is a "
+			"command-line option only\n", path, key);
+		return -1;
+	}
+	snprintf(where, sizeof(where), "%s: \"%s\": ", path, key);
+
+	switch (t->kind) {
+	case FMD_OPT_FLAG:
+		if (!json_is_boolean(value)) {
+			opt_error(where, "true or false is expected\n");
+			return -1;
+		}
+		return json_is_true(value) ?
+			fmd_opt_apply(o, t->id, NULL, where) : 0;
+	case FMD_OPT_NUMBER:
+		if (json_is_integer(value)) {
+			snprintf(num, sizeof(num), "%" JSON_INTEGER_FORMAT,
+				 json_integer_value(value));
+			arg = num;
+		} else if (json_is_string(value)) {
+			arg = json_string_value(value);
+		} else {
+			opt_error(where, "a number is expected\n");
+			return -1;
+		}
+		break;
+	case FMD_OPT_STRING:
+	default:
+		if (!json_is_string(value)) {
+			opt_error(where, "a string is expected\n");
+			return -1;
+		}
+		arg = json_string_value(value);
+		break;
+	}
+	return fmd_opt_apply(o, t->id, arg, where);
+}
+
+int fmd_config_apply(struct fmd_opts *o, json_t *root, const char *path)
+{
+	const char *key;
+	json_t *value;
+
+	if (!json_is_object(root)) {
+		fprintf(stderr, "cxl-fmd: %s: the configuration is a JSON "
+			"object of settings\n", path);
+		return -1;
+	}
+	/* every one, even one the command line overrides: --check says so */
+	json_object_foreach(root, key, value) {
+		if (config_setting(o, path, key, value) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+int fmd_config_load(struct fmd_opts *o, const char *path, bool explicit_)
+{
+	struct stat st, fst;
+	json_error_t err;
+	json_t *root;
+	int fd, rc;
+
+	/*
+	 * Not a regular file is refused before it is opened: opening a
+	 * device can be enough to act on it (a watchdog, a tape, a tty).
+	 */
+	if (stat(path, &st) < 0) {
+		if (errno == ENOENT && !explicit_)
+			return 0;
+		fprintf(stderr, "cxl-fmd: cannot open the configuration file "
+			"%s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		fprintf(stderr, "cxl-fmd: %s: not a regular file\n", path);
+		return -1;
+	}
+	/* not blocking on a FIFO that took the file's place since */
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0) {
+		fprintf(stderr, "cxl-fmd: cannot open the configuration file "
+			"%s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	/*
+	 * What is checked is what is read: the file open, whatever a link
+	 * to it is, and the one looked at above. The file can turn on
+	 * --pbr-manage, which cannot be undone, and names the lock file,
+	 * which is truncated as the user cxl-fmd runs as: one that another
+	 * user can write would let that user empty any file root can. So,
+	 * as sshd's StrictModes, only root or that user may own it, and
+	 * only its owner write it.
+	 */
+	if (fstat(fd, &fst) < 0) {
+		fprintf(stderr, "cxl-fmd: %s: %s\n", path, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	if (fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
+		fprintf(stderr, "cxl-fmd: %s: replaced while it was opened\n",
+			path);
+		close(fd);
+		return -1;
+	}
+	st = fst;
+	if (st.st_uid != 0 && st.st_uid != geteuid()) {
+		fprintf(stderr, "cxl-fmd: %s: owned by uid %u, not by root or "
+			"the user cxl-fmd runs as\n", path, (unsigned int)st.st_uid);
+		close(fd);
+		return -1;
+	}
+	if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+		fprintf(stderr, "cxl-fmd: %s: refused: writable by group or "
+			"others\n", path);
+		close(fd);
+		return -1;
+	}
+
+	/* any value, so that one that is not an object is said to be none */
+	root = json_loadfd(fd, JSON_REJECT_DUPLICATES | JSON_DECODE_ANY, &err);
+	close(fd);
+	if (!root) {
+		fprintf(stderr, "cxl-fmd: %s:%d:%d: %s\n", path, err.line,
+			err.column, err.text);
+		return -1;
+	}
+	rc = fmd_config_apply(o, root, path);
+	json_decref(root);
+	if (rc < 0)
+		return -1;
+	return set_string(&o->config_path, path);
+}
+
 /* The checks across options, once all are in */
 static int fmd_opts_finish(struct fmd_opts *o)
 {
+	/*
+	 * Where an option was given matters only to the operator: these
+	 * name the options, which are the settings' names too, and the
+	 * file, if one was read, so that it is looked at as well.
+	 */
+	char from[PATH_MAX + 32] = "";
+
+	if (o->config_path)
+		snprintf(from, sizeof(from), " (configuration: %s)",
+			 o->config_path);
+
 	/* Default to MCTP if no transport specified */
 	if (!o->mctp && !o->ioctl)
 		o->mctp = true;
@@ -352,13 +601,13 @@ static int fmd_opts_finish(struct fmd_opts *o)
 	 */
 	if (o->pbr_manage && !o->pbr_probe) {
 		fprintf(stderr, "cxl-fmd: --pbr-manage and --no-pbr cannot both "
-			"be given\n");
+			"be given%s\n", from);
 		return -1;
 	}
 	if (o->pbr_pids && o->fm_pid >= o->pid_first &&
 	    o->fm_pid <= o->pid_last) {
-		fprintf(stderr, "cxl-fmd: --pbr-pids %s holds the FM PID 0x%03x\n",
-			o->pbr_pids, o->fm_pid);
+		fprintf(stderr, "cxl-fmd: --pbr-pids %s holds the FM PID "
+			"0x%03x%s\n", o->pbr_pids, o->fm_pid, from);
 		return -1;
 	}
 	/*
@@ -368,7 +617,8 @@ static int fmd_opts_finish(struct fmd_opts *o)
 	 */
 	if (o->pbr_manage && !o->check_only && !o->mock_path &&
 	    o->fm_pid == FMD_PID_NONE) {
-		fprintf(stderr, "cxl-fmd: --pbr-manage needs --fm-pid PID\n");
+		fprintf(stderr, "cxl-fmd: --pbr-manage needs --fm-pid PID%s\n",
+			from);
 		return -1;
 	}
 	return 0;
@@ -378,10 +628,40 @@ int fmd_opts_parse(struct fmd_opts *o, int argc, char **argv)
 {
 	struct option longopts[FMD_NOPTS + 1];
 	char shortopts[3 * FMD_NOPTS + 1];
+	const char *config = NULL;
+	bool mock = false, info = false;
 	int opt;
 
 	opt_getopt_tables(longopts, shortopts);
 
+	/*
+	 * First, only which file to read: the one --config names, else the
+	 * default, but not with --mock (as with the lock file and the
+	 * state directory, a host's is kept out of test suites), and none
+	 * for --help or --version, which a broken file must not stop. What
+	 * is wrong with the command line is said the second time.
+	 */
+	opterr = 0;
+	optind = 0;
+	while ((opt = getopt_long(argc, argv, shortopts, longopts, NULL)) != -1) {
+		if (opt == 'C')
+			config = optarg;
+		else if (opt == 'M')
+			mock = true;
+		else if (opt == 'h' || opt == 'V')
+			info = true;
+	}
+	if (!info) {
+		if (config && fmd_config_load(o, config, true) < 0)
+			return -1;
+		if (!config && !mock &&
+		    fmd_config_load(o, fmd_config_default, false) < 0)
+			return -1;
+	}
+
+	/* Then the command line, over what the file gave */
+	opterr = 1;
+	optind = 0;
 	while ((opt = getopt_long(argc, argv, shortopts, longopts, NULL)) != -1) {
 		switch (opt) {
 		case 'h':
@@ -390,12 +670,14 @@ int fmd_opts_parse(struct fmd_opts *o, int argc, char **argv)
 		case 'V':
 			print_version();
 			return 1;
+		case 'C':
+			break;		/* read already */
 		case '?':
 		case ':':
 			print_usage(argv[0]);
 			return -1;
 		default:
-			if (fmd_opt_apply(o, opt, optarg) < 0)
+			if (fmd_opt_apply(o, opt, optarg, NULL) < 0)
 				return -1;
 		}
 	}

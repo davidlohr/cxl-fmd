@@ -49,6 +49,7 @@
 
 #include "cxl-fmd.h"
 #include "mock.h"
+#include "options.h"
 #ifdef FMD_HAVE_MOCK_HANDLER
 #include "pbr-sim.h"
 #endif
@@ -18427,6 +18428,218 @@ static void fm_uuid_rmdir(const char *dir)
 }
 
 static int j_sync_fails(int fd);
+
+/*
+ * A configuration file's settings go through the command line's checks
+ * (src/options.c): a JSON integer is written in decimal and read by the
+ * same parser, so one out of range is refused, not cut short; an FM PID
+ * is the same as a number and in hexadecimal; and false is a flag not
+ * given.
+ */
+static void test_opts_from_json(void)
+{
+	static const char *const refused[] = {
+		"{\"port\": 9223372036854775807}",
+		"{\"port\": -9223372036854775807}",
+		"{\"port\": 65536}",
+		"{\"threads\": 4294967297}",
+		"{\"fm-pid\": 4095}",
+		"{\"fm-pid\": -1}",
+		"{\"pbr-isl-latency-ns\": 0}",
+		"{\"port\": 8080.0}",
+		"{\"port\": true}",
+		"{\"pbr-manage\": 1}",
+		"{\"lock-file\": \"relative/path\"}",
+		"{\"lock-file\": \"\"}",
+		"{\"state-dir\": 7}",
+		"{\"pbr-pids\": 5}",
+		"{\"mock\": \"mock/single-sld.json\"}",
+		"{\"prot\": 8080}",
+		"[]",
+	};
+	struct fmd_opts o, d;
+	json_error_t err;
+	int before = failures;
+	json_t *root;
+
+	for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+		root = json_loads(refused[i], 0, &err);
+		CHECK(root, "%s: %s", refused[i], err.text);
+		fmd_opts_init(&o);
+		CHECK(fmd_config_apply(&o, root, "test.conf") < 0,
+		      "%s taken", refused[i]);
+		fmd_opts_free(&o);
+		json_decref(root);
+	}
+
+	/* fm-pid 16 is fm-pid "0x010" */
+	root = json_loads("{\"fm-pid\": 16, \"port\": 8081, \"threads\": \"3\"}",
+			  0, &err);
+	fmd_opts_init(&o);
+	CHECK(fmd_config_apply(&o, root, "test.conf") == 0, "refused");
+	CHECK(o.fm_pid == 0x10, "fm-pid %#x", o.fm_pid);
+	CHECK(o.port == 8081, "port %d", o.port);
+	CHECK(o.http_threads == 3, "threads %u", o.http_threads);
+	fmd_opts_free(&o);
+	json_decref(root);
+	root = json_loads("{\"fm-pid\": \"0x010\"}", 0, &err);
+	fmd_opts_init(&o);
+	CHECK(fmd_config_apply(&o, root, "test.conf") == 0, "refused");
+	CHECK(o.fm_pid == 0x10, "fm-pid %#x", o.fm_pid);
+	fmd_opts_free(&o);
+	json_decref(root);
+
+	/* false is a flag not given: nothing changes */
+	root = json_loads("{\"mctp\": false, \"ioctl\": false, "
+			  "\"pbr-manage\": false, \"no-pbr\": false, "
+			  "\"allow-mctp-restricted\": false, \"verbose\": false}",
+			  0, &err);
+	fmd_opts_init(&o);
+	fmd_opts_init(&d);
+	CHECK(fmd_config_apply(&o, root, "test.conf") == 0, "refused");
+	CHECK(o.mctp == d.mctp && o.ioctl == d.ioctl &&
+	      o.pbr_manage == d.pbr_manage && o.pbr_probe == d.pbr_probe &&
+	      o.allow_mctp_restricted == d.allow_mctp_restricted &&
+	      o.verbosity == d.verbosity, "a false flag changed the options");
+	json_decref(root);
+
+	/* true is the option given; strings are the options' own */
+	root = json_loads("{\"pbr-manage\": true, \"no-pbr\": true, "
+			  "\"verbose\": true, \"lock-file\": \"/x/l\", "
+			  "\"state-dir\": \"/x/s\", \"pbr-pids\": \"1-0x20\"}",
+			  0, &err);
+	fmd_opts_init(&o);
+	CHECK(fmd_config_apply(&o, root, "test.conf") == 0, "refused");
+	json_decref(root);
+	CHECK(o.pbr_manage && !o.pbr_probe && o.verbosity == 1,
+	      "flags not taken");
+	CHECK(o.lock_path && !strcmp(o.lock_path, "/x/l"), "lock-file");
+	CHECK(o.state_dir && !strcmp(o.state_dir, "/x/s"), "state-dir");
+	CHECK(o.pid_first == 1 && o.pid_last == 0x20, "pbr-pids");
+	fmd_opts_free(&o);
+
+	/* every setting at once, each to other than its default, is taken */
+	root = json_loads("{\"port\": 8082, \"threads\": 5, \"rescan\": 31, "
+			  "\"mctp\": true, \"ioctl\": true, "
+			  "\"event-poll\": 11, \"allow-mctp-restricted\": true, "
+			  "\"lock-file\": \"/x/l\", \"state-dir\": \"/x/s\", "
+			  "\"pbr-manage\": true, \"fm-pid\": \"0x011\", "
+			  "\"pbr-pids\": \"0x002-0x00e\", \"no-pbr\": true, "
+			  "\"pbr-isl-latency-ns\": 101, \"verbose\": true}",
+			  0, &err);
+	CHECK(root, "%s", err.text);
+	fmd_opts_init(&o);
+	fmd_opts_init(&d);
+	CHECK(fmd_config_apply(&o, root, "test.conf") == 0, "refused");
+	json_decref(root);
+	CHECK(o.port == 8082 && d.port != 8082, "port %d", o.port);
+	CHECK(o.http_threads == 5 && d.http_threads != 5, "threads %u",
+	      o.http_threads);
+	CHECK(o.rescan_sec == 31 && d.rescan_sec != 31, "rescan %u",
+	      o.rescan_sec);
+	CHECK(o.mctp && o.ioctl && !(d.mctp && d.ioctl), "transports");
+	CHECK(o.event_poll_sec == 11 && d.event_poll_sec != 11,
+	      "event-poll %u", o.event_poll_sec);
+	CHECK(o.allow_mctp_restricted && !d.allow_mctp_restricted,
+	      "allow-mctp-restricted");
+	CHECK(o.lock_path && !strcmp(o.lock_path, "/x/l"), "lock-file");
+	CHECK(o.state_dir && !strcmp(o.state_dir, "/x/s"), "state-dir");
+	CHECK(o.pbr_manage && !d.pbr_manage, "pbr-manage");
+	CHECK(o.fm_pid == 0x11 && d.fm_pid != 0x11, "fm-pid %#x", o.fm_pid);
+	CHECK(o.pbr_pids && !strcmp(o.pbr_pids, "0x002-0x00e") &&
+	      o.pid_first == 2 && o.pid_last == 0xe, "pbr-pids");
+	CHECK(!o.pbr_probe && d.pbr_probe, "no-pbr");
+	CHECK(o.isl_latency_ns == 101 && d.isl_latency_ns != 101,
+	      "pbr-isl-latency-ns %u", o.isl_latency_ns);
+	CHECK(o.verbosity == d.verbosity + 1, "verbose %d", o.verbosity);
+	CHECK(!o.mock_path && !o.check_only && !o.config_path,
+	      "a command-line option set by the file");
+	fmd_opts_free(&o);
+	fmd_opts_free(&d);
+
+	report("opts_from_json", before);
+}
+
+/*
+ * The default configuration file is not read with --mock, unless --config
+ * names a file: a host's file is kept out of the test suites. It is read
+ * otherwise, and a missing one is no configuration at all.
+ */
+static void test_opts_mock_skips_default(void)
+{
+	char dir[] = "/tmp/fmd-opts-XXXXXX", bad[64], none[64], notdir[80];
+	const char *saved = fmd_config_default;
+	struct fmd_opts o;
+	int before = failures;
+	FILE *f;
+
+	if (!mkdtemp(dir)) {
+		CHECK(0, "mkdtemp: %s", strerror(errno));
+		return;
+	}
+	snprintf(bad, sizeof(bad), "%s/bad.conf", dir);
+	snprintf(none, sizeof(none), "%s/none.conf", dir);
+	f = fopen(bad, "w");
+	CHECK(f, "%s: %s", bad, strerror(errno));
+	if (!f)
+		return;
+	fputs("{\"prot\": 8080}\n", f);
+	fclose(f);
+	chmod(bad, 0644);
+	fmd_config_default = bad;
+
+	{
+		char *argv[] = { "cxl-fmd", "-M", "x.json", NULL };
+
+		fmd_opts_init(&o);
+		CHECK(fmd_opts_parse(&o, 3, argv) == 0,
+		      "the default file was read with --mock");
+		CHECK(!o.config_path, "a file read: %s", o.config_path);
+		fmd_opts_free(&o);
+	}
+	{
+		char *argv[] = { "cxl-fmd", "-M", "x.json", "-C", bad, NULL };
+
+		fmd_opts_init(&o);
+		CHECK(fmd_opts_parse(&o, 5, argv) < 0,
+		      "--config not read with --mock");
+		fmd_opts_free(&o);
+	}
+	{
+		char *argv[] = { "cxl-fmd", "-c", NULL };
+
+		fmd_opts_init(&o);
+		CHECK(fmd_opts_parse(&o, 2, argv) < 0,
+		      "the default file was not read");
+		fmd_opts_free(&o);
+	}
+	/* not there because a file is in its path: not ENOENT, refused */
+	snprintf(notdir, sizeof(notdir), "%s/x", bad);
+	fmd_config_default = notdir;
+	{
+		char *argv[] = { "cxl-fmd", "-c", NULL };
+
+		fmd_opts_init(&o);
+		CHECK(fmd_opts_parse(&o, 2, argv) < 0,
+		      "a default file that cannot be opened (ENOTDIR) ignored");
+		fmd_opts_free(&o);
+	}
+	fmd_config_default = none;
+	{
+		char *argv[] = { "cxl-fmd", "-c", NULL };
+
+		fmd_opts_init(&o);
+		CHECK(fmd_opts_parse(&o, 2, argv) == 0,
+		      "a missing default file refused");
+		CHECK(!o.config_path, "a file read: %s", o.config_path);
+		fmd_opts_free(&o);
+	}
+
+	fmd_config_default = saved;
+	unlink(bad);
+	rmdir(dir);
+	report("opts_mock_skips_default", before);
+}
 
 /*
  * The FM UUID (design section 2.2). A PBR component keeps the UUID of the
@@ -39915,6 +40128,8 @@ int main(int argc, char **argv)
 	}
 
 	test_path_helpers();
+	test_opts_from_json();
+	test_opts_mock_skips_default();
 	test_fm_identity();
 	hbr = test_pbr_detect_hbr();
 	test_pbr_detect_unowned();

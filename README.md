@@ -36,6 +36,8 @@ source tree: `man -l man/cxl-fmd.8`.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `tests` | feature | auto | Enable test suite |
+| `validator` | feature | auto | Run the DMTF validators over the mock topologies (see [docs/testing.md](docs/testing.md)) |
+| `config_file` | string | (empty) | The configuration file read when `--config` names none; empty is `cxl-fmd.conf` in `sysconfdir` (`/etc/cxl-fmd.conf` for a prefix of `/usr`) |
 
 ```bash
 # Enable tests explicitly
@@ -71,6 +73,49 @@ For development and testing without CXL hardware:
 
 See [docs/mock-topology.md](docs/mock-topology.md) for available topologies and the mock JSON schema.
 
+### Configuration File
+
+cxl-fmd reads its settings from a JSON file, then from the command line,
+which overrides them. The file is the one `--config FILE` (`-C`) names
+(the last, if it is given more than once), or else `cxl-fmd.conf` in the
+system configuration directory of the build (`/etc/cxl-fmd.conf` for a
+prefix of `/usr`; `cxl-fmd --help` prints it). A default file that is not
+there is no configuration; with `--mock`, it is not read at all unless
+`--config` is given. The file is read once, at start, and never written:
+what is kept across restarts is in the state directory.
+
+Each member of the object is a setting named as its long option, without
+the dashes, and checked as that option is:
+
+```json
+{
+    "port": 8080,
+    "state-dir": "/var/lib/cxl-fmd",
+    "pbr-manage": true,
+    "fm-pid": "0x010"
+}
+```
+
+- A number is a JSON integer, or a string as on the command line (so a PID
+  can be written in hexadecimal); a flag is `true` or `false`, and `false`
+  is the flag not given. `lock-file` and `state-dir` must be absolute.
+- `mock`, `check`, `config`, `help` and `version` are command-line options
+  only. Any other key that is not a setting, a value of the wrong type or
+  out of range, a key given twice and a file that is not JSON are refused,
+  with the file and the key in the message.
+- A flag set in the file cannot be cleared from the command line; `-m` or
+  `-i` on the command line replace the file's transports. The checks
+  across options (`--pbr-manage` without `--fm-pid`, for one) are made on
+  the two together.
+- The file is refused unless it is a regular file (a link to one is
+  followed), owned by root or by the user cxl-fmd runs as, and writable
+  by neither its group nor others: it can turn on `--pbr-manage`, and names
+  the lock file, which cxl-fmd truncates.
+- `cxl-fmd -C FILE -M mock/single-sld.json -c` checks a file without
+  touching any device.
+
+See `cxl-fmd(8)`, CONFIGURATION FILE.
+
 ### Command Line Options
 
 | Option | Short | Description |
@@ -78,6 +123,7 @@ See [docs/mock-topology.md](docs/mock-topology.md) for available topologies and 
 | `--port PORT` | `-p` | HTTP port (default: 8080) |
 | `--mock FILE` | `-M` | Use mock topology from JSON file |
 | `--check` | `-c` | Check that the topology is a valid CXL fabric, report, and exit |
+| `--config FILE` | `-C` | Read the settings of FILE in place of the default configuration file (see [Configuration File](#configuration-file)); a FILE that is not there is an error; given more than once, the last is read |
 | `--mctp` | `-m` | Enable MCTP device scanning |
 | `--ioctl` | `-i` | Enable ioctl device scanning |
 | `--event-poll SECS` | `-e` | Read the event logs every SECS seconds (default: 10, 0 disables) |

@@ -29,6 +29,14 @@ conf.set_quoted('FMD_VERSION', meson.project_version())
 conf.set_quoted('FMD_NAME', meson.project_name())
 conf.set('FMD_DEFAULT_PORT', 8080)
 
+# The configuration file read when --config does not name one: cxl-fmd.conf
+# in sysconfdir (/etc for a prefix of /usr), unless -Dconfig_file= says
+config_file = get_option('config_file')
+if config_file == ''
+    config_file = get_option('prefix') / get_option('sysconfdir') / 'cxl-fmd.conf'
+endif
+conf.set_quoted('FMD_CONFIG_PATH', config_file)
+
 configure_file(
     output: 'config.h',
     configuration: conf

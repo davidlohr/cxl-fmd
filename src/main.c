@@ -252,6 +252,9 @@ int main(int argc, char *argv[])
 	state_dir = opts.state_dir;
 	mock_path = opts.mock_path;
 	check_only = opts.check_only;
+	/* the configuration file is checked before anything is done */
+	if (check_only && opts.config_path)
+		printf("%s: valid\n", opts.config_path);
 
 	/*
 	 * Before anything is sent to a device, discovery included (and so
@@ -301,6 +304,8 @@ int main(int argc, char *argv[])
 	signal(SIGPIPE, SIG_IGN);
 
 	fmd_info(ctx, "%s version %s starting", FMD_NAME, FMD_VERSION);
+	if (opts.config_path)
+		fmd_info(ctx, "configuration read from %s", opts.config_path);
 	if (lock_path)
 		fmd_info(ctx, "holding the lock file %s", lock_path);
 	if (opts.allow_mctp_restricted)
@@ -312,6 +317,8 @@ int main(int argc, char *argv[])
 		fmd_warn(ctx, "--pbr-manage is ignored with --check: nothing "
 			 "is registered with or written to");
 	/* what the options come to */
+	fmd_dbg(ctx, "Transports: %s", opts.mctp && opts.ioctl ?
+		"MCTP and ioctl" : opts.mctp ? "MCTP" : "ioctl");
 	fmd_dbg(ctx, "PBR switches: %s", !ctx->config.pbr_probe ?
 		"not looked for (--no-pbr)" : ctx->config.pbr_manage ?
 		"managed (--pbr-manage)" : "only observed");

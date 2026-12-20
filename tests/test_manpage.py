@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1
 """
 man/cxl-fmd.8 says what the program does: every option of --help is in it,
-with the same defaults, and it is for the version that is built.
+with the same defaults, every setting of the configuration file is in its
+CONFIGURATION FILE section, and it is for the version that is built. The
+README's table of options has a row for each option of --help too.
 """
 
 import re
@@ -12,6 +14,10 @@ from pathlib import Path
 import pytest
 
 MANPAGE = Path(__file__).resolve().parent.parent / "man" / "cxl-fmd.8"
+README = Path(__file__).resolve().parent.parent / "README.md"
+
+# the options of --help that are not settings of the configuration file
+COMMAND_LINE_ONLY = {"mock", "check", "config", "help", "version"}
 
 
 def run(executable, *args):
@@ -42,6 +48,39 @@ def test_no_option_is_documented_that_is_not_there(cxl_fmd_executable):
     page = MANPAGE.read_text()
     for long in re.findall(r"\\-\\-([a-z]+(?:\\-[a-z]+)*)", page):
         assert long.replace("\\-", "-") in known, f"--{long} is not an option"
+
+
+def man_section(page, name):
+    """The text of the section .SH @name of @page"""
+    m = re.search(r"^\.SH %s\n(.*?)(?=^\.SH )" % re.escape(name), page,
+                  re.M | re.S)
+    assert m, f"no section {name}"
+    return m.group(1)
+
+
+def test_every_setting_is_documented(cxl_fmd_executable):
+    """The list of settings in CONFIGURATION FILE (an item .TP, .B key for
+    each) is the long options of --help that the file takes."""
+    usage = run(cxl_fmd_executable, "--help").stdout
+    assert re.search(r"^\s+-C, --config FILE", usage, re.M), usage
+    settings = {long for _, long in re.findall(OPTION, usage, re.M)} - \
+        COMMAND_LINE_ONLY
+    text = man_section(MANPAGE.read_text(), "CONFIGURATION FILE")
+    listed = {key.replace("\\-", "-")
+              for key in re.findall(r"^\.TP\n\.B ([a-z\\-]+)$", text, re.M)}
+    assert listed == settings
+
+
+def test_readme_lists_every_option(cxl_fmd_executable):
+    """The README's table of command line options has a row for each long
+    option of --help, and none for one that is not."""
+    usage = run(cxl_fmd_executable, "--help").stdout
+    options = {long for _, long in re.findall(OPTION, usage, re.M)}
+    text = README.read_text()
+    table = text[text.index("### Command Line Options\n"):]
+    table = table[:table.index("\n## ")]
+    rows = set(re.findall(r"^\| `--([\w-]+)", table, re.M))
+    assert rows == options
 
 
 def test_defaults_are_the_programs(cxl_fmd_executable):

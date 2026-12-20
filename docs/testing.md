@@ -101,7 +101,7 @@ meson test -C build --list
 | `redfish` | redfish-endpoints | Basic endpoint accessibility | pytest |
 | `api` | topology-inventory, pbr-fabric, orchestration, tasks, hot-removal, event-logs, concurrency, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
 | `security` | fuzzing, adversarial | Input fuzzing and security tests | pytest, requests |
-| `unit` | discovery, pbr-sim, mock-topologies, manpage, lock-file, journal, pbr-options, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), its PBR fabric simulator (`discovery-tests pbr-sim`, skipped with a libcxlmi whose mock has no request handler), the checks of the mock topologies, the man page against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
+| `unit` | discovery, pbr-sim, mock-topologies, manpage, lock-file, journal, pbr-options, config-file, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), its PBR fabric simulator (`discovery-tests pbr-sim`, skipped with a libcxlmi whose mock has no request handler), the checks of the mock topologies, the man page and the README's options against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), the configuration file (`test_config_file.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
 | `validator` | redfish-validator-sld, redfish-validator-mld, redfish-validator-event-logs, redfish-validator-hot-removal, redfish-validator-dcd, redfish-validator-dcd-perhost, redfish-validator-degraded, redfish-validator-all, redfish-protocol-validator | The DMTF Redfish Service Validator over `single-sld.json`, `mld-device.json`, `event-logs.json` (a switch, its VCSs, connections, tasks and log services), `hot-removal.json` after a device with a connection has been pulled out, `dcd-device.json`, `dcd-shared-perhost.json`, `degraded-device.json` (`Status.Conditions` and the `CxlHealth` registry), and (`redfish-validator-all`) every other topology in `mock/` and `mock/unit/`. Oem extensions are checked (no `--nooemcheck`), against cxl-fmd's Oem schema `Cxl_v1.xml`, which the validator fetches from `/redfish/v1/Schemas` through `$metadata` (the copy it saves in `schema/dmtf/csdl` is removed after each run). A run fails on any `FAIL`, and on any `WARN` but the deprecated `TemporaryThroughputReductionSupported` cxl-fmd still serves: the validator reports a bad Oem extension only as a `WARN`. `redfish-protocol-validator` runs the DMTF Redfish-Protocol-Validator over every topology in `mock/` and `mock/unit/` (see "DMTF Redfish-Protocol-Validator") | pytest, `.venv-validator` |
 
 ### Test Timeouts
@@ -111,7 +111,7 @@ meson test -C build --list
 | redfish | 120s |
 | api | 180s |
 | security | 180s (fuzzing), 300s (adversarial) |
-| unit | 60s (manpage), 120s (mock-topologies, lock-file, journal, pbr-options), 300s (unit-topologies) |
+| unit | 60s (manpage), 120s (mock-topologies, lock-file, journal, pbr-options, config-file), 300s (unit-topologies) |
 | validator | 600s; 1800s (redfish-validator-all, redfish-protocol-validator) |
 
 Override timeouts:
@@ -137,6 +137,15 @@ meson test -C build discovery
 The responses are written byte by byte from the payload tables of the CXL
 specification, with the table number next to each, so the decoding is checked
 against the specification and not against libcxlmi's structures.
+
+The harness links `src/options.c` too: `test_opts_from_json` checks what a
+setting of the configuration file is turned into (an integer through the
+command line's own parser, so one out of range is refused rather than cut
+short; `fm-pid` 16 the same as `"0x010"`; `false` as the flag not given),
+and `test_opts_mock_skips_default` that the default file, which it points
+at one of its own through `fmd_config_default`, is not read with `--mock`
+unless `--config` is given, and that a default file that is not there is no
+configuration.
 
 An endpoint is taken as opened through the kernel's mailbox (`/dev/cxl`)
 when the test says so with `fmd_endpoint_attach_ioctl()`, before
@@ -787,9 +796,10 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_adversarial.py` | Security and adversarial tests | 59 |
 | `test_dcd.py` | Dynamic capacity, the tasks of an add or a release, and when each DC read was made | 111 |
 | `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 217 |
-| `test_manpage.py` | The man page against `--help` | 5 |
+| `test_manpage.py` | The man page against `--help`, the settings of the configuration file in its CONFIGURATION FILE section, and the README's table of options against `--help` | 7 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
 | `test_journal.py` | The operation journal: a bind under way served again under its Task Id after a restart, one daemon per state directory, a journal of another version refused | 5 |
+| `test_config_file.py` | The configuration file: its port served, the command line overriding it, every setting taken and the set of settings that of `--help`, unknown keys, command-line-only keys, wrong types, values out of range refused with the command line's message, syntax errors and duplicate keys placed, a file `--config` names that is not there, a default one that need not be, files others can write, of another owner or that are not regular refused, an unknown option reported once, the last `--config` the one read, the transports of the command line replacing the file's, the checks across options on the two together, `--pbr-manage`, `lock-file` and `state-dir` of the file used, relative paths refused, `--help` not reading it, and `--check` reporting it | 101 |
 | `test_pbr_options.py` | `--pbr-manage`, `--fm-pid`, `--pbr-pids` and `--no-pbr`: the values refused, `--check` managing nothing, and the FM UUID drawn once, kept across restarts, and a malformed one refusing the start | 83 |
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
@@ -805,7 +815,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1285** |
+| **Total** | | **1388** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

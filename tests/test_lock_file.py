@@ -46,6 +46,16 @@ def run(executable, *args, env=None):
                           text=True, timeout=30, env=env)
 
 
+def no_config(tmp_path):
+    """An empty configuration file: a run without --mock reads the
+    default one, and the host's settings are kept out of the test"""
+    conf = tmp_path / "empty.conf"
+    if not conf.exists():
+        conf.write_text("{}")
+        os.chmod(conf, 0o644)
+    return str(conf)
+
+
 def test_second_daemon_with_the_same_lock_file_exits(cxl_fmd_executable,
                                                      tmp_path):
     lock = tmp_path / "fmd.lock"
@@ -107,14 +117,16 @@ def test_hardware_takes_the_default_lock_before_discovery(cxl_fmd_executable,
     it held, nothing is discovered (-c on the kernel's mailboxes)."""
     held, env = held_default(tmp_path, f"{tmp_path}:/elsewhere")
     with held:
-        proc = run(cxl_fmd_executable, "-i", "-c", env=env)
+        proc = run(cxl_fmd_executable, "-i", "-c", "-C", no_config(tmp_path),
+                   env=env)
     assert proc.returncode == 1, proc
     assert (f"holds the lock file {tmp_path}/cxl-fmd.lock"
             in proc.stderr), proc.stderr
     assert "Discovering" not in proc.stderr + proc.stdout, proc.stderr
 
     # and once it is let go, the same command takes it
-    proc = run(cxl_fmd_executable, "-i", "-c", env=env)
+    proc = run(cxl_fmd_executable, "-i", "-c", "-C", no_config(tmp_path),
+               env=env)
     assert f"holding the lock file {tmp_path}/cxl-fmd.lock" in proc.stderr, \
         proc.stderr
 
@@ -123,8 +135,8 @@ def test_lock_file_option_overrides_the_default(cxl_fmd_executable, tmp_path):
     held, env = held_default(tmp_path, str(tmp_path))
     with held:
         mine = tmp_path / "mine.lock"
-        proc = run(cxl_fmd_executable, "-i", "-c", "--lock-file", str(mine),
-                   env=env)
+        proc = run(cxl_fmd_executable, "-i", "-c", "-C", no_config(tmp_path),
+                   "--lock-file", str(mine), env=env)
     assert f"holding the lock file {mine}" in proc.stderr, proc.stderr
     assert "holds the lock file" not in proc.stderr, proc.stderr
 
@@ -148,7 +160,8 @@ def test_a_directory_that_cannot_be_made_is_an_error(cxl_fmd_executable,
                                                      tmp_path):
     missing = tmp_path / "no" / "such"
     env = dict(os.environ, RUNTIME_DIRECTORY=str(missing))
-    proc = run(cxl_fmd_executable, "-i", "-c", env=env)
+    proc = run(cxl_fmd_executable, "-i", "-c", "-C", no_config(tmp_path),
+               env=env)
     assert proc.returncode == 1, proc
     assert (f"cannot create {missing} for the lock file" in proc.stderr
             and "give --lock-file PATH" in proc.stderr), proc.stderr
@@ -157,9 +170,10 @@ def test_a_directory_that_cannot_be_made_is_an_error(cxl_fmd_executable,
 @pytest.mark.skipif(os.access("/run", os.W_OK) or
                     os.path.exists("/run/cxl-fmd"),
                     reason="/run/cxl-fmd can be made or is there")
-def test_run_cxl_fmd_is_the_default(cxl_fmd_executable):
+def test_run_cxl_fmd_is_the_default(cxl_fmd_executable, tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "RUNTIME_DIRECTORY"}
-    proc = run(cxl_fmd_executable, "-i", "-c", env=env)
+    proc = run(cxl_fmd_executable, "-i", "-c", "-C", no_config(tmp_path),
+               env=env)
     assert proc.returncode == 1, proc
     assert "cannot create /run/cxl-fmd for the lock file" in proc.stderr, \
         proc.stderr

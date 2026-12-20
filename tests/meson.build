@@ -183,6 +183,25 @@ if pytest_available
     )
 endif
 
+# The configuration file: its settings are the options, checked as theirs
+if pytest_available
+    test(
+        'config-file',
+        python,
+        args: [
+            '-m', 'pytest',
+            '-v',
+            '--tb=short',
+            meson.current_source_dir() / 'test_config_file.py',
+        ],
+        env: {
+            'MESON_BUILD_ROOT': meson.project_build_root(),
+        },
+        timeout: 120,
+        suite: 'unit',
+    )
+endif
+
 # What the docs say of deployment, the DCD contracts and the trust boundary
 if pytest_available
     test(

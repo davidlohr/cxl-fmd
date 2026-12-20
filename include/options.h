@@ -3,8 +3,8 @@
  * CXL Fabric Manager Daemon - the options
  *
  * Each option is one entry of a table (src/options.c), from which the
- * command line is parsed, and each value is checked by one function,
- * fmd_opt_apply(), whatever gave it.
+ * command line and the configuration file are both read, and each value
+ * is checked by one function, fmd_opt_apply(), whatever gave it.
  */
 
 #ifndef FMD_OPTIONS_H
@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <jansson.h>
 
 /* Where the lock file is when --lock-file does not say */
 #define FMD_LOCK_DIR	"/run/cxl-fmd"
@@ -29,6 +30,7 @@
 struct fmd_opts {
 	int port;
 	bool mctp, ioctl;
+	bool transport_cli;		/* -m or -i given on the command line */
 	unsigned int event_poll_sec;
 	unsigned int rescan_sec;
 	unsigned int http_threads;
@@ -44,7 +46,14 @@ struct fmd_opts {
 	int verbosity;
 	char *mock_path;
 	bool check_only;
+	char *config_path;		/* the configuration file read, or NULL */
 };
+
+/*
+ * The configuration file read when --config does not name one, if it is
+ * there: FMD_CONFIG_PATH, but for a test
+ */
+extern const char *fmd_config_default;
 
 /* The defaults, with nothing given */
 void fmd_opts_init(struct fmd_opts *o);
@@ -53,14 +62,31 @@ void fmd_opts_free(struct fmd_opts *o);
 /*
  * The value @arg (NULL for an option that takes none) of the option @id
  * into @o, or -1, with the reason on stderr, if it is not one that option
- * takes.
+ * takes. @where is NULL for the command line, else what the reason is
+ * prefixed with: the file and the key, as "FILE: \"key\": ".
  */
-int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg);
+int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg,
+		  const char *where);
 
 /*
- * The options of @argv into @o, and the checks across them. 0 to go on,
- * 1 to exit with status 0 (--help, --version), -1 to exit with status 1:
- * the reason is on stderr.
+ * The settings of @root, the configuration file @path, into @o, each
+ * checked as its option is. 0, or -1 with the reason on stderr.
+ */
+int fmd_config_apply(struct fmd_opts *o, json_t *root, const char *path);
+
+/*
+ * The configuration file @path into @o: refused if it is not a regular
+ * file, if it is not root's or the effective user's, or if its group or
+ * others can write to it. A file that is not there is no configuration
+ * unless @explicit_ (--config named it). 0, or -1 with the reason on
+ * stderr.
+ */
+int fmd_config_load(struct fmd_opts *o, const char *path, bool explicit_);
+
+/*
+ * The configuration file and then the options of @argv into @o, and the
+ * checks across them. 0 to go on, 1 to exit with status 0 (--help,
+ * --version), -1 to exit with status 1: the reason is on stderr.
  */
 int fmd_opts_parse(struct fmd_opts *o, int argc, char **argv);
 

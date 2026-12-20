@@ -57,7 +57,7 @@ cxl-fmd/
 │   └── generated/enums/          # Auto-generated enums from DMTF schemas
 ├── src/
 │   ├── main.c                    # Entry point: lock, journal, main loop
-│   ├── options.c                 # The option table, its parsing and checks
+│   ├── options.c                 # Options: the command line, the config file
 │   ├── log.c                     # Logging functions
 │   ├── discovery.c               # CXL device discovery via libcxlmi
 │   ├── mock.c                    # Mock topology JSON parser
