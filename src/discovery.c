@@ -1031,8 +1031,8 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			head->port_number_valid = true;
 			head_port[i] = hi->port_num;
 			nhead_ports = i + 1;
-			head->max_link_width = hi->field_1;
-			head->negotiated_link_width = hi->field_2;
+			head->max_link_width = hi->max_link_width;
+			head->negotiated_link_width = hi->negotiated_link_width;
 
 			/* A head whose link is not up is not in use */
 			if (ltssm_to_link_status(hi->ltssm_state) != FMD_LINK_UP)
@@ -1802,7 +1802,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			    struct cxlmi_cmd_fmapi_port_state_info_block *pinfo,
 			    const struct fmd_link_partner *lp)
 {
-	uint8_t state = pinfo->config_state & 0xf;
+	uint8_t state = pinfo->config_state & CXLMI_PORT_CONFIG_STATE_MASK;
 	struct fmd_component *child, *dev = NULL;
 	char port_id[128];
 	struct fmd_port *port = NULL;
@@ -1826,7 +1826,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			return;
 	} else {
 		was = port->conn_dev_type;
-		port->conn_dev_cxl_ver = 0;
+		port->conn_dev_mode = 0;
 		port->conn_dev_type = FMD_CONN_NONE;
 		isl_was_down = fmd_port_isl_down(&ctx->topology, port);
 	}
@@ -1837,12 +1837,12 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	 * Capabilities, Link Capabilities 2 and Link Status registers.
 	 */
 	port->link_status = ltssm_to_link_status(pinfo->ltssm_state);
-	port->port_cxl_ver_bitmask = pinfo->port_cxl_ver_bitmask;
-	port->max_link_width = pinfo->max_link_width & 0x3f;
-	port->negotiated_link_width = pinfo->negotiated_link_width & 0x3f;
-	port->supported_link_speeds = pinfo->supported_link_speeds_vector & 0x3f;
-	port->max_link_speed = pinfo->max_link_speed & 0x3f;
-	port->current_link_speed = pinfo->current_link_speed & 0x3f;
+	port->supported_cxl_modes = pinfo->supported_cxl_modes;
+	port->max_link_width = pinfo->max_link_width & CXLMI_LINK_FIELD_MASK;
+	port->negotiated_link_width = pinfo->negotiated_link_width & CXLMI_LINK_FIELD_MASK;
+	port->supported_link_speeds = pinfo->supported_link_speeds_vector & CXLMI_LINK_FIELD_MASK;
+	port->max_link_speed = pinfo->max_link_speed & CXLMI_LINK_FIELD_MASK;
+	port->current_link_speed = pinfo->current_link_speed & CXLMI_LINK_FIELD_MASK;
 	port->supported_ld_count = pinfo->supported_ld_count;
 
 	/*
@@ -1850,7 +1850,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	 * Connected Device Type unless it is a DSP or a Fabric Port.
 	 */
 	if (state == 0x3)
-		port->conn_dev_cxl_ver = pinfo->conn_dev_cxl_ver & 0xf;
+		port->conn_dev_mode = pinfo->conn_dev_mode & CXLMI_CONN_DEV_MODE_MASK;
 	if (state == 0x3 || state == 0x5)
 		port->conn_dev_type = pinfo->conn_dev_type;
 
@@ -1998,7 +1998,7 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
  */
 static bool pinfo_pbr_link(const struct cxlmi_cmd_fmapi_port_state_info_block *pinfo)
 {
-	uint8_t state = pinfo->config_state & 0xf;
+	uint8_t state = pinfo->config_state & CXLMI_PORT_CONFIG_STATE_MASK;
 
 	return state == 0x5 ||
 	       (state == 0x3 && pinfo->conn_dev_type == FMD_CONN_PBR);

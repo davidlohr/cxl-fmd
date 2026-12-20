@@ -1800,7 +1800,7 @@ static int hw_refresh_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
 		req.region_cnt = want;
 		req.start_region_id = start;
 
-		rc = cxlmi_cmd_fmapi_get_dc_reg_config(ep, ti, &req, rsp);
+		rc = cxlmi_cmd_fmapi_get_host_dc_region_config(ep, ti, &req, rsp);
 		if (rc) {
 			fmd_warn(ctx, "%s: get host %d DC region config failed: %d",
 				 dev->id, host_id, rc);
@@ -1825,8 +1825,15 @@ static int hw_refresh_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
 			r->decode_len = rsp->region_configs[i].decode_len;
 			r->region_len = rsp->region_configs[i].region_len;
 			r->block_size = rsp->region_configs[i].block_size;
-			r->flags = rsp->region_configs[i].flags;
-			r->sanitize_on_release = rsp->region_configs[i].sanitize_on_release & 0x01;
+			/*
+			 * CXL r4.0 Table 7-68: Attributes1 at 20h, "Bit[2]:
+			 * NonVolatile" to "Bit[6]: Read-Only", the bits of
+			 * FMD_DC_REGION_*; Attributes2 at 24h, "Bit[0]:
+			 * Sanitize on Release".
+			 */
+			r->flags = rsp->region_configs[i].attributes1;
+			r->sanitize_on_release = rsp->region_configs[i].attributes2 &
+						 CXLMI_DC_REGION_SANITIZE_ON_RELEASE;
 		}
 
 		start += rsp->regions_returned;
@@ -2903,7 +2910,7 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 			return -EOPNOTSUPP;
 
 		req.region_id = region->region_id;
-		req.block_sz = block_size;
+		req.block_size = block_size;
 		req.sanitize_on_release = sanitize_on_release ? 1 : 0;
 
 		rc = cxlmi_cmd_fmapi_set_dc_region_config(ep, ti, &req);
@@ -3150,11 +3157,11 @@ static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (!ep)
 		return -EOPNOTSUPP;
 	if (add) {
-		struct cxlmi_cmd_fmapi_dc_add_ref_req req;
+		struct cxlmi_cmd_fmapi_dc_add_reference_req req;
 		memcpy(req.tag, tag, FMD_DC_TAG_LEN);
 		rc = cxlmi_cmd_fmapi_dc_add_reference(ep, ti, &req);
 	} else {
-		struct cxlmi_cmd_fmapi_dc_remove_ref_req req;
+		struct cxlmi_cmd_fmapi_dc_remove_reference_req req;
 		memcpy(req.tag, tag, FMD_DC_TAG_LEN);
 		rc = cxlmi_cmd_fmapi_dc_remove_reference(ep, ti, &req);
 	}

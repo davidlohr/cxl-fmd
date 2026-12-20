@@ -2409,14 +2409,14 @@ json_t *fmd_redfish_switch(struct fmd_ctx *ctx, const char *fabric_id, const cha
 
 	/*
 	 * Check if switch is PBR capable (DSP0288 Table 2: Get Physical Port State)
-	 * PBR Capable if any port supports PBR mode (bit 4 of port_cxl_ver_bitmask)
+	 * PBR Capable if any port supports PBR mode (Bit[4] of Supported CXL Modes)
 	 */
 	int pbr_capable = 0;
 	struct fmd_component *port_child;
 	fmd_for_each_child(&sw->base, port_child) {
 		if (port_child->type == FMD_COMPONENT_PORT) {
 			struct fmd_port *port = fmd_to_port(port_child);
-			if (port->port_cxl_ver_bitmask & 0x10) {
+			if (port->supported_cxl_modes & CXLMI_CXL_MODE_PBR) {
 				pbr_capable = 1;
 				break;
 			}
@@ -2761,9 +2761,9 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 	case FMD_PORT_RESERVED:           port_config_state = "Reserved"; break;
 	}
 
-	/* Map conn_dev_cxl_ver to ConnectedDeviceMode enum */
+	/* Map conn_dev_mode to ConnectedDeviceMode enum */
 	const char *conn_dev_mode = "Disconnected";
-	switch (port->conn_dev_cxl_ver) {
+	switch (port->conn_dev_mode) {
 	case 1: conn_dev_mode = "RCD"; break;
 	case 2: conn_dev_mode = "CXL68BFlitAndVH"; break;
 	case 3: conn_dev_mode = "Standard256BFlit"; break;
@@ -2772,17 +2772,17 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 	default: break;
 	}
 
-	/* Build SupportedCXLModes array from port_cxl_ver_bitmask */
+	/* Build SupportedCXLModes array from supported_cxl_modes */
 	json_t *supported_modes = json_array();
-	if (port->port_cxl_ver_bitmask & 0x01)
+	if (port->supported_cxl_modes & CXLMI_CXL_MODE_RCD)
 		json_array_append_new(supported_modes, json_string("RCD"));
-	if (port->port_cxl_ver_bitmask & 0x02)
+	if (port->supported_cxl_modes & CXLMI_CXL_MODE_68B_FLIT_VH)
 		json_array_append_new(supported_modes, json_string("CXL68BFlitAndVH"));
-	if (port->port_cxl_ver_bitmask & 0x04)
+	if (port->supported_cxl_modes & CXLMI_CXL_MODE_256B_FLIT)
 		json_array_append_new(supported_modes, json_string("Standard256BFlit"));
-	if (port->port_cxl_ver_bitmask & 0x08)
+	if (port->supported_cxl_modes & CXLMI_CXL_MODE_LO_256B_FLIT)
 		json_array_append_new(supported_modes, json_string("CXLLatencyOptimized256BFlit"));
-	if (port->port_cxl_ver_bitmask & 0x10)
+	if (port->supported_cxl_modes & CXLMI_CXL_MODE_PBR)
 		json_array_append_new(supported_modes, json_string("PBR"));
 
 	/* Build CXL extension */
@@ -7358,16 +7358,17 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 	 * of 0 does.
 	 */
 	if (json_integer_value(length_j) <= 0 ||
-	    (json_integer_value(length_j) & 0x3f) || (phys_addr & 0x3f)) {
+	    (json_integer_value(length_j) % CXLMI_MEDIA_LEN_UNIT) ||
+	    (phys_addr & ~CXLMI_MEDIA_DPA_MASK)) {
 		json_decref(root);
 		return -1;
 	}
-	length = (uint64_t)json_integer_value(length_j) / 64;
+	length = (uint64_t)json_integer_value(length_j) / CXLMI_MEDIA_LEN_UNIT;
 
 	/* Get optional NoEventLog parameter */
 	no_event_log_j = json_object_get(root, "NoEventLog");
 	if (no_event_log_j && json_is_true(no_event_log_j))
-		flags |= 0x01;  /* Bit 0: No Event Log */
+		flags |= CXLMI_SCAN_MEDIA_NO_EVENT_LOG;
 
 	json_decref(root);
 

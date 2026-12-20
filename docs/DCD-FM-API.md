@@ -484,10 +484,10 @@ discovery and again after any add/release/config change. libcxlmi caps the
 returned array at 8 regions, which matches the CXL maximum.
 
 ```c
-int cxlmi_cmd_fmapi_get_dc_reg_config(struct cxlmi_endpoint *ep,
-                                      struct cxlmi_tunnel_info *ti,
-                                      struct cxlmi_cmd_fmapi_get_host_dc_region_config_req *in,
-                                      struct cxlmi_cmd_fmapi_get_host_dc_region_config_rsp *ret);
+int cxlmi_cmd_fmapi_get_host_dc_region_config(struct cxlmi_endpoint *ep,
+                                              struct cxlmi_tunnel_info *ti,
+                                              struct cxlmi_cmd_fmapi_get_host_dc_region_config_req *in,
+                                              struct cxlmi_cmd_fmapi_get_host_dc_region_config_rsp *ret);
 ```
 
 Request: `host_id`, `region_cnt` (max to return), `start_region_id`.
@@ -499,8 +499,8 @@ Request: `host_id`, `region_cnt` (max to return), `start_region_id`.
 | `region_configs[i].decode_len` | not exposed; it is the HDM decode window the host programs (multiple of 256 MB). It bounds the extents of the region: an extent is in the region when it starts at or after `base` and before `base` + `decode_len` (Table 8-347) |
 | `region_configs[i].region_len` | `RegionSizeMiB` |
 | `region_configs[i].block_size` | `BlockSizeMiB` |
-| `region_configs[i].flags` | Attributes1 (CXL r4.0 Table 7-68, byte 20h); the bits are the CDAT DSMAS Flags positions: bit 2 NonVolatile -> `NonVolatileRegion`, bit 3 Sharable -> `ShareableRegion`, bit 4 Hardware Managed Coherency -> `HardwareManagedCoherencyRegion`, bit 5 Interconnect specific Dynamic Capacity Management -> `InterconnectSpecificDCManagement`, bit 6 Read-Only -> `ReadOnlyRegion`. Bits 1:0 and 7 are reserved |
-| `region_configs[i].sanitize_on_release` | Attributes2 (byte 24h), bit 0 -> `SanitizeOnRelease`; bits 7:1 reserved |
+| `region_configs[i].attributes1` | Attributes1 (CXL r4.0 Table 7-68, byte 20h); the bits are the CDAT DSMAS Flags positions: bit 2 NonVolatile -> `NonVolatileRegion`, bit 3 Sharable -> `ShareableRegion`, bit 4 Hardware Managed Coherency -> `HardwareManagedCoherencyRegion`, bit 5 Interconnect specific Dynamic Capacity Management -> `InterconnectSpecificDCManagement`, bit 6 Read-Only -> `ReadOnlyRegion`. Bits 1:0 and 7 are reserved |
+| `region_configs[i].attributes2` | Attributes2 (byte 24h), bit 0, `CXLMI_DC_REGION_SANITIZE_ON_RELEASE` -> `SanitizeOnRelease`; bits 7:1 reserved |
 | `num_extents_supported` / `num_extents_available` | `CXLLogicalDevice.TotalSupportedExtents` / `AvailableExtents` |
 | `num_tags_supported` / `num_tags_available` | `CXLLogicalDevice.TotalSupportedTags` / `AvailableTags` |
 
@@ -562,7 +562,7 @@ int cxlmi_cmd_fmapi_set_dc_region_config(struct cxlmi_endpoint *ep,
 | Request field | From |
 |---------------|------|
 | `region_id` | URI `{region}` |
-| `block_sz` | `BlockSizeMiB` * 2^20; must be a bit set in the region's supported mask (5600h) |
+| `block_size` | `BlockSizeMiB` * 2^20; must be a bit set in the region's supported mask (5600h) |
 | `sanitize_on_release` | `SanitizeOnRelease`; writable only if the region's bit is set in `sanitize_on_release_config_mask` |
 
 Validation before issuing the command:
@@ -1059,10 +1059,10 @@ not kept across a restart. These are cxl-fmd's choices.
 ```c
 int cxlmi_cmd_fmapi_dc_add_reference(struct cxlmi_endpoint *ep,
                                      struct cxlmi_tunnel_info *ti,
-                                     struct cxlmi_cmd_fmapi_dc_add_ref_req *in);
+                                     struct cxlmi_cmd_fmapi_dc_add_reference_req *in);
 int cxlmi_cmd_fmapi_dc_remove_reference(struct cxlmi_endpoint *ep,
                                         struct cxlmi_tunnel_info *ti,
-                                        struct cxlmi_cmd_fmapi_dc_remove_ref_req *in);
+                                        struct cxlmi_cmd_fmapi_dc_remove_reference_req *in);
 ```
 
 | Action parameter | Maps to |

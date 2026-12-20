@@ -2921,7 +2921,7 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 				port->max_link_width = (uint8_t)json_int_or(jport, "max_link_width", 16);
 				port->negotiated_link_width = (uint8_t)json_int_or(jport, "negotiated_link_width", 16);
 				/* the same defaults as a DSP's, below */
-				port->port_cxl_ver_bitmask = (uint8_t)json_int_or(jport,
+				port->supported_cxl_modes = (uint8_t)json_int_or(jport,
 					"port_cxl_ver_bitmask", MOCK_PORT_CXL_MODES);
 				port->supported_link_speeds = (uint8_t)json_int_or(jport,
 					"supported_link_speeds", MOCK_PORT_LINK_SPEEDS);
@@ -2980,10 +2980,10 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 					port->conn_dev_type == FMD_CONN_TYPE2 ||
 					port->conn_dev_type == FMD_CONN_SLD ||
 					port->conn_dev_type == FMD_CONN_MLD);
-			port->conn_dev_cxl_ver = (uint8_t)json_int_or(jport, "conn_dev_cxl_ver",
+			port->conn_dev_mode = (uint8_t)json_int_or(jport, "conn_dev_cxl_ver",
 				(cxl_dev && port->link_status == FMD_LINK_UP) ?
 				MOCK_PORT_DEV_MODE : 0);
-			port->port_cxl_ver_bitmask = (uint8_t)json_int_or(jport,
+			port->supported_cxl_modes = (uint8_t)json_int_or(jport,
 				"port_cxl_ver_bitmask", MOCK_PORT_CXL_MODES);
 			port->supported_link_speeds = (uint8_t)json_int_or(jport,
 				"supported_link_speeds", MOCK_PORT_LINK_SPEEDS);
@@ -3056,8 +3056,8 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 					port->link_status = FMD_LINK_UP;
 					port->conn_dev_type = mock_conn_dev_type(jdev);
 					/* as a port the file describes gets by default */
-					port->conn_dev_cxl_ver = MOCK_PORT_DEV_MODE;
-					port->port_cxl_ver_bitmask = MOCK_PORT_CXL_MODES;
+					port->conn_dev_mode = MOCK_PORT_DEV_MODE;
+					port->supported_cxl_modes = MOCK_PORT_CXL_MODES;
 					port->supported_link_speeds = MOCK_PORT_LINK_SPEEDS;
 					if (mock_add(ctx, &port->base, &sw->base))
 						sw->num_dsps++;
@@ -3624,7 +3624,7 @@ int fmd_mock_unplug_next(struct fmd_ctx *ctx)
 	}
 
 	port->conn_dev_type = FMD_CONN_NONE;
-	port->conn_dev_cxl_ver = 0;
+	port->conn_dev_mode = 0;
 	port->link_status = FMD_LINK_DOWN;
 	port->negotiated_link_width = 0;
 	port->current_link_speed = 0;

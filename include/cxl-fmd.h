@@ -1183,8 +1183,8 @@ struct fmd_port {
 	enum fmd_conn_dev_type conn_dev_type;
 
 	/* CXL mode information (from Get Physical Port State) */
-	uint8_t conn_dev_cxl_ver;         /* Connected Device Mode */
-	uint8_t port_cxl_ver_bitmask;     /* Supported CXL Modes */
+	uint8_t conn_dev_mode;            /* Connected Device Mode */
+	uint8_t supported_cxl_modes;      /* Supported CXL Modes */
 
 	/* Link properties */
 	uint8_t max_link_width;

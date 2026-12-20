@@ -10426,12 +10426,12 @@ static void test_mock_fabric_port(void)
 	      pbr->conn_dev_type == FMD_CONN_PBR,
 	      "Connected Device Types %d and %d", fab->conn_dev_type,
 	      pbr->conn_dev_type);
-	CHECK(dsp->conn_dev_cxl_ver == 2 && fab->conn_dev_cxl_ver == 0 &&
-	      pbr->conn_dev_cxl_ver == 5,
+	CHECK(dsp->conn_dev_mode == 2 && fab->conn_dev_mode == 0 &&
+	      pbr->conn_dev_mode == 5,
 	      "Connected Device Mode %d of the DSP, %d of the Fabric Port by "
 	      "default, %d of the one that gives 5",
-	      dsp->conn_dev_cxl_ver, fab->conn_dev_cxl_ver,
-	      pbr->conn_dev_cxl_ver);
+	      dsp->conn_dev_mode, fab->conn_dev_mode,
+	      pbr->conn_dev_mode);
 
 	j = fmd_redfish_port(ctx, "CXL", "sw_fab", fab->base.id);
 	cxl = json_object_get(j, "CXL");
@@ -26480,7 +26480,7 @@ static void test_sim_switch(void)
 		      (ps->ports[1].config_state & 0xf) == 0x5 &&
 		      !ps->ports[1].conn_dev_type &&
 		      ps->ports[1].ltssm_state == 0x00 &&
-		      (ps->ports[1].port_cxl_ver_bitmask & 0x10),
+		      (ps->ports[1].supported_cxl_modes & CXLMI_CXL_MODE_PBR),
 		      "5101h: a Fabric Port with no link: state %xh, device "
 		      "%02xh, LTSSM %02xh", ps->ports[1].config_state,
 		      ps->ports[1].conn_dev_type, ps->ports[1].ltssm_state);
@@ -26496,7 +26496,7 @@ static void test_sim_switch(void)
 		CHECK(ps->ports[3].port_id == 8 &&
 		      (ps->ports[3].config_state & 0xf) == 0x3 &&
 		      !ps->ports[3].conn_dev_type &&
-		      !(ps->ports[3].conn_dev_cxl_ver & 0xf),
+		      !(ps->ports[3].conn_dev_mode & CXLMI_CONN_DEV_MODE_MASK),
 		      "5101h: the Downstream Edge Port: state %xh, device %02xh",
 		      ps->ports[3].config_state, ps->ports[3].conn_dev_type);
 		CHECK(ps->ports[4].port_id == 9 &&
