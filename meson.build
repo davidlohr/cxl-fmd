@@ -15,7 +15,9 @@ project(
 )
 
 # Dependencies
-# Force subproject to avoid system libcxlmi with incomplete headers
+# libcxlmi is always the subproject, never a system one: cxl-fmd follows
+# libcxlmi head (subprojects/libcxlmi.wrap), which no release has, and
+# tests/meson.build reads the headers of the subproject's source
 libcxlmi_proj = subproject('libcxlmi', default_options: ['libdbus=enabled'])
 libcxlmi_dep = libcxlmi_proj.get_variable('libcxlmi_dep')
 

@@ -16,7 +16,7 @@
 # that subproject declares it.
 cc = meson.get_compiler('c')
 mock_handler = cc.has_header_symbol(
-    'cxlmi/test.h',
+    'cxlmi/mock.h',
     'cxlmi_mock_set_handler',
     args: ['-I' + (meson.project_source_root() / 'subprojects' / 'libcxlmi' / 'src')],
 )

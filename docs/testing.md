@@ -175,7 +175,7 @@ switch answers depends on who owns it, and whether a command reaches it at
 all depends on the tunnel it is sent through and on the routes the fabric
 manager has written so far. `tests/pbr-sim.c` is such a fabric behind one
 mock endpoint, as the endpoint's request handler
-(`cxlmi_mock_set_handler()`, in libcxlmi's `cxlmi/test.h`). Its tests are in
+(`cxlmi_mock_set_handler()`, in libcxlmi's `cxlmi/mock.h`). Its tests are in
 `tests/discovery-tests.c` too, and run with an argument:
 
 ```bash

@@ -45,7 +45,7 @@
 #include <microhttpd.h>
 
 #include <libcxlmi.h>
-#include <cxlmi/test.h>
+#include <cxlmi/mock.h>
 
 #include "cxl-fmd.h"
 #include "mock.h"
