@@ -1031,8 +1031,14 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			head->port_number_valid = true;
 			head_port[i] = hi->port_num;
 			nhead_ports = i + 1;
-			head->max_link_width = hi->max_link_width;
-			head->negotiated_link_width = hi->negotiated_link_width;
+			/*
+			 * "Bits[5:0]" of their bytes, "Bits[7:6]: Reserved"
+			 * (CXL r4.0 Table 7-64), as the ports' (Table 7-21)
+			 */
+			head->max_link_width = hi->max_link_width &
+					       CXLMI_LINK_FIELD_MASK;
+			head->negotiated_link_width = hi->negotiated_link_width &
+						      CXLMI_LINK_FIELD_MASK;
 
 			/* A head whose link is not up is not in use */
 			if (ltssm_to_link_status(hi->ltssm_state) != FMD_LINK_UP)

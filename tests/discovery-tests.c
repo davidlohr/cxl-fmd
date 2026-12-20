@@ -18173,6 +18173,12 @@ static void test_m7_head_presentation(int mode)
 		head_info[4 + 6] = 0x04;
 		head_info[4 + 9] = 2;		/* head 1: port 2, L0 */
 		head_info[4 + 9 + 6] = 0x04;
+		/*
+		 * head 1: x16 of x16, "Bits[5:0]" of their bytes, with
+		 * "Bits[7:6]: Reserved" set (Table 7-64)
+		 */
+		head_info[4 + 9 + 1] = 0xc0 | 0x10;
+		head_info[4 + 9 + 2] = 0x80 | 0x10;
 		answer(ep, 0x5501, head_info, sizeof(head_info));
 	} else {
 		answer_rc(ep, 0x5501, CXLMI_RET_INTERNAL);
@@ -18204,6 +18210,12 @@ static void test_m7_head_presentation(int mode)
 		if (mode == 0)
 			CHECK(h->ld_count == (h->head_id ? 3 : 1),
 			      "head %d: %d LDs", h->head_id, h->ld_count);
+		if (mode != 2 && h->head_id == 1)
+			CHECK(h->max_link_width == 0x10 &&
+			      h->negotiated_link_width == 0x10,
+			      "head 1: Maximum Link Width %02xh, Negotiated "
+			      "Link Width %02xh", h->max_link_width,
+			      h->negotiated_link_width);
 		/* the one LD of a head that presents an SLD, and no other */
 		if (mode == 0 && h->head_id == 0)
 			CHECK(w && w->ld_id == 0, "head 0's LD: %d", w ? w->ld_id : -1);
