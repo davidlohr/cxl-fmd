@@ -44,6 +44,7 @@ inc = include_directories('include', '.')
 # Source files
 src = files(
     'src/main.c',
+    'src/options.c',
     'src/log.c',
     'src/discovery.c',
     'src/sysfs.c',

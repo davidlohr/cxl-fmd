@@ -53,9 +53,11 @@ cxl-fmd/
 ├── include/
 │   ├── cxl-fmd.h                 # Main header with data structures
 │   ├── mock.h                    # Mock topology support
+│   ├── options.h                 # struct fmd_opts, the parsed options
 │   └── generated/enums/          # Auto-generated enums from DMTF schemas
 ├── src/
-│   ├── main.c                    # Entry point, CLI parsing
+│   ├── main.c                    # Entry point: lock, journal, main loop
+│   ├── options.c                 # The option table, its parsing and checks
 │   ├── log.c                     # Logging functions
 │   ├── discovery.c               # CXL device discovery via libcxlmi
 │   ├── mock.c                    # Mock topology JSON parser
