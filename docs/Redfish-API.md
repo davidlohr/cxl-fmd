@@ -480,19 +480,32 @@ does allow one under each `CXLLogicalDevice`, and this is cxl-fmd's mapping:
   with an AF_MCTP socket bound to that endpoint alone, and acknowledges each
   notification (Section 8.2.10.2.8). The logs read are those of the switch
   or memory device on that endpoint, and every component's when no
-  component whose logs are read is on it. Listening to one endpoint needs
-  Linux 6.17 or later (and CAP_NET_BIND_SERVICE): on an older kernel no
-  notification is received, the component is not asked for any, and
-  cxl-fmd says so once; the logs are then read on the `--event-poll` timer.
-  libcxlmi listens on MCTP message type 08h (CXL CCI), the type it sends Set
-  MCTP Event Interrupt Policy on, and, on an endpoint with FM-API such as a
-  switch's, on 07h (CXL FM-API) too: which type a component sends Event
-  Notification on is the DMTF bindings' to say. A notification from an
-  endpoint cxl-fmd did not ask is not received. A component behind a switch
-  is not asked: through an HBR switch it has no defined way to send one, and
-  through a PBR switch the FM's PID directs them to the FM (Section 7.7.6.5)
-  but the specification says neither from which MCTP EID nor on which type;
-  its logs are read on the timer.
+  component whose logs are read is on it. libcxlmi listens on MCTP message
+  type 08h (CXL CCI), the type it sends Set MCTP Event Interrupt Policy on,
+  and, on an endpoint with FM-API such as a switch's, on 07h (CXL FM-API)
+  too: which type a component sends Event Notification on is the DMTF
+  bindings' to say. With libcxlmi's listeners, a notification from an
+  endpoint cxl-fmd did not ask is not received.
+  On Linux before 6.17, which cannot listen to one endpoint, cxl-fmd listens
+  itself, as it did before libcxlmi could, and says so once: with wildcard
+  sockets of its own, one for MCTP message type 08h and one for 07h, on
+  every network, opened before the first Set MCTP Event Interrupt Policy,
+  which it then sends itself; one that could not be opened for another
+  reason than a missing CAP_NET_BIND_SERVICE is tried again for the next
+  component asked. It acknowledges each notification that libcxlmi would
+  take, drops the others, and tells its sender by the network and EID it
+  came from, an endpoint on that network before one opened on any: one from
+  an address that is none of cxl-fmd's endpoints has every log read. Such a kernel does
+  not refuse a second socket bound to the same type: the newest binder wins,
+  and another program that binds one after cxl-fmd takes its notifications,
+  with no error to either.
+  Binding an AF_MCTP socket, libcxlmi's or cxl-fmd's, needs
+  CAP_NET_BIND_SERVICE: without it no component is asked, cxl-fmd warns
+  once, and the logs are then read on the `--event-poll` timer.
+  A component behind a switch is not asked: through an HBR switch it has no
+  defined way to send one, and through a PBR switch the FM's PID directs
+  them to the FM (Section 7.7.6.5) but the specification says neither from
+  which MCTP EID nor on which type; its logs are read on the timer.
 
 ---
 

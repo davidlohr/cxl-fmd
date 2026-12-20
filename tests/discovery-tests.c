@@ -41,6 +41,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <linux/mctp.h>
 #include <microhttpd.h>
 
 #include <libcxlmi.h>
@@ -9152,6 +9153,99 @@ static void test_notification_ignored(void)
 	       before);
 }
 
+/*
+ * The wildcard AF_MCTP listeners of Linux before 6.17, faked for every test
+ * (fmd_mctp_listen(), installed by main()): no test binds a real one. Each
+ * is one end of an AF_UNIX datagram pair; the test writes a request on the
+ * other end, and says where it came from in wild.from.
+ */
+static struct {
+	int peer[2];			/* the test's ends: 08h, 07h */
+	unsigned int opened[2];		/* listeners opened, of 08h, 07h */
+	int fail[2];			/* the errno a listen of 08h, 07h fails
+					   with, or 0 */
+	struct sockaddr_mctp from;	/* the sender of what is received next */
+	unsigned int acks;		/* messages sent */
+	struct sockaddr_mctp ack_to;	/* to whom the last was */
+	uint8_t ack[64];
+	size_t ack_len;
+} wild = { .peer = { -1, -1 } };
+
+static int wild_listen(uint8_t type)
+{
+	int i = type == 0x07, sv[2];
+
+	if (type != 0x07 && type != 0x08) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (wild.fail[i]) {
+		errno = wild.fail[i];
+		return -1;
+	}
+	if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) < 0)
+		return -1;
+	if (wild.peer[i] >= 0)
+		close(wild.peer[i]);
+	wild.peer[i] = sv[1];
+	wild.opened[i]++;
+	return sv[0];
+}
+
+static ssize_t wild_recv(int sd, void *buf, size_t len,
+			 struct sockaddr_mctp *from)
+{
+	ssize_t n = recv(sd, buf, len, MSG_TRUNC | MSG_DONTWAIT);
+
+	if (n >= 0)
+		*from = wild.from;
+	return n;
+}
+
+static ssize_t wild_send(int sd, const void *buf, size_t len,
+			 const struct sockaddr_mctp *to)
+{
+	(void)sd;
+	wild.acks++;
+	wild.ack_to = *to;
+	wild.ack_len = len < sizeof(wild.ack) ? len : sizeof(wild.ack);
+	memcpy(wild.ack, buf, wild.ack_len);
+	return (ssize_t)len;
+}
+
+/* Forget the listeners of the last test, and fail none */
+static void wild_reset(void)
+{
+	for (int i = 0; i < 2; i++) {
+		if (wild.peer[i] >= 0)
+			close(wild.peer[i]);
+	}
+	memset(&wild, 0, sizeof(wild));
+	wild.peer[0] = wild.peer[1] = -1;
+}
+
+/*
+ * A request @msg of @len bytes from network @net EID @eid, on MCTP type
+ * @type with tag @tag, as the kernel gives a wildcard listener: 0, or -1
+ * if no listener of that type is open
+ */
+static int wild_inject(uint8_t type, unsigned int net, uint8_t eid,
+		       uint8_t tag, const void *msg, size_t len)
+{
+	int i = type == 0x07;
+
+	if (wild.peer[i] < 0)
+		return -1;
+	wild.from = (struct sockaddr_mctp) {
+		.smctp_family = AF_MCTP,
+		.smctp_network = net,
+		.smctp_addr.s_addr = eid,
+		.smctp_type = type,
+		.smctp_tag = MCTP_TAG_OWNER | tag,
+	};
+	return send(wild.peer[i], msg, len, 0) == (ssize_t)len ? 0 : -1;
+}
+
 #ifdef FMD_HAVE_MOCK_HANDLER
 static int discover_logged(struct fmd_ctx *ctx, char *buf, size_t len);
 
@@ -9180,12 +9274,44 @@ static unsigned int occurrences(const char *s, const char *what)
 }
 
 /*
+ * libcxlmi's listener of one endpoint refused, as on Linux before 6.17,
+ * the first time a 0105h is asked for (it fails with the errno at @priv, or
+ * EOPNOTSUPP), and every later 0105h is passed on to the queued responses:
+ * those are cxl-fmd's own. Each 0105h passed on is counted, and so is one
+ * sent while no wildcard listener of 08h was open.
+ */
+static struct {
+	unsigned int seen, passed, unheard;
+	int err;
+} enable_seen;
+
+static void enable_refused_once(struct cxlmi_endpoint *ep,
+				const struct cxlmi_mock_req *req,
+				struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	(void)ep;
+	(void)priv;
+	if (req->command_set != 0x01 || req->command != 0x05)
+		return;
+	if (!enable_seen.seen++) {
+		rsp->action = CXLMI_MOCK_LOST;
+		rsp->err = enable_seen.err ? enable_seen.err : EOPNOTSUPP;
+		return;
+	}
+	enable_seen.passed++;
+	if (!wild.opened[0])
+		enable_seen.unheard++;
+}
+
+/*
  * A kernel whose AF_MCTP has no connect() (before Linux 6.17) cannot
  * listen to one endpoint: cxlmi_notify_enable() fails with EOPNOTSUPP.
- * That is said once, and is no failure of discovery: the logs are read on
- * the timer. There the listener fails to open and no 0105h is sent; a mock
- * listener always opens, so here it is the 0105h that fails, with the same
- * errno.
+ * There the listener fails to open and libcxlmi sends no 0105h; a mock
+ * listener always opens, so here it is that 0105h which fails, with the
+ * same errno. cxl-fmd then listens as it did before libcxlmi could: with
+ * wildcard sockets of its own, for MCTP types 08h and 07h on every
+ * network, opened once, before it sends the 0105h itself. That is said
+ * once, and every later endpoint goes that way with no cxlmi_notify_enable().
  */
 static void test_notification_unsupported(void)
 {
@@ -9194,25 +9320,432 @@ static void test_notification_unsupported(void)
 	char log[8192];
 	int before = failures, rc;
 
+	wild_reset();
+	memset(&enable_seen, 0, sizeof(enable_seen));
 	for (int i = 0; i < 2; i++) {
 		answer_identify(ep[i], 0xf0 + i, 0x03);
 		answer_memdev_identify(ep[i], 64, 64, 0);
 		answer(ep[i], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		answer_rc(ep[i], 0x0105, CXLMI_RET_SUCCESS);
 		cxlmi_mock_set_mctp_addr(ep[i], 1, 20 + i);
-		cxlmi_mock_set_handler(ep[i], enable_unsupported, NULL);
+		cxlmi_mock_set_handler(ep[i], enable_refused_once, NULL);
 	}
 	rc = discover_logged(ctx, log, sizeof(log));
 	CHECK(rc == 2, "fmd_discover: %d", rc);
-	CHECK(occurrences(log, "Linux 6.17") == 1,
-	      "said %u times that the kernel has no notifications:\n%s",
-	      occurrences(log, "Linux 6.17"), log);
-	for (int i = 0; i < 2; i++)
+	CHECK(occurrences(log, "wildcard") == 1,
+	      "said %u times that the kernel listens with a wildcard socket:\n%s",
+	      occurrences(log, "wildcard"), log);
+	CHECK(wild.opened[0] == 1 && wild.opened[1] == 1,
+	      "wildcard listeners opened: %u of 08h, %u of 07h", wild.opened[0],
+	      wild.opened[1]);
+	CHECK(enable_seen.seen == 3 && enable_seen.passed == 2 &&
+	      !enable_seen.unheard,
+	      "0105h: %u in all, %u cxl-fmd's own, %u before the listener",
+	      enable_seen.seen, enable_seen.passed, enable_seen.unheard);
+	for (int i = 0; i < 2; i++) {
+		CHECK(last_policy_set(ep[i]) == 0x000f,
+		      "device %d: the last command is no 0105h of 000fh: %04xh",
+		      i, last_policy_set(ep[i]));
 		CHECK(cxlmi_notify_get_fd(ep[i]) < 0,
-		      "device %d: a listener with none enabled", i);
+		      "device %d: a listener of libcxlmi's", i);
+	}
 
 	fmd_ctx_free(ctx);
-	report("event notifications on a kernel before Linux 6.17: said once, "
-	       "and the logs read on the timer", before);
+	wild_reset();
+	report("event notifications on a kernel before Linux 6.17: a wildcard "
+	       "listener of cxl-fmd's, opened once and said once", before);
+}
+
+/*
+ * What the wildcard listener receives is routed as libcxlmi's is: by the
+ * endpoint at the sender's network and EID (one opened on MCTP_NET_ANY
+ * matching any network), to that component's logs, and to everyone's when
+ * the sender is at no endpoint of cxl-fmd's. An Event Notification is
+ * acknowledged as a response to it: to its sender, on its type, with the
+ * Tag Owner bit clear and its tag, Message Category 1h and its Message Tag
+ * and opcode (Section 8.2.10.2.8). Anything else has no log read, and no
+ * answer.
+ */
+static void test_notification_wildcard(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *sw_ep = new_switch(ctx, 0x5016);
+	struct cxlmi_endpoint *sld_ep = new_device(ctx), *ld_ep = new_device(ctx);
+	char id[FMD_MAX_ID_LEN + 16], log[8192];
+	unsigned int s0, d0, l0, sent;
+	struct fmd_component *sld;
+	struct fmd_switch *sw;
+	uint8_t msg[0xe];
+	int before = failures;
+
+	wild_reset();
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	answer_identify(sld_ep, 0xf4, 0x03);
+	answer_memdev_identify(sld_ep, 64, 64, 0);
+	answer_identify(ld_ep, 0xf5, 0x03);
+	answer_memdev_identify(ld_ep, 64, 64, 0);
+	/* only the SLD is asked in discovery: the others have no 0104h */
+	answer(sld_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(sld_ep, 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_mctp_addr(sw_ep, 1, 30);
+	cxlmi_mock_set_mctp_addr(sld_ep, 1, 31);
+	cxlmi_mock_set_mctp_addr(ld_ep, 1, 32);
+	cxlmi_mock_set_handler(sld_ep, enable_refused_once, NULL);
+	cxlmi_mock_set_handler(sw_ep, enable_refused_once, NULL);
+	discover_logged(ctx, log, sizeof(log));
+
+	device_id(id, sizeof(id), 0xf4);
+	sld = fmd_topology_find(&ctx->topology, id);
+	device_id(id, sizeof(id), 0x5016);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sld && sw, "no SLD, or no switch");
+	if (!sld || !sw)
+		goto out;
+	CHECK(wild.opened[0] == 1 && wild.opened[1] == 1 &&
+	      enable_seen.passed == 1 && !enable_seen.unheard &&
+	      last_policy_set(sld_ep) == 0x000f,
+	      "the SLD: listeners %u/%u, %u 0105h of cxl-fmd's (%u before "
+	      "them), the last command %04xh", wild.opened[0], wild.opened[1],
+	      enable_seen.passed, enable_seen.unheard, last_opcode(sld_ep));
+
+	/*
+	 * decided once: the switch is asked by cxl-fmd, not libcxlmi, and
+	 * keeps the bits read: Bit[4], which another requester set, stays,
+	 * reserved Bit[5] is cleared
+	 */
+	answer(sw_ep, 0x0104, (uint8_t[2]){ 0x30, 0x00 }, 2);
+	answer_rc(sw_ep, 0x0105, CXLMI_RET_SUCCESS);
+	sent = commands_sent(sw_ep);
+	fmd_switch_events_enable(ctx, sw);
+	CHECK(commands_sent(sw_ep) - sent == 2 && last_opcode(sw_ep) == 0x0105 &&
+	      enable_seen.seen == 3 && enable_seen.passed == 2 &&
+	      cxlmi_notify_get_fd(sw_ep) < 0 &&
+	      wild.opened[0] == 1 && wild.opened[1] == 1,
+	      "the switch: %u commands, the last %04xh, fd %d, listeners %u/%u",
+	      commands_sent(sw_ep) - sent, last_opcode(sw_ep),
+	      cxlmi_notify_get_fd(sw_ep), wild.opened[0], wild.opened[1]);
+	CHECK(last_policy_set(sw_ep) == 0x801f, "the switch's policy set to %04x",
+	      last_policy_set(sw_ep));
+
+#define SENT() do { s0 = commands_sent(sw_ep); d0 = commands_sent(sld_ep); \
+		     l0 = commands_sent(ld_ep); } while (0)
+#define READ(ep, n) (commands_sent(ep) != (n))
+	/* from the SLD on 08h: acknowledged, its logs read, no one else's */
+	notification_msg(msg, 0x2a, CXLMI_EVENT_NOTIFY_INFO);
+	CHECK(wild_inject(0x08, 1, 31, 3, msg, sizeof(msg)) == 0,
+	      "no wildcard listener of 08h");
+	SENT();
+	fmd_events_poll(ctx, 0);
+	CHECK(READ(sld_ep, d0) && !READ(sw_ep, s0) && !READ(ld_ep, l0),
+	      "from the SLD: SLD %d, switch %d, other %d", READ(sld_ep, d0),
+	      READ(sw_ep, s0), READ(ld_ep, l0));
+	CHECK(wild.acks == 1 && wild.ack_to.smctp_network == 1 &&
+	      wild.ack_to.smctp_addr.s_addr == 31 &&
+	      wild.ack_to.smctp_type == 0x08 && wild.ack_to.smctp_tag == 3 &&
+	      wild.ack_len >= 0xc && wild.ack[0] == 0x1 && wild.ack[1] == 0x2a &&
+	      wild.ack[3] == 0x06 && wild.ack[4] == 0x01,
+	      "%u acknowledgements, to network %u EID %u type %02xh tag %#x, "
+	      "%zu bytes", wild.acks, wild.ack_to.smctp_network,
+	      wild.ack_to.smctp_addr.s_addr, wild.ack_to.smctp_type,
+	      wild.ack_to.smctp_tag, wild.ack_len);
+	/* Success, no payload, nothing reserved set: Table 7-16 */
+	CHECK(wild.ack_len == 0xc && !wild.ack[2] && !wild.ack[5] &&
+	      !wild.ack[6] && !wild.ack[7] && !wild.ack[8] && !wild.ack[9] &&
+	      !wild.ack[10] && !wild.ack[11],
+	      "the acknowledgement: %zu bytes, reserved %02x, payload length "
+	      "%02x%02x%02x, return code %02x%02x, extended status %02x%02x",
+	      wild.ack_len, wild.ack[2], wild.ack[7], wild.ack[6], wild.ack[5],
+	      wild.ack[9], wild.ack[8], wild.ack[11], wild.ack[10]);
+
+	/* from the switch on 07h: its logs alone */
+	notification_msg(msg, 0x2b, CXLMI_EVENT_NOTIFY_WARN);
+	CHECK(wild_inject(0x07, 1, 30, 5, msg, sizeof(msg)) == 0,
+	      "no wildcard listener of 07h");
+	SENT();
+	fmd_events_poll(ctx, 0);
+	CHECK(READ(sw_ep, s0) && !READ(sld_ep, d0) && !READ(ld_ep, l0),
+	      "from the switch on 07h: switch %d, SLD %d, other %d",
+	      READ(sw_ep, s0), READ(sld_ep, d0), READ(ld_ep, l0));
+	CHECK(wild.acks == 2 && wild.ack_to.smctp_type == 0x07 &&
+	      wild.ack_to.smctp_tag == 5 && wild.ack[1] == 0x2b,
+	      "the switch's: %u acknowledgements, type %02xh tag %#x", wild.acks,
+	      wild.ack_to.smctp_type, wild.ack_to.smctp_tag);
+
+	/* the SLD's EID on another network is none of ours: everyone's */
+	notification_msg(msg, 0x2c, CXLMI_EVENT_NOTIFY_INFO);
+	wild_inject(0x08, 2, 31, 1, msg, sizeof(msg));
+	SENT();
+	fmd_events_poll(ctx, 0);
+	CHECK(READ(sw_ep, s0) && READ(sld_ep, d0) && READ(ld_ep, l0),
+	      "from no endpoint of ours: switch %d, SLD %d, other %d",
+	      READ(sw_ep, s0), READ(sld_ep, d0), READ(ld_ep, l0));
+
+	/*
+	 * An endpoint opened on MCTP_NET_ANY reports network 0, and its
+	 * notifications come from whichever network the kernel chose.
+	 */
+	cxlmi_mock_set_mctp_addr(sld_ep, 0, 31);
+	wild_inject(0x08, 5, 31, 2, msg, sizeof(msg));
+	SENT();
+	fmd_events_poll(ctx, 0);
+	CHECK(READ(sld_ep, d0) && !READ(sw_ep, s0) && !READ(ld_ep, l0),
+	      "from an endpoint on any network: SLD %d, switch %d, other %d",
+	      READ(sld_ep, d0), READ(sw_ep, s0), READ(ld_ep, l0));
+	cxlmi_mock_set_mctp_addr(sld_ep, 1, 31);
+
+	/*
+	 * Of two endpoints with the same EID, one opened on MCTP_NET_ANY and
+	 * one on the network the notification came from, the latter sent it,
+	 * whichever comes first: the other matches what no other endpoint does.
+	 */
+	for (int i = 0; i < 2; i++) {
+		struct cxlmi_endpoint *any = i ? ld_ep : sld_ep;
+		struct cxlmi_endpoint *net2 = i ? sld_ep : ld_ep;
+
+		cxlmi_mock_set_mctp_addr(any, 0, 33);
+		cxlmi_mock_set_mctp_addr(net2, 2, 33);
+		notification_msg(msg, 0x30 + i, CXLMI_EVENT_NOTIFY_INFO);
+		wild_inject(0x08, 2, 33, 1, msg, sizeof(msg));
+		SENT();
+		fmd_events_poll(ctx, 0);
+		CHECK(READ(net2, i ? d0 : l0) && !READ(any, i ? l0 : d0) &&
+		      !READ(sw_ep, s0),
+		      "from network 2 EID 33, the %s on network 2: SLD %d, "
+		      "other %d, switch %d", i ? "SLD" : "other",
+		      READ(sld_ep, d0), READ(ld_ep, l0), READ(sw_ep, s0));
+		/* and from another network, the one on any network */
+		wild_inject(0x08, 7, 33, 1, msg, sizeof(msg));
+		SENT();
+		fmd_events_poll(ctx, 0);
+		CHECK(READ(any, i ? l0 : d0) && !READ(net2, i ? d0 : l0) &&
+		      !READ(sw_ep, s0),
+		      "from network 7 EID 33, the %s on any network: SLD %d, "
+		      "other %d, switch %d", i ? "other" : "SLD",
+		      READ(sld_ep, d0), READ(ld_ep, l0), READ(sw_ep, s0));
+	}
+	cxlmi_mock_set_mctp_addr(sld_ep, 1, 31);
+	cxlmi_mock_set_mctp_addr(ld_ep, 1, 32);
+
+	/*
+	 * Bits[7:4] of the Message Category byte are reserved, and ignored
+	 * by the receiver (Table 7-16, Table 1-1): a request still
+	 */
+	notification_msg(msg, 0x2e, CXLMI_EVENT_NOTIFY_INFO);
+	msg[0] = 0xf0;
+	wild_inject(0x08, 1, 31, 6, msg, sizeof(msg));
+	SENT();
+	sent = wild.acks;
+	fmd_events_poll(ctx, 0);
+	CHECK(READ(sld_ep, d0) && !READ(sw_ep, s0) && !READ(ld_ep, l0) &&
+	      wild.acks == sent + 1 && wild.ack[0] == 0x1 && wild.ack[1] == 0x2e,
+	      "a request with reserved category bits set: SLD %d, switch %d, "
+	      "other %d, %u answers, category %02xh", READ(sld_ep, d0),
+	      READ(sw_ep, s0), READ(ld_ep, l0), wild.acks - sent, wild.ack[0]);
+
+	/*
+	 * An Event Notification with no Event (Table 8-237), or whose
+	 * Message Payload Length is not the payload received: no log read,
+	 * and no answer, as libcxlmi drops it
+	 */
+	for (int i = 0; i < 3; i++) {
+		static const struct {
+			uint16_t pl_length;
+			size_t len;
+		} bad[] = { { 0, 0xc }, { 3, 0xe }, { 2, 0xf } };
+		uint8_t m[0x10] = { 0 };
+
+		notification_msg(m, 0x2f, CXLMI_EVENT_NOTIFY_INFO);
+		put16(m + 0x5, bad[i].pl_length);
+		wild_inject(0x08, 1, 31, 7, m, bad[i].len);
+		SENT();
+		sent = wild.acks;
+		fmd_events_poll(ctx, 0);
+		CHECK(!READ(sld_ep, d0) && !READ(sw_ep, s0) && !READ(ld_ep, l0) &&
+		      wild.acks == sent,
+		      "%zu bytes, a payload length of %u: SLD %d, switch %d, "
+		      "other %d, %u answers", bad[i].len, bad[i].pl_length,
+		      READ(sld_ep, d0), READ(sw_ep, s0), READ(ld_ep, l0),
+		      wild.acks - sent);
+	}
+
+	/* a request of another opcode: no log read, no answer */
+	notification_msg(msg, 0x2d, CXLMI_EVENT_NOTIFY_INFO);
+	put16(msg + 0x3, 0x0107);
+	wild_inject(0x08, 1, 31, 4, msg, sizeof(msg));
+	SENT();
+	sent = wild.acks;
+	fmd_events_poll(ctx, 0);
+	CHECK(!READ(sld_ep, d0) && !READ(sw_ep, s0) && !READ(ld_ep, l0) &&
+	      wild.acks == sent,
+	      "a request of opcode 0107h: SLD %d, switch %d, other %d, %u "
+	      "answers", READ(sld_ep, d0), READ(sw_ep, s0), READ(ld_ep, l0),
+	      wild.acks - sent);
+#undef SENT
+#undef READ
+out:
+	fmd_ctx_free(ctx);
+	/* the listeners are closed: what is sent to them has no one to go to */
+	for (int i = 0; i < 2; i++)
+		CHECK(wild.peer[i] < 0 || send(wild.peer[i], msg, 1, 0) < 0,
+		      "the wildcard listener of %02xh is open after "
+		      "fmd_ctx_free()", i ? 0x07 : 0x08);
+	wild_reset();
+	report("a notification on cxl-fmd's wildcard listener is acknowledged, "
+	       "and has its sender's logs read", before);
+}
+
+/*
+ * An ioctl endpoint (one with no MCTP address) also fails
+ * cxlmi_notify_enable() with EOPNOTSUPP: that is no old kernel, and opens
+ * no wildcard listener, nor sends a 0105h of cxl-fmd's.
+ */
+static void test_notification_unsupported_ioctl(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	char log[8192];
+	int before = failures;
+
+	wild_reset();
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	answer_identify(ep, 0xf6, 0x03);
+	answer_memdev_identify(ep, 64, 64, 0);
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_handler(ep, enable_refused_once, NULL);
+	discover_logged(ctx, log, sizeof(log));
+	CHECK(!wild.opened[0] && !wild.opened[1] && enable_seen.seen == 1 &&
+	      !enable_seen.passed && !occurrences(log, "wildcard"),
+	      "an endpoint with no MCTP address: listeners %u/%u, %u 0105h, "
+	      "%u of cxl-fmd's:\n%s", wild.opened[0], wild.opened[1],
+	      enable_seen.seen, enable_seen.passed, log);
+
+	fmd_ctx_free(ctx);
+	wild_reset();
+	report("an endpoint with no MCTP address opens no wildcard listener",
+	       before);
+}
+
+/*
+ * The wildcard listeners cannot be bound without CAP_NET_BIND_SERVICE:
+ * that is warned of once, they are not tried again, and no component is
+ * sent a 0105h of cxl-fmd's, as it has nowhere to send to.
+ */
+static void test_notification_wildcard_denied(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep[2] = { new_device(ctx), new_device(ctx) };
+	char log[8192];
+	int before = failures, rc;
+
+	wild_reset();
+	wild.fail[0] = wild.fail[1] = EACCES;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	for (int i = 0; i < 2; i++) {
+		answer_identify(ep[i], 0xf7 + i, 0x03);
+		answer_memdev_identify(ep[i], 64, 64, 0);
+		answer(ep[i], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		answer_rc(ep[i], 0x0105, CXLMI_RET_SUCCESS);
+		cxlmi_mock_set_mctp_addr(ep[i], 1, 40 + i);
+		cxlmi_mock_set_handler(ep[i], enable_refused_once, NULL);
+	}
+	rc = discover_logged(ctx, log, sizeof(log));
+	CHECK(rc == 2, "fmd_discover: %d", rc);
+	CHECK(occurrences(log, "CAP_NET_BIND_SERVICE") == 1 &&
+	      occurrences(log, "wildcard") == 1,
+	      "said %u times that a capability is needed, %u times that the "
+	      "kernel listens with a wildcard socket:\n%s",
+	      occurrences(log, "CAP_NET_BIND_SERVICE"),
+	      occurrences(log, "wildcard"), log);
+	CHECK(enable_seen.seen == 1 && !enable_seen.passed,
+	      "0105h with no listener: %u in all, %u of cxl-fmd's",
+	      enable_seen.seen, enable_seen.passed);
+
+	fmd_ctx_free(ctx);
+	wild_reset();
+	report("a wildcard listener that cannot be bound: said once, and no "
+	       "component asked", before);
+}
+
+/*
+ * Wildcard listeners that cannot be bound for another reason than
+ * EACCES, such as no descriptor left (EMFILE), are tried again by the next
+ * endpoint asked, and each failure of a type is warned of once; one of
+ * the two that fails for EACCES is still warned of, as that alone may be
+ * the reason.
+ */
+static void test_notification_wildcard_retried(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep[2] = { new_device(ctx), new_device(ctx) };
+	char id[FMD_MAX_ID_LEN + 16], log[8192];
+	struct fmd_component *dev;
+	int before = failures, rc;
+
+	wild_reset();
+	wild.fail[0] = wild.fail[1] = EMFILE;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	for (int i = 0; i < 2; i++) {
+		answer_identify(ep[i], 0xf9 + i, 0x03);
+		answer_memdev_identify(ep[i], 64, 64, 0);
+		answer(ep[i], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		answer_rc(ep[i], 0x0105, CXLMI_RET_SUCCESS);
+		cxlmi_mock_set_mctp_addr(ep[i], 1, 50 + i);
+		cxlmi_mock_set_handler(ep[i], enable_refused_once, NULL);
+	}
+	rc = discover_logged(ctx, log, sizeof(log));
+	CHECK(rc == 2, "fmd_discover: %d", rc);
+	CHECK(enable_seen.seen == 1 && !enable_seen.passed &&
+	      occurrences(log, "bind MCTP type 0x08") == 1 &&
+	      occurrences(log, "bind MCTP type 0x07") == 1 &&
+	      !occurrences(log, "CAP_NET_BIND_SERVICE"),
+	      "no listener: %u 0105h, %u of cxl-fmd's; warned %u times of 08h, "
+	      "%u of 07h:\n%s", enable_seen.seen, enable_seen.passed,
+	      occurrences(log, "bind MCTP type 0x08"),
+	      occurrences(log, "bind MCTP type 0x07"), log);
+
+	/* the descriptors are back: the next endpoint asked opens them */
+	wild.fail[0] = wild.fail[1] = 0;
+	device_id(id, sizeof(id), 0xf9);
+	dev = fmd_topology_find(&ctx->topology, id);
+	CHECK(dev != NULL, "no device %s", id);
+	if (dev) {
+		answer(ep[0], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		answer_rc(ep[0], 0x0105, CXLMI_RET_SUCCESS);
+		fmd_device_events_enable(ctx, dev);
+		CHECK(wild.opened[0] == 1 && wild.opened[1] == 1 &&
+		      enable_seen.passed == 1 && !enable_seen.unheard &&
+		      last_policy_set(ep[0]) == 0x000f,
+		      "tried again: listeners %u/%u, %u 0105h of cxl-fmd's, the "
+		      "last %04xh", wild.opened[0], wild.opened[1],
+		      enable_seen.passed, last_policy_set(ep[0]));
+	}
+	fmd_ctx_free(ctx);
+
+	/* 08h fails for want of memory, 07h for want of the capability */
+	ctx = new_ctx();
+	ep[0] = new_device(ctx);
+	wild_reset();
+	wild.fail[0] = ENOMEM;
+	wild.fail[1] = EACCES;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	answer_identify(ep[0], 0xfb, 0x03);
+	answer_memdev_identify(ep[0], 64, 64, 0);
+	answer(ep[0], 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep[0], 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_mctp_addr(ep[0], 1, 52);
+	cxlmi_mock_set_handler(ep[0], enable_refused_once, NULL);
+	discover_logged(ctx, log, sizeof(log));
+	CHECK(occurrences(log, "CAP_NET_BIND_SERVICE") == 1 &&
+	      enable_seen.seen == 1 && !enable_seen.passed,
+	      "07h refused for EACCES: warned %u times of the capability, %u "
+	      "0105h:\n%s", occurrences(log, "CAP_NET_BIND_SERVICE"),
+	      enable_seen.seen, log);
+
+	fmd_ctx_free(ctx);
+	wild_reset();
+	report("wildcard listeners that could not be bound are tried again, "
+	       "and EACCES of either is warned of", before);
 }
 
 /*
@@ -40396,6 +40929,11 @@ int main(int argc, char **argv)
 {
 	unsigned int hbr;
 
+	/* no test binds a real AF_MCTP listener */
+	fmd_mctp_listen = wild_listen;
+	fmd_mctp_recv = wild_recv;
+	fmd_mctp_send = wild_send;
+
 	if (argc > 1) {
 		if (argc != 2 || strcmp(argv[1], "pbr-sim")) {
 			fprintf(stderr, "usage: %s [pbr-sim]\n", argv[0]);
@@ -40465,6 +41003,10 @@ int main(int argc, char **argv)
 	test_notification_ignored();
 #ifdef FMD_HAVE_MOCK_HANDLER
 	test_notification_unsupported();
+	test_notification_wildcard();
+	test_notification_unsupported_ioctl();
+	test_notification_wildcard_denied();
+	test_notification_wildcard_retried();
 	test_notification_denied();
 #endif
 	test_chunk_delete_partition_refused();

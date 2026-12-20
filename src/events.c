@@ -9,6 +9,18 @@
  * acknowledges each, and hands it to fmd_on_notification() from
  * cxlmi_notify_process(), which the main loop calls when the endpoint's fd
  * is readable.
+ *
+ * Linux before 6.17 has no connect() on AF_MCTP, so cannot bind a socket to
+ * one endpoint, and cxlmi_notify_enable() fails with EOPNOTSUPP. cxl-fmd
+ * then listens as it did before libcxlmi could: with sockets of its own
+ * bound to every network and address, one for MCTP message type 08h (CXL
+ * CCI), the type a memory device is opened with, one for 07h (CXL FM-API),
+ * the type a switch CCI is opened with, as AF_MCTP delivers a request only
+ * to a socket bound to its type (fmd_events_listen()). It acknowledges each
+ * notification itself, and tells its sender by the address it came from
+ * (handle_notification()); what it routes goes the way of libcxlmi's,
+ * through fmd_on_notification(). Such a kernel lets a later bind of the
+ * same type take them, silently: the newest binder wins.
  */
 
 #include <errno.h>
@@ -17,11 +29,227 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <linux/mctp.h>
 
 #include "cxl-fmd.h"
 
 /* Event Notification, Table 8-215 */
 #define CCI_OPCODE_EVENT_NOTIFICATION	0x0106
+
+#define MCTP_TYPE_CXL_FMAPI	0x7
+#define MCTP_TYPE_CXL_CCI	0x8
+
+#define CCI_CATEGORY_REQ	0
+#define CCI_CATEGORY_RSP	1
+
+static int mctp_listen(uint8_t type)
+{
+	struct sockaddr_mctp addr = {
+		.smctp_family = AF_MCTP,
+		.smctp_network = MCTP_NET_ANY,
+		.smctp_addr.s_addr = MCTP_ADDR_ANY,
+		.smctp_type = type,
+		.smctp_tag = MCTP_TAG_OWNER,
+	};
+	int sd, err;
+
+	sd = socket(AF_MCTP, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (sd < 0)
+		return -1;
+	if (bind(sd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		err = errno;
+		close(sd);
+		errno = err;
+		return -1;
+	}
+	return sd;
+}
+
+static ssize_t mctp_recv(int sd, void *buf, size_t len,
+			 struct sockaddr_mctp *from)
+{
+	socklen_t fromlen = sizeof(*from);
+
+	return recvfrom(sd, buf, len, MSG_TRUNC | MSG_DONTWAIT,
+			(struct sockaddr *)from, &fromlen);
+}
+
+static ssize_t mctp_send(int sd, const void *buf, size_t len,
+			 const struct sockaddr_mctp *to)
+{
+	return sendto(sd, buf, len, 0, (const struct sockaddr *)to, sizeof(*to));
+}
+
+int (*fmd_mctp_listen)(uint8_t type) = mctp_listen;
+ssize_t (*fmd_mctp_recv)(int sd, void *buf, size_t len,
+			 struct sockaddr_mctp *from) = mctp_recv;
+ssize_t (*fmd_mctp_send)(int sd, const void *buf, size_t len,
+			 const struct sockaddr_mctp *to) = mctp_send;
+
+/*
+ * Bind wildcard listener @i, of MCTP type @type, into ctx->notify_sd[@i],
+ * or keep why it could not be in ctx->notify_wildcard_err[@i]. A failure
+ * is warned of when it is not the last one of that listener; no
+ * CAP_NET_BIND_SERVICE (EACCES) is not: the caller says so, once.
+ */
+static void bind_listener(struct fmd_ctx *ctx, size_t i, uint8_t type)
+{
+	int sd = fmd_mctp_listen(type), err;
+
+	if (sd >= 0) {
+		ctx->notify_sd[i] = sd;
+		ctx->notify_wildcard_err[i] = 0;
+		return;
+	}
+	err = errno;
+	if (err != EACCES && err != ctx->notify_wildcard_err[i])
+		fmd_warn(ctx, "bind MCTP type 0x%02x: %s", type, strerror(err));
+	ctx->notify_wildcard_err[i] = err;
+}
+
+/*
+ * A listener that is not open is bound by the next call, unless it could
+ * not be for want of CAP_NET_BIND_SERVICE, which the process does not
+ * gain: no descriptor or no memory left can be for the moment. One of the
+ * two open is enough; with neither, errno is EACCES if either was
+ * refused it, as that alone may be why.
+ */
+int fmd_events_listen(struct fmd_ctx *ctx)
+{
+	static const uint8_t type[] = { MCTP_TYPE_CXL_CCI, MCTP_TYPE_CXL_FMAPI };
+	bool denied = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
+		if (ctx->notify_sd[i] < 0 && ctx->notify_wildcard_err[i] != EACCES)
+			bind_listener(ctx, i, type[i]);
+		if (ctx->notify_wildcard_err[i] == EACCES)
+			denied = true;
+	}
+	if (ctx->notify_sd[0] < 0 && ctx->notify_sd[1] < 0) {
+		errno = denied ? EACCES : ctx->notify_wildcard_err[0];
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * The address an acknowledgement of a request from @from goes to. A request
+ * is received with MCTP_TAG_OWNER set in smctp_tag, its Tag Owner bit, and
+ * the kernel sends a message addressed with it set as a new request, with a
+ * tag of its own; with it clear, as a response with the tag given: sockets
+ * "may only respond (with TO=0) to requests they have received" (Linux
+ * Documentation/networking/mctp.rst). The device's tag is kept.
+ */
+static void ack_addr(const struct sockaddr_mctp *from, struct sockaddr_mctp *to)
+{
+	*to = *from;
+	to->smctp_tag = from->smctp_tag & MCTP_TAG_MASK;
+}
+
+/*
+ * The endpoint at @net:@eid, if cxl-fmd has one there. One opened on
+ * MCTP_NET_ANY reports network 0, and its messages come from whichever
+ * network the kernel chose: 0 matches any network, but only where no
+ * endpoint is on @net itself.
+ */
+static struct cxlmi_endpoint *endpoint_at(struct fmd_ctx *ctx, unsigned int net,
+					  uint8_t eid)
+{
+	struct cxlmi_endpoint *ep, *any = NULL;
+
+	if (!ctx->cxlmi)
+		return NULL;
+	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
+		unsigned int n;
+		uint8_t e;
+
+		if (cxlmi_endpoint_get_mctp_addr(ep, &n, &e) || e != eid)
+			continue;
+		if (n == net)
+			return ep;
+		if (n == MCTP_NET_ANY && !any)
+			any = ep;
+	}
+	return any;
+}
+
+/* Message Payload Length[20:0] of @msg (Table 7-16) */
+static uint32_t cci_pl_length(const struct cxlmi_cci_msg *msg)
+{
+	return msg->pl_length[0] | msg->pl_length[1] << 8 |
+	       (uint32_t)(msg->pl_length[2] & 0x1f) << 16;
+}
+
+/*
+ * A request on a wildcard listener. A well-formed Event Notification, as
+ * libcxlmi takes one (Message Category Request, Bits[7:4] of its byte
+ * reserved and ignored, opcode 0106h, a Message Payload Length that is the
+ * payload received and holds the 2-byte Event, Table 7-16 and Table
+ * 8-237), is acknowledged, and handed to fmd_on_notification() as libcxlmi
+ * hands one, with the endpoint at the address it came from: NULL, every
+ * log read, if that is none of cxl-fmd's endpoints. Anything else is
+ * dropped, with no answer.
+ */
+static void handle_notification(struct fmd_ctx *ctx, int sd)
+{
+	uint8_t buf[sizeof(struct cxlmi_cci_msg) +
+		    sizeof(struct cxlmi_cmd_event_notification_req)];
+	struct cxlmi_cci_msg *msg = (struct cxlmi_cci_msg *)buf;
+	struct cxlmi_cmd_event_notification_req *pl;
+	struct cxlmi_notification n = { .size = sizeof(n) };
+	struct sockaddr_mctp from, to;
+	struct cxlmi_cci_msg rsp;
+	uint16_t events, opcode;
+	uint32_t pl_len;
+	ssize_t len;
+
+	/* MSG_TRUNC: the length of the message, if longer than buf */
+	len = fmd_mctp_recv(sd, buf, sizeof(buf), &from);
+	if (len < (ssize_t)sizeof(*msg))
+		return;
+
+	opcode = msg->command_set << 8 | msg->command;
+	pl_len = cci_pl_length(msg);
+	if ((msg->category & 0xf) != CCI_CATEGORY_REQ ||
+	    opcode != CCI_OPCODE_EVENT_NOTIFICATION ||
+	    pl_len != (size_t)len - sizeof(*msg) || pl_len < sizeof(*pl)) {
+		fmd_dbg(ctx, "ignoring CCI message category %u opcode %04xh, "
+			"payload %u of %zd bytes, from network %u EID %u",
+			msg->category & 0xf, opcode, pl_len,
+			len - (ssize_t)sizeof(*msg), from.smctp_network,
+			from.smctp_addr.s_addr);
+		return;
+	}
+
+	/*
+	 * "The recipient of this message may optionally acknowledge a
+	 * notification by returning a response" (Section 8.2.10.2.8), and
+	 * Section 8.2.10.2.7 speaks of "the retransmission of Event
+	 * Notification requests that have not been acknowledged": acknowledge
+	 * it, as a response to that request.
+	 */
+	rsp = (struct cxlmi_cci_msg) {
+		.category = CCI_CATEGORY_RSP,
+		.tag = msg->tag,
+		.command = msg->command,
+		.command_set = msg->command_set,
+	};
+	ack_addr(&from, &to);
+	if (fmd_mctp_send(sd, &rsp, sizeof(rsp), &to) < 0)
+		fmd_warn(ctx, "event notification ack: %s", strerror(errno));
+
+	pl = (struct cxlmi_cmd_event_notification_req *)msg->payload;
+	memcpy(&events, &pl->event, sizeof(events));
+	n.opcode = CCI_OPCODE_EVENT_NOTIFICATION;
+	n.events = le16toh(events);
+	n.mctp_type = from.smctp_type;
+	n.payload = pl;
+	n.payload_len = sizeof(*pl);
+
+	fmd_on_notification(endpoint_at(ctx, from.smctp_network,
+					from.smctp_addr.s_addr), &n, ctx);
+}
 
 void fmd_on_notification(struct cxlmi_endpoint *ep,
 			 const struct cxlmi_notification *n, void *userdata)
@@ -133,44 +361,65 @@ static void rescan_if_due(struct fmd_ctx *ctx, int64_t now)
 	ctx->next_rescan_ms = fmd_mono_ms() + interval;
 }
 
+/* Add @fd, of @ep, to ctx->notify_fds: false if there is no memory */
+static bool notify_fd_add(struct fmd_ctx *ctx, size_t *n, int fd,
+			  struct cxlmi_endpoint *ep)
+{
+	if (*n == ctx->notify_cap) {
+		size_t cap = ctx->notify_cap ? 2 * ctx->notify_cap : 8;
+		struct pollfd *fds;
+		struct cxlmi_endpoint **eps;
+
+		fds = realloc(ctx->notify_fds, cap * sizeof(*fds));
+		if (!fds)
+			return false;
+		ctx->notify_fds = fds;
+		eps = realloc(ctx->notify_eps, cap * sizeof(*eps));
+		if (!eps)
+			return false;
+		ctx->notify_eps = eps;
+		ctx->notify_cap = cap;
+	}
+	ctx->notify_fds[*n] = (struct pollfd) { .fd = fd, .events = POLLIN };
+	ctx->notify_eps[(*n)++] = ep;
+	return true;
+}
+
 /*
  * The fds of the endpoints libcxlmi listens to, in ctx->notify_fds, and the
  * endpoints in ctx->notify_eps: made again on every call, after a re-scan,
- * which is where an endpoint is opened or closed. Return how many.
+ * which is where an endpoint is opened or closed. cxl-fmd's wildcard
+ * listeners, if open (Linux before 6.17), come first, with no endpoint:
+ * who sent what they receive is known only from it. Return how many.
  */
 static size_t notify_fds(struct fmd_ctx *ctx)
 {
 	struct cxlmi_endpoint *ep;
 	size_t n = 0;
 
+	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
+		if (ctx->notify_sd[i] >= 0 &&
+		    !notify_fd_add(ctx, &n, ctx->notify_sd[i], NULL))
+			return n;
+	}
+	if (!ctx->cxlmi)
+		return n;
 	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
 		int fd = cxlmi_notify_get_fd(ep);
 
-		if (fd < 0)
-			continue;
-		if (n == ctx->notify_cap) {
-			size_t cap = ctx->notify_cap ? 2 * ctx->notify_cap : 8;
-			struct pollfd *fds;
-			struct cxlmi_endpoint **eps;
-
-			fds = realloc(ctx->notify_fds, cap * sizeof(*fds));
-			if (!fds)
-				break;
-			ctx->notify_fds = fds;
-			eps = realloc(ctx->notify_eps, cap * sizeof(*eps));
-			if (!eps)
-				break;
-			ctx->notify_eps = eps;
-			ctx->notify_cap = cap;
-		}
-		ctx->notify_fds[n] = (struct pollfd) { .fd = fd, .events = POLLIN };
-		ctx->notify_eps[n++] = ep;
+		if (fd >= 0 && !notify_fd_add(ctx, &n, fd, ep))
+			break;
 	}
 	return n;
 }
 
 void fmd_events_free(struct fmd_ctx *ctx)
 {
+	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
+		if (ctx->notify_sd[i] >= 0)
+			close(ctx->notify_sd[i]);
+		ctx->notify_sd[i] = -1;
+	}
 	free(ctx->notify_fds);
 	free(ctx->notify_eps);
 	ctx->notify_fds = NULL;
@@ -194,7 +443,7 @@ int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 	if (timeout_ms < 0)
 		timeout_ms = 0;
 
-	n = ctx->cxlmi ? notify_fds(ctx) : 0;
+	n = notify_fds(ctx);
 	if (n == 0) {
 		usleep(timeout_ms * 1000);
 		return 0;
@@ -213,7 +462,9 @@ int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 	for (size_t i = 0; i < n; i++) {
 		if (!(ctx->notify_fds[i].revents & POLLIN))
 			continue;
-		if (cxlmi_notify_process(ctx->notify_eps[i], ctx) < 0)
+		if (!ctx->notify_eps[i])
+			handle_notification(ctx, ctx->notify_fds[i].fd);
+		else if (cxlmi_notify_process(ctx->notify_eps[i], ctx) < 0)
 			fmd_dbg(ctx, "event notifications: %s", strerror(errno));
 	}
 

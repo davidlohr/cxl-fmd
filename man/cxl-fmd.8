@@ -171,9 +171,11 @@ The logs are read once when
 starts, and those of a component when it sends an MCTP Event Notification,
 which switches and memory devices on MCTP endpoints of their own are asked to
 send.
-Receiving them needs Linux 6.17 or later, which can listen to one MCTP
-endpoint, and CAP_NET_BIND_SERVICE; without either, the logs are read on
-this timer alone, and
+Before Linux 6.17, which cannot listen to one MCTP endpoint,
+.B cxl-fmd
+receives them with wildcard sockets of its own, on every network; a socket
+another program binds later to the same type takes them over silently.
+Without CAP_NET_BIND_SERVICE the logs are read on this timer alone, and
 .B cxl-fmd
 says so once.
 .TP

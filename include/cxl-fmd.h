@@ -2336,8 +2336,16 @@ struct fmd_ctx {
 	struct pollfd *notify_fds;
 	struct cxlmi_endpoint **notify_eps;
 	size_t notify_cap;
-	/* the kernel cannot listen to one endpoint (Linux before 6.17): said */
-	bool notify_unsupported;
+	/*
+	 * The kernel cannot listen to one endpoint (Linux before 6.17): said,
+	 * and cxl-fmd listens with wildcard sockets of its own, for MCTP
+	 * message types 08h and 07h on every network (-1 if not open), opened
+	 * by the first endpoint asked, and one not open by the next, unless
+	 * refused for EACCES (src/events.c)
+	 */
+	bool notify_wildcard;
+	int notify_sd[2];
+	int notify_wildcard_err[2];	/* why each last failed, or 0 */
 	/* no CAP_NET_BIND_SERVICE, an endpoint another process listens to: said */
 	bool notify_denied, notify_in_use;
 	int64_t next_dc_poll_ms;	/* CLOCK_MONOTONIC, 0 = not armed */
@@ -5016,7 +5024,8 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 
 /*
  * Set the MCTP Event Interrupt Policy (0105h) of @ep to its bits and @want,
- * with libcxlmi listening for the notifications (cxlmi_notify_enable()):
+ * with libcxlmi listening for the notifications (cxlmi_notify_enable()), or
+ * on Linux before 6.17 cxl-fmd's wildcard listeners (fmd_events_listen()):
  * 0, or the return code of the Get or Set that failed, or -1 with errno
  */
 int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
@@ -5525,6 +5534,26 @@ int fmd_dcd_retry_stale(struct fmd_ctx *ctx);
  */
 int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms);
 void fmd_events_free(struct fmd_ctx *ctx);
+
+/*
+ * Linux before 6.17: open cxl-fmd's wildcard listeners of MCTP types 08h
+ * and 07h on every network, tried once: 0 if one is open, else -1 with the
+ * errno of the bind that failed
+ */
+int fmd_events_listen(struct fmd_ctx *ctx);
+
+/*
+ * The AF_MCTP calls of the wildcard listeners of Linux before 6.17
+ * (src/events.c), which tests replace: open a socket bound to MCTP message
+ * type @type on every network and address, receive a message and its
+ * sender, send a message to an address. Each fails with -1 and errno.
+ */
+struct sockaddr_mctp;
+extern int (*fmd_mctp_listen)(uint8_t type);
+extern ssize_t (*fmd_mctp_recv)(int sd, void *buf, size_t len,
+				struct sockaddr_mctp *from);
+extern ssize_t (*fmd_mctp_send)(int sd, const void *buf, size_t len,
+				const struct sockaddr_mctp *to);
 
 /* Refresh one host's regions and extents, and the tag list (hardware only) */
 int fmd_dcd_refresh(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id);

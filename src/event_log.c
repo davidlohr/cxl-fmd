@@ -554,24 +554,6 @@ static void notify_failed(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	uint8_t eid;
 
 	switch (err) {
-	case EOPNOTSUPP:
-		/* an endpoint reached over MCTP, and not through the kernel's mailbox */
-		if (ctx->notify_unsupported ||
-		    cxlmi_endpoint_get_mctp_addr(ep, &net, &eid))
-			break;
-		ctx->notify_unsupported = true;
-		if (ctx->config.event_poll_sec)
-			fmd_info(ctx, "no MCTP event notifications: a socket "
-				 "that listens to one MCTP endpoint needs Linux "
-				 "6.17 or later; the event logs are read every "
-				 "%u s", ctx->config.event_poll_sec);
-		else
-			fmd_info(ctx, "no MCTP event notifications: a socket "
-				 "that listens to one MCTP endpoint needs Linux "
-				 "6.17 or later; with --event-poll 0 the event "
-				 "logs are read at the start and after a re-scan "
-				 "that finds something");
-		break;
 	case EACCES:
 		if (ctx->notify_denied)
 			break;
@@ -594,6 +576,51 @@ static void notify_failed(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	default:
 		break;
 	}
+}
+
+/*
+ * Whether @ep, whose cxlmi_notify_enable() failed with @err, is on a kernel
+ * whose AF_MCTP cannot listen to one endpoint, Linux before 6.17: an
+ * endpoint reached over MCTP, as an ioctl one fails with EOPNOTSUPP too.
+ * Decided once, by the first: said then, at info level.
+ */
+static bool notify_wildcard(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			    int err)
+{
+	unsigned int net;
+	uint8_t eid;
+
+	if (err != EOPNOTSUPP || cxlmi_endpoint_get_mctp_addr(ep, &net, &eid))
+		return false;
+	ctx->notify_wildcard = true;
+	fmd_info(ctx, "Linux before 6.17 cannot listen to one MCTP endpoint: "
+		 "listening for MCTP event notifications with a wildcard socket "
+		 "of cxl-fmd's, on every network");
+	return true;
+}
+
+/*
+ * Linux before 6.17: cxl-fmd's own listeners take the notifications
+ * (fmd_events_listen()), opened before the 0105h is sent, which cxl-fmd
+ * sends itself, with @events. With no listener there is no 0105h: the
+ * component would have no one to send to.
+ */
+static int wildcard_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			   uint16_t events)
+{
+	struct cxlmi_cmd_set_mctp_event_interrupt_policy_req pol = {
+		.event_interrupt_settings = events,
+	};
+	int err;
+
+	if (fmd_events_listen(ctx) < 0) {
+		err = errno;
+		notify_failed(ctx, ep, err);
+		errno = err;
+		return -1;
+	}
+	return cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL,
+							 &pol);
 }
 
 int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
@@ -619,9 +646,13 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	 * (Reserved, Table 1-1)
 	 *
 	 * libcxlmi listens to the endpoint before it sends the Set, so that
-	 * no notification comes before there is a socket to take it.
+	 * no notification comes before there is a socket to take it; on
+	 * Linux before 6.17 cxl-fmd's wildcard listeners are open before
+	 * cxl-fmd sends it.
 	 */
 	cfg.events = (cur | want) & CXLMI_EVENT_NOTIFY_DEFINED;
+	if (ctx->notify_wildcard)
+		return wildcard_enable(ctx, ep, cfg.events);
 	/*
 	 * Which MCTP message type a component sends Event Notification on is
 	 * the DMTF bindings' to say, and the CXL text does not: on an
@@ -635,6 +666,8 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	rc = cxlmi_notify_enable(ep, &cfg);
 	if (rc < 0) {
 		err = errno;
+		if (notify_wildcard(ctx, ep, err))
+			return wildcard_enable(ctx, ep, cfg.events);
 		notify_failed(ctx, ep, err);
 		errno = err;
 	}

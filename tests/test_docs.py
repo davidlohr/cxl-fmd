@@ -134,18 +134,25 @@ def test_trust_boundary_gaps_are_listed():
 
 def test_event_notifications_kernel_is_stated():
     """libcxlmi receives the Event Notifications of an endpoint on an AF_MCTP
-    socket bound to that endpoint alone, which Linux has from 6.17: the docs
-    say that on an older kernel none is received and the logs are read on
-    the timer, and no longer that one from an address that is none of
-    cxl-fmd's endpoints has every log read."""
+    socket bound to that endpoint alone, which Linux has from 6.17. On an
+    older kernel cxl-fmd listens itself, with wildcard sockets of its own:
+    the docs say so, that there one from an address that is none of
+    cxl-fmd's endpoints has every log read, that a later bind of the same
+    type takes the notifications silently, and that without
+    CAP_NET_BIND_SERVICE the logs are read on the timer."""
     redfish = flat((DOCS / "Redfish-API.md").read_text())
-    assert "Listening to one endpoint needs Linux 6.17 or later" in redfish
+    assert "On Linux before 6.17, which cannot listen to one endpoint" in redfish
+    assert "wildcard sockets of its own" in redfish
+    assert "none of cxl-fmd's endpoints has every log read" in redfish
+    assert "the newest binder wins" in redfish
     assert "the logs are then read on the `--event-poll` timer" in redfish
-    assert "none of cxl-fmd's endpoints" not in redfish
+    assert "no notification is received" not in redfish
     man = flat((DOCS.parent / "man" / "cxl-fmd.8").read_text())
-    assert "Receiving them needs Linux 6.17 or later" in man
+    assert "Before Linux 6.17, which cannot listen to one MCTP endpoint, .B cxl-fmd receives them with wildcard sockets of its own" in man
+    assert "needs Linux 6.17" not in man
     readme = (DOCS.parent / "README.md").read_text()
-    assert readme.count("Linux 6.17 or later") == 2
+    assert "Linux 6.17 or later" not in readme
+    assert readme.count("wildcard sockets of its own before Linux 6.17") == 2
     # the type of an endpoint with FM-API is listened on too
     assert "on 07h (CXL FM-API) too" in redfish
 
