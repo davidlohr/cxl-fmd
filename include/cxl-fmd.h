@@ -1379,6 +1379,12 @@ struct fmd_mld {
 	uint8_t max_ld_count;
 	uint8_t memory_granularity;          /* 256MB units */
 	uint8_t qos_telemetry_capability;    /* Bit 0: Egress Port Backpressure */
+	/*
+	 * Get LD Info failed at discovery, and not for the moment: the MLD
+	 * is added with its LDs not known, and ld_count, max_ld_count and
+	 * memory_granularity are 0 for that, not for an MLD of none
+	 */
+	bool ld_info_unread;
 
 	/*
 	 * Get LD Info (5400h) Memory Size, "Total device memory capacity"

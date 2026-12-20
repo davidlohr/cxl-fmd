@@ -382,16 +382,19 @@ static void check_sld(struct validation *v, struct fmd_sld *sld)
 
 /*
  * An MLD has up to 16 LDs for hosts (Section 2.4), and its LD allocations
- * are multiples of its Memory Granularity (Tables 7-48 and 7-49).
+ * are multiples of its Memory Granularity (Tables 7-48 and 7-49). One whose
+ * Get LD Info could not be read has its LDs not known: no LD count and no
+ * Memory Granularity, not 0 of either, so neither is held against it.
  */
 static void check_mld(struct validation *v, struct fmd_mld *mld)
 {
 	static const char rule[] = "MLD, Section 2.4";
 	struct fmd_component *child, *other;
+	bool known = !mld->ld_info_unread;
 	int lds = 0;
 
-	if (mld->memory_granularity != 1 && mld->memory_granularity != 2 &&
-	    mld->memory_granularity != 4)
+	if (known && mld->memory_granularity != 1 &&
+	    mld->memory_granularity != 2 && mld->memory_granularity != 4)
 		invalid(v, "Get LD Allocations, Table 7-48", "%s: memory granularity "
 			"of %d x 256 MB is not 256 MB, 512 MB or 1 GB",
 			mld->base.id, mld->memory_granularity);
@@ -417,9 +420,9 @@ static void check_mld(struct validation *v, struct fmd_mld *mld)
 		}
 	}
 
-	if (lds < 1 || lds > FMD_MAX_LD_COUNT)
+	if ((known && lds < 1) || lds > FMD_MAX_LD_COUNT)
 		invalid(v, rule, "%s: %d LDs: an MLD has 1 to 16", mld->base.id, lds);
-	if (lds != mld->ld_count)
+	if (known && lds != mld->ld_count)
 		invalid(v, rule, "%s: reports %d LDs and has %d", mld->base.id,
 			mld->ld_count, lds);
 

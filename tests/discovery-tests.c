@@ -10637,6 +10637,132 @@ static int validate_logged(struct fmd_ctx *ctx, char *buf, size_t len)
 	return invalid;
 }
 
+/* fmd_discover(), with what it logs at info level and above in @buf */
+static int discover_logged(struct fmd_ctx *ctx, char *buf, size_t len)
+{
+	enum fmd_log_level level = ctx->log_level;
+	FILE *tmp = tmpfile();
+	int saved, rc;
+	size_t n;
+
+	if (!tmp) {
+		printf("FAIL  cannot make a temporary file\n");
+		exit(1);
+	}
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	dup2(fileno(tmp), STDERR_FILENO);
+	ctx->log_level = FMD_LOG_INFO;
+	rc = fmd_discover(ctx);
+	ctx->log_level = level;
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+	rewind(tmp);
+	n = fread(buf, 1, len - 1, tmp);
+	buf[n] = '\0';
+	fclose(tmp);
+	return rc;
+}
+
+/*
+ * An MLD whose Get LD Info (5400h) fails after the probe, with an error that
+ * is not for the moment, is added with its LDs not known. That is not an MLD
+ * of 0 LDs: the validator does not hold its LD count or Memory Granularity
+ * against it ("up to 16 isolated Logical Devices", Section 2.4, at least one
+ * being cxl-fmd's reading), discovery does not log it as one of 0 LDs, and
+ * Redfish leaves out what was not read, as it does a health that was not
+ * read: what Get LD Info gives, and what Get QoS Control (5403h), never sent
+ * to it, would have.
+ */
+static void test_mld_ld_info_not_read(void)
+{
+	static const char *const unread[] = {
+		"MaxNumberLogicalDevices", "TemporaryThroughputReductionSupported",
+		"EgressPortCongestionSupport", "TemporaryThroughputReductionEnabled",
+	};
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *c;
+	struct fmd_switch *sw;
+	struct fmd_port *p3;
+	struct fmd_mld *mld;
+	char id[FMD_MAX_ID_LEN], log[4096];
+	json_t *chassis, *pcie, *cxl, *port;
+	int before = failures, invalid, rc;
+
+	answer_identify(ep, 0xf0a0, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);		/* the probe: an MLD */
+	answer_rc(ep, 0x5400, CXLMI_RET_UNSUPPORTED);	/* then never again */
+	rc = discover_logged(ctx, log, sizeof(log));
+	CHECK(!strstr(log, "MLD with 0 LDs") &&
+	      strstr(log, ": MLD, its LDs not known"),
+	      "an MLD whose LDs are not known is logged as:\n%s", log);
+	c = find_serial(ctx, 0xf0a0);
+	CHECK(rc >= 0 && c && c->type == FMD_COMPONENT_MLD && count_lds(c) == 0,
+	      "discovered %d, MLD %p with %d LDs", rc, (void *)c, count_lds(c));
+	CHECK(c && c->type == FMD_COMPONENT_MLD &&
+	      fmd_to_mld(c)->ld_info_unread, "the LD info is taken to be read");
+
+	invalid = validate_logged(ctx, log, sizeof(log));
+	CHECK(invalid == 0, "an MLD whose LDs are not known: %d error(s): %s",
+	      invalid, log);
+
+	snprintf(id, sizeof(id), "%s", c ? c->id : "");
+	chassis = fmd_redfish_chassis(ctx, id);
+	CHECK(chassis && !strstr(json_string_value(json_object_get(chassis,
+			"Description")) ?: "", "0 LDs"),
+	      "Chassis Description %s", chassis ? json_string_value(
+		json_object_get(chassis, "Description")) : "(none)");
+	pcie = fmd_redfish_pcie_device(ctx, id, id);
+	cxl = pcie ? json_object_get(pcie, "CXLDevice") : NULL;
+	CHECK(cxl, "no CXLDevice of an MLD whose LDs are not known");
+	for (size_t i = 0; cxl && i < sizeof(unread) / sizeof(unread[0]); i++)
+		CHECK(!json_object_get(cxl, unread[i]), "CXLDevice/%s of an MLD "
+		      "whose Get LD Info was not read", unread[i]);
+	json_decref(chassis);
+	json_decref(pcie);
+
+	/*
+	 * On a switch port, what Get LD Info and Get QoS Control give is on
+	 * the Port: left out there too
+	 */
+	sw = fmd_switch_create("sw_unread");
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	p3 = add_port(ctx, sw, 3, FMD_PORT_DSP);
+	p3->conn_dev_type = FMD_CONN_MLD;
+	mld = fmd_mld_create("sw_unread_mld3");
+	mld->ld_info_unread = true;
+	fmd_topology_add(&ctx->topology, &mld->base, &p3->base);
+	port = fmd_redfish_port(ctx, "CXL", "sw_unread", p3->base.id);
+	cxl = port ? json_object_get(port, "CXL") : NULL;
+	CHECK(port && cxl, "no Port, or no CXL, of port 3 of sw_unread");
+	CHECK(cxl && !json_object_get(cxl, "QoSTelemetryCapabilities") &&
+	      !json_object_get(cxl, "Congestion"),
+	      "the Port of an MLD whose Get LD Info was not read has "
+	      "QoSTelemetryCapabilities %d, Congestion %d",
+	      !!json_object_get(cxl, "QoSTelemetryCapabilities"),
+	      !!json_object_get(cxl, "Congestion"));
+	json_decref(port);
+	pcie = fmd_redfish_pcie_device(ctx, mld->base.id, mld->base.id);
+	cxl = pcie ? json_object_get(pcie, "CXLDevice") : NULL;
+	CHECK(cxl, "no CXLDevice of the MLD on port 3 of sw_unread");
+	for (size_t i = 0; cxl && i < sizeof(unread) / sizeof(unread[0]); i++)
+		CHECK(!json_object_get(cxl, unread[i]), "CXLDevice/%s of an MLD on "
+		      "a switch port whose Get LD Info was not read", unread[i]);
+	json_decref(pcie);
+
+	/* one that was read still has its rules */
+	if (c && c->type == FMD_COMPONENT_MLD) {
+		fmd_to_mld(c)->ld_info_unread = false;
+		invalid = validate_logged(ctx, log, sizeof(log));
+		CHECK(invalid >= 1 && strstr(log, "0 LDs: an MLD has 1 to 16"),
+		      "an MLD read with 0 LDs: %d error(s): %s", invalid, log);
+	}
+	fmd_ctx_free(ctx);
+	report("an MLD whose Get LD Info failed is not one of 0 LDs", before);
+}
+
 /*
  * The "fm" of a mock topology is the identity of the FM: its UUID, whatever
  * UUID the context had (the fm-uuid of a state directory), and its PID
@@ -39840,6 +39966,7 @@ int main(int argc, char **argv)
 	test_notification_ack();
 	test_log_ring();
 	test_mock_fabric_port();
+	test_mld_ld_info_not_read();
 	test_mock_fm_identity();
 	test_mock_pbr_links();
 	test_mock_pid_binding();

@@ -571,7 +571,9 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	}
 	if (rc) {
 		/* it will not say: an MLD whose LDs are not known */
-		fmd_warn(ctx, "%s: get ld info failed: %d", mld->base.id, rc);
+		fmd_warn(ctx, "%s: get ld info failed: %d, its LDs not known",
+			 mld->base.id, rc);
+		mld->ld_info_unread = true;
 		return discovered_add(ctx, &mld->base, parent) ? -1 : 1;
 	}
 
@@ -2804,8 +2806,11 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 				return rc;
 			rc = memdev_set_up(ctx, &mld->base, rc);
 
-			fmd_info(ctx, "%s: MLD with %d LDs",
-				 dev_id, mld->ld_count);
+			if (mld->ld_info_unread)
+				fmd_info(ctx, "%s: MLD, its LDs not known", dev_id);
+			else
+				fmd_info(ctx, "%s: MLD with %d LDs",
+					 dev_id, mld->ld_count);
 		}
 		break;
 	}

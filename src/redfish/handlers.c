@@ -2837,8 +2837,13 @@ json_t *fmd_redfish_port(struct fmd_ctx *ctx, const char *fabric_id,
 			 * EgressPortBackpressureSupported; Comment 1: "For an
 			 * MLD, implementations shall represent Egress Port
 			 * Congestion Supported in the Port resource."
+			 *
+			 * Neither it nor the Congestion of Get QoS Control is
+			 * known of an MLD whose Get LD Info was not read: Get
+			 * QoS Control was not sent to it either (discover_mld())
 			 */
-			if (dev_child->type == FMD_COMPONENT_MLD) {
+			if (dev_child->type == FMD_COMPONENT_MLD &&
+			    !fmd_to_mld(dev_child)->ld_info_unread) {
 				struct fmd_mld *mld = fmd_to_mld(dev_child);
 				json_object_set_new(cxl_obj, "QoSTelemetryCapabilities",
 					json_pack("{s:b}",
@@ -3993,9 +3998,14 @@ json_t *fmd_redfish_chassis(struct fmd_ctx *ctx, const char *id)
 		struct fmd_mld *mld = fmd_to_mld(comp);
 		name = "CXL MLD Memory Device";
 		chassis_type = "Component";
-		snprintf(description, sizeof(description),
-			 "CXL Type 3 Multi-Logical Device with %d LDs",
-			 mld->ld_count);
+		if (mld->ld_info_unread)
+			snprintf(description, sizeof(description),
+				 "CXL Type 3 Multi-Logical Device, its LDs "
+				 "not known");
+		else
+			snprintf(description, sizeof(description),
+				 "CXL Type 3 Multi-Logical Device with %d LDs",
+				 mld->ld_count);
 	} else if (comp->type == FMD_COMPONENT_MHD) {
 		struct fmd_mhd *mhd = fmd_to_mhd(comp);
 		name = "CXL MHD Memory Device";
@@ -4288,9 +4298,22 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 		"MaxNumberLogicalDevices", max_ld,
 		"TemporaryThroughputReductionSupported", (qos_telemetry_caps & 0x02) ? 1 : 0);
 
-	if (comp->type == FMD_COMPONENT_SLD ||
+	/*
+	 * An MLD whose Get LD Info was not read: its LD Count and QoS
+	 * Telemetry Capabilities are not known, and Get QoS Control was not
+	 * sent to it either (discover_mld()). What they give is left out.
+	 */
+	bool unread = comp->type == FMD_COMPONENT_MLD &&
+		      fmd_to_mld(comp)->ld_info_unread;
+
+	if (unread) {
+		json_object_del(cxl_device, "MaxNumberLogicalDevices");
+		json_object_del(cxl_device, "TemporaryThroughputReductionSupported");
+	}
+
+	if (!unread && (comp->type == FMD_COMPONENT_SLD ||
 	    (comp->type == FMD_COMPONENT_MLD &&
-	     !(comp->parent && comp->parent->type == FMD_COMPONENT_PORT))) {
+	     !(comp->parent && comp->parent->type == FMD_COMPONENT_PORT)))) {
 		json_object_set_new(cxl_device, "EgressPortCongestionSupport",
 			json_boolean((qos_telemetry_caps & 0x01) ? 1 : 0));
 	}
@@ -4299,7 +4322,7 @@ json_t *fmd_redfish_pcie_device(struct fmd_ctx *ctx,
 	 * DSP0288 Table 2: Get QoS Control → TemporaryThroughputReductionEnabled
 	 * This is the runtime enable state (vs Supported which is capability)
 	 */
-	if (has_qos_control) {
+	if (has_qos_control && !unread) {
 		json_object_set_new(cxl_device, "TemporaryThroughputReductionEnabled",
 			json_boolean(temp_throughput_reduction_enabled));
 	}
