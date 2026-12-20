@@ -63,7 +63,6 @@ static void doubtful(struct validation *v, const char *rule, const char *fmt, ..
 }
 
 #define MB256 CXL_CAPACITY_UNIT
-#define VCS_ENABLED 0x01	/* VCS State 01h, Table 7-34 */
 
 static bool is_pow2(uint64_t x)
 {

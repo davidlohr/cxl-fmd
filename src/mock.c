@@ -3120,7 +3120,7 @@ static int parse_switch(struct fmd_ctx *ctx, json_t *jsw, json_t *devices)
 		char host_id[FMD_MAX_ID_LEN];
 		struct fmd_host *host;
 
-		if (vcs->state != 0x01)		/* VCS State 01h: Enabled */
+		if (vcs->state != VCS_ENABLED)
 			continue;
 		if (fmd_vcs_ds_es(sw, vcs)) {
 			fmd_info(ctx, "Mock switch %s: VCS %d is a Downstream ES "

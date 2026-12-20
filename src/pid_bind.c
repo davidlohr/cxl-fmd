@@ -938,7 +938,7 @@ int fmd_pid_task_start(struct fmd_ctx *ctx, bool bind, struct fmd_switch *hes,
 			 "PID targets are read", hes->base.id);
 		return -EINVAL;
 	}
-	if (vcs->state != 0x01 || fmd_vcs_ds_es(hes, vcs) || !vppb_id) {
+	if (vcs->state != VCS_ENABLED || fmd_vcs_ds_es(hes, vcs) || !vppb_id) {
 		snprintf(why, len, "vPPB %d of VCS %d is no vDSP of an enabled "
 			 "Host ES VCS", vppb_id, vcs_id);
 		return -EINVAL;
@@ -1250,7 +1250,7 @@ static bool mock_pid_valid(const struct fmd_switch *sw,
 						  req->target_vcs);
 	const struct fmd_vppb *vppb;
 
-	if (op > PID_OP_UNBIND || !vcs || vcs->state != 0x01)
+	if (op > PID_OP_UNBIND || !vcs || vcs->state != VCS_ENABLED)
 		return false;
 	if (fmd_vcs_ds_es(sw, vcs)) {
 		bool bound = vcs->pid_binding.read &&

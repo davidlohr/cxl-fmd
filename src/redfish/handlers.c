@@ -3035,7 +3035,7 @@ static json_t *vcs_pbr_oem(const struct fmd_switch *sw,
 
 	if (fmd_vcs_ds_es(sw, vcs))
 		role = "DownstreamES";
-	else if (vcs->state == 0x01 && usp && usp->state == FMD_PORT_USP)
+	else if (vcs->state == VCS_ENABLED && usp && usp->state == FMD_PORT_USP)
 		role = "HostES";
 	pbr = json_pack("{s:s}", "Role", role);
 	if (fmd_vcs_ds_es(sw, vcs) && b->read)
@@ -3092,7 +3092,7 @@ json_t *fmd_redfish_vcs(struct fmd_ctx *ctx, const char *fabric_id,
 
 	/* Map VCS state */
 	const char *state_str = "Disabled";
-	if (vcs->state == 1)
+	if (vcs->state == VCS_ENABLED)
 		state_str = "Enabled";
 
 	json_t *result = json_pack(
@@ -3232,7 +3232,7 @@ static bool pid_actions_offered(struct fmd_ctx *ctx, const struct fmd_switch *sw
 	const struct fmd_port *usp = fmd_switch_find_port(sw, vcs->upstream_port_id);
 
 	return fmd_pid_managed(ctx) && sw->pbr.owner == FMD_PBR_SELF &&
-	       vppb->vppb_id != 0 && vcs->state == 0x01 &&
+	       vppb->vppb_id != 0 && vcs->state == VCS_ENABLED &&
 	       !fmd_vcs_ds_es(sw, vcs) && usp && usp->state == FMD_PORT_USP;
 }
 

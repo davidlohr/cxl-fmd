@@ -1568,7 +1568,7 @@ bool fmd_vcs_ds_es(const struct fmd_switch *sw, const struct fmd_vcs *vcs)
 {
 	const struct fmd_port *port;
 
-	if (vcs->state != 0x01)		/* VCS State 01h: Enabled */
+	if (vcs->state != VCS_ENABLED)
 		return false;
 	port = fmd_switch_find_port(sw, vcs->upstream_port_id);
 	return port && port->state == FMD_PORT_FABRIC;
@@ -2201,7 +2201,7 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		char host_id[FMD_MAX_ID_LEN];
 		struct fmd_host *host;
 
-		if (vcs->state != 0x01)		/* VCS State 01h: Enabled */
+		if (vcs->state != VCS_ENABLED)
 			continue;
 		if (fmd_vcs_ds_es(sw, vcs)) {
 			fmd_dbg(ctx, "%s: VCS %d is a Downstream ES VCS, on "

@@ -584,9 +584,11 @@ struct fmd_pid_binding {
  * a single host. Discovered via FM-API Get Virtual CXL Switch Info (5200h).
  * This is configuration state, not a component tree node.
  */
+#define VCS_ENABLED 0x01	/* VCS State 01h, Table 7-34 */
+
 struct fmd_vcs {
 	uint8_t vcs_id;              /* VCS identifier (0-based) */
-	uint8_t state;               /* VCS state from FM-API */
+	uint8_t state;               /* VCS state from FM-API: VCS_ENABLED */
 	uint8_t hdm_decoders;        /* Number of HDM decoders */
 	uint8_t upstream_port_id;    /* USP this VCS is bound to */
 	bool stale;                  /* the last fmd_vcs_refresh() could not

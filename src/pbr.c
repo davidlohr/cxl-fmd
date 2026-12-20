@@ -1712,8 +1712,8 @@ const struct fmd_vcs *fmd_pbr_resolve_binding(const struct fmd_ctx *ctx,
 	if (ds_sw)
 		*ds_sw = NULL;
 	/* a vDSP: USP ID is "Valid only when the VCS is enabled" (Table 7-34) */
-	if (vppb->binding_status != FMD_VPPB_BOUND_PBR || vcs->state != 0x01 ||
-	    fmd_vcs_ds_es(sw, vcs))
+	if (vppb->binding_status != FMD_VPPB_BOUND_PBR ||
+	    vcs->state != VCS_ENABLED || fmd_vcs_ds_es(sw, vcs))
 		return NULL;
 
 	fmd_for_each_type(&ctx->topology, comp, FMD_COMPONENT_SWITCH) {
