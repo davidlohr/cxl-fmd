@@ -36303,6 +36303,367 @@ out:
 	       "behind, whatever the length of its path", before);
 }
 
+/*
+ * A Connection into a Downstream ES VCS (Section 7.7.12.3: "The Bind vPPB
+ * command is used to bind a direct attached device or LD to a switch's
+ * VCS"): the fabric of sim_bound(), with a Downstream Edge Port 2 on S1
+ * that has an SLD on it (made by hand: the simulator has no device on a
+ * port) and a third vPPB, unbound, in the Downstream ES VCS of S1 bound to
+ * the host's VCS 0 of S0, which is VCS 1 of S1 here (CONN_DS_VCS): the VCS
+ * ID that Bind vPPB names is the Downstream ES VCS's, not the host's.
+ * cxl-fmd manages PBR (--pbr-manage) and has a journal.
+ */
+#define CONN_DS_PORT 2
+#define CONN_DS_VCS 1
+
+static struct fmd_sld *conn_remote_sld(struct fmd_ctx *ctx,
+				       struct fmd_switch *s1)
+{
+	struct fmd_port *port = fmd_switch_find_port(s1, CONN_DS_PORT);
+	struct fmd_sld *sld;
+
+	if (!port)
+		return NULL;
+	sld = fmd_sld_create("conn_remote_sld");
+	if (!sld) {
+		printf("FAIL  cannot create an SLD\n");
+		exit(1);
+	}
+	fmd_topology_add(&ctx->topology, &sld->base, &port->base);
+	return sld;
+}
+
+/*
+ * Whether @e is a Bind vPPB to switch @sw along @path with the 6 bytes of
+ * Table 7-35: Virtual CXL Switch ID at 0h, vPPB ID at 1h, Physical Port ID
+ * at 2h, the reserved byte 3h zero, and LD ID at 4h, FFFFh for an SLD
+ */
+static bool bind_req_is(const struct sim_log_entry *e, int sw,
+			const struct fmd_path *path, uint8_t vcs, uint8_t vppb,
+			uint8_t port)
+{
+	const uint8_t want[6] = { vcs, vppb, port, 0, 0xff, 0xff };
+
+	return e && e->sw == sw && e->matched && e->replied &&
+	       fmd_path_equal(&e->path, path) && e->payload_size == 6 &&
+	       !memcmp(e->payload, want, sizeof(want));
+}
+
+/*
+ * POST Connection of the host of S0 and the SLD on S1: one Bind vPPB, along
+ * S1's path, of vPPB 2 of the Downstream ES VCS (VCS 1) to port 2, then a
+ * Connection with the host as its initiator; the same POST again is that
+ * Connection (200). Before it, each refusal sends nothing at all:
+ *  - without --pbr-manage, or without a journal;
+ *  - S1 another FM's, refused, no longer reached, or incomplete;
+ *  - the Downstream ES VCS bound to no PID, and so to no host;
+ *  - two Downstream ES VCSs of S1 bound to the host's VCS;
+ *  - a PID binding task of the Downstream ES VCS under way (#Cxl.UnbindPID,
+ *    or the unbind of a binding an ISL that went down was on);
+ *  - the binding of the Downstream ES VCS over an ISL that is down.
+ * DELETE of the Connection, Unbind vPPB (5202h) to S1, is a write to the
+ * PBR fabric as the bind is, and is refused, with nothing sent at all,
+ * without --pbr-manage or a journal, S1 another FM's or refused, no longer
+ * reached, or incomplete.
+ */
+static void test_conn_remote(void)
+{
+	static const struct {
+		const char *what;
+		int rc;
+	} refusals[] = {
+		{ "without --pbr-manage", -30 },
+		{ "without a journal", -30 },
+		{ "another FM's", -31 },
+		{ "refused", -31 },
+		{ "no longer reached", -32 },
+		{ "incomplete", -33 },
+		{ "a Downstream ES VCS bound to no PID", -34 },
+		{ "two Downstream ES VCSs of the host", -35 },
+		{ "a PID binding task of the Downstream ES VCS", -36 },
+		{ "the PID binding over an ISL that is down", -37 },
+	};
+	static const struct {
+		const char *what;
+		int rc;
+	} unbind_refusals[] = {
+		{ "without --pbr-manage", -10 },
+		{ "without a journal", -10 },
+		{ "another FM's", -11 },
+		{ "refused", -11 },
+		{ "no longer reached", -12 },
+		{ "incomplete", -13 },
+	};
+	struct fmd_pid_task pid_task = { .ds_vcs = CONN_DS_VCS };
+	struct fmd_task task = { .kind = FMD_TASK_PID_UNBIND,
+				 .state = FMD_TASK_RUNNING, .pid = &pid_task };
+	struct fmd_port *p5 = NULL;
+	struct fmd_switch *s0, *s1;
+	struct sim_vcs *hv, *dv;
+	struct sim_fabric *sim;
+	struct fmd_ctx *ctx;
+	struct fmd_sld *sld;
+	struct bind_conns conns;
+	const struct sim_log_entry *e = NULL;
+	const struct fmd_host *host;
+	char dir[64], body[512], host_id[FMD_MAX_ID_LEN + 16];
+	char conn_id[FMD_CONN_ID_LEN];
+	struct fmd_pid_target *fport5 = NULL;
+	struct fmd_journal *journal = NULL;
+	uint16_t fport5_pid = 0;
+	json_t *rsp = NULL;
+	unsigned int n0;
+	int before = failures, rc;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	sim = sim_bound(new_device(ctx), &hv, &dv);
+	if (!sim_add_port(sim, 1, CONN_DS_PORT, SIM_PORT_DS_EDGE)) {
+		printf("FAIL  cannot add a simulated port\n");
+		exit(1);
+	}
+	dv->nvppbs = 3;
+	dv->id = CONN_DS_VCS;
+	fmd_discover(ctx);
+	s0 = crawl_switch(ctx, 0);
+	s1 = crawl_switch(ctx, 1);
+	sld = s1 ? conn_remote_sld(ctx, s1) : NULL;
+	CHECK(s0 && s1 && sld && fmd_path_len(&s1->path) &&
+	      s1->num_vcs == 1 && s1->vcs[0].vcs_id == CONN_DS_VCS &&
+	      s1->vcs[0].num_vppbs == 3 &&
+	      s1->pbr.owner == FMD_PBR_SELF && !s1->pbr.unreachable &&
+	      !s1->pbr.incomplete,
+	      "the fabric: %d switch(es), port %d of the second %s",
+	      ctx->topology.root->switch_count, CONN_DS_PORT,
+	      sld ? "found" : "not found");
+	if (!s0 || !s1 || !sld || s1->num_vcs != 1)
+		goto out;
+	snprintf(host_id, sizeof(host_id), "%s_host0", s0->base.id);
+	host = fmd_topology_find_host(&ctx->topology, host_id);
+	CHECK(host && fmd_vcs_host(ctx, s1, &s1->vcs[0]) == host,
+	      "the Downstream ES VCS has not the host %s", host_id);
+	snprintf(body, sizeof(body),
+		 "{\"Links\": {\"InitiatorEndpoints\": [{\"@odata.id\": "
+		 "\"/redfish/v1/Fabrics/CXL/Endpoints/%s\"}], "
+		 "\"TargetEndpoints\": [{\"@odata.id\": "
+		 "\"/redfish/v1/Fabrics/CXL/Endpoints/%s\"}]}}",
+		 host_id, sld->base.id);
+
+	for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
+		struct fmd_vcs *w = &s1->vcs[0];
+		uint16_t pid = w->pid_binding.pid;
+
+		switch (i) {
+		case 0:
+			ctx->config.pbr_manage = false;
+			break;
+		case 1:
+			journal = ctx->journal;
+			ctx->journal = NULL;
+			break;
+		case 2:
+			s1->pbr.owner = FMD_PBR_OTHER;
+			break;
+		case 3:
+			s1->pbr.refused = true;
+			break;
+		case 4:
+			s1->pbr.unreachable = true;
+			break;
+		case 5:
+			s1->pbr.incomplete = true;
+			break;
+		case 6:
+			w->pid_binding.pid = FMD_PID_NONE;
+			break;
+		case 7:
+			/*
+			 * a second Downstream ES VCS, VCS 2, on the Fabric
+			 * Port 5 with the PID 151h, bound to the host's VCS
+			 * by vPPB 2 of S0: "different PIDs for the USP can
+			 * distinguish their bindings" (Section 7.7.6.5)
+			 */
+			fport5 = NULL;
+			for (int k = 0; k < s1->pbr.ntargets; k++)
+				if (s1->pbr.targets[k].type ==
+				    FMD_PID_TARGET_FABRIC &&
+				    s1->pbr.targets[k].port == 5)
+					fport5 = &s1->pbr.targets[k];
+			if (!fport5)
+				break;
+			fport5_pid = fport5->pid;
+			fport5->pid = 0x151;
+			s1->vcs[1] = s1->vcs[0];
+			s1->vcs[1].vcs_id = CONN_DS_VCS + 1;
+			s1->vcs[1].upstream_port_id = 5;
+			s1->num_vcs = 2;
+			s0->vcs[0].vppbs[2].binding_status = FMD_VPPB_BOUND_PBR;
+			s0->vcs[0].vppbs[2].bound_pbr_id = 0x151;
+			CHECK(fmd_vcs_host(ctx, s1, &s1->vcs[0]) == host &&
+			      fmd_vcs_host(ctx, s1, &s1->vcs[1]) == host,
+			      "two Downstream ES VCSs of the host: not made");
+			break;
+		case 8:
+			/* a task that unbinds it, its first step under way */
+			snprintf(task.switch_id, sizeof(task.switch_id), "%s",
+				 s0->base.id);
+			snprintf(pid_task.des_id, sizeof(pid_task.des_id),
+				 "%s", s1->base.id);
+			task.vcs_id = 0;
+			task.vppb_id = 1;
+			task.next = ctx->tasks;
+			ctx->tasks = &task;
+			break;
+		case 9:
+			/* the one link between S0 and S1 down */
+			p5 = fmd_switch_find_port(s0, 5);
+			if (p5)
+				p5->link_status = FMD_LINK_DOWN;
+			break;
+		}
+		n0 = sim->nlog;
+		rc = fmd_redfish_post_connection(ctx, "CXL", body, strlen(body),
+						 &rsp);
+		CHECK(rc == refusals[i].rc && !rsp && sim->nlog == n0,
+		      "%s: %d, not %d, and %u command(s) sent",
+		      refusals[i].what, rc, refusals[i].rc, sim->nlog - n0);
+		json_decref(rsp);
+		rsp = NULL;
+		ctx->config.pbr_manage = true;
+		if (journal)
+			ctx->journal = journal;
+		journal = NULL;
+		s1->pbr.owner = FMD_PBR_SELF;
+		s1->pbr.refused = s1->pbr.unreachable = false;
+		s1->pbr.incomplete = false;
+		w->pid_binding.pid = pid;
+		s1->num_vcs = 1;
+		s0->vcs[0].vppbs[2].binding_status = FMD_VPPB_UNBOUND;
+		s0->vcs[0].vppbs[2].bound_pbr_id = 0;
+		if (fport5)
+			fport5->pid = fport5_pid;
+		fport5 = NULL;
+		if (ctx->tasks == &task)
+			ctx->tasks = task.next;
+		if (p5)
+			p5->link_status = FMD_LINK_UP;
+		p5 = NULL;
+	}
+
+	/* bound along the path of S1 */
+	n0 = sim->nlog;
+	rc = fmd_redfish_post_connection(ctx, "CXL", body, strlen(body), &rsp);
+	snprintf(conn_id, sizeof(conn_id), "%s_vcs%d_vppb2_p%d", s1->base.id,
+		 CONN_DS_VCS, CONN_DS_PORT);
+	CHECK(rc == 0 && rsp &&
+	      !strcmp(json_string_value(json_object_get(rsp, "Id")) ?: "",
+		      conn_id),
+	      "the Connection: %d, not %s", rc, conn_id);
+	json_decref(rsp);
+	rsp = NULL;
+	for (unsigned int i = n0; i < sim->nlog && i < SIM_LOG_MAX; i++)
+		if (sim->log[i].opcode == 0x5201) {
+			e = &sim->log[i];
+			break;
+		}
+	CHECK(bind_req_is(e, 1, &s1->path, CONN_DS_VCS, 2, CONN_DS_PORT) &&
+	      crawl_count(sim, n0, SIM_ANY, 0x5201, NULL) == 1 &&
+	      !e->rc && sim->sw[1].vppb_binds == 1,
+	      "not one Bind vPPB of vPPB 2 to port %d along the path of the "
+	      "second: %u in all", CONN_DS_PORT,
+	      crawl_count(sim, n0, SIM_ANY, 0x5201, NULL));
+	if (e && failures > before) {
+		printf("      switch %d, %zu bytes:", e->sw, e->payload_size);
+		for (size_t i = 0; i < e->payload_size && i < SIM_LOG_PAYLOAD; i++)
+			printf(" %02x", e->payload[i]);
+		printf("\n");
+	}
+	CHECK(dv->vppb[2].status == 0x02 && dv->vppb[2].port == CONN_DS_PORT &&
+	      s1->vcs[0].vppbs[2].binding_status ==
+	      FMD_VPPB_BOUND_PHYSICAL_PORT,
+	      "the vPPB: %02xh on the switch, %d read",
+	      dv->vppb[2].status, s1->vcs[0].vppbs[2].binding_status);
+	conns = (struct bind_conns) { .sw = s1 };
+	fmd_conn_for_each(ctx, bind_count, &conns);
+	CHECK(conns.n == 2 && conns.host == host,
+	      "%d Connection(s) on the Downstream ES", conns.n);
+	CHECK(journal_count(dir, "\"kind\":\"bind\"") == 1 &&
+	      fmd_journal_open_ops(ctx) == 0,
+	      "%d bind record(s), %d open",
+	      journal_count(dir, "\"kind\":\"bind\""),
+	      fmd_journal_open_ops(ctx));
+
+	/* the same again: that Connection, and nothing bound */
+	n0 = sim->nlog;
+	rc = fmd_redfish_post_connection(ctx, "CXL", body, strlen(body), &rsp);
+	CHECK(rc == FMD_CONN_EXISTS && rsp &&
+	      !crawl_count(sim, n0, SIM_ANY, 0x5201, NULL),
+	      "again: %d, %u Bind vPPB", rc,
+	      crawl_count(sim, n0, SIM_ANY, 0x5201, NULL));
+	json_decref(rsp);
+	rsp = NULL;
+
+	/* DELETE of it: each refusal sends nothing at all */
+	for (size_t i = 0;
+	     i < sizeof(unbind_refusals) / sizeof(unbind_refusals[0]); i++) {
+		switch (i) {
+		case 0:
+			ctx->config.pbr_manage = false;
+			break;
+		case 1:
+			journal = ctx->journal;
+			ctx->journal = NULL;
+			break;
+		case 2:
+			s1->pbr.owner = FMD_PBR_OTHER;
+			break;
+		case 3:
+			s1->pbr.refused = true;
+			break;
+		case 4:
+			s1->pbr.unreachable = true;
+			break;
+		case 5:
+			s1->pbr.incomplete = true;
+			break;
+		}
+		n0 = sim->nlog;
+		rc = fmd_redfish_delete_connection(ctx, "CXL", conn_id, &rsp);
+		CHECK(rc == unbind_refusals[i].rc && !rsp && sim->nlog == n0 &&
+		      dv->vppb[2].status == 0x02,
+		      "DELETE %s: %d, not %d, and %u command(s) sent",
+		      unbind_refusals[i].what, rc, unbind_refusals[i].rc,
+		      sim->nlog - n0);
+		json_decref(rsp);
+		rsp = NULL;
+		n0 = sim->nlog;
+		rc = fmd_redfish_action_force_unbind(ctx, "CXL", conn_id, &rsp);
+		CHECK(rc == unbind_refusals[i].rc && !rsp && sim->nlog == n0,
+		      "ForceUnbind %s: %d, not %d, and %u command(s) sent",
+		      unbind_refusals[i].what, rc, unbind_refusals[i].rc,
+		      sim->nlog - n0);
+		json_decref(rsp);
+		rsp = NULL;
+		ctx->config.pbr_manage = true;
+		if (journal)
+			ctx->journal = journal;
+		journal = NULL;
+		s1->pbr.owner = FMD_PBR_SELF;
+		s1->pbr.refused = s1->pbr.unreachable = false;
+		s1->pbr.incomplete = false;
+	}
+	CHECK(journal_count(dir, "\"kind\":\"unbind\"") == 0,
+	      "%d unbind record(s)", journal_count(dir, "\"kind\":\"unbind\""));
+	CHECK(!sim->unmatched && !sim->gated && !sim->sw[1].refused,
+	      "%u unmatched, %u gated, %u refused", sim->unmatched,
+	      sim->gated, sim->sw[1].refused);
+out:
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR Connections: a device on a Downstream ES is bound into "
+	       "the host's Downstream ES VCS along the switch's path", before);
+}
+
 static void test_pbr_sim(void)
 {
 	test_sim_gate();
@@ -36396,6 +36757,7 @@ static void test_pbr_sim(void)
 	test_rescan_reset();
 	test_rescan_pid();
 	test_rescan_order();
+	test_conn_remote();
 }
 #endif /* FMD_HAVE_MOCK_HANDLER */
 

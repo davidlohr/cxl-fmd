@@ -279,8 +279,7 @@ itself, its switches and their ports, have one PID, but for Fabric Ports of
 one switch; and the PID of a port that the first switch has an entry for is
 carried to the port, not into a switch that has none for it.
 
-Not modelled yet: RGTs, Configure PID Binding (5706h), Bind vPPB and
-Unbind vPPB (5201h, 5202h), devices, Get Response
+Not modelled yet: RGTs, Unbind vPPB (5202h), devices, Get Response
 Message Limit (0003h), the MCTP Event Interrupt Policy (0104h, 0105h),
 background operations (0002h), GFDs, and hops made with the Tunnel
 Management Command (5300h).
@@ -521,6 +520,24 @@ and bandwidth computed for the path are in `test_pid_bind_hmat`, and the
 mock's Configure PID Binding refuses what the simulator does
 (`test_mock_pid_binding`).
 
+A Connection of the host of a Host ES and a device on the Downstream ES
+behind it (`test_conn_remote`, an SLD the test puts on a Downstream Edge
+Port of the second switch, which the simulator has no device on) is one
+Bind vPPB to that switch along its path, byte by byte against Table 7-35,
+of the lowest unbound vDSP of the Downstream ES VCS bound to the host's
+VCS, VCS 1 of the switch while the host's is VCS 0, with its journal
+record; the Connection has the host as its
+initiator, and the same `POST` again is that Connection with no command
+sent. Before it, each refusal sends nothing at all: without
+`--pbr-manage`, without a journal, the switch another FM's, refusing, no longer reached or
+incomplete, the Downstream ES VCS bound to no PID, two Downstream ES
+VCSs of the host on the switch, a PID binding task of the Downstream ES
+VCS under way, and its binding over an ISL that is down. A `DELETE`, or a
+`#Cxl.ForceUnbind`, of that Connection sends nothing at all, and writes no
+record, without `--pbr-manage`, without a journal, the switch another FM's,
+refusing, no longer reached or incomplete. The simulator carries Bind vPPB
+out at once.
+
 ## Mock Topologies
 
 A mock topology is a JSON file in `mock/`. Whatever is tested on one only
@@ -737,7 +754,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
 | `test_conditions.py` | `Status.Conditions` from Get Health Info, and the `CxlHealth` registry | 20 |
-| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; a Downstream ES VCS with no host, its Fabric Port and its targets; the role of a VCS and the PID binding of a Downstream ES VCS, the VCS a vPPB bound to a PID leads to, the Zone of a Host ES VCS with the switch and the targets of the Downstream ES VCS bound to it, and a vPPB bound in that VCS a Connection of the Host ES's host, none of which is so when the binding is missing or unbound; their shapes against `Port.v1_20_0` and `Switch.v1_11_0`; `#Cxl.BindPID` and `#Cxl.UnbindPID` of a vDSP with `--pbr-manage`: their ActionInfo, a task whose monitor is 204 and the binding then resolved, in the background too, 400 for a parameter missing or out of range and for a binding the bind rule refuses, `ActionNotSupported` without `--pbr-manage`, a second step that fails (`pbr_faults`) undone, a first refused Busy at once, half a binding finished with the Host ES step alone, 409 for a second bind while one runs and 503 for one the switch is Busy for, and the latency and bandwidth computed when they are left out, the latency only with `--pbr-isl-latency-ns` | 50 |
+| `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; a Downstream ES VCS with no host, its Fabric Port and its targets; the role of a VCS and the PID binding of a Downstream ES VCS, the VCS a vPPB bound to a PID leads to, the Zone of a Host ES VCS with the switch and the targets of the Downstream ES VCS bound to it, and a vPPB bound in that VCS a Connection of the Host ES's host, none of which is so when the binding is missing or unbound; their shapes against `Port.v1_20_0` and `Switch.v1_11_0`; `#Cxl.BindPID` and `#Cxl.UnbindPID` of a vDSP with `--pbr-manage`: their ActionInfo, a task whose monitor is 204 and the binding then resolved, in the background too, 400 for a parameter missing or out of range and for a binding the bind rule refuses, `ActionNotSupported` without `--pbr-manage`, a second step that fails (`pbr_faults`) undone, a first refused Busy at once, half a binding finished with the Host ES step alone, 409 for a second bind while one runs and 503 for one the switch is Busy for, and the latency and bandwidth computed when they are left out, the latency only with `--pbr-isl-latency-ns`; a Connection of the host and the SLD on the Downstream ES with `--pbr-manage`, bound in the Downstream ES VCS (201, then 200), named after that VCS when its ID is not the host's VCS's, and 200 for one bound there already, 400 without `--pbr-manage` and when that VCS is bound to no PID, nothing bound; its `DELETE` 204 with `--pbr-manage`, and 400 without, the vPPB still bound | 57 |
 | `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch, of a port and of a VCS of one, and `Links.Oem.Cxl` of a vPPB, from the mock topologies and as the discovery harness has it served | 13 |
 | `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 27 |
 | `test_protocol.py` | Query parameters, methods a resource does not take (`405`, `Allow`), conditional requests, and the request and response headers the Protocol Validator checks | 95 |
@@ -748,7 +765,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu (skipped without a guest) | 7 |
-| **Total** | | **1274** |
+| **Total** | | **1281** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

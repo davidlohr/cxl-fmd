@@ -780,18 +780,23 @@ class PidFabric:
 
     def __init__(self, executable, tmp_path, manage=True, faults=None,
                  bind_time_ms=None, half=False, second_vcs=False,
-                 args=()):
+                 args=(), bound=False, change=None):
         import subprocess
         from conftest import PROJECT_ROOT, _find_free_port, _wait_for_service
 
         topology = json.loads(
             (PROJECT_ROOT / "mock" / "pbr-fabric.json").read_text())
         vppbs = topology["switches"][0]["vcs"][0]["vppbs"]
-        vppbs[2] = {"vppb_id": 2, "binding_status": "unbound"}
+        # bound: the vDSP and the Downstream ES VCS bound as the file has
+        # them
+        if not bound:
+            vppbs[2] = {"vppb_id": 2, "binding_status": "unbound"}
         # half: the Downstream ES VCS stays bound to the Host Edge PID,
         # the first step of a bind whose second did not happen
-        if not half:
+        if not half and not bound:
             del topology["switches"][2]["vcs"][0]["pid_binding"]["pid"]
+        if change:
+            change(topology)
         # second_vcs: another Downstream ES VCS, VCS 1, unbound
         if second_vcs:
             topology["switches"][2]["vcs"].append({
@@ -833,6 +838,10 @@ class PidFabric:
         import requests
         return requests.post(self.base + uri, json=body, data=data,
                              timeout=30)
+
+    def delete(self, uri):
+        import requests
+        return requests.delete(self.base + uri, timeout=30)
 
     def finish(self, response):
         """the monitor of the task @response started, once it is over"""
@@ -1110,3 +1119,116 @@ def test_bind_pid_latency_without_isl_latency(make_pid_fabric):
     assert pid_fabric.finish(started).status_code == 204
     binding = pid_fabric.get(DS_ES_VCS)["Oem"]["Cxl"]["PBR"]["PIDBinding"]
     assert (binding["LatencyEntry"], binding["BWEntry"]) == (7, 64000)
+
+
+# POST Connection of the host of the Host ES and the SLD on port 2 of the
+# Downstream ES, pbr_sw2: the device is bound to a vPPB of the Downstream
+# ES VCS bound to the host's VCS by PID (Bind vPPB, 5201h, to pbr_sw2), and
+# the Connection has the host as its initiator. A Connection needs a host:
+# that of the Host ES VCS the Downstream ES VCS is bound to.
+REMOTE_CONNECTION = {"Links": {
+    "InitiatorEndpoints": [{"@odata.id": f"{FABRIC}/Endpoints/pbr_sw0_host0"}],
+    "TargetEndpoints": [{"@odata.id": f"{FABRIC}/Endpoints/pbr_sw2_dev0"}]}}
+REMOTE_ID = f"{FABRIC}/Connections/pbr_sw2_vcs0_vppb1_p2"
+
+
+def free_remote_sld(topology):
+    """vPPB 1 of the Downstream ES VCS unbound: the SLD on port 2 is free"""
+    topology["switches"][2]["vcs"][0]["vppbs"][1] = {
+        "vppb_id": 1, "binding_status": "unbound"}
+
+
+def test_connection_into_a_downstream_es_vcs(make_pid_fabric):
+    """Under --pbr-manage the SLD on the Downstream ES is bound to vPPB 1,
+    the lowest unbound vDSP of the Downstream ES VCS: 201, the Connection
+    of pbr_sw0_host0. The same POST again is that Connection (200)."""
+    fabric = make_pid_fabric(bound=True, change=free_remote_sld)
+    connections = f"{FABRIC}/Connections"
+    assert REMOTE_ID not in [m["@odata.id"] for m in
+                             fabric.get(connections)["Members"]]
+    response = fabric.post(connections, REMOTE_CONNECTION)
+    assert response.status_code == 201, response.text
+    assert response.headers["Location"] == REMOTE_ID
+    conn = response.json()
+    assert conn["@odata.id"] == REMOTE_ID
+    assert conn["Links"]["InitiatorEndpoints"] == \
+        REMOTE_CONNECTION["Links"]["InitiatorEndpoints"]
+    assert conn["Links"]["TargetEndpoints"] == \
+        REMOTE_CONNECTION["Links"]["TargetEndpoints"]
+    vppb = fabric.get(f"{DS_ES_VCS}/VPPBs/1")
+    assert (vppb["BindingStatus"], vppb["BoundPortId"]) == \
+        ("BoundPhysicalPort", 2)
+    assert REMOTE_ID in [m["@odata.id"] for m in
+                         fabric.get(connections)["Members"]]
+    again = fabric.post(connections, REMOTE_CONNECTION)
+    assert again.status_code == 200, again.text
+    assert again.json()["@odata.id"] == REMOTE_ID
+
+
+def test_connection_into_a_downstream_es_vcs_that_is_bound_already(
+        make_pid_fabric):
+    """mock/pbr-fabric.json as it is: the SLD is bound in the Downstream
+    ES VCS already, and the POST is that Connection (200)."""
+    fabric = make_pid_fabric(bound=True)
+    response = fabric.post(f"{FABRIC}/Connections", REMOTE_CONNECTION)
+    assert response.status_code == 200, response.text
+    assert response.json()["@odata.id"] == REMOTE_ID
+
+
+@pytest.mark.parametrize("manage, bound, status, text", [
+    # Bind vPPB on a switch reached through the PBR fabric is a write
+    # cxl-fmd makes only under --pbr-manage
+    (False, True, 400, "--pbr-manage"),
+    # the Downstream ES VCS is bound to no PID: it has no host, and the
+    # host has no VCS on pbr_sw2
+    (True, False, 400, "bound by PID"),
+])
+def test_connection_into_a_downstream_es_vcs_refused(make_pid_fabric, manage,
+                                                     bound, status, text):
+    """Refused, and nothing bound"""
+    fabric = make_pid_fabric(manage=manage, bound=bound,
+                             change=free_remote_sld)
+    response = fabric.post(f"{FABRIC}/Connections", REMOTE_CONNECTION)
+    assert response.status_code == status, response.text
+    assert text in response.json()["error"]["message"]
+    assert fabric.get(f"{DS_ES_VCS}/VPPBs/1")["BindingStatus"] == "Unbound"
+    assert fabric.get("/redfish/v1/TaskService/Tasks")["Members"] == []
+
+
+def renumber_remote_vcs(topology):
+    """the Downstream ES VCS is VCS 1 of pbr_sw2, and its SLD free: its
+    VCS ID is not the host's VCS's, VCS 0 of pbr_sw0"""
+    free_remote_sld(topology)
+    topology["switches"][2]["vcs"][0]["vcs_id"] = 1
+
+
+def test_connection_into_a_downstream_es_vcs_names_its_vcs(make_pid_fabric):
+    """Bind vPPB names the Downstream ES VCS, VCS 1 of pbr_sw2, not the
+    host's VCS 0: the SLD is bound to vPPB 1 of VCS 1, and the Connection
+    is named after it"""
+    fabric = make_pid_fabric(bound=True, change=renumber_remote_vcs)
+    remote_id = f"{FABRIC}/Connections/pbr_sw2_vcs1_vppb1_p2"
+    response = fabric.post(f"{FABRIC}/Connections", REMOTE_CONNECTION)
+    assert response.status_code == 201, response.text
+    assert response.headers["Location"] == remote_id
+    vppb = fabric.get(f"{SWITCHES}/pbr_sw2/VCSs/1/VPPBs/1")
+    assert (vppb["BindingStatus"], vppb["BoundPortId"]) == \
+        ("BoundPhysicalPort", 2)
+
+
+@pytest.mark.parametrize("manage", [True, False])
+def test_connection_in_a_downstream_es_vcs_deleted(make_pid_fabric, manage):
+    """DELETE of the Connection in the Downstream ES VCS, Unbind vPPB to
+    pbr_sw2: a write to the PBR fabric as the bind is, made only under
+    --pbr-manage (204); without it, 400, and the vPPB still bound"""
+    fabric = make_pid_fabric(manage=manage, bound=True)
+    response = fabric.delete(REMOTE_ID)
+    vppb = fabric.get(f"{DS_ES_VCS}/VPPBs/1")
+    if manage:
+        assert response.status_code == 204, response.text
+        assert vppb["BindingStatus"] == "Unbound"
+        return
+    assert response.status_code == 400, response.text
+    assert "--pbr-manage" in response.json()["error"]["message"]
+    assert vppb["BindingStatus"] == "BoundPhysicalPort"
+    assert fabric.get("/redfish/v1/TaskService/Tasks")["Members"] == []

@@ -115,6 +115,14 @@
  *   Code Background Operation Status gives. Background Operation Status
  *   reports the last command that ran so, and none (all zero) before the
  *   first.
+ * - Bind vPPB (5201h) is carried out at once and answered Success, not in
+ *   the background ("All binding operations are executed as background
+ *   commands", Section 7.6.7.2.2, and Success is one of its return codes).
+ *   It binds a vPPB other than vPPB 0 of an enabled VCS that is unbound to
+ *   a Downstream Edge Port no vPPB of the switch is bound to (Binding
+ *   Status 02h, or 03h with an LD ID other than FFFFh); anything else is
+ *   Invalid Input, as is a VCS the switch has not. No event record is
+ *   made.
  * - A reset of a switch (sim_reset()) leaves it as one that no FM has
  *   managed: no PID, no primary or secondary FM, no PID on any target, no
  *   valid entry in any DRT and no VCS bound to a PID, which is what an FM
@@ -176,6 +184,7 @@ static const uint16_t sim_opcodes[] = {
 	0x0101,		/* Clear Event Records */
 	0x5706,		/* Configure PID Binding */
 	0x0002,		/* Background Operation Status */
+	0x5201,		/* Bind vPPB */
 };
 #define SIM_NOPCODES (sizeof(sim_opcodes) / sizeof(sim_opcodes[0]))
 
@@ -1160,6 +1169,44 @@ static uint16_t cmd_configure_pid_binding(struct sim_switch *s,
 	return RC_BACKGROUND;
 }
 
+/*
+ * Bind vPPB (5201h): Table 7-35. It has no output payload. See the top of
+ * this file for what is refused.
+ */
+static uint16_t cmd_bind_vppb(struct sim_switch *s, const uint8_t *in,
+			      size_t in_size)
+{
+	const struct sim_port *p;
+	struct sim_vppb *x;
+	struct sim_vcs *v;
+	uint16_t ld;
+
+	if (in_size != 0x6)
+		return RC_INVALID_PAYLOAD_LEN;
+	v = (struct sim_vcs *)find_vcs(s, in[0x0]);
+	ld = get16(in + 0x4);			/* LD ID */
+	/* Virtual CXL Switch ID, vPPB ID */
+	if (!v || !v->enabled || in[0x1] == 0 || in[0x1] >= v->nvppbs)
+		return RC_INVALID_INPUT;
+	x = &v->vppb[in[0x1]];
+	/* Physical Port ID: a Downstream Edge Port, unused */
+	p = find_port(s, in[0x2]);
+	if (!p || p->type != SIM_PORT_DS_EDGE || x->status != 0x00)
+		return RC_INVALID_INPUT;
+	for (int i = 0; i < s->nvcs; i++)
+		for (int k = 0; k < s->vcs[i].nvppbs; k++)
+			if ((s->vcs[i].vppb[k].status == 0x02 ||
+			     s->vcs[i].vppb[k].status == 0x03) &&
+			    s->vcs[i].vppb[k].port == in[0x2])
+				return RC_INVALID_INPUT;
+	/* "Must be FFFFh for other EP types" than an MLD */
+	x->status = ld == 0xffff ? 0x02 : 0x03;
+	x->port = in[0x2];
+	x->ld = ld == 0xffff ? 0 : (uint8_t)ld;
+	s->vppb_binds++;
+	return RC_SUCCESS;
+}
+
 /* Background Operation Status (0002h): Table 8-217 */
 static uint16_t cmd_bg_status(struct sim_switch *s, uint8_t *out,
 			      size_t *out_size)
@@ -1364,6 +1411,8 @@ static uint16_t sim_command(struct sim_fabric *sim, struct sim_switch *s,
 		return cmd_pid_binding(s, in, in_size, out, out_size);
 	case 0x5706:
 		return cmd_configure_pid_binding(s, in, in_size);
+	case 0x5201:
+		return cmd_bind_vppb(s, in, in_size);
 	case 0x0002:
 		return cmd_bg_status(s, out, out_size);
 	case 0x5708:

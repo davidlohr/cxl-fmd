@@ -365,6 +365,36 @@ static enum MHD_Result send_journal_unavailable(struct MHD_Connection *conn)
 }
 
 /*
+ * An unbind of a Connection on a PBR switch refused, with nothing sent
+ * (fmd_redfish_delete_connection() -10 to -13), as the bind of one would
+ * be: 400 without --pbr-manage, 409 on a switch that is not this
+ * service's or is not read whole, 503 on one not where its path leads
+ */
+static enum MHD_Result send_unbind_pbr_refused(struct MHD_Connection *conn,
+					       int rc)
+{
+	switch (rc) {
+	case -10:
+		return send_error(conn, MHD_HTTP_BAD_REQUEST,
+				  "The Connection is in a Downstream ES VCS of a PBR switch: this service unbinds there only under --pbr-manage, with an operation journal (--state-dir)",
+				  RF_GENERAL("Start the service with --pbr-manage and --state-dir to unbind devices on the switches of a PBR fabric."));
+	case -11:
+		return send_error(conn, MHD_HTTP_CONFLICT,
+				  "The Connection's switch is a PBR switch that is not this service's: another fabric manager's, or one with none (CXL r4.0 Section 7.7.12.2)",
+				  RF_GENERAL("None: only the primary fabric manager of a PBR switch unbinds its vPPBs."));
+	case -12:
+		return send_error(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
+				  "The Connection's switch, behind another, is not where its path leads: nothing is sent to it until a re-scan finds it again",
+				  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+						      FMD_RES_RETRY, NULL, 0));
+	default:
+		return send_error(conn, MHD_HTTP_CONFLICT,
+				  "The Connection's switch is not read whole as a PBR switch (Oem.Cxl.PBR Incomplete): what its Virtual CXL Switches are bound to is not known",
+				  RF_GENERAL(FMD_RES_UNSUPPORTED));
+	}
+}
+
+/*
  * The answer to a security action (fmd_redfish_ld_security_action() and
  * the Memory aliases), @action at @url: 200 with no body when it was
  * carried out; 404 if there is no such resource or action; 400 for a
@@ -1764,6 +1794,8 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 			return send_no_content(conn);
 		if (rc == FMD_JOURNAL_UNAVAILABLE)
 			return send_journal_unavailable(conn);
+		if (rc <= -10 && rc >= -13)
+			return send_unbind_pbr_refused(conn, rc);
 		if (rc == -1)
 			return send_not_found(conn, url, "Connection not found");
 		if (rc == -3)
@@ -2011,6 +2043,41 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 					  RF_MSG(FMD_RF_RESOURCE_IN_USE));
 		if (rc == -29)
 			return send_vppb_failure(conn, FMD_TASK_BIND, -EREMOTEIO);
+		if (rc == -30)
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  "The device is on a Downstream ES, a PBR switch other than the host's: this service binds there only under --pbr-manage, with an operation journal (--state-dir)",
+					  RF_GENERAL("Start the service with --pbr-manage and --state-dir to bind devices on the switches of a PBR fabric."));
+		if (rc == -31)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "The device's switch is a PBR switch that is not this service's: another fabric manager's, or one with none (CXL r4.0 Section 7.7.12.2)",
+					  RF_GENERAL("None: only the primary fabric manager of a PBR switch binds its vPPBs."));
+		if (rc == -32)
+			return send_error(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
+					  "The device's switch, behind another, is not where its path leads: nothing is sent to it until a re-scan finds it again",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+							      FMD_RES_RETRY, NULL, 0));
+		if (rc == -33)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "The device's switch is not read whole as a PBR switch (Oem.Cxl.PBR Incomplete): what its Virtual CXL Switches are bound to is not known",
+					  RF_GENERAL(FMD_RES_UNSUPPORTED));
+		if (rc == -34)
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  "The host is not on the device's switch, and no Downstream ES VCS of that switch is bound by PID to the host's VCS",
+					  RF_GENERAL("Bind a vDSP of the host's Virtual CXL Switch to a Downstream ES VCS of the device's switch (#Cxl.BindPID), and resubmit the request."));
+		if (rc == -36)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "The Downstream ES VCS of the device's switch that is bound to the host's VCS is being bound or unbound by PID",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+							      FMD_RES_RETRY, NULL, 0));
+		if (rc == -37)
+			return send_error(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
+					  "The Downstream ES VCS of the device's switch is bound to the host's VCS over an Inter-Switch Link that is down",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+							      FMD_RES_RETRY, NULL, 0));
+		if (rc == -35)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "Two or more Downstream ES VCSs of the device's switch are bound by PID to the host's VCS: which one the device is to be bound in is not said",
+					  RF_GENERAL("Unbind all but one of the host's vDSPs bound to the device's switch (#Cxl.UnbindPID), and resubmit the request."));
 		if (rc == -6)
 			return send_vppb_failure(conn, FMD_TASK_BIND, -ENOMEM);
 		return send_vppb_failure(conn, FMD_TASK_BIND, -EIO);
@@ -2261,6 +2328,8 @@ static enum MHD_Result handle_request_delete(struct fmd_ctx *ctx,
 		json_decref(task);
 		if (rc == FMD_JOURNAL_UNAVAILABLE)
 			return send_journal_unavailable(conn);
+		if (rc <= -10 && rc >= -13)
+			return send_unbind_pbr_refused(conn, rc);
 		if (rc == -3)
 			return send_vppb_failure(conn, FMD_TASK_UNBIND, -EAGAIN);
 		if (rc == -7)

@@ -8201,12 +8201,44 @@ static int post_existing(struct fmd_ctx *ctx, const char *id, json_t **response)
 	"vPPB; the vPPB is read again until it settles"
 
 /*
+ * Whether Downstream ES VCS @vcs_id of @sw is held from a bind: a PID
+ * binding task of it under way (-36), or its binding over an ISL that is
+ * down (-37); 0 if not. See post_ds_es_vcs(), and post_bind(), which asks
+ * again just before Bind vPPB.
+ */
+static int post_ds_es_held(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			   uint8_t vcs_id)
+{
+	const struct fmd_vcs *w;
+	char where[128];
+	bool down;
+
+	if (fmd_pid_task_holds(ctx, sw->base.id, vcs_id, -1)) {
+		fmd_warn(ctx, "Connection rejected: the PID binding of VCS %d "
+			 "of %s is being made or undone", vcs_id, sw->base.id);
+		return -36;
+	}
+	fmd_topology_rdlock(&ctx->topology);
+	w = fmd_switch_find_vcs((struct fmd_switch *)sw, vcs_id);
+	down = w && fmd_pbr_vcs_isl_down(ctx, sw, w, where, sizeof(where));
+	fmd_topology_rdunlock(&ctx->topology);
+	if (down) {
+		fmd_warn(ctx, "Connection rejected: the PID binding of VCS %d "
+			 "of %s is over the Inter-Switch Link that is down out "
+			 "%s", vcs_id, sw->base.id, where);
+		return -37;
+	}
+	return 0;
+}
+
+/*
  * Bind port @port_id, LD @ld_id (FMD_LD_NONE for the whole port) of @sw to
- * a vPPB of @host's VCS: see fmd_redfish_post_connection().
+ * a vPPB of VCS @vcs_id of @sw: @host's own VCS, or (@ds_es) a Downstream
+ * ES VCS that is bound to it by PID. See fmd_redfish_post_connection().
  */
 static int post_bind(struct fmd_ctx *ctx, struct fmd_host *host,
-		     struct fmd_switch *sw, uint8_t port_id, uint16_t ld_id,
-		     json_t **response)
+		     struct fmd_switch *sw, uint8_t vcs_id, bool ds_es,
+		     uint8_t port_id, uint16_t ld_id, json_t **response)
 {
 	struct fmd_vcs *vcs, *user_vcs = NULL;
 	struct fmd_binding_op *op;
@@ -8225,13 +8257,33 @@ static int post_bind(struct fmd_ctx *ctx, struct fmd_host *host,
 	 * or past the VCSs it reads, will not be (409).
 	 */
 	fmd_vcs_refresh(ctx, sw);
-	switch (fmd_vcs_check(sw, host->vcs_id)) {
+	switch (fmd_vcs_check(sw, vcs_id)) {
 	case FMD_VCS_UNREAD:
 		return -26;
 	case FMD_VCS_TRUNCATED:
 		return -27;
 	default:
 		break;
+	}
+	/*
+	 * A Downstream ES VCS as just read: still one, and still the host's
+	 * (its PID binding is the one last read, Get PID Binding, which the
+	 * read of the VCSs keeps)
+	 */
+	if (ds_es) {
+		const struct fmd_vcs *w;
+		bool still;
+
+		fmd_topology_rdlock(&ctx->topology);
+		w = fmd_switch_find_vcs(sw, vcs_id);
+		still = w && fmd_vcs_ds_es(sw, w) && fmd_vcs_host(ctx, sw, w) == host;
+		fmd_topology_rdunlock(&ctx->topology);
+		if (!still)
+			return -34;
+		/* nor taken by a PID binding task, nor over an ISL down since */
+		rc = post_ds_es_held(ctx, sw, vcs_id);
+		if (rc)
+			return rc;
 	}
 
 	/*
@@ -8240,7 +8292,7 @@ static int post_bind(struct fmd_ctx *ctx, struct fmd_host *host,
 	 * does not say whether a second bind of a target is an error).
 	 */
 	fmd_topology_rdlock(&ctx->topology);
-	rc = fmd_conn_find_target(ctx, sw, host->vcs_id, port_id, ld_id, &v);
+	rc = fmd_conn_find_target(ctx, sw, vcs_id, port_id, ld_id, &v);
 	if (!rc) {
 		enum fmd_conn_state state = v.state;
 		char task_id[FMD_TASK_ID_LEN];
@@ -8262,10 +8314,10 @@ static int post_bind(struct fmd_ctx *ctx, struct fmd_host *host,
 	}
 	fmd_topology_rdunlock(&ctx->topology);
 
-	vcs = fmd_switch_find_vcs(sw, host->vcs_id);
+	vcs = fmd_switch_find_vcs(sw, vcs_id);
 	if (!vcs) {
 		fmd_err(ctx, "%s: host %s has no VCS %d", sw->base.id,
-			host->base.id, host->vcs_id);
+			host->base.id, vcs_id);
 		return -7;
 	}
 
@@ -8395,6 +8447,84 @@ static int post_bind(struct fmd_ctx *ctx, struct fmd_host *host,
 	}
 }
 
+/*
+ * The Downstream ES VCS of PBR switch @sw that @host has, into @vcs_id: one
+ * bound by PID to the host's VCS on its own switch, which is a Host ES
+ * (fmd_vcs_host(): "the remote switch presents a VCS that is connected to
+ * one of the Host ES vPPBs", CXL r4.0 Section 7.7.6.1). "The Bind vPPB
+ * command is used to bind a direct attached device or LD to a switch's
+ * VCS" (Section 7.7.12.3), a Downstream ES VCS as any other.
+ *
+ * Nothing is sent. @sw is to be this FM's (its primary FM, Section
+ * 7.7.12.2), reached and read whole as a PBR switch; and Bind vPPB to a
+ * switch other than the host's is a write to the PBR fabric, which
+ * cxl-fmd makes only under --pbr-manage and with a journal, as its other
+ * writes to it (fmd_pid_managed(); cxl-fmd's choice). Two
+ * Downstream ES VCSs of the host on @sw are refused: which the device is
+ * to be bound in is not said (cxl-fmd's choice). So is one whose PID
+ * binding is being made or undone (#Cxl.BindPID, #Cxl.UnbindPID, or the
+ * unbind of a binding an ISL that went down was on, fmd_pid_isl_unbind()),
+ * which may be hot-removed from the host's VCS any moment; and one whose
+ * binding is over an ISL that is down (fmd_pbr_vcs_isl_down()): "The FM
+ * manages any required topology changes associated with an ISL Link Down
+ * event, including clearing the PID binding" (Section 7.7.12.6.3), not
+ * binding more behind it. See post_ds_es_held().
+ *
+ * Returns 0, or -30 to -37 as fmd_redfish_post_connection().
+ */
+static int post_ds_es_vcs(struct fmd_ctx *ctx, const struct fmd_host *host,
+			  const struct fmd_switch *sw, uint8_t *vcs_id)
+{
+	int found = 0;
+
+	if (sw->pbr.owner != FMD_PBR_SELF || fmd_pbr_observe_only(sw)) {
+		fmd_warn(ctx, "Connection rejected: %s is not this FM's PBR "
+			 "switch", sw->base.id);
+		return -31;
+	}
+	if (sw->pbr.unreachable) {
+		fmd_warn(ctx, "Connection rejected: %s is not where its path "
+			 "leads", sw->base.id);
+		return -32;
+	}
+	if (sw->pbr.incomplete) {
+		fmd_warn(ctx, "Connection rejected: %s is not read whole as a "
+			 "PBR switch", sw->base.id);
+		return -33;
+	}
+
+	fmd_topology_rdlock(&ctx->topology);
+	for (int i = 0; i < sw->num_vcs; i++) {
+		const struct fmd_vcs *w = &sw->vcs[i];
+
+		if (!fmd_vcs_ds_es(sw, w) || fmd_vcs_host(ctx, sw, w) != host)
+			continue;
+		if (!found++)
+			*vcs_id = w->vcs_id;
+	}
+	fmd_topology_rdunlock(&ctx->topology);
+	if (!found) {
+		fmd_warn(ctx, "Connection rejected: host %s is not on %s, and "
+			 "no Downstream ES VCS of it is bound by PID to the "
+			 "host's VCS", host->base.id, sw->base.id);
+		return -34;
+	}
+	if (found > 1) {
+		fmd_warn(ctx, "Connection rejected: %d Downstream ES VCSs of %s "
+			 "are bound by PID to the VCS of host %s", found,
+			 sw->base.id, host->base.id);
+		return -35;
+	}
+
+	if (!fmd_pid_managed(ctx)) {
+		fmd_warn(ctx, "Connection rejected: %s is a Downstream ES, and "
+			 "Bind vPPB to it is made only under --pbr-manage, with "
+			 "an operation journal", sw->base.id);
+		return -30;
+	}
+	return post_ds_es_held(ctx, sw, *vcs_id);
+}
+
 struct direct_find {
 	const struct fmd_host *host;
 	const struct fmd_component *dev;
@@ -8464,6 +8594,12 @@ static int post_direct(struct fmd_ctx *ctx, const struct fmd_host *host,
  * Connection (200), whoever made the binding; if it is being bound, the
  * task that follows the bind (202); if it is being unbound, 409.
  *
+ * A device on a PBR switch other than the host's is bound to a vPPB of the
+ * Downstream ES VCS of that switch that is bound by PID to the host's VCS
+ * (post_ds_es_vcs()), along the switch's path, under --pbr-manage and
+ * with a journal; the
+ * host's VCS is that VCS for all of the above.
+ *
  * A direct-attached host and device have their Connection already, which
  * is answered with 200; a pair that has none cannot be given one (400).
  *
@@ -8509,10 +8645,26 @@ static int post_direct(struct fmd_ctx *ctx, const struct fmd_host *host,
  *     (FMD_HEAD_UNKNOWN)
  * -29 no response to Bind vPPB could be read, and no task could be made to
  *     follow it: whether the switch bound is not known
+ * -30 the device is on a Downstream ES, and cxl-fmd does not manage PBR
+ *     switches (no --pbr-manage, or no operation journal)
+ * -31 the device is on a switch other than the host's, a PBR switch that
+ *     is not this FM's (another FM's, one with no primary FM, or one that
+ *     refuses it)
+ * -32 ... that is not where its path leads (fmd_pbr_path_check()): try
+ *     again once a re-scan has found it
+ * -33 ... that is not read whole as a PBR switch (incomplete)
+ * -34 ... that has no Downstream ES VCS bound by PID to the host's VCS
+ *     (fmd_vcs_host()), or the one it had is no longer so once read again
+ * -35 ... that has two Downstream ES VCSs or more bound to the host's VCS
+ * -36 ... whose Downstream ES VCS has a PID binding task under way (bound,
+ *     or unbound, by PID): try again
+ * -37 ... whose Downstream ES VCS is bound by PID over an Inter-Switch
+ *     Link that is down: try again once it is resolved
  * FMD_JOURNAL_UNAVAILABLE the journal's record of the bind could not be
  *     written (src/journal.c)
- * Nothing is sent, nor changed, for any of -1 to -5 and -8 to -28, nor for
- * FMD_JOURNAL_UNAVAILABLE.
+ * Nothing is sent, nor changed, for any of -1 to -5, -8 to -28 and -30 to
+ * -37, nor for FMD_JOURNAL_UNAVAILABLE; but for -34, -36 and -37 found once
+ * the VCSs were read again, which reads them (Get Virtual CXL Switch Info).
  */
 int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
 				const char *body, size_t body_size,
@@ -8612,15 +8764,27 @@ int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
 	if (port && port->base.parent &&
 	    port->base.parent->type == FMD_COMPONENT_SWITCH) {
 		struct fmd_switch *sw = fmd_to_switch(port->base.parent);
+		uint8_t vcs_id = host->vcs_id;
+		bool ds_es = false;
 
 		/*
 		 * A host reaches devices through the switch its root port is
-		 * on: its VCS is a VCS of that switch.
+		 * on: its VCS is a VCS of that switch. Or through a
+		 * Downstream ES VCS of another PBR switch that is bound to
+		 * that VCS by PID (CXL r4.0 Section 7.7.6.1).
 		 */
-		if (host->direct_attached || strcmp(host->switch_id, sw->base.id)) {
+		if (host->direct_attached ||
+		    (strcmp(host->switch_id, sw->base.id) &&
+		     sw->pbr.owner == FMD_PBR_NOT)) {
 			fmd_warn(ctx, "Connection rejected: host %s is not on %s",
 				 host->base.id, sw->base.id);
 			return -10;
+		}
+		if (strcmp(host->switch_id, sw->base.id)) {
+			rc = post_ds_es_vcs(ctx, host, sw, &vcs_id);
+			if (rc)
+				return rc;
+			ds_es = true;
 		}
 		/*
 		 * The port of a head is bound whole when the head presents an
@@ -8632,12 +8796,60 @@ int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
 			return -14;
 
 		/* LD ID: "Must be FFFFh for other EP types" (Table 7-35) */
-		return post_bind(ctx, host, sw, port->port_number,
+		return post_bind(ctx, host, sw, vcs_id, ds_es, port->port_number,
 				 dev->type == FMD_COMPONENT_MLD ? ld->ld_id : FMD_LD_NONE,
 				 response);
 	}
 
 	return post_direct(ctx, host, dev, head, port, response);
+}
+
+/*
+ * Whether Unbind vPPB may be sent for VCS @vcs_id of @sw, as the switch
+ * was last read: nothing at all is sent to a PBR switch that is not where
+ * its path leads (-12), not even the read of its VCSs before the unbind.
+ * A Downstream ES VCS is unbound, as it is bound (post_ds_es_vcs()), only
+ * on a PBR switch of this FM's (-11) read whole (-13), under --pbr-manage
+ * and with a journal (-10): Unbind vPPB to it is a write to the PBR fabric
+ * (fmd_pid_managed(); cxl-fmd's choice). 0 if it may.
+ */
+static int unbind_pbr_gate(struct fmd_ctx *ctx, const struct fmd_switch *sw,
+			   uint8_t vcs_id)
+{
+	const struct fmd_vcs *vcs;
+	bool ds_es;
+
+	if (sw->pbr.owner == FMD_PBR_NOT)
+		return 0;
+	if (sw->pbr.unreachable) {
+		fmd_warn(ctx, "Connection not unbound: %s is not where its path "
+			 "leads", sw->base.id);
+		return -12;
+	}
+	fmd_topology_rdlock(&ctx->topology);
+	vcs = fmd_switch_find_vcs((struct fmd_switch *)sw, vcs_id);
+	ds_es = vcs && fmd_vcs_ds_es(sw, vcs);
+	fmd_topology_rdunlock(&ctx->topology);
+	if (!ds_es)
+		return 0;
+	if (sw->pbr.owner != FMD_PBR_SELF || fmd_pbr_observe_only(sw)) {
+		fmd_warn(ctx, "Connection not unbound: %s is not this FM's PBR "
+			 "switch", sw->base.id);
+		return -11;
+	}
+	if (sw->pbr.incomplete) {
+		fmd_warn(ctx, "Connection not unbound: %s is not read whole as "
+			 "a PBR switch", sw->base.id);
+		return -13;
+	}
+	if (!fmd_pid_managed(ctx)) {
+		fmd_warn(ctx, "Connection not unbound: VCS %d of %s is a "
+			 "Downstream ES VCS, and Unbind vPPB to it is sent only "
+			 "under --pbr-manage, with an operation journal", vcs_id,
+			 sw->base.id);
+		return -10;
+	}
+	return 0;
 }
 
 #define UNBIND_UNCONFIRMED "The switch answered Unbind vPPB with Success, " \
@@ -8684,6 +8896,10 @@ static int unbind_connection(struct fmd_ctx *ctx, const char *connection_id,
 	if (!fmd_conn_id_parse(connection_id, &key)) {
 		sw = fmd_topology_find_switch(&ctx->topology, key.switch_id);
 		if (sw) {
+			/* nothing is sent at all where the gate is shut */
+			rc = unbind_pbr_gate(ctx, sw, key.vcs_id);
+			if (rc)
+				return rc;
 			fmd_vcs_refresh(ctx, sw);
 			if (fmd_vcs_check(sw, key.vcs_id) == FMD_VCS_UNREAD)
 				return -7;
@@ -8848,8 +9064,17 @@ static int unbind_connection(struct fmd_ctx *ctx, const char *connection_id,
  *  -8 no response to Unbind vPPB could be read, and no task could be made
  *     to follow it: whether the switch unbound is not known
  *  -9 no task could be made: nothing is sent
+ * -10 the Connection's VCS is a Downstream ES VCS, and cxl-fmd does not
+ *     manage PBR switches (no --pbr-manage, or no operation journal)
+ * -11 ... of a PBR switch that is not this FM's (another FM's, one with no
+ *     primary FM, or one that refuses it)
+ * -12 the Connection's switch is a PBR switch that is not where its path
+ *     leads (fmd_pbr_path_check()): try again once a re-scan has found it
+ * -13 the Connection's VCS is a Downstream ES VCS of a PBR switch that is
+ *     not read whole as one (incomplete)
  *  FMD_JOURNAL_UNAVAILABLE the journal's record of the unbind could not be
  *     written (src/journal.c): nothing is sent
+ * Nothing at all is sent for -10 to -13 (unbind_pbr_gate()).
  */
 int fmd_redfish_delete_connection(struct fmd_ctx *ctx, const char *fabric_id,
 				  const char *connection_id, json_t **response)

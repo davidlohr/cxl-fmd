@@ -49,8 +49,10 @@
  * - The four event logs of a switch (Get Event Records, 0100h, and Clear
  *   Event Records, 0101h): a test puts a record in one with sim_event().
  *
- * What it does not: RGTs (a switch has none), Bind vPPB and Unbind vPPB
- * (5201h, 5202h),
+ * - Bind vPPB (5201h) of a Downstream Edge Port of a switch to a vPPB of
+ *   one of its VCSs, at once.
+ *
+ * What it does not: RGTs (a switch has none), Unbind vPPB (5202h),
  * several PIDs for one target, devices on Edge Ports, the other
  * commands of a switch (Get Response Message Limit, the MCTP
  * notifications of its event logs, background operations other than a
@@ -247,6 +249,7 @@ struct sim_switch {
 	unsigned int pid_assigns; /* Configure PID Assignments it carried out */
 	unsigned int binding_reads; /* Get PID Bindings it answered Success */
 	unsigned int pid_binds;	/* Configure PID Bindings it carried out */
+	unsigned int vppb_binds; /* Bind vPPBs it carried out */
 
 	/*
 	 * Configure PID Binding (5706h) runs in the background when set: it

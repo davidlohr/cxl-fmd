@@ -235,7 +235,8 @@ Manage the PBR switches of the fabric: register with each as its primary
 Fabric Manager and write to it.
 Without this option
 .B cxl-fmd
-only reads a PBR fabric.
+only reads a PBR fabric, and binds no device on a switch other than its
+host's (Bind vPPB into a Downstream ES VCS), nor unbinds one bound there.
 It is not the default because registering cannot be undone: Claim Ownership
 (CXL r4.0 Table 8-304) registers a primary Fabric Manager, and has no
 operation by which one gives a switch up.
@@ -982,6 +983,22 @@ A command left under way when
 stopped is not sent again: at the next start both switches are read, and
 half a binding is warned of.
 See PID bindings in docs/Redfish-API.md.
+.PP
+With
+.B \-\-pbr\-manage
+and an operation journal,
+a Connection of a host and a device on another of its PBR switches is made
+with Bind vPPB (5201h), sent along that switch's path, of the device to a
+vPPB of the Downstream ES VCS of that switch that is bound by PID to the
+host's VCS (CXL r4.0 Section 7.7.12.3).
+None is made when that switch is not its own, is no longer where its path
+leads, is not read whole, or has no such VCS, or two, nor while the PID
+binding of that VCS is being made or undone, or is over an Inter-Switch Link
+that is down; nothing is sent then.
+Deleting such a Connection sends Unbind vPPB (5202h) along the same path,
+under the same conditions but the last three; and nothing at all is sent to
+a PBR switch that is no longer where its path leads.
+See Creating Connections and Deleting Connections in docs/Redfish-API.md.
 .PP
 With
 .B \-\-no\-pbr
