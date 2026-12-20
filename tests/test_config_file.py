@@ -539,3 +539,25 @@ def test_a_flag_of_the_file_is_not_dropped_by_the_command_line(
     assert proc.returncode == 0, proc
     assert "PBR switches: not looked for (--no-pbr)" in proc.stderr, \
         proc.stderr
+
+
+EXAMPLE = PROJECT_ROOT / "docs" / "cxl-fmd.conf.example"
+
+
+def test_the_example_names_every_setting(cxl_fmd_executable):
+    settings = json.loads(EXAMPLE.read_text())
+    assert set(settings) == settings_of_help(cxl_fmd_executable)
+
+
+def test_the_example_is_valid(cxl_fmd_executable, tmp_path):
+    """As it is installed, with the paths of the command line over its
+    own: the file's are the defaults, which a test cannot use"""
+    conf = tmp_path / "cxl-fmd.conf"
+    shutil.copy(EXAMPLE, conf)
+    os.chmod(conf, 0o644)
+    proc = check(cxl_fmd_executable, conf, "--lock-file",
+                 str(tmp_path / "fmd.lock"), "--state-dir",
+                 str(tmp_path / "state"))
+    assert proc.returncode == 0, proc
+    assert f"{conf}: valid" in proc.stdout, proc.stdout
+    assert (tmp_path / "fmd.lock").exists()

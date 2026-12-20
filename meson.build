@@ -109,6 +109,11 @@ executable(
 # cxl-fmd(8)
 install_man('man/cxl-fmd.8')
 
+# An example configuration file, of every setting, with the documentation:
+# never into sysconfdir, which is the packager's or the operator's to fill
+install_data('docs/cxl-fmd.conf.example',
+             install_dir: get_option('datadir') / 'doc' / 'cxl-fmd')
+
 # Tests
 if get_option('tests').enabled() or (get_option('tests').auto() and not meson.is_subproject())
     subdir('tests')

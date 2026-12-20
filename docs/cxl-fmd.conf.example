@@ -1,0 +1,17 @@
+{
+    "port": 8080,
+    "mctp": true,
+    "ioctl": false,
+    "event-poll": 10,
+    "rescan": 30,
+    "threads": 8,
+    "allow-mctp-restricted": false,
+    "lock-file": "/run/cxl-fmd/cxl-fmd.lock",
+    "state-dir": "/var/lib/cxl-fmd",
+    "pbr-manage": false,
+    "fm-pid": "0x010",
+    "pbr-pids": "0x001-0x00f",
+    "no-pbr": false,
+    "pbr-isl-latency-ns": 100,
+    "verbose": false
+}

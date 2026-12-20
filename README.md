@@ -114,7 +114,10 @@ the dashes, and checked as that option is:
 - `cxl-fmd -C FILE -M mock/single-sld.json -c` checks a file without
   touching any device.
 
-See `cxl-fmd(8)`, CONFIGURATION FILE.
+[docs/cxl-fmd.conf.example](docs/cxl-fmd.conf.example) names every setting,
+with its default or a safe value; it is installed as
+`share/doc/cxl-fmd/cxl-fmd.conf.example`, never into `/etc`. See
+`cxl-fmd(8)`, CONFIGURATION FILE.
 
 ### Command Line Options
 
