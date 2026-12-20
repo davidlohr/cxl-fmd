@@ -26,6 +26,9 @@ python scripts/run_redfish_validator.py
 
 # Run QEMU ioctl test (requires kernel with CXL support)
 ./scripts/qemu/qemu-cxl-test.sh --kernel /boot/vmlinuz-$(uname -r)
+
+# Run QEMU PBR switch test (requires QEMU with cxl-pbr-switch, see below)
+./scripts/qemu/qemu-mctp-test.sh --pbr --kernel bzImage --qemu qemu-system-x86_64
 ```
 
 ## The libcxlmi Version
@@ -801,8 +804,8 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_docs.py` | What the docs must keep saying, `schema/dmtf/json-schema`, and this table against collection | 9 |
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
-| `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu (skipped without a guest) | 7 |
-| **Total** | | **1281** |
+| `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
+| **Total** | | **1285** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails
@@ -1058,6 +1061,103 @@ aspeed.i2c.bus.0 (MCTP transport)
 | Switch | 0x4 | 8 |
 | Type3 Device 1 | 0x5 | 9 |
 | Type3 Device 2 | 0x6 | 10 |
+
+### PBR Switch Test
+
+Tests cxl-fmd against a QEMU PBR switch (CXL r4.0 Section 7.7): what it
+observes of a switch with no primary Fabric Manager, and that with
+`--pbr-manage` it claims the switch, which then takes the commands it
+refused before.
+
+```bash
+./scripts/qemu/qemu-mctp-test.sh --pbr --kernel bzImage \
+    --qemu ~/qemu/build/qemu-system-x86_64
+```
+
+QEMU upstream has no PBR switch. The `cxl-pbr-switch` device, which gives a
+switch Identify PBR Component (0700h), Claim Ownership (0701h) and Read
+CDAT (0702h) and refuses an FM that is not its primary every other command
+(Section 7.7.12.2), and the `usb-cxl-mctp` device, an MCTP-over-USB CCI that
+the PBR switch takes requests on, are on the branch `cxl-pbr-mctp-usb-test`.
+That branch has no `i2c_mctp_cxl`, so the switch is reached over USB.
+The script checks that the QEMU it is given has both. Nothing of this runs
+under `meson test`: without a guest the tests are skipped.
+
+#### Additional Requirements
+
+- QEMU with the `cxl-pbr-switch` and `usb-cxl-mctp` devices (it needs no
+  `i2c_mctp_cxl`)
+- Kernel with MCTP over USB and EHCI, instead of MCTP over I2C:
+  ```
+  CONFIG_MCTP=y
+  CONFIG_MCTP_TRANSPORT_USB=y
+  CONFIG_USB_EHCI_HCD=y
+  CONFIG_USB_EHCI_PCI=y
+  ```
+- mctp-tools (mctp, mctpd) and D-Bus, as for the MCTP test
+
+#### What It Does
+
+1. Builds cxl-fmd and the initramfs as the MCTP test does
+2. Boots QEMU with the topology below. The guest brings the MCTP-over-USB
+   interface up and has mctpd set up its endpoint (`SetupEndpoint`), then
+   runs cxl-fmd with `--mctp` only. Runs `tests/qemu` on the host
+   (topology `pbr`): the switch is served as it answered Identify PBR
+   Component, with no PID and no Fabric Manager, `Unowned`, and with no
+   ports and no VCSs, as nothing else is sent to it
+3. Boots the same QEMU again, so that the switch is nobody's again, and
+   runs cxl-fmd with `--pbr-manage --fm-pid 0x001`. Runs `tests/qemu`
+   (topology `pbr-manage`): the switch is `Self`, with the PID 002h the
+   claim assigned it and this Fabric Manager as its primary, and its ports
+   are served (Identify Switch Device and Get Physical Port State answered)
+4. Restarts cxl-fmd in that guest, with the same state directory, so the
+   same FM UUID and journal, and runs `tests/qemu` (topology `pbr-manage`)
+   again. The switch is recognised as this Fabric Manager's by its Primary
+   FM UUID, and claimed no second time (`check_claimed_once`): the console
+   has one Claim Ownership (Operation 00h) in all, one claim ended with the
+   switch its own, one FM UUID made and the same in both runs, and the
+   switch this Fabric Manager's in both. The journal's `pbr_claim` record
+   is not looked at: each start-up writes the journal again, once discovery
+   is over, with only the operations not ended, which a claim that ended
+   is not; the discovery tests check the record
+5. Reports PASS when both runs passed, the second with its restart, and
+   cxl-fmd exited 0 each time. The work directory has the logs of each in
+   `observe/` and `manage/`
+
+What needs the PBR Switch command set (57xxh: the routing tables, the PID
+targets) is checked only when the switch has it. A switch that fails a 57xxh
+command cxl-fmd reads it with is served `Incomplete`, with that command as
+its `LastError`, and `test_pbr_switch_commands` is then skipped with that
+reason: the check is of what the switch answered in the run, not of a QEMU
+version. The switch of `cxl-pbr-mctp-usb-test` has none on its MCTP CCI:
+its Command Effects Log does not list them, and it answers Identify PBR
+Switch (5700h) Unsupported, so it stays `Owned` once claimed. A QEMU whose
+PBR switch has the set on that CCI answers them: cxl-fmd reads the switch,
+its `State` goes past `Owned` to `Read`, and `test_pbr_switch_commands`
+runs. `test_pbr_switch_claimed` takes any `State` from `Owned` on, in the
+order of the steps cxl-fmd has (`enum fmd_pbr_state`).
+
+The switch's MCTP CCI on that branch has no Get Virtual CXL Switch Info
+(5200h), so no VCS is served, and no host. There is no Type 3 device: its
+MCTP CCI answers no Identify Memory Device, and the switch reports one on
+its port as an MLD. So the design's check that the Type 3s behind the
+switch are found with `--pbr-manage`, and not without it (their tunnel,
+5300h, is a command the switch refuses an FM that is not its primary), is
+not made: a known gap until the branch's Type 3 answers over MCTP.
+
+#### QEMU Topology
+
+```
+cxl-pbr-switch (sn 0x5000), the PBR switch of us0
+pxb-cxl (CXL host bridge)
+└── cxl-rp (root port)
+    └── cxl-upstream us0 (port 2, sn 1234, pbr-switch=pbr0)
+        ├── cxl-downstream port 0 (nothing on it)
+        └── cxl-downstream port 1 → virtio-rng
+
+usb-ehci (MCTP transport)
+└── usb-cxl-mctp → us0
+```
 
 ## Memory Safety Testing
 

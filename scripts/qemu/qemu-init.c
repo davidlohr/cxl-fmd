@@ -5,11 +5,18 @@
  * It brings the devices up, starts cxl-fmd and waits. The tests run on the
  * host, against the guest's port 8080 forwarded by QEMU: the guest only says
  * when cxl-fmd is ready (CXL_FMD_READY), and when told to stop on its second
- * serial port, stops it and says how it exited (CXL_FMD_STATUS=n).
+ * serial port, stops it and says how it exited (CXL_FMD_STATUS=n). Told to
+ * restart there instead, it stops cxl-fmd (CXL_FMD_RESTART_STATUS=n),
+ * starts it again with the same state directory, and says when it is ready
+ * (CXL_FMD_RESTARTED).
  *
  * Supports two modes:
  * - ioctl mode (default): cxl-fmd reaches the devices through /dev/cxl/memX
- * - MCTP mode (MCTP_TEST defined): cxl-fmd reaches them by MCTP over I2C
+ * - MCTP mode (MCTP_TEST defined): cxl-fmd reaches them by MCTP over I2C,
+ *   or over USB with cxlfmd_test.mctp_usb=<number of endpoints>
+ *
+ * With cxlfmd_test.pbr_manage=1, cxl-fmd manages the PBR switches it finds
+ * (--pbr-manage), as the Fabric Manager of PID PBR_FM_PID.
  */
 
 #include <stdio.h>
@@ -63,6 +70,10 @@ static int type3_2_eid = 10;
 static int switch_i2c_addr = 0x4;
 static int type3_1_i2c_addr = 0x5;
 static int type3_2_i2c_addr = 0x6;
+/* MCTP over USB: the number of endpoints, one per interface; 0 for I2C */
+static int mctp_usb = 0;
+static int pbr_manage = 0;
+#define PBR_FM_PID "0x001"
 #endif
 
 static int mount_filesystems(void)
@@ -207,6 +218,10 @@ static void parse_cmdline(void)
 			type3_1_i2c_addr = val;
 		if ((val = parse_int_param(buf, "cxlfmd_test.type3_2_i2c_addr=", 0x01, 0x7F)) > 0)
 			type3_2_i2c_addr = val;
+		if ((val = parse_int_param(buf, "cxlfmd_test.mctp_usb=", 1, 64)) > 0)
+			mctp_usb = val;
+		if (strstr(buf, "cxlfmd_test.pbr_manage=1"))
+			pbr_manage = 1;
 #endif
 	}
 	fclose(f);
@@ -327,12 +342,95 @@ static int assign_mctp_endpoint(int i2c_addr, int expected_eid)
 	return 0;
 }
 
+/* the names of the MCTP-over-USB interfaces, mctpusb0 and on */
+static int mctp_usb_links(char names[][IFNAMSIZ], int max)
+{
+	struct dirent *entry;
+	int n = 0;
+	DIR *dir;
+
+	dir = opendir("/sys/class/net");
+	while (dir && (entry = readdir(dir)) != NULL && n < max) {
+		if (strncmp(entry->d_name, "mctpusb", 7) == 0 &&
+		    strlen(entry->d_name) < IFNAMSIZ)
+			strcpy(names[n++], entry->d_name);
+	}
+	if (dir)
+		closedir(dir);
+	return n;
+}
+
+/* every MCTP-over-USB interface: the USB devices are enumerated late */
+static int wait_for_mctp_usb(void)
+{
+	char names[64][IFNAMSIZ];
+	int n = 0;
+
+	printf("Waiting for %d MCTP-over-USB interface(s)...\n", mctp_usb);
+	for (int i = 0; i < MAX_WAIT_SECS * 10; i++) {
+		n = mctp_usb_links(names, 64);
+		if (n >= mctp_usb) {
+			printf("Found %d MCTP-over-USB interface(s)\n", n);
+			return 0;
+		}
+		usleep(100000);
+	}
+	printf("Found %d MCTP-over-USB interface(s) of %d\n", n, mctp_usb);
+	return -1;
+}
+
+/*
+ * Each MCTP-over-USB interface up, with a local EID of its own, and its
+ * endpoint set up by mctpd, which assigns it an EID: USB has no physical
+ * address to give it.
+ */
+static void setup_mctp_usb_links(int up)
+{
+	char names[64][IFNAMSIZ], cmd[512];
+	int n = mctp_usb_links(names, 64);
+
+	for (int i = 0; i < n; i++) {
+		if (up) {
+			snprintf(cmd, sizeof(cmd), "mctp link set %s up", names[i]);
+			if (run_cmd(cmd) != 0)
+				printf("Warning: Failed to bring up %s\n", names[i]);
+			snprintf(cmd, sizeof(cmd), "mctp addr add %d dev %s",
+				 mctp_local_eid + i, names[i]);
+			if (run_cmd(cmd) != 0)
+				printf("Warning: Failed to set a local EID on %s\n",
+				       names[i]);
+			continue;
+		}
+		snprintf(cmd, sizeof(cmd),
+			 "busctl call au.com.codeconstruct.MCTP1 "
+			 "/au/com/codeconstruct/mctp1/interfaces/%.*s "
+			 "au.com.codeconstruct.MCTP.BusOwner1 "
+			 "SetupEndpoint ay 0", IFNAMSIZ - 1, names[i]);
+		/* a device may not answer the first query after its link is up */
+		for (int try = 0; try < 5; try++) {
+			if (run_cmd(cmd) == 0) {
+				printf("Set up the endpoint on %s\n", names[i]);
+				break;
+			}
+			printf("Warning: SetupEndpoint on %s failed%s\n", names[i],
+			       try < 4 ? ", retrying" : "");
+			sleep(1);
+		}
+	}
+}
+
 static void setup_mctp_network(void)
 {
 	char cmd[512];
 	int rc;
 
 	printf("Setting up MCTP network...\n");
+
+	if (mctp_usb) {
+		setup_mctp_usb_links(1);
+		sleep(1);
+		goto daemons;
+	}
 
 	/* Bring up the MCTP I2C link */
 	rc = run_cmd("mctp link set mctpi2c0 up 2>/dev/null || "
@@ -352,6 +450,7 @@ static void setup_mctp_network(void)
 	if (rc != 0)
 		printf("Warning: Failed to set MCTP network ID\n");
 
+daemons:
 	/* Create directories for dbus and mctpd */
 	mkdir("/run", 0755);
 	mkdir("/run/dbus", 0755);
@@ -409,11 +508,17 @@ static void setup_mctp_network(void)
 			}
 
 			printf("Assigning MCTP endpoints...\n");
+			if (mctp_usb) {
+				setup_mctp_usb_links(0);
+				goto assigned;
+			}
 			assign_mctp_endpoint(switch_i2c_addr, switch_eid);
 			usleep(500000);
 			assign_mctp_endpoint(type3_1_i2c_addr, type3_1_eid);
 			usleep(500000);
 			assign_mctp_endpoint(type3_2_i2c_addr, type3_2_eid);
+assigned:
+			;
 		}
 	} else {
 		printf("Warning: mctpd not found\n");
@@ -449,10 +554,20 @@ static int start_cxl_fmd(void)
 		setenv("LD_LIBRARY_PATH", "/lib:/lib64", 1);
 #ifdef MCTP_TEST
 		if (mctp_mode) {
+			const char *argv[8];
+			int argc = 0;
+
+			argv[argc++] = "cxl-fmd";
+			argv[argc++] = "-m";
+			if (pbr_manage) {
+				argv[argc++] = "--pbr-manage";
+				argv[argc++] = "--fm-pid";
+				argv[argc++] = PBR_FM_PID;
+			}
 			if (verbose)
-				execl(CXL_FMD_BIN, "cxl-fmd", "-m", "-v", NULL);
-			else
-				execl(CXL_FMD_BIN, "cxl-fmd", "-m", NULL);
+				argv[argc++] = "-v";
+			argv[argc] = NULL;
+			execv(CXL_FMD_BIN, (char *const *)argv);
 		} else
 #endif
 		{
@@ -557,15 +672,16 @@ static int wait_for_redfish(void)
 
 /*
  * Wait for the host to finish its tests: a line "stop" on the control
- * port. Returns -1 when cxl-fmd exits first, with its status in *status,
- * and -2 when there is no control port to wait on.
+ * port, or "restart". Returns 0 for stop, 1 for restart, -1 when cxl-fmd
+ * exits first, with its status in *status, and -2 when there is no control
+ * port to wait on.
  */
 static int wait_for_stop(int *status)
 {
 	char buf[64];
 	size_t len = 0;
 	struct termios t;
-	int fd;
+	int fd, rc = 0;
 
 	fd = open(CONTROL_TTY, O_RDWR | O_NOCTTY);
 	if (fd < 0) {
@@ -592,13 +708,17 @@ static int wait_for_stop(int *status)
 			continue;
 		len += n;
 		buf[len] = '\0';
+		if (strstr(buf, "restart")) {
+			rc = 1;
+			break;
+		}
 		if (strstr(buf, "stop"))
 			break;
 		if (len == sizeof(buf) - 1)
 			len = 0;
 	}
 	close(fd);
-	return 0;
+	return rc;
 }
 
 int main(void)
@@ -626,7 +746,9 @@ int main(void)
 		printf("Verbose mode enabled\n");
 #ifdef MCTP_TEST
 	if (mctp_mode)
-		printf("MCTP transport mode enabled\n");
+		printf("MCTP transport mode enabled%s%s\n",
+		       mctp_usb ? " (USB)" : "",
+		       pbr_manage ? ", PBR switches managed" : "");
 #endif
 	printf("\n");
 
@@ -637,8 +759,12 @@ int main(void)
 
 #ifdef MCTP_TEST
 	if (mctp_mode) {
-		/* MCTP mode: wait for MCTP I2C and setup network */
-		if (wait_for_mctp_i2c() < 0) {
+		/* MCTP mode: wait for MCTP I2C or USB and setup network */
+		if (mctp_usb && wait_for_mctp_usb() < 0) {
+			printf("CXL_FMD_SETUP_FAILED no MCTP USB interfaces\n");
+			goto out;
+		}
+		if (!mctp_usb && wait_for_mctp_i2c() < 0) {
 			printf("CXL_FMD_SETUP_FAILED no MCTP I2C device\n");
 			goto out;
 		}
@@ -666,7 +792,15 @@ int main(void)
 
 	printf("CXL_FMD_READY\n");
 
-	rc = wait_for_stop(&status);
+	/* a restart keeps the state directory: the FM UUID and the journal */
+	while ((rc = wait_for_stop(&status)) == 1) {
+		printf("CXL_FMD_RESTART_STATUS=%d\n", stop_cxl_fmd());
+		if (start_cxl_fmd() < 0 || wait_for_redfish() < 0) {
+			printf("CXL_FMD_SETUP_FAILED restart\n");
+			goto stop;
+		}
+		printf("CXL_FMD_RESTARTED\n");
+	}
 	if (rc == -2) {
 		printf("CXL_FMD_SETUP_FAILED no control port\n");
 		goto stop;

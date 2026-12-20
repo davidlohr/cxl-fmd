@@ -10,7 +10,11 @@
 # SIGTERM and prints CXL_FMD_STATUS=<exit code>: a cxl-fmd that crashed, or
 # did not shut down cleanly, fails the run even if every test passed.
 #
-# Callers set SCRIPT_DIR, PROJECT_DIR, QEMU_BIN, TIMEOUT and WORKDIR.
+# Callers set SCRIPT_DIR, PROJECT_DIR, QEMU_BIN, TIMEOUT and WORKDIR, and
+# may set RUN_DIR, a directory in WORKDIR for the logs of one boot when a
+# script boots more than once, and RESTART=1 to have the guest restart
+# cxl-fmd once the tests are over, with the same state directory, and the
+# tests run again (the guest's "restart" on the same port).
 
 # The work directory, with serial.log and qemu.log, is kept when the run
 # fails, or always with KEEP_WORKDIR=1.
@@ -68,17 +72,38 @@ wait_for() {
     return 1
 }
 
+# send_control <control socket> <command>: a line to the guest's control port
+send_control() {
+    python3 - "$1" "$2" <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n")
+s.close()
+EOF
+}
+
+# run_tests <topology>: tests/qemu against the guest at $PORT
+run_tests() {
+    CXL_FMD_QEMU_URL="http://127.0.0.1:$PORT" CXL_FMD_QEMU_TOPOLOGY="$1" \
+        python3 -m pytest -v -rs --tb=short -p no:cacheprovider \
+        "$PROJECT_DIR/tests/qemu"
+}
+
 # run_qemu_and_test <topology> <kernel command line> <QEMU arguments...>
 #
-# <topology> names the expectations in tests/qemu/test_qemu.py. Returns 0
-# when the tests pass and cxl-fmd exited 0.
+# <topology> names the expectations in tests/qemu/test_qemu.py. Returns 0,
+# and sets RESULT to 0, when the tests pass and cxl-fmd exited 0, after a
+# restart too with RESTART=1.
 run_qemu_and_test() {
-    local topology="$1" append="$2"
+    local topology="$1" append="$2" dir="${RUN_DIR:-$WORKDIR}"
     shift 2
 
-    SERIAL_LOG="$WORKDIR/serial.log"
-    local ctl="$WORKDIR/control.sock" port
+    mkdir -p "$dir"
+    SERIAL_LOG="$dir/serial.log"
+    local ctl="$dir/control.sock" port
     port=$(free_port)
+    PORT=$port
     : > "$SERIAL_LOG"
 
     log "Starting QEMU (Redfish on 127.0.0.1:$port)..."
@@ -89,7 +114,7 @@ run_qemu_and_test() {
         -chardev "socket,id=control,path=$ctl,server=on,wait=off" -serial chardev:control \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:8080" \
         -device virtio-net-pci,netdev=net0,bus=pcie.0 \
-        > "$WORKDIR/qemu.log" 2>&1 &
+        > "$dir/qemu.log" 2>&1 &
     QEMU_PID=$!
     tail -n +1 -f --pid="$QEMU_PID" "$SERIAL_LOG" &
     TAIL_PID=$!
@@ -98,25 +123,32 @@ run_qemu_and_test() {
     wait_for 'CXL_FMD_READY|CXL_FMD_SETUP_FAILED|CXL_FMD_EXITED' "$TIMEOUT" || rc=$?
     if ! grep -q CXL_FMD_READY "$SERIAL_LOG"; then
         [ $rc -eq 1 ] && log "cxl-fmd was not ready within ${TIMEOUT}s"
-        [ $rc -eq 2 ] && { log "QEMU exited:"; cat "$WORKDIR/qemu.log"; }
+        [ $rc -eq 2 ] && { log "QEMU exited:"; cat "$dir/qemu.log"; }
         log "=== TESTS FAILED: cxl-fmd did not start ==="
         return 1
     fi
 
     log "Running tests/qemu against the guest..."
     local pytest_rc=0
-    CXL_FMD_QEMU_URL="http://127.0.0.1:$port" CXL_FMD_QEMU_TOPOLOGY="$topology" \
-        python3 -m pytest -v --tb=short -p no:cacheprovider \
-        "$PROJECT_DIR/tests/qemu" || pytest_rc=$?
+    run_tests "$topology" || pytest_rc=$?
+
+    # Restarted with the same state directory, then the same tests again
+    if [ -n "$RESTART" ] && ! grep -q CXL_FMD_EXITED "$SERIAL_LOG"; then
+        log "Restarting cxl-fmd in the guest..."
+        rc=0
+        send_control "$ctl" restart || log "Could not reach the guest's control port"
+        wait_for 'CXL_FMD_RESTARTED|CXL_FMD_SETUP_FAILED|CXL_FMD_EXITED' "$TIMEOUT" || rc=$?
+        if grep -q CXL_FMD_RESTARTED "$SERIAL_LOG"; then
+            log "Running tests/qemu against the guest, after the restart..."
+            run_tests "$topology" || pytest_rc=$?
+        else
+            log "cxl-fmd did not start again ($rc)"
+            pytest_rc=1
+        fi
+    fi
 
     # Tell the guest to stop cxl-fmd, unless it already exited
-    python3 - "$ctl" <<'EOF' || log "Could not reach the guest's control port"
-import socket, sys
-s = socket.socket(socket.AF_UNIX)
-s.connect(sys.argv[1])
-s.sendall(b"stop\n")
-s.close()
-EOF
+    send_control "$ctl" stop || log "Could not reach the guest's control port"
     wait_for 'CXL_FMD_STATUS=' 30 || true
     local deadline=$((SECONDS + 30))
     while kill -0 "$QEMU_PID" 2>/dev/null && [ $SECONDS -lt $deadline ]; do

@@ -650,7 +650,7 @@ Multi-Logical Devices support per-LD memory allocation and health status:
 
 ## Testing
 
-See [docs/testing.md](docs/testing.md) for comprehensive testing documentation including QEMU-based hardware emulation tests.
+See [docs/testing.md](docs/testing.md) for comprehensive testing documentation including QEMU-based hardware emulation tests. `scripts/qemu/qemu-mctp-test.sh --pbr` runs cxl-fmd against a QEMU PBR switch (`cxl-pbr-switch`, not in QEMU upstream): only observed, then claimed with `--pbr-manage`.
 
 ### Quick Start
 
