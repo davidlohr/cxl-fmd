@@ -35398,7 +35398,10 @@ static void test_pid_bind_isl_down(void)
 	n0 = sim->nlog;
 	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
 				why, sizeof(why));
-	CHECK(rc == -EAGAIN && !task && strstr(why, "Inter-Switch Link"),
+	CHECK(rc == -EAGAIN && !task &&
+	      strstr(why, "Inter-Switch Link out port 4 of ") &&
+	      strstr(why, " is down, and no PID binding is made until it is "
+		     "resolved"),
 	      "with the ISL down: %d, task %p: %s", rc, (void *)task, why);
 	CHECK(!crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
 	      "with the ISL down: %u 5706h sent",
@@ -35418,10 +35421,26 @@ static void test_pid_bind_isl_down(void)
 	task = NULL;
 	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
 				why, sizeof(why));
-	CHECK(rc == -EAGAIN && !task && strstr(why, "Inter-Switch Link") &&
+	CHECK(rc == -EAGAIN && !task &&
+	      strstr(why, "Inter-Switch Link out port 4 of ") &&
+	      strstr(why, " is up again and being taken back into the "
+		     "routes, and no PID binding is made until it is") &&
+	      !strstr(why, "down") &&
 	      !crawl_count(sim, n0, SIM_ANY, 0x5706, NULL),
 	      "with the ISL being taken back: %d, task %p, %u 5706h: %s", rc,
 	      (void *)task, crawl_count(sim, n0, SIM_ANY, 0x5706, NULL), why);
+
+	/* down again while it was being taken back: said to be down */
+	p4->link_status = FMD_LINK_DOWN;
+	task = NULL;
+	rc = fmd_pid_task_start(ctx, true, s0, 0, 2, s1, 0, &sim_hmat, &task,
+				why, sizeof(why));
+	CHECK(rc == -EAGAIN && !task &&
+	      strstr(why, " is down, and no PID binding is made until it is "
+		     "resolved"),
+	      "with the ISL down while being taken back: %d, task %p: %s", rc,
+	      (void *)task, why);
+	p4->link_status = FMD_LINK_UP;
 	p4->isl.taking = false;
 
 	/* up again: the tree takes it, out port 5 of the second, which has

@@ -396,12 +396,27 @@ static int pid_bind_rule(struct fmd_ctx *ctx, struct fmd_switch *hes,
 	 * route the PIDs over the dead link. "The FM manages any required
 	 * topology changes associated with an ISL Link Down event, including
 	 * clearing the PID binding" (CXL r4.0 Section 7.7.12.6.3), not making
-	 * one.
+	 * one. Nor while one that is up again is being taken back into the
+	 * routes (port->isl.taking): they are then neither those without it
+	 * nor those with it. A bind is only made managed (fmd_pid_managed()),
+	 * so one that is down holds until it is resolved, not until it is up.
 	 */
 	if (fmd_pbr_isl_held(ctx, &isl_sw, &isl_port)) {
-		snprintf(why, len, "the Inter-Switch Link out port %d of %s is "
-			 "down, and no route is written until it is up again",
-			 isl_port, isl_sw->base.id);
+		const struct fmd_port *ip = fmd_switch_find_port(isl_sw,
+								 isl_port);
+
+		/* down again while it was being taken back: down */
+		if (ip && ip->isl.taking &&
+		    !fmd_port_isl_down(&ctx->topology, ip))
+			snprintf(why, len, "the Inter-Switch Link out port %d "
+				 "of %s is up again and being taken back into "
+				 "the routes, and no PID binding is made until "
+				 "it is", isl_port, isl_sw->base.id);
+		else
+			snprintf(why, len, "the Inter-Switch Link out port %d "
+				 "of %s is down, and no PID binding is made "
+				 "until it is resolved", isl_port,
+				 isl_sw->base.id);
 		return -EAGAIN;
 	}
 
