@@ -203,6 +203,11 @@ def test_a_value_of_the_wrong_type_is_refused(cxl_fmd_executable, tmp_path,
     ("threads", 0, "-N", "0"),
     ("rescan", 86401, "-r", "86401"),
     ("event-poll", -1, "-e", "-1"),
+    ("event-poll", 86401, "-e", "86401"),
+    # 2^32: not taken as 0, which would turn the polling off
+    ("event-poll", 4294967296, "-e", "4294967296"),
+    # beyond a long: a string, as JSON refuses such an integer itself
+    ("event-poll", "99999999999999999999", "-e", "99999999999999999999"),
     ("fm-pid", "0xfff", "--fm-pid", "0xfff"),
     ("fm-pid", 4095, "--fm-pid", "4095"),
     ("pbr-pids", "0x10-0x01", "--pbr-pids", "0x10-0x01"),
@@ -221,6 +226,26 @@ def test_a_value_out_of_range_is_refused_as_on_the_command_line(
     assert proc.returncode == 1, proc
     assert f'cxl-fmd: {conf}: "{key}": {message}' in proc.stderr, \
         (message, proc.stderr)
+
+
+@pytest.mark.parametrize("value", ["0", "86400"])
+def test_the_ends_of_the_event_poll_range_are_taken(cxl_fmd_executable,
+                                                     tmp_path, value):
+    """--event-poll takes 0 to 86400, as --rescan does"""
+    proc = run(cxl_fmd_executable, "-M", MOCK, "-c", "-e", value)
+    assert proc.returncode == 0, proc
+    conf = write(tmp_path / "c.conf", {"event-poll": int(value)})
+    proc = check(cxl_fmd_executable, conf)
+    assert proc.returncode == 0, proc
+
+
+@pytest.mark.parametrize("value", ["86401", "4294967296",
+                                   "99999999999999999999"])
+def test_an_event_poll_out_of_range_is_named(cxl_fmd_executable, value):
+    proc = run(cxl_fmd_executable, "-M", MOCK, "-c", "-e", value)
+    assert proc.returncode == 1, proc
+    assert proc.stderr.startswith(
+        f"Invalid event poll interval: {value}\n"), proc.stderr
 
 
 def test_a_syntax_error_is_placed(cxl_fmd_executable, tmp_path):

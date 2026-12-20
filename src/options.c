@@ -257,13 +257,18 @@ static int opt_path(char **field, const char *what, const char *arg,
 	return set_string(field, arg);
 }
 
-/* Whether @str is a whole decimal number from @min to @max, into @val */
+/*
+ * Whether @str is a whole decimal number from @min to @max, into @val. One
+ * a long cannot hold is not taken as the long it is clamped to.
+ */
 static bool parse_long(const char *str, long min, long max, long *val)
 {
 	char *endptr;
 
+	errno = 0;
 	*val = strtol(str, &endptr, 10);
-	return endptr != str && *endptr == '\0' && *val >= min && *val <= max;
+	return endptr != str && *endptr == '\0' && errno != ERANGE &&
+	       *val >= min && *val <= max;
 }
 
 /*
@@ -330,7 +335,7 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg,
 		o->check_only = true;
 		break;
 	case 'r':
-		if (!parse_long(arg, 0, 86400, &val)) {
+		if (!parse_long(arg, 0, FMD_MAX_INTERVAL_SEC, &val)) {
 			opt_error(where, "Invalid re-scan interval: %s\n", arg);
 			return -1;
 		}
@@ -360,7 +365,7 @@ int fmd_opt_apply(struct fmd_opts *o, int id, const char *arg,
 			o->ioctl = true;
 		break;
 	case 'e':
-		if (!parse_long(arg, 0, LONG_MAX, &val)) {
+		if (!parse_long(arg, 0, FMD_MAX_INTERVAL_SEC, &val)) {
 			opt_error(where, "Invalid event poll interval: %s\n", arg);
 			return -1;
 		}

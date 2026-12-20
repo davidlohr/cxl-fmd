@@ -129,8 +129,8 @@ with its default or a safe value; it is installed as
 | `--config FILE` | `-C` | Read the settings of FILE in place of the default configuration file (see [Configuration File](#configuration-file)); a FILE that is not there is an error; given more than once, the last is read |
 | `--mctp` | `-m` | Enable MCTP device scanning |
 | `--ioctl` | `-i` | Enable ioctl device scanning |
-| `--event-poll SECS` | `-e` | Read the event logs every SECS seconds (default: 10, 0 disables) |
-| `--rescan SECS` | `-r` | Look for new devices every SECS seconds (default: 30, 0 disables) |
+| `--event-poll SECS` | `-e` | Read the event logs every SECS seconds, 0 to 86400 (default: 10, 0 disables) |
+| `--rescan SECS` | `-r` | Look for new devices every SECS seconds, 0 to 86400 (default: 30, 0 disables) |
 | `--threads N` | `-N` | Serve requests on N threads, 1 to 256 (default: 8). Requests that only read run together; a change runs alone |
 | `--allow-mctp-restricted` | | Send Set Partition Info, Scan Media and the security commands as MCTP messages, tunnelled ones too. Without it they are refused (409): CXL r4.0 Table 8-308 note 4. Only when no host drives the devices (see [docs/Redfish-API.md](docs/Redfish-API.md#commands-restricted-on-mctp)) |
 | `--lock-file PATH` | | Exit if another cxl-fmd holds PATH, else hold it while running (default: `cxl-fmd.lock` in `$RUNTIME_DIRECTORY`, or in `/run/cxl-fmd`; none with `--mock` unless given). This fences one host only (see [docs/Redfish-API.md](docs/Redfish-API.md#known-gaps), item 15) |

@@ -2522,6 +2522,8 @@ static inline bool fmd_is_mock(struct fmd_ctx *ctx)
 
 #define FMD_DEFAULT_EVENT_POLL_SEC 10
 #define FMD_DEFAULT_RESCAN_SEC     30
+/* the longest --event-poll and --rescan interval: a day */
+#define FMD_MAX_INTERVAL_SEC       86400
 
 struct fmd_ctx *fmd_ctx_new(void);
 void fmd_ctx_free(struct fmd_ctx *ctx);

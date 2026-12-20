@@ -160,7 +160,8 @@ below.
 .BI \-e\  secs \fR,\ \fB\-\-event\-poll\  secs
 Read the event logs every
 .I secs
-seconds: the Informational, Warning, Failure and Fatal logs of each switch and
+seconds, from 0 to 86400: the Informational, Warning, Failure and Fatal logs
+of each switch and
 memory device whose logs are the FM's, and the Dynamic Capacity event log of
 each dynamic capacity device.
 Records are cleared as they are read, and served as Redfish log entries.
