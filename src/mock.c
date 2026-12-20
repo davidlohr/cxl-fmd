@@ -166,6 +166,24 @@ static uint64_t json_uint_or(json_t *obj, const char *key, uint64_t def)
 }
 
 /*
+ * A temperature in degrees Celsius, as Get Health Info reports Device
+ * Temperature: "represented as a 2's complement value. Returns 7FFFh if not
+ * implemented" (CXL r4.0 Table 8-315), so a 16-bit signed value, 32767 for
+ * none. One past it cannot be reported, and is not truncated.
+ */
+static int16_t json_temperature_or(json_t *obj, const char *key, int16_t def)
+{
+	int64_t t = json_int_or(obj, key, def);
+
+	if (t < INT16_MIN || t > INT16_MAX) {
+		load_error("%s: %lld is not from %d to %d", key, (long long)t,
+			   INT16_MIN, INT16_MAX);
+		return def;
+	}
+	return (int16_t)t;
+}
+
+/*
  * A capacity given in MB, in the 256 MB units Identify Memory Device reports
  * capacities in (Table 8-309). One that is not a whole number of them cannot
  * be reported, and is not rounded.
@@ -727,7 +745,7 @@ static struct fmd_sld *parse_sld(json_t *jdev, const char *dev_id)
 		sld->health.life_used =
 			(uint8_t)json_int_or(obj, "life_used", 0);
 		sld->health.device_temperature =
-			(uint16_t)json_int_or(obj, "temperature", 25);
+			json_temperature_or(obj, "temperature", 25);
 		sld->health.dirty_shutdown_count =
 			(uint32_t)json_int_or(obj, "dirty_shutdown_count", 0);
 	}

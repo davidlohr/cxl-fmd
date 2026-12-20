@@ -199,7 +199,7 @@ The `health_info` object defines device health state, which is mapped to Redfish
 | `media_status` | integer | 0 | Media status code (see below) |
 | `additional_status` | integer | 0 | Additional Status (Table 8-315): Bit[4], Corrected Volatile Error Count, and Bit[5], Corrected Persistent Error Count, give the `Memory` a `Status.Conditions` entry each (see Redfish-API.md, "Status from Get Health Info"). Read for an SLD, and for an LD in its own `health_info` (not from its device's) |
 | `life_used` | integer | 0 | Percentage of life used (0-100) |
-| `temperature` | integer | 25 | Device temperature in Celsius |
+| `temperature` | integer | 25 | Device Temperature in degrees Celsius, a 2's complement value (Table 8-315): -32768 to 32767, negative below 0 C, 32767 (7FFFh) for not implemented; any other value is refused. Kept, and not served by the Redfish API |
 | `dirty_shutdown_count` | integer | 0 | Count of dirty shutdowns |
 | `correctable_volatile_errors` | integer | 0 | Correctable volatile memory errors |
 | `correctable_persistent_errors` | integer | 0 | Correctable persistent memory errors |

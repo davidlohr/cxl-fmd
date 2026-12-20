@@ -171,6 +171,15 @@ def capacity_parts_exceed_total(t):
     ident["volatile_capacity_mb"] = ident["total_capacity_mb"]
 
 
+# Device Temperature is a 16-bit 2's complement value (CXL r4.0 Table 8-315)
+def temperature_past_16_bits(t):
+    t["devices"][0]["health_info"]["temperature"] = 40000
+
+
+def temperature_below_16_bits(t):
+    t["devices"][0]["health_info"]["temperature"] = -32769
+
+
 # mld-device.json
 def mld_with_17_lds(t):
     dev = t["devices"][0]
@@ -903,6 +912,10 @@ BROKEN = [
      "port 5: type \"fabrik\" is not upstream, downstream or fabric"),
     ("single-sld.json", capacity_not_256mb, "is not a multiple of 256 MB"),
     ("single-sld.json", capacity_parts_exceed_total, "is more than the total capacity"),
+    ("single-sld.json", temperature_past_16_bits,
+     "temperature: 40000 is not from -32768 to 32767"),
+    ("single-sld.json", temperature_below_16_bits,
+     "temperature: -32769 is not from -32768 to 32767"),
     ("mld-device.json", mld_with_17_lds, "more than 16 LDs in an MLD"),
     ("mld-device.json", mld_ld_not_a_granule, "is not a multiple of the memory granularity"),
     ("mld-device.json", mld_bad_granularity, "is not 256 MB, 512 MB or 1 GB"),

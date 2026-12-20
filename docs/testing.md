@@ -795,7 +795,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_fuzzing.py` | Input fuzzing and boundary tests | 28 |
 | `test_adversarial.py` | Security and adversarial tests | 59 |
 | `test_dcd.py` | Dynamic capacity, the tasks of an add or a release, and when each DC read was made | 111 |
-| `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 217 |
+| `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 219 |
 | `test_manpage.py` | The man page against `--help`, the settings of the configuration file in its CONFIGURATION FILE section, and the README's table of options against `--help` | 7 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
 | `test_journal.py` | The operation journal: a bind under way served again under its Task Id after a restart, one daemon per state directory, a journal of another version refused | 5 |
@@ -815,7 +815,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1403** |
+| **Total** | | **1405** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

@@ -10446,6 +10446,61 @@ out:
 	       before);
 }
 
+/*
+ * Device Temperature is "in degrees Celsius, represented as a 2's
+ * complement value. Returns 7FFFh if not implemented." (Get Health Info,
+ * CXL r4.0 Table 8-315): a mock device below 0 C has a negative
+ * temperature, which libcxlmi gives as int16_t, not 65531 for -5; and
+ * the ends of that range, -32768 and 32767 (not implemented), are kept,
+ * not refused.
+ */
+static void test_mock_negative_temperature(void)
+{
+	static const int temperatures[] = { -5, INT16_MIN, INT16_MAX };
+	int before = failures;
+
+	for (size_t i = 0; i < sizeof(temperatures) / sizeof(*temperatures);
+	     i++) {
+		char topology[256], path[] = "/tmp/cxl-fmd-mock-XXXXXX";
+		struct fmd_ctx *ctx = new_ctx();
+		int fd = mkstemp(path), len, rc;
+		struct fmd_component *comp;
+
+		len = snprintf(topology, sizeof(topology),
+			       "{\"devices\": [{\"id\": \"cold\","
+			       " \"component_type\": 3,"
+			       " \"identify_memory_device\":"
+			       " {\"total_capacity_mb\": 256,"
+			       " \"persistent_capacity_mb\": 256},"
+			       " \"health_info\": {\"temperature\": %d}}]}",
+			       temperatures[i]);
+		if (fd < 0 || len < 0 || (size_t)len >= sizeof(topology) ||
+		    write(fd, topology, len) != len) {
+			printf("FAIL  cannot write a mock topology\n");
+			exit(1);
+		}
+		close(fd);
+		ctx->config.mock_topology_path = strdup(path);
+		rc = ctx->config.mock_topology_path ?
+			fmd_mock_load(ctx, path) : -1;
+		unlink(path);
+		CHECK(rc == 0, "a temperature of %d is not loaded: %d",
+		      temperatures[i], rc);
+
+		comp = fmd_topology_find(&ctx->topology, "cold");
+		CHECK(comp && comp->type == FMD_COMPONENT_SLD, "no SLD cold");
+		if (comp && comp->type == FMD_COMPONENT_SLD)
+			CHECK(fmd_to_sld(comp)->health.device_temperature ==
+			      temperatures[i], "Device Temperature %d, not %d",
+			      fmd_to_sld(comp)->health.device_temperature,
+			      temperatures[i]);
+
+		fmd_ctx_free(ctx);
+	}
+	report("mock: a Device Temperature below 0 C is negative, and "
+	       "-32768 and 32767 are kept", before);
+}
+
 static void test_not_ready(void)
 {
 	struct fmd_ctx *ctx = new_ctx();
@@ -41012,6 +41067,7 @@ int main(int argc, char **argv)
 	test_chunk_delete_partition_refused();
 	test_log_ring();
 	test_mock_fabric_port();
+	test_mock_negative_temperature();
 	test_mld_ld_info_not_read();
 	test_mock_fm_identity();
 	test_mock_pbr_links();
