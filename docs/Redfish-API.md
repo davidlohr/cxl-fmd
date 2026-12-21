@@ -4011,9 +4011,18 @@ Mock topologies, discovery and start-up:
   specification says only "An optional single retry may resolve the
   issue": the backoff, the cap, taking every other code as one of the
   moment, and taking as absence only a transport that will never carry
-  the command (a kernel mailbox that answers EPERM, ENOTTY, EOPNOTSUPP or
-  ENOSYS) and a response libcxlmi will not use (a list longer than was
-  asked for), which is the device's own answer, are cxl-fmd's choices. The commands that decide this are Get Multi-Headed Info
+  the command (a kernel mailbox that answers -EPERM, -ENOTTY, -EOPNOTSUPP
+  or -ENOSYS) are cxl-fmd's choices. A response libcxlmi cannot read
+  (-EPROTO: cut short, or not a response to the command) is one of the moment as
+  well. One that lists more entries than were asked for (-EOVERFLOW) is the
+  device's own answer, and asked again is answered the same: it does not
+  keep the device from being added: an MLD whose Get LD Allocations (5401h)
+  does is added with its LDs of unknown size, and a Multi-Headed device
+  whose Get Multi-Headed Info (5500h) lists more of the LD Map than was
+  asked for is still one, with its heads and pool LDs (libcxlmi keeps
+  Number of Heads and Number of LDs), the LD Map not known: no pool LD is
+  placed on a head, and what each head presents is not known. A warning
+  names the device and the command. The commands that decide this are Get Multi-Headed Info
   (5500h), Get LD Info (5400h), Get LD Allocations (5401h), Identify
   Memory Device (4000h) of an SLD, and the tunnelled Identify of an MLD
   on a switch port; the others (Get Head Info, QoS, Get Partition Info,

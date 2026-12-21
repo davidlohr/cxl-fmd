@@ -605,6 +605,10 @@ static int step_send(struct fmd_ctx *ctx, struct fmd_task *task)
 	/* "An optional single retry may resolve the issue" (Table 8-208) */
 	if (rc == CXLMI_RET_RETRY)
 		rc = cxlmi_cmd_fmapi_configure_pid_binding(sw->base.ep, ti, &req);
+	/*
+	 * -1: no response; cxl-fmd's mark, whatever negative errno libcxlmi
+	 * returned
+	 */
 	return rc < 0 ? -1 : rc;
 }
 

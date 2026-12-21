@@ -2395,7 +2395,6 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
 	 * and up to a cap (fmd_dcd_retry_pending(), cxl-fmd's policy).
 	 */
 	pending = dcd_pending_of(dev, &retry);
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_get_dcd_info(ep, ti, &info);
 	if (rc) {
 		if (fmd_probe_result(rc) != FMD_PROBE_TRANSIENT || !pending) {

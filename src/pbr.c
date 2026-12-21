@@ -262,7 +262,6 @@ static enum fmd_probe probe_sw_identify(struct fmd_switch *sw, int *rc,
 	struct cxlmi_tunnel_info tbuf;
 
 	memset(rsp, 0, sizeof(*rsp));
-	errno = 0;	/* see fmd_probe_result() */
 	*rc = cxlmi_cmd_fmapi_identify_sw_device(sw->base.ep,
 						 fmd_switch_tunnel(sw, &tbuf),
 						 rsp);
@@ -309,7 +308,6 @@ static int probe_own(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		fmd_warn(ctx, "%s: the CEL of a PBR switch could not be read",
 			 sw->base.id);
 
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_identify_pbr_switch(sw->base.ep,
 						 fmd_switch_tunnel(sw, &tbuf),
 						 &pbr->ident);
@@ -414,7 +412,6 @@ static int pid_map_routed(struct fmd_ctx *ctx, struct fmd_pid_map *map,
 			/* one a Get DRT cannot name is not one a Set DRT can */
 			if (t->type != FMD_TABLE_DRT || t->index > 0xff)
 				continue;
-			errno = 0;	/* see fmd_probe_result() */
 			rc = fmd_pbr_drt_get(sw, (uint8_t)t->index, first, n, buf,
 					     NULL);
 			if (rc && fmd_probe_result(rc) == FMD_PROBE_ABSENT)
@@ -897,7 +894,6 @@ static int pbr_probe(struct fmd_ctx *ctx, struct fmd_switch *sw, bool assign,
 	}
 
 again:
-	errno = 0;	/* see fmd_probe_result() */
 	if (first) {
 		pbr.id = *first;
 		first = NULL;
@@ -1290,7 +1286,6 @@ static int link_partners_ask(struct fmd_switch *sw,
 	memcpy(req->port_id_list, ports, (size_t)n);
 	memset(rsp, 0, sizeof(*rsp));
 
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_get_pbr_link_partner_info(sw->base.ep,
 						fmd_switch_tunnel(sw, &tbuf),
 						req, rsp);
@@ -1411,7 +1406,6 @@ static int read_targets(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		req.num_targets = (uint16_t)want;
 		memset(rsp, 0, sizeof(*rsp));
 
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_fmapi_get_pid_target_list(sw->base.ep,
 						fmd_switch_tunnel(sw, &tbuf),
 						&req, rsp);
@@ -1497,7 +1491,6 @@ static int read_tables(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		req.num_descriptors = (uint16_t)want;
 		memset(rsp, 0, sizeof(*rsp));
 
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_fmapi_get_table_descriptors(sw->base.ep,
 						fmd_switch_tunnel(sw, &tbuf),
 						&req, rsp);
@@ -1566,7 +1559,6 @@ static int binding_read(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	*answered = true;
 	req.target_vcs = vcs->vcs_id;
 	memset(&rsp, 0, sizeof(rsp));
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_get_pid_binding(sw->base.ep,
 					     fmd_switch_tunnel(sw, &tbuf),
 					     &req, &rsp);
@@ -2001,10 +1993,8 @@ int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
 	int rc = 0;
 
 	rsp = calloc(1, sizeof(*rsp) + fit * sizeof(*entries));
-	if (!rsp) {
-		errno = ENOMEM;
-		return -1;
-	}
+	if (!rsp)
+		return -ENOMEM;
 	while (done < n) {
 		unsigned int ask = n - done < fit ? n - done : fit;
 
@@ -2018,8 +2008,7 @@ int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
 		/* other entries than those asked for say nothing of them */
 		if (rsp->num_entries != ask ||
 		    rsp->start_entry != req.start_entry) {
-			errno = EPROTO;
-			rc = -1;
+			rc = -EPROTO;
 			break;
 		}
 		memcpy(entries + done, rsp->drt_entry_list,
@@ -2057,10 +2046,8 @@ int fmd_pbr_rgt_get(struct fmd_switch *sw, uint8_t rgt, uint16_t start,
 	int rc = 0;
 
 	rsp = calloc(1, sizeof(*rsp) + fit * sizeof(*entries));
-	if (!rsp) {
-		errno = ENOMEM;
-		return -1;
-	}
+	if (!rsp)
+		return -ENOMEM;
 	while (done < n) {
 		unsigned int ask = n - done < fit ? n - done : fit;
 
@@ -2073,8 +2060,7 @@ int fmd_pbr_rgt_get(struct fmd_switch *sw, uint8_t rgt, uint16_t start,
 			break;
 		if (rsp->rgt_index != rgt || rsp->num_entries != ask ||
 		    rsp->start_entry != req.start_entry) {
-			errno = EPROTO;
-			rc = -1;
+			rc = -EPROTO;
 			break;
 		}
 		memcpy(entries + done, rsp->rgt_entry_list,
@@ -2854,7 +2840,6 @@ static int plan_read(struct fmd_ctx *ctx, struct fmd_switch *x,
 			uint8_t assoc = 0;
 			int rc, type;
 
-			errno = 0;
 			rc = fmd_pbr_drt_get(s->sw, c->drt, s->pid, 1, &c->had,
 					     &assoc);
 			crawl_spend(ctx, 1);
@@ -2954,7 +2939,6 @@ static int plan_write(struct fmd_ctx *ctx, struct fmd_switch *x,
 
 			if (!c->write)
 				continue;
-			errno = 0;
 			rc = drt_set(ctx, s->sw, c->drt, s->pid, 1, &e, &c->had,
 				     &cmd_rc);
 			if (rc || cmd_rc) {
@@ -2988,7 +2972,6 @@ static bool route_verify(struct fmd_ctx *ctx, struct fmd_switch *x,
 	struct cxlmi_cmd_identify_pbr_component_rsp id = { 0 };
 	struct cxlmi_tunnel_info tbuf;
 
-	errno = 0;
 	*cmd_rc = cxlmi_cmd_identify_pbr_component(x->base.ep,
 						   fmd_path_tunnel(&path, &tbuf),
 						   &id);
@@ -3342,7 +3325,6 @@ int fmd_pbr_assign_pids(struct fmd_ctx *ctx, struct fmd_switch *sw)
 			again = true;
 			break;
 		}
-		errno = 0;	/* see fmd_probe_result() */
 		c->rc = cxlmi_cmd_fmapi_configure_pid_assignment(sw->base.ep,
 						fmd_switch_tunnel(sw, &tbuf),
 						req);
@@ -4162,7 +4144,6 @@ static int sync_rgt_plan(struct fmd_ctx *ctx, struct fmd_switch *sw,
 						    sizeof(*rg->had),
 						    (unsigned int)rg->nentries);
 
-		errno = 0;
 		rc = fmd_pbr_rgt_get(sw, rg->rgt[r], 0,
 				     (unsigned int)rg->nentries,
 				     &rg->had[r * rg->nentries]);
@@ -4264,7 +4245,6 @@ static int sync_rgt_write(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			if (ports_same(ports, n, g->ports, g->n))
 				continue;
 			rgt_entry_make(sw, g->ports, g->n, &e);
-			errno = 0;
 			rc = rgt_set(ctx, sw, rg->rgt[r], (uint8_t)g->index,
 				     &e, h, &cmd_rc);
 			if (rc || cmd_rc)
@@ -4491,7 +4471,6 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			     j++)
 				;
 			n = ent[j - 1].pid - start + 1u;
-			errno = 0;
 			rc = fmd_pbr_drt_get(sw, drt[d], start, n, buf,
 					     &rg.assoc[d]);
 			crawl_spend(ctx, 1);
@@ -4685,7 +4664,6 @@ static int drt_sync(struct fmd_ctx *ctx, struct fmd_switch *sw,
 				j = i + 1;
 				continue;
 			}
-			errno = 0;
 			rc = drt_set(ctx, sw, drt[d], ent[i].pid, n, buf, now,
 				     &cmd_rc);
 			/*
@@ -4959,7 +4937,6 @@ static void rgt_shrink(struct fmd_ctx *ctx)
 			e.highest_entry = (uint8_t)((n - 1) |
 					  (primary ? primary - 1 : n - 1) << 3);
 			e.dynamic_routing = h->routing;
-			errno = 0;
 			rc = rgt_set(ctx, sw, h->rgt, h->index, &e, &was,
 				     &cmd_rc);
 			if (rc || cmd_rc) {
@@ -5253,7 +5230,6 @@ int fmd_pbr_recheck(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (!ctx->config.pbr_probe || !sw->base.ep ||
 	    sw->pbr.owner != FMD_PBR_SELF || sw->pbr.refused)
 		return 0;
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_identify_pbr_component(sw->base.ep,
 					      fmd_switch_tunnel(sw, &tbuf),
 					      &id);
@@ -5412,7 +5388,6 @@ static int crawl_port(struct fmd_ctx *ctx, struct fmd_switch *s,
 		return 0;
 
 	fmd_path_format(&path, text, sizeof(text));
-	errno = 0;
 	rc = crawl_identify(ctx, s->base.ep, &path, port->lp.id, &ident,
 			    &cmd_rc);
 	if (rc) {
@@ -5849,7 +5824,6 @@ static int pid_update(struct fmd_ctx *ctx, struct fmd_switch *x, uint16_t pid)
 					   fmd_switch_tunnel(x, &tbuf), &req,
 					   &rsp);
 	/* whatever it returned: no response is no word on what it did */
-	errno = 0;
 	rc = cxlmi_cmd_identify_pbr_component(x->base.ep,
 					      fmd_switch_tunnel(x, &tbuf), &id);
 	if (rc) {

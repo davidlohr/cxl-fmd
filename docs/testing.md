@@ -165,6 +165,17 @@ would make it a switch of another serial number and a limit of 2^8
 (`answer_poisoned()`). Identify being sent shows in each; Get Response
 Message Limit only in those that expect a limit above 2^8.
 
+A reply that lists more entries than were asked for is answered by a mock
+that queues a count past the request's limit (`test_overcount_mld`,
+`test_overcount_mhd`): libcxlmi fails the command with `-EOVERFLOW`, and
+the device is still added, without that list. One cut short fails with
+`-EPROTO` and keeps the device from being added for now: a count within
+the limit and fewer entries carried
+(`test_mld_ld_allocations_cut_short`), or, from a strict mock
+(`cxlmi_mock_set_strict()`), which checks a reply's length as a transport
+does, a payload shorter than the command's least
+(`test_mhd_info_cut_short`).
+
 Limits, from the libcxlmi mock endpoint:
 
 - It matches a command by opcode only, so the tunnel a command is sent through

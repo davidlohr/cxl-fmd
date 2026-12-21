@@ -1138,11 +1138,20 @@ enum fmd_probe {
 };
 
 /*
- * @rc, the return of a libcxlmi command (0, a CCI return code, or -1 with
- * errno set), read as fmd_probe says. Clear errno before the command, and
- * call it before anything else can change errno.
+ * @rc, the return of a libcxlmi command (0, a CCI return code, or a
+ * negative errno), read as fmd_probe says.
  */
 enum fmd_probe fmd_probe_result(int rc);
+
+/*
+ * Whether @rc, of the libcxlmi command @opcode, @name, sent to @id, is a
+ * response that lists more @what than were asked for: -EOVERFLOW. Such a
+ * response is the device's answer, and asking again gets the same: the
+ * caller goes on without the list, which is not known, and a warning says
+ * so.
+ */
+bool fmd_list_overrun(struct fmd_ctx *ctx, const char *id, uint16_t opcode,
+		      const char *name, const char *what, int rc);
 
 /*
  * Switch Port (DSP - Downstream Switch Port)
@@ -3978,7 +3987,8 @@ bool fmd_pbr_path_answers(struct fmd_ctx *ctx, struct fmd_switch *sw);
  * in as many commands as the switch's Message Payload limit asks for, and
  * its Associated RGT Index ("Index of RGT used by this DRT") into @rgt if
  * that is not NULL.
- * Returns what libcxlmi returned of the first that failed, 0 if none did.
+ * Returns what libcxlmi returned of the first that failed, 0 if none did,
+ * -EPROTO for a reply of other entries than were asked for, or -ENOMEM.
  */
 int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
 		    unsigned int n, struct cxlmi_cmd_fmapi_drt_entry *entries,
@@ -3989,7 +3999,8 @@ int fmd_pbr_drt_get(struct fmd_switch *sw, uint8_t drt, uint16_t start,
  * the @n entries from @start of its Routing Group Table @rgt, into
  * @entries, in as many commands as the switch's Message Payload limit asks
  * for. Returns what libcxlmi returned of the first that failed, 0 if none
- * did.
+ * did, -EPROTO for a reply of other entries, or of another RGT, than were
+ * asked for, or -ENOMEM.
  */
 int fmd_pbr_rgt_get(struct fmd_switch *sw, uint8_t rgt, uint16_t start,
 		    unsigned int n, struct cxlmi_cmd_fmapi_rgt_entry *entries);
@@ -5019,7 +5030,7 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
  * Set the MCTP Event Interrupt Policy (0105h) of @ep to its bits and @want,
  * with libcxlmi listening for the notifications (cxlmi_notify_enable()), or
  * on Linux before 6.17 cxl-fmd's wildcard listeners (fmd_events_listen()):
- * 0, or the return code of the Get or Set that failed, or -1 with errno
+ * 0, or the return code of the Get or Set that failed, or a negative errno
  */
 int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 				uint16_t want);
@@ -5204,7 +5215,8 @@ uint64_t fmd_get_device_timestamp(struct fmd_component *comp);
  * Set device timestamp via CCI Set Timestamp (0301h)
  * For mock mode, accepts silently (no persistence).
  * Returns 0 on success, -EOPNOTSUPP for an SLD on a switch port, which
- * cannot be reached, other negative values on error.
+ * cannot be reached, -EIO when the command was not answered, or the
+ * device's return code.
  */
 int fmd_set_device_timestamp(struct fmd_component *comp, uint64_t timestamp_ns);
 

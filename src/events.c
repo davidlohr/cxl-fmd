@@ -464,8 +464,9 @@ int fmd_events_poll(struct fmd_ctx *ctx, int timeout_ms)
 			continue;
 		if (!ctx->notify_eps[i])
 			handle_notification(ctx, ctx->notify_fds[i].fd);
-		else if (cxlmi_notify_process(ctx->notify_eps[i], ctx) < 0)
-			fmd_dbg(ctx, "event notifications: %s", strerror(errno));
+		else if ((rc = cxlmi_notify_process(ctx->notify_eps[i],
+						     ctx)) < 0)
+			fmd_dbg(ctx, "event notifications: %s", strerror(-rc));
 	}
 
 	return 0;

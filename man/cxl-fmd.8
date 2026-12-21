@@ -572,6 +572,11 @@ seconds the switches are read again in full and new endpoints are looked for,
 and a device that was not ready before is tried again, less often as its
 failed tries add up, and not after the 8th until a restart (or, on a switch
 port, until the port reports another device).
+A reply that lists more entries than were asked for is the device's own
+answer, not one of a device that is not ready: an MLD whose Get LD
+Allocations does is added with LDs of unknown size, and a multi-headed
+device whose Get Multi-Headed Info does is added with its heads and LDs and
+its LD Map unknown, with a warning; a reply cut short is tried again.
 So is an endpoint whose probe failed when libcxlmi opened it, which has its
 FM-API commands off: it is probed again before anything else is sent to it,
 and discovered once a probe answers; its failed probes count among its tries.

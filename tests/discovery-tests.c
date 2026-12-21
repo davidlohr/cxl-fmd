@@ -1144,9 +1144,10 @@ static void test_overcount_mld(void)
 	ld = fmd_topology_find_ld(&ctx->topology, id, 1);
 	CHECK(ld, "no LD 1");
 	if (ld) {
-		CHECK(ld->memory_size == 4ULL << 28 || ld->memory_size == 0,
+		/* a list longer than asked for is not read at all */
+		CHECK(ld->memory_size == 0,
 		      "LD 1: %" PRIu64 " bytes", ld->memory_size);
-		CHECK(ld->qos_allocated_bw == 50 || ld->qos_allocated_bw == 0,
+		CHECK(ld->qos_allocated_bw == 0,
 		      "LD 1 allocated BW %d", ld->qos_allocated_bw);
 	}
 	CHECK(!fmd_topology_find_ld(&ctx->topology, id, 2),
@@ -1154,6 +1155,173 @@ static void test_overcount_mld(void)
 
 	fmd_ctx_free(ctx);
 	report("MLD returning more LDs than asked", before);
+}
+
+/*
+ * An MLD whose Get LD Allocations (5401h) reply is cut short: one block
+ * listed, as many as were asked for, and none carried. That is a reply
+ * libcxlmi cannot read (-EPROTO), not one that lists more than was asked
+ * for: it may be of the moment, and the MLD is not added but discovered
+ * again later, as for any failure that says nothing of the device.
+ */
+static void test_mld_ld_allocations_cut_short(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	uint8_t alloc[4] = { 2, 0, 0, 1 };	/* 1 block listed, 0 carried */
+	int before = failures;
+	char id[FMD_MAX_ID_LEN];
+
+	answer_identify(ep, 0xd, 0x03);
+	answer_ld_info(ep, 2ULL << 30, 2);
+	answer_ld_info(ep, 2ULL << 30, 2);
+	answer(ep, 0x5401, alloc, sizeof(alloc));
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xd);
+	CHECK(!fmd_topology_find_mld(&ctx->topology, id),
+	      "MLD %s added on an LD Allocations reply cut short", id);
+
+	fmd_ctx_free(ctx);
+	report("MLD whose LD allocations reply is cut short", before);
+}
+
+/*
+ * A Multi-Headed device whose Get Multi-Headed Info (5500h) lists more LD
+ * Map entries than were asked for, which an LD Map Length "= Min (LD Map
+ * List Limit, (Number of LDs - Start LD ID))" cannot be (CXL r4.0 Table
+ * 7-61). libcxlmi fails the command with -EOVERFLOW and keeps Number of LDs
+ * and Number of Heads: the device is still found to be Multi-Headed, with
+ * its heads and pool LDs. @at_probe: the probe, which asks for one entry,
+ * gets two; else the read of the map does, asking for the 248 entries that
+ * fit the 256 bytes the device's Identify allows, and getting 250: the map
+ * is then not known, and neither is where each LD is.
+ */
+static void test_overcount_mhd(bool at_probe)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	uint8_t ident[0x12] = { 0 }, probe[8 + 2] = { 0 }, info[8 + 4] = { 0 };
+	uint8_t heads[4 + 2 * 9] = { 0 };
+	int before = failures;
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_mhd *mhd;
+
+	/* Identify (0001h), Table 8-216, as answer_identify() */
+	put16(ident + 0x00, 0x8086);
+	put16(ident + 0x02, 0x0d93);
+	put64(ident + 0x08, 0xf);
+	ident[0x10] = at_probe ? 9 : 8;		/* 2^n bytes */
+	ident[0x11] = 0x03;
+	answer(ep, 0x0001, ident, sizeof(ident));
+
+	probe[0] = 4;				/* Number of LDs */
+	probe[1] = 2;				/* Number of Heads */
+	probe[5] = at_probe ? 2 : 1;		/* LD Map Length: 1 asked for */
+	probe[8] = 1;
+	probe[9] = 1;
+	answer(ep, 0x5500, probe, at_probe ? 10 : 9);
+
+	info[0] = 4;
+	info[1] = 2;
+	info[5] = at_probe ? 4 : 250;		/* LD Map Length */
+	info[8] = 1;				/* LD 0: port 1, head 0 */
+	info[9] = 1;				/* LD 1: port 1, head 0 */
+	info[10] = 2;				/* LD 2: port 2, head 1 */
+	info[11] = 0xff;			/* LD 3: unassigned */
+	answer(ep, 0x5500, info, sizeof(info));
+
+	for (int i = 0; i < 4; i++)
+		answer_memdev_identify(ep, 4 * (i + 1), 4 * (i + 1), 0);
+
+	heads[0] = 2;				/* Number of Heads */
+	heads[4 + 0] = 1;			/* head 0: port 1 */
+	heads[4 + 6] = 0x04;			/*   LTSSM State: L0 */
+	heads[4 + 9 + 0] = 2;			/* head 1: port 2 */
+	heads[4 + 9 + 6] = 0x04;
+	answer(ep, 0x5501, heads, sizeof(heads));
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xf);
+	CHECK(!fmd_topology_find_sld(&ctx->topology, id) &&
+	      !fmd_topology_find_mld(&ctx->topology, id),
+	      "%s taken for a device of one head", id);
+	mhd = fmd_topology_find_mhd(&ctx->topology, id);
+	CHECK(mhd, "no MHD %s", id);
+	if (mhd) {
+		struct fmd_component *child;
+		int nheads = 0, nlds = 0, placed = 0;
+
+		CHECK(mhd->num_heads == 2 && mhd->total_lds == 4,
+		      "%d heads, %d LDs", mhd->num_heads, mhd->total_lds);
+		fmd_for_each_child_type(&mhd->base, child, FMD_COMPONENT_HEAD)
+			nheads++;
+		fmd_for_each_child_type(&mhd->base, child, FMD_COMPONENT_LD) {
+			nlds++;
+			if (fmd_to_ld(child)->binding_point_id != 0xff)
+				placed++;
+		}
+		CHECK(nheads == 2, "%d head components", nheads);
+		CHECK(nlds == 4, "%d LD components", nlds);
+		if (at_probe) {
+			CHECK(mhd->ld_map_complete, "the LD Map not read");
+			CHECK(placed == 3, "%d pool LDs on a head", placed);
+		} else {
+			CHECK(!mhd->ld_map_complete,
+			      "an LD Map that was not read taken as whole");
+			CHECK(placed == 0, "%d pool LDs placed with no map",
+			      placed);
+			fmd_for_each_child_type(&mhd->base, child,
+						FMD_COMPONENT_HEAD)
+				CHECK(fmd_to_head(child)->presentation ==
+				      FMD_HEAD_UNKNOWN,
+				      "head %d presents as %d with no map",
+				      fmd_to_head(child)->head_id,
+				      fmd_to_head(child)->presentation);
+		}
+	}
+
+	fmd_ctx_free(ctx);
+	report(at_probe ? "multi-headed device listing more than asked when probed" :
+			  "multi-headed device listing more LD Map entries than asked",
+	       before);
+}
+
+/*
+ * A Multi-Headed device whose Get Multi-Headed Info (5500h) reply, when it
+ * is probed, is cut short: no LD Map entry, where at least one is always
+ * returned. libcxlmi cannot read it (-EPROTO), which says nothing of the
+ * device: it is not taken for a device of one head, nor added, but
+ * discovered again later. The mock checks a reply's length as a transport
+ * does only when it is strict.
+ */
+static void test_mhd_info_cut_short(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	uint8_t probe[8] = { 0 };
+	int before = failures;
+	char id[FMD_MAX_ID_LEN];
+
+	cxlmi_mock_set_strict(ep, true);
+	answer_identify(ep, 0xf, 0x03);
+	probe[0] = 4;				/* Number of LDs */
+	probe[1] = 2;				/* Number of Heads */
+	probe[5] = 1;				/* LD Map Length, not carried */
+	answer(ep, 0x5500, probe, sizeof(probe));
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xf);
+	CHECK(!fmd_topology_find_sld(&ctx->topology, id) &&
+	      !fmd_topology_find_mld(&ctx->topology, id) &&
+	      !fmd_topology_find_mhd(&ctx->topology, id),
+	      "%s added on a Multi-Headed Info reply cut short", id);
+
+	fmd_ctx_free(ctx);
+	report("multi-headed device whose probe reply is cut short", before);
 }
 
 /*
@@ -1180,7 +1348,8 @@ static void test_mhd(bool overcount)
 
 	info[0] = 4;
 	info[1] = 2;
-	info[5] = overcount ? 200 : 4;		/* LD Map Length: 64 asked for */
+	/* LD Map Length: of the 255 asked for (test_overcount_mhd() asks fewer) */
+	info[5] = overcount ? 200 : 4;
 	/* the LD Map names a head by its port number, not by its index */
 	info[8] = 1;				/* LD 0: port 1, head 0 */
 	info[9] = 1;				/* LD 1: port 1, head 0 */
@@ -4987,6 +5156,134 @@ static void queue_good_mld(struct cxlmi_endpoint *ep, uint64_t serial)
 	answer_ld_allocations(ep, 2, 0, 4);
 }
 
+#ifdef FMD_HAVE_MOCK_HANDLER
+/* the command @opcode gets no reply, and fails with the negated @err */
+static struct {
+	uint16_t opcode;
+	int err;
+} lost_cmd;
+
+static void cmd_lost(struct cxlmi_endpoint *ep,
+		     const struct cxlmi_mock_req *req,
+		     struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	(void)ep;
+	(void)priv;
+	if ((req->command_set << 8 | req->command) != lost_cmd.opcode)
+		return;
+	rsp->action = CXLMI_MOCK_LOST;
+	rsp->err = lost_cmd.err;
+}
+
+/*
+ * libcxlmi's negative errno is not one of cxl-fmd's own: where cxl-fmd
+ * gives one a meaning, -EAGAIN for "discover the endpoint again later" or
+ * -EOPNOTSUPP for "nothing to send it to", a command that fails with that
+ * errno is not taken for it, but for a failure (-EIO). A switch whose
+ * Identify Switch Device (5100h) or Get Physical Port State (5101h) fails
+ * with -EAGAIN is discovered, as it is when they fail otherwise, and not
+ * asked again; a Set Timestamp (0301h) that fails with -EOPNOTSUPP is a
+ * command that failed, not a device that cannot be reached.
+ */
+static void test_libcxlmi_errno_is_a_failure(void)
+{
+	static const uint16_t sw_cmds[] = { 0x5100, 0x5101 };
+	const char *ts = "{\"CXLDevice\": {\"Timestamp\": \"2025-11-13T02:13:20Z\"}}";
+	struct fmd_component *mld;
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+	char id[FMD_MAX_ID_LEN];
+	int before = failures, rc;
+
+	for (size_t i = 0; i < sizeof(sw_cmds) / sizeof(sw_cmds[0]); i++) {
+		ctx = new_ctx();
+		ep = new_switch(ctx, 0x5100 + i);
+		lost_cmd.opcode = sw_cmds[i];
+		lost_cmd.err = EAGAIN;
+		cxlmi_mock_set_handler(ep, cmd_lost, NULL);
+		fmd_discover(ctx);
+		CHECK(ctx->nknown_eps == 1 && ctx->nretry_eps == 0,
+		      "%04xh fails with -EAGAIN: %d endpoints known, %d asked "
+		      "again", sw_cmds[i], ctx->nknown_eps, ctx->nretry_eps);
+		cxlmi_mock_set_handler(ep, NULL, NULL);
+		fmd_ctx_free(ctx);
+	}
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	queue_good_mld(ep, 0x0301);
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0x0301);
+	mld = fmd_topology_find(&ctx->topology, id);
+	CHECK(mld && mld->type == FMD_COMPONENT_MLD, "no MLD %s", id);
+	if (mld) {
+		lost_cmd.opcode = 0x0301;
+		lost_cmd.err = EOPNOTSUPP;
+		cxlmi_mock_set_handler(ep, cmd_lost, NULL);
+		rc = fmd_set_device_timestamp(mld, 2);
+		CHECK(rc == -EIO, "Set Timestamp fails with -EOPNOTSUPP: %d", rc);
+		rc = fmd_redfish_patch_pcie_device(ctx, id, id, ts, strlen(ts));
+		CHECK(rc == -3, "PATCH of the Timestamp, which fails with "
+		      "-EOPNOTSUPP: %d", rc);
+		cxlmi_mock_set_handler(ep, NULL, NULL);
+	}
+	fmd_ctx_free(ctx);
+	report("libcxlmi's -EAGAIN and -EOPNOTSUPP are failures", before);
+}
+#endif
+
+/*
+ * Get DRT (5708h) and Get RGT (570Ah) replies of other entries than were
+ * asked for, which libcxlmi takes as they are when they list no more than
+ * were asked for: cxl-fmd fails them with -EPROTO, a failure of the
+ * moment, and not with -1, which is -EPERM, a command the switch does not
+ * take (fmd_probe_result()).
+ */
+static void test_pbr_table_get_other_entries(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, 0x5708);
+	struct cxlmi_cmd_fmapi_drt_entry drt[2];
+	struct cxlmi_cmd_fmapi_rgt_entry rgt[1];
+	uint8_t pl[8 + 2 * 16] = { 0 };
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_switch *sw;
+	int before = failures, rc;
+
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0x5708);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sw, "no switch %s", id);
+	if (!sw)
+		goto out;
+
+	/* Get DRT, Table 7-132: entries 1 and 2, where 0 and 1 were asked */
+	pl[2] = 2;				/* Number of Entries */
+	pl[4] = 1;				/* Start Entry */
+	answer(ep, 0x5708, pl, 8 + 2 * 2);
+	rc = fmd_pbr_drt_get(sw, 0, 0, 2, drt, NULL);
+	CHECK(rc == -EPROTO && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT,
+	      "Get DRT of other entries: %d", rc);
+	/* one entry, where two were asked */
+	memset(pl, 0, sizeof(pl));
+	pl[2] = 1;
+	answer(ep, 0x5708, pl, 8 + 2);
+	rc = fmd_pbr_drt_get(sw, 0, 0, 2, drt, NULL);
+	CHECK(rc == -EPROTO, "Get DRT of fewer entries: %d", rc);
+
+	/* Get RGT, Table 7-136: of RGT 1, where RGT 0 was asked */
+	memset(pl, 0, sizeof(pl));
+	pl[0] = 1;				/* RGT Index */
+	pl[2] = 1;				/* Number of Entries */
+	answer(ep, 0x570a, pl, 6 + sizeof(rgt[0]));
+	rc = fmd_pbr_rgt_get(sw, 0, 0, 1, rgt);
+	CHECK(rc == -EPROTO && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT,
+	      "Get RGT of another RGT: %d", rc);
+out:
+	fmd_ctx_free(ctx);
+	report("PBR tables read back with other entries than asked", before);
+}
+
 /* after a failure: none of it there, and the endpoint asked again */
 static void check_not_added(struct fmd_ctx *ctx, uint64_t serial, const char *what)
 {
@@ -5191,23 +5488,28 @@ static void test_discovery_transient(void)
 	      fmd_probe_result(CXLMI_RET_INTERNAL) == FMD_PROBE_TRANSIENT &&
 	      fmd_probe_result(CXLMI_RET_INPUT) == FMD_PROBE_TRANSIENT,
 	      "a failure is taken as absence");
-	errno = ETIMEDOUT;
-	CHECK(fmd_probe_result(-1) == FMD_PROBE_TRANSIENT, "a timeout is absence");
-	errno = EHOSTUNREACH;
-	CHECK(fmd_probe_result(-1) == FMD_PROBE_TRANSIENT,
+	CHECK(fmd_probe_result(-ETIMEDOUT) == FMD_PROBE_TRANSIENT,
+	      "a timeout is absence");
+	CHECK(fmd_probe_result(-EHOSTUNREACH) == FMD_PROBE_TRANSIENT,
 	      "a route that is down is absence");
-	errno = EPROTO;
-	CHECK(fmd_probe_result(-1) == FMD_PROBE_TRANSIENT,
+	CHECK(fmd_probe_result(-EPROTO) == FMD_PROBE_TRANSIENT,
 	      "a malformed response is absence");
-	errno = 0;
-	CHECK(fmd_probe_result(-1) == FMD_PROBE_ABSENT,
-	      "a response libcxlmi will not use (no errno) is tried again");
-	errno = EPERM;
-	CHECK(fmd_probe_result(-1) == FMD_PROBE_ABSENT,
+	CHECK(fmd_probe_result(-EOVERFLOW) == FMD_PROBE_TRANSIENT,
+	      "a list longer than asked for, unless the caller can do "
+	      "without it, is absence");
+	CHECK(fmd_probe_result(-EPERM) == FMD_PROBE_ABSENT &&
+	      fmd_probe_result(-EOPNOTSUPP) == FMD_PROBE_ABSENT &&
+	      fmd_probe_result(-ENOSYS) == FMD_PROBE_ABSENT,
 	      "a command the mailbox will not pass is tried again");
-	errno = ENOTTY;
-	CHECK(fmd_probe_result(-1) == FMD_PROBE_ABSENT,
+	CHECK(fmd_probe_result(-ENOTTY) == FMD_PROBE_ABSENT,
 	      "a command the kernel does not know is tried again");
+	/* the return code says it all: errno is not read */
+	errno = EPERM;
+	CHECK(fmd_probe_result(-ETIMEDOUT) == FMD_PROBE_TRANSIENT,
+	      "a timeout read from errno");
+	errno = 0;
+	CHECK(fmd_probe_result(-EPERM) == FMD_PROBE_ABSENT,
+	      "a mailbox that will not pass it read from errno");
 
 	report("a temporary error does not decide a device's class", before);
 }
@@ -9263,7 +9565,7 @@ static void test_notification_received(void)
 	notification_msg(msg, 0x2a, CXLMI_EVENT_NOTIFY_INFO);
 	rc = cxlmi_mock_inject_request(sld_ep, 0x08, 3, msg, sizeof(msg));
 	CHECK(rc == 0, "no listener of the SLD took the notification: %d (%s)",
-	      rc, rc ? strerror(errno) : "");
+	      rc, rc < 0 ? strerror(-rc) : "");
 
 	s0 = commands_sent(sw_ep);
 	d0 = commands_sent(sld_ep);
@@ -9304,7 +9606,7 @@ static void test_notification_received(void)
 	notification_msg(msg, 0x2b, CXLMI_EVENT_NOTIFY_WARN);
 	rc = cxlmi_mock_inject_request(sw_ep, 0x07, 5, msg, sizeof(msg));
 	CHECK(rc == 0, "no listener of the switch took a notification on "
-	      "07h: %d (%s)", rc, rc ? strerror(errno) : "");
+	      "07h: %d (%s)", rc, rc < 0 ? strerror(-rc) : "");
 	s0 = commands_sent(sw_ep);
 	d0 = commands_sent(sld_ep);
 	c0 = commands_sent(dcd_ep);
@@ -9530,13 +9832,14 @@ static void enable_refused_once(struct cxlmi_endpoint *ep,
 
 /*
  * A kernel whose AF_MCTP has no connect() (before Linux 6.17) cannot
- * listen to one endpoint: cxlmi_notify_enable() fails with EOPNOTSUPP.
+ * listen to one endpoint: cxlmi_notify_enable() fails with -EOPNOTSUPP.
  * There the listener fails to open and libcxlmi sends no 0105h; a mock
- * listener always opens, so here it is that 0105h which fails, with the
- * same errno. cxl-fmd then listens as it did before libcxlmi could: with
- * wildcard sockets of its own, for MCTP types 08h and 07h on every
- * network, opened once, before it sends the 0105h itself. That is said
- * once, and every later endpoint goes that way with no cxlmi_notify_enable().
+ * listener always opens, so here it is that 0105h which fails, and
+ * cxlmi_notify_enable() returns the same -EOPNOTSUPP. cxl-fmd then
+ * listens as it did before libcxlmi could: with wildcard sockets of its
+ * own, for MCTP types 08h and 07h on every network, opened once, before
+ * it sends the 0105h itself. That is said once, and every later endpoint
+ * goes that way with no cxlmi_notify_enable().
  */
 static void test_notification_unsupported(void)
 {
@@ -15361,6 +15664,57 @@ static void test_mhd_promoted_on_rescan(void)
 	      ctx->topology.root->device_count, invalid);
 	fmd_ctx_free(ctx);
 	report("an MLD whose LD Pool CCI a re-scan finds is an MHD", before);
+}
+
+/*
+ * As test_mhd_promoted_on_rescan(), but the LD Pool CCI's Get Multi-Headed
+ * Info (5500h), asked for one LD Map entry, lists two. libcxlmi fails it
+ * with -EOVERFLOW and keeps Number of Heads, which is all that tells an LD
+ * Pool CCI: the endpoint is one, and the device is Multi-Headed, as when
+ * the probe of a new endpoint over-reports (test_overcount_mhd()), not a
+ * device that is asked again later, nor one discovered once.
+ */
+static void test_mhd_promoted_on_overcount(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *head = new_device(ctx), *pool;
+	uint8_t probe[8 + 2] = { 0 }, info[8 + 4] = { 0 };
+	uint8_t heads[4 + 2 * 9] = { 0 };
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_mhd *mhd;
+	int before = failures;
+
+	answer_identify(head, 0x150, 0x03);
+	answer_rc(head, 0x5500, CXLMI_RET_UNSUPPORTED);
+	answer_ld_info(head, 2ULL << 30, 2);
+	answer_ld_info(head, 2ULL << 30, 2);
+	answer_ld_allocations(head, 2, 0, 4);
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0x150);
+	CHECK(fmd_topology_find_mld(&ctx->topology, id), "no MLD %s first", id);
+
+	/* answer_mhd(), but for the probe's LD Map Length: 1 asked for */
+	pool = new_device(ctx);
+	answer_identify(pool, 0x150, 0x03);
+	probe[0] = 4; probe[1] = 2; probe[5] = 2; probe[8] = 1; probe[9] = 1;
+	answer(pool, 0x5500, probe, sizeof(probe));
+	info[0] = 4; info[1] = 2; info[5] = 4;
+	info[8] = 1; info[9] = 1; info[10] = 2; info[11] = 0xff;
+	answer(pool, 0x5500, info, sizeof(info));
+	for (int i = 0; i < 4; i++)
+		answer_memdev_identify(pool, 4 * (i + 1), 4 * (i + 1), 0);
+	heads[0] = 2; heads[4] = 1; heads[4 + 6] = 4; heads[4 + 9] = 2;
+	answer(pool, 0x5501, heads, sizeof(heads));
+	fmd_rescan(ctx);
+
+	mhd = fmd_topology_find_mhd(&ctx->topology, id);
+	CHECK(mhd && !fmd_topology_find_mld(&ctx->topology, id) &&
+	      mhd->base.ep == pool && mhd_route_on(mhd, head),
+	      "after the re-scan: MHD %s, MLD %s, %d routes", mhd ? "yes" : "no",
+	      fmd_topology_find_mld(&ctx->topology, id) ? "yes" : "no",
+	      mhd ? mhd->nroutes : -1);
+	fmd_ctx_free(ctx);
+	report("an MLD whose LD Pool CCI lists more than asked is an MHD", before);
 }
 
 /*
@@ -25745,7 +26099,7 @@ static bool sim_reaches(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
 /* a command with no reply: what a timeout is to libcxlmi */
 static bool sim_no_reply(int rc)
 {
-	return rc == -1 && errno == ETIMEDOUT;
+	return rc == -ETIMEDOUT;
 }
 
 /* the opcodes of the CEL of the component along @ti; returns how many, -1 */
@@ -26349,7 +26703,7 @@ static void test_sim_drt_walk(void)
 	n = sim_claim(ep, &pid1, 2, 0, NULL, 0x021, NULL);
 	CHECK(sim_no_reply(n) && sim->lost == 1 && sim->sw[1].pid == 0x021 &&
 	      sim->sw[1].requests == 1,
-	      "no way back: %d (errno %d), %u lost, PID %03xh", n, errno,
+	      "no way back: %d, %u lost, PID %03xh", n,
 	      sim->lost, sim->sw[1].pid);
 	e = sim_last(sim);
 	CHECK(e && e->reach == SIM_NO_RETURN && e->sw == 1 && !e->replied,
@@ -26369,7 +26723,7 @@ static void test_sim_drt_walk(void)
 	sim_drt_set(sim, 0, 0, SIM_PID + 2, SIM_DRT_PORT, 5);
 	n = sim_serial(ep, &pid2, &serial);
 	CHECK(sim_no_reply(n) && sim->lost == 2 && !sim->sw[2].requests,
-	      "dropped by the second switch: %d (errno %d), %u lost", n, errno,
+	      "dropped by the second switch: %d, %u lost", n,
 	      sim->lost);
 	e = sim_last(sim);
 	CHECK(e && e->reach == SIM_DROPPED && e->sw == -1 && !e->replied,
@@ -30497,9 +30851,9 @@ static void test_drt_dropped(void)
 		      "mode %d: the third: %d hop(s), condition %u, %u "
 		      "failure(s)", mode, fmd_path_len(&s[2]->path),
 		      s[2]->pbr.route_cond, s[2]->pbr.reach_retry.failures);
-		/* which command, of which switch, for which entry */
+		/* which command, of which switch, for which entry: no reply */
 		CHECK(s[2]->pbr.last_error.opcode == 0x5709 &&
-		      s[2]->pbr.last_error.rc == -1 &&
+		      s[2]->pbr.last_error.rc == -ETIMEDOUT &&
 		      strstr(s[2]->pbr.last_error.msg, s[1]->base.id) &&
 		      strstr(s[2]->pbr.last_error.msg, "012h"),
 		      "mode %d: its last error: %04xh, %d, \"%s\"", mode,
@@ -41387,6 +41741,10 @@ int main(int argc, char **argv)
 	test_discovery_transient();
 	test_discovery_retry_cap();
 	test_fmapi_probe();
+	test_pbr_table_get_other_entries();
+#ifdef FMD_HAVE_MOCK_HANDLER
+	test_libcxlmi_errno_is_a_failure();
+#endif
 	test_endpoint_record_lifetime();
 	test_dcd_info_transient();
 	test_health_refresh();
@@ -41435,6 +41793,10 @@ int main(int argc, char **argv)
 	test_mock_ds_es_host();
 	test_overcount_switch();
 	test_overcount_mld();
+	test_mld_ld_allocations_cut_short();
+	test_mhd_info_cut_short();
+	test_overcount_mhd(true);
+	test_overcount_mhd(false);
 	test_mld_ld_counts();
 	test_health_mapping();
 	test_health_rollup();
@@ -41517,6 +41879,7 @@ int main(int argc, char **argv)
 	test_mhd_two_routes(true);
 	test_mhd_route_not_ready();
 	test_mhd_promoted_on_rescan();
+	test_mhd_promoted_on_overcount();
 	test_mhd_head_on_switch(0);
 	test_mhd_head_on_switch(1);
 	test_mhd_head_on_switch(2);

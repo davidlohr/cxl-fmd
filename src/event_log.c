@@ -596,10 +596,9 @@ static int wildcard_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	int err;
 
 	if (fmd_events_listen(ctx) < 0) {
-		err = errno;
+		err = errno ? errno : EIO;
 		notify_failed(ctx, ep, err);
-		errno = err;
-		return -1;
+		return -err;
 	}
 	return cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL,
 							 &pol);
@@ -613,7 +612,7 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		.handler = fmd_on_notification,
 	};
 	uint16_t cur = 0;
-	int rc, err;
+	int rc;
 
 	rc = cxlmi_notify_get_enabled(ep, &cur);
 	if (rc)
@@ -647,11 +646,9 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		cfg.flags |= CXLMI_NOTIFY_FMAPI_TYPE;
 	rc = cxlmi_notify_enable(ep, &cfg);
 	if (rc < 0) {
-		err = errno;
-		if (notify_wildcard(ctx, ep, err))
+		if (notify_wildcard(ctx, ep, -rc))
 			return wildcard_enable(ctx, ep, cfg.events);
-		notify_failed(ctx, ep, err);
-		errno = err;
+		notify_failed(ctx, ep, -rc);
 	}
 	return rc;
 }
@@ -691,7 +688,7 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 	rc = fmd_event_interrupts_enable(ctx, dev->ep, want);
 	if (rc)
 		fmd_dbg(ctx, "%s: no MCTP event notifications (%d%s%s)", dev->id,
-			rc, rc < 0 ? ": " : "", rc < 0 ? strerror(errno) : "");
+			rc, rc < 0 ? ": " : "", rc < 0 ? strerror(-rc) : "");
 	else
 		fmd_dbg(ctx, "%s: MCTP event notifications for logs %#x", dev->id,
 			want);

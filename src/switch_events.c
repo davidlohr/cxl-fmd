@@ -297,5 +297,5 @@ void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (rc)
 		fmd_dbg(ctx, "%s: no MCTP event notifications (%d%s%s)",
 			sw->base.id, rc, rc < 0 ? ": " : "",
-			rc < 0 ? strerror(errno) : "");
+			rc < 0 ? strerror(-rc) : "");
 }

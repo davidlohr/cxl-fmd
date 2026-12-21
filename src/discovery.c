@@ -34,25 +34,24 @@
 #include "mock.h"  /* For FMD_CMD_* definitions */
 
 /*
- * A return code of a CCI command: see enum fmd_probe. libcxlmi returns -1
- * with errno set when the command did not reach the device or its
- * response did not come back (a timeout, a route that is down): that says
- * nothing of the device, and it is tried again, unless errno says the
- * transport will never carry the command: a kernel mailbox that will not
- * pass it (EPERM, ENOTTY, EOPNOTSUPP, ENOSYS) passes it no better later,
- * and the device is taken not to have it. A response that came back and
- * that libcxlmi will not use (a list longer than was asked for) is -1 with
- * errno left as it was: the caller clears errno before the command, and
- * -1 with errno 0 is the device's own answer, taken as absence, as an
- * answer that cannot be read was before. These readings are cxl-fmd's.
+ * A return code of a CCI command: see enum fmd_probe. libcxlmi returns a
+ * negative errno when the command did not reach the device or its
+ * response did not come back (a timeout, a route that is down), or when
+ * the response is malformed (-EPROTO): that says nothing of the device,
+ * and it is tried again, unless it says the transport will never carry
+ * the command: a kernel mailbox that will not pass it (-EPERM, -ENOTTY,
+ * -EOPNOTSUPP, -ENOSYS) passes it no better later, and the device is
+ * taken not to have it. A response that lists more entries than were
+ * asked for (-EOVERFLOW) is read here as one of the moment too; a caller
+ * that can do without the list tells it apart first, with
+ * fmd_list_overrun(). These readings are cxl-fmd's.
  */
 enum fmd_probe fmd_probe_result(int rc)
 {
 	if (rc == 0)
 		return FMD_PROBE_OK;
 	if (rc < 0) {
-		switch (errno) {
-		case 0:
+		switch (-rc) {
 		case EPERM:
 		case ENOTTY:
 		case EOPNOTSUPP:
@@ -65,6 +64,16 @@ enum fmd_probe fmd_probe_result(int rc)
 	if (rc == CXLMI_RET_UNSUPPORTED || rc == CXLMI_RET_MBUNSUPPORTED)
 		return FMD_PROBE_ABSENT;
 	return FMD_PROBE_TRANSIENT;
+}
+
+bool fmd_list_overrun(struct fmd_ctx *ctx, const char *id, uint16_t opcode,
+		      const char *name, const char *what, int rc)
+{
+	if (rc != -EOVERFLOW)
+		return false;
+	fmd_warn(ctx, "%s: %s (%04xh) listed more %s than were asked for: "
+		 "they are not known", id, name, opcode, what);
+	return true;
 }
 
 bool fmd_retry_due(struct fmd_retry *r)
@@ -366,7 +375,6 @@ static int discover_sld(struct fmd_ctx *ctx, struct fmd_sld *sld)
 	}
 
 	/* Memdev Identify (4000h) - no tunneling for SLD */
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_memdev_identify(ep, CXLMI_NO_TUNNEL, &sld->memdev);
 	if (rc && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 		fmd_warn(ctx, "%s: memdev identify failed for now (%d): "
@@ -558,7 +566,6 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	}
 
 	/* Get LD Info (5400h) */
-	errno = 0;	/* see fmd_probe_result() */
 	rc = cxlmi_cmd_fmapi_get_ld_info(ep, ti, &ld_info);
 	if (rc && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 		fmd_warn(ctx, "%s: get ld info failed for now (%d): discovered "
@@ -622,8 +629,11 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 		alloc_req.ld_allocation_list_limit = want;
 		memset(alloc_rsp, 0, rsp_size);
 
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_fmapi_get_ld_allocations(ep, ti, &alloc_req, alloc_rsp);
+		/* a device that does that does it again: LD sizes unknown */
+		if (fmd_list_overrun(ctx, mld->base.id, 0x5401,
+				     "Get LD Allocations", "LD allocations", rc))
+			break;
 		if (rc) {
 			transient = fmd_probe_result(rc) == FMD_PROBE_TRANSIENT;
 			fmd_warn(ctx, "%s: get ld allocations failed: %d%s",
@@ -887,6 +897,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	int per_head[FMD_MAX_HEADS] = { 0 };	/* LDs the map gives each head */
 	int nhead_ports = 0, mapped = 0;
 	unsigned int asked;
+	bool overrun;
 	int rc;
 	int i;
 
@@ -912,10 +923,16 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 		return -1;
 	}
 
-	/* its heads and LDs: without them for the moment it is not added */
-	errno = 0;	/* see fmd_probe_result() */
+	/*
+	 * its heads and LDs: without them for the moment it is not added. A
+	 * response that lists more of the LD Map than was asked for still
+	 * says how many there are (libcxlmi keeps Number of LDs and Number
+	 * of Heads): the map is not known, where each LD is either.
+	 */
 	rc = cxlmi_cmd_fmapi_get_multiheaded_info(ep, CXLMI_NO_TUNNEL, &mh_req, mh_rsp);
-	if (rc && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
+	overrun = fmd_list_overrun(ctx, mhd->base.id, 0x5500,
+				   "Get Multi-Headed Info", "LD Map entries", rc);
+	if (rc && !overrun && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 		fmd_warn(ctx, "%s: get multiheaded info failed for now (%d): "
 			 "discovered later", mhd->base.id, rc);
 		free(mh_rsp);
@@ -937,7 +954,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 		free(mh_rsp);
 		return -1;
 	}
-	if (rc) {
+	if (rc && !overrun) {
 		fmd_warn(ctx, "%s: get multiheaded info failed: %d", mhd->base.id, rc);
 		free(mh_rsp);
 		return 1;
@@ -970,7 +987,8 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	mhd->max_lds = mh_rsp->num_lds;
 
 	/* the whole map, kept LDs or not: what each head presents needs it */
-	mhd->ld_map_complete = read_ld_map(ctx, mhd, ep, mh_rsp, mh_rsp_size,
+	mhd->ld_map_complete = !overrun &&
+			       read_ld_map(ctx, mhd, ep, mh_rsp, mh_rsp_size,
 					   asked, ld_map, &mapped);
 
 	fmd_info(ctx, "%s: MHD with %d heads, %d LDs in pool",
@@ -1358,7 +1376,6 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 		 * gives the serial number that names the device, the same
 		 * however it is reached. Without one it is named by its port.
 		 */
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_identify(port->base.ep,
 					fmd_path_tunnel(&path, &tbuf), &identify);
 		if (rc && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
@@ -2056,6 +2073,9 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			/* the ports read so far are still ports of the switch */
 			if (done)
 				rc = 0;
+			/* libcxlmi's -EAGAIN is not discovery's "try again" */
+			else if (rc < 0)
+				rc = -EIO;
 			break;
 		}
 		FMD_CCI_LIST_CLAMP(port_rsp->num_ports, want);
@@ -2162,7 +2182,8 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		if (rc) {
 			fmd_warn(ctx, "%s: FM-API switch identify failed: %d",
 				 sw->base.id, rc);
-			return rc;
+			/* libcxlmi's -EAGAIN is not discovery's "try again" */
+			return rc < 0 ? -EIO : rc;
 		}
 	}
 
@@ -2385,6 +2406,7 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 	} mh = { 0 };
 	struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = { 0 };
 	enum fmd_cci_role role = FMD_CCI_UNKNOWN;
+	bool overrun;
 	int rc;
 
 	/*
@@ -2422,14 +2444,16 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 		return 1;
 	}
 
-	errno = 0;	/* see fmd_probe_result() */
+	/* Number of Heads is kept when the LD Map is longer than asked */
 	rc = cxlmi_cmd_fmapi_get_multiheaded_info(ep, CXLMI_NO_TUNNEL, &mh_req, &mh.rsp);
-	if (fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
+	overrun = fmd_list_overrun(ctx, known->id, 0x5500,
+				   "Get Multi-Headed Info", "LD Map entries", rc);
+	if (!overrun && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 		fmd_warn(ctx, "%s: get multiheaded info on another endpoint failed "
 			 "for now (%d): asked again later", known->id, rc);
 		return -EAGAIN;
 	}
-	if (rc == 0 && mh.rsp.num_heads > 1)
+	if ((rc == 0 || overrun) && mh.rsp.num_heads > 1)
 		role = FMD_CCI_POOL;
 
 	if (known->type != FMD_COMPONENT_MHD) {
@@ -2472,7 +2496,6 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 	}
 
 	if (role != FMD_CCI_POOL) {
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_fmapi_get_ld_info(ep, CXLMI_NO_TUNNEL, &ld_info);
 		if (fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 			fmd_warn(ctx, "%s: get ld info on another endpoint failed "
@@ -2730,6 +2753,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 				     FMD_CCI_LIST_MAX];
 		} mh = { 0 };
 		struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = {0};
+		bool overrun;
 
 		msg_limit = endpoint_msg_limit(ep, &identify, from_sysfs);
 
@@ -2741,23 +2765,27 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		 */
 		mh_req.start_ld_id = 0;
 		mh_req.ld_map_list_limit = 1;
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_fmapi_get_multiheaded_info(ep, CXLMI_NO_TUNNEL,
 							  &mh_req, &mh.rsp);
+		overrun = fmd_list_overrun(ctx, dev_id, 0x5500,
+					   "Get Multi-Headed Info",
+					   "LD Map entries", rc);
 
 		/*
 		 * What kind of device it is is decided only on what it says:
 		 * a command it answers, or one it does not support. One that
 		 * fails otherwise says nothing of it, and the device is
-		 * discovered again later (see enum fmd_probe).
+		 * discovered again later (see enum fmd_probe). One that
+		 * lists more of the LD Map than was asked for still says how
+		 * many heads it has, which is what is asked here.
 		 */
-		if (fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
+		if (!overrun && fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 			fmd_warn(ctx, "%s: get multiheaded info failed for now "
 				 "(%d): discovered later", dev_id, rc);
 			return -EAGAIN;
 		}
 
-		if (rc == 0 && mh.rsp.num_heads > 1) {
+		if ((rc == 0 || overrun) && mh.rsp.num_heads > 1) {
 			/* Multi-Headed Device */
 			rc = discover_new_mhd(ctx, dev_id, ep, &identify,
 					      msg_limit, NULL);
@@ -2769,7 +2797,6 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		 * prohibited for an SLD (Table 8-397, MM and MMS): a device
 		 * that answers it is an MLD, however many LDs it supports.
 		 */
-		errno = 0;	/* see fmd_probe_result() */
 		rc = cxlmi_cmd_fmapi_get_ld_info(ep, CXLMI_NO_TUNNEL, &ld_info);
 		if (fmd_probe_result(rc) == FMD_PROBE_TRANSIENT) {
 			fmd_warn(ctx, "%s: get ld info failed for now (%d): "
@@ -3083,7 +3110,8 @@ static void scan_endpoints(struct fmd_ctx *ctx)
 		fmd_dbg(ctx, "Scanning MCTP for CXL devices...");
 		rc = cxlmi_scan_mctp(ctx->cxlmi);
 		if (rc < 0) {
-			fmd_warn(ctx, "MCTP scan failed (is mctpd running?)");
+			fmd_warn(ctx, "MCTP scan failed (is mctpd running?): "
+				 "%s", strerror(-rc));
 		} else {
 			fmd_dbg(ctx, "MCTP scan found %d endpoint(s)", rc);
 		}
@@ -3151,13 +3179,12 @@ static bool probe_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	struct fmd_retry *retry;
 	int rc;
 
-	errno = 0;
 	rc = cxlmi_endpoint_probe(ep);
 	if (rc == 0)
 		return true;
 	if (rc < 0)
 		fmd_warn(ctx, "an endpoint with FM-API off could not be probed: "
-			 "%s", strerror(errno));
+			 "%s", strerror(-rc));
 	else
 		fmd_warn(ctx, "an endpoint with FM-API off could not be probed: "
 			 "Identify returned %d", rc);
@@ -4488,6 +4515,8 @@ uint64_t fmd_get_device_timestamp(struct fmd_component *comp)
  */
 int fmd_set_device_timestamp(struct fmd_component *comp, uint64_t timestamp_ns)
 {
+	int rc;
+
 	if (!comp || !comp->fabric)
 		return -1;
 
@@ -4503,7 +4532,9 @@ int fmd_set_device_timestamp(struct fmd_component *comp, uint64_t timestamp_ns)
 		    !timestamp_tunnel(comp, &tbuf, &ti))
 			return -EOPNOTSUPP;
 
-		return cxlmi_cmd_set_timestamp(comp->ep, ti, &req);
+		rc = cxlmi_cmd_set_timestamp(comp->ep, ti, &req);
+		/* libcxlmi's -EOPNOTSUPP is not "nothing to send it to" */
+		return rc < 0 ? -EIO : rc;
 	}
 
 	/* Mock mode: accept silently (no persistence needed) */
@@ -4913,9 +4944,9 @@ int fmd_ld_alloc_set(struct fmd_ctx *ctx, struct fmd_component *dev,
 	/*
 	 * Neither a response that says what the LD has nor a refusal: an
 	 * error that does not say nothing was done, a response that could
-	 * not be read (libcxlmi returns -1 for one, as for a message that
-	 * was not sent or not answered), or a Success for another LD. What
-	 * the LD has is read back (cxl-fmd's choice).
+	 * not be read (libcxlmi returns a negative errno for one, as for a
+	 * message that was not sent or not answered), or a Success for
+	 * another LD. What the LD has is read back (cxl-fmd's choice).
 	 */
 	fmd_warn(ctx, "%s: set LD %u allocation: outcome not known (%d): read back",
 		 dev->id, ld->ld_id, rc);
