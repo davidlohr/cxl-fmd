@@ -200,10 +200,6 @@ void fmd_ctx_free(struct fmd_ctx *ctx)
 	fmd_tasks_free(ctx);
 	fmd_journal_close(ctx);
 	fmd_pbr_cleanup(ctx);
-	free(ctx->ioctl_eps);
-	for (int i = 0; i < ctx->nioctl_nodes; i++)
-		free(ctx->ioctl_nodes[i].sysfs_dir);
-	free(ctx->ioctl_nodes);
 
 	fmd_binding_state_free(ctx);
 

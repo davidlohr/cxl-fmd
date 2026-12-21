@@ -152,7 +152,12 @@ when the test says so with `fmd_endpoint_attach_ioctl()`, before
 `fmd_discover()`, naming the node and its sysfs directory: the scan of
 `/dev/cxl` (`scan_ioctl_nodes()`, which has `/dev/cxl` written in) is not
 run, and sysfs is a directory the test makes (`sysfs_tree_new()`), with
-the files the kernel has for a memory device and its PCI function.
+the files the kernel has for a memory device and its PCI function. The
+endpoint is a libcxlmi mock, which has no name under `/dev/cxl`
+(`cxlmi_endpoint_get_devname()` gives none): the scan's check that a node
+is open already is not covered. `mark_ioctl()` does the same for an
+endpoint that is discovered already, as `mailbox0`, a name that is not a
+memory device's.
 The scan looks for `/sys/dev/char`; the tests call
 `fmd_sysfs_char_dir()` with a root of their own instead. A memory
 device's tests queue an Identify and a Get Response Message Limit that

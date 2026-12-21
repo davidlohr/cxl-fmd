@@ -2834,34 +2834,11 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	return rc;
 }
 
-/* Whether @ep is one of the @n endpoints of @eps */
-static bool endpoint_in(struct cxlmi_endpoint *const *eps, int n,
-			const struct cxlmi_endpoint *ep)
-{
-	for (int i = 0; i < n; i++) {
-		if (eps[i] == ep)
-			return true;
-	}
-	return false;
-}
-
-/* @ep added at the end of the *@n endpoints of *@eps: 0, or -1 if no memory */
-static int endpoint_append(struct cxlmi_endpoint ***eps, int *n,
-			   struct cxlmi_endpoint *ep)
-{
-	struct cxlmi_endpoint **tmp = realloc(*eps, (*n + 1) * sizeof(*tmp));
-
-	if (!tmp)
-		return -1;
-	*eps = tmp;
-	tmp[(*n)++] = ep;
-	return 0;
-}
-
 /*
  * What cxl-fmd keeps of an endpoint libcxlmi has open, hung off it with
- * cxlmi_endpoint_set_userdata(): made when discovery first sees the
- * endpoint (endpoint_record()), and freed before the endpoint is closed
+ * cxlmi_endpoint_set_userdata(): made when cxl-fmd first sees the
+ * endpoint (endpoint_record()), as the scan of /dev/cxl opens it or as
+ * discovery first meets it, and freed before the endpoint is closed
  * (fmd_endpoint_close()) or at shutdown (fmd_endpoints_free()), as
  * libcxlmi drops it with the endpoint without freeing it. An endpoint
  * opened later at the address of one that was closed is new to cxl-fmd.
@@ -2870,6 +2847,16 @@ struct fmd_endpoint {
 	bool known;		/* discovered, or found to be a known device */
 	bool retrying;		/* not discovered for the moment: retry */
 	struct fmd_retry retry;	/* when it is asked again */
+	/*
+	 * Opened through the kernel's mailbox (/dev/cxl), whose event logs
+	 * are not the FM's (fmd_endpoint_owns_events()); and what it is,
+	 * read in sysfs once, when it was opened (fmd_sysfs_identify()):
+	 * what a node is does not change while it is open, and sysfs may
+	 * have gone by the time it is discovered (unbound).
+	 */
+	bool ioctl;
+	enum fmd_sysfs_kind kind;
+	struct cxlmi_cmd_identify_rsp identify;	/* FMD_SYSFS_TYPE3 */
 };
 
 /* What cxl-fmd keeps of @ep, made if @make; NULL if none (or no memory) */
@@ -2915,14 +2902,6 @@ void fmd_endpoints_free(struct fmd_ctx *ctx)
 		endpoint_record_free(ctx, ep);
 }
 
-/* The endpoints that have been discovered, or found to be a known device */
-static bool endpoint_known(struct cxlmi_endpoint *ep)
-{
-	struct fmd_endpoint *e = endpoint_record(ep, false);
-
-	return e && e->known;
-}
-
 static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
 	struct fmd_endpoint *e = endpoint_record(ep, false);
@@ -2933,57 +2912,35 @@ static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	}
 }
 
+/* Whether @ep was opened through the kernel's mailbox */
+static bool endpoint_is_ioctl(struct cxlmi_endpoint *ep)
+{
+	struct fmd_endpoint *e = endpoint_record(ep, false);
+
+	return e && e->ioctl;
+}
+
 int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			      const char *name, const char *sysfs_dir)
 {
-	struct fmd_ioctl_node *tmp = realloc(ctx->ioctl_nodes,
-			(ctx->nioctl_nodes + 1) * sizeof(*tmp));
-	struct fmd_ioctl_node *n;
+	struct fmd_endpoint *e = endpoint_record(ep, true);
 
-	if (!tmp)
+	if (!e)
 		return -1;
-	ctx->ioctl_nodes = tmp;
-	n = &tmp[ctx->nioctl_nodes];
-	*n = (struct fmd_ioctl_node){ .ep = ep };
-	(void)snprintf(n->name, sizeof(n->name), "%s", name);
-	if (sysfs_dir) {
-		n->sysfs_dir = strdup(sysfs_dir);
-		if (!n->sysfs_dir)
-			return -1;
-	}
-	/*
-	 * Read once: what a node is does not change while it is open, and
-	 * sysfs may have gone by the time it is asked again (unbound).
-	 */
-	n->kind = fmd_sysfs_identify(n, &n->identify);
-	/*
-	 * A node not in ioctl_eps would have its event logs taken for the
-	 * FM's (fmd_endpoint_owns_events()): recorded in both, or neither
-	 */
-	if (endpoint_append(&ctx->ioctl_eps, &ctx->nioctl_eps, ep)) {
-		free(n->sysfs_dir);
-		return -1;
-	}
-	ctx->nioctl_nodes++;
+	e->ioctl = true;
+	e->kind = fmd_sysfs_identify(name, sysfs_dir, &e->identify);
+	if (e->kind == FMD_SYSFS_SKIP)
+		fmd_warn(ctx, "/dev/cxl/%s is not a CXL Type 3 memory device, "
+			 "nor of class 0C0B00h: not discovered", name);
 	return 0;
-}
-
-/* The /dev/cxl node @ep was opened from; NULL if it was not */
-static const struct fmd_ioctl_node *ioctl_node(struct fmd_ctx *ctx,
-					       struct cxlmi_endpoint *ep)
-{
-	for (int i = 0; i < ctx->nioctl_nodes; i++) {
-		if (ctx->ioctl_nodes[i].ep == ep)
-			return &ctx->ioctl_nodes[i];
-	}
-	return NULL;
 }
 
 bool fmd_endpoint_owns_events(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
+	(void)ctx;
 	if (!ep)
 		return false;
-	return !endpoint_in(ctx->ioctl_eps, ctx->nioctl_eps, ep);
+	return !endpoint_is_ioctl(ep);
 }
 
 bool fmd_mctp_restricted(uint16_t opcode)
@@ -3040,14 +2997,18 @@ bool fmd_mctp_restricted_allowed(struct fmd_ctx *ctx,
 	if (!dev || dev->type != FMD_COMPONENT_SLD || !dev->ep ||
 	    fmd_sld_behind_switch(dev) || fmd_is_mock(ctx))
 		return false;
-	return endpoint_in(ctx->ioctl_eps, ctx->nioctl_eps, dev->ep);
+	return endpoint_is_ioctl(dev->ep);
 }
 
 /* Whether /dev/cxl/@name has been opened */
 static bool ioctl_node_open(struct fmd_ctx *ctx, const char *name)
 {
-	for (int i = 0; i < ctx->nioctl_nodes; i++) {
-		if (!strcmp(ctx->ioctl_nodes[i].name, name))
+	struct cxlmi_endpoint *ep;
+
+	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
+		const char *devname = cxlmi_endpoint_get_devname(ep);
+
+		if (devname && !strcmp(devname, name))
 			return true;
 	}
 	return false;
@@ -3295,33 +3256,31 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 
 	nfound = 0;
 	cxlmi_for_each_endpoint(ctx->cxlmi, ep) {
-		const struct fmd_ioctl_node *n;
+		struct fmd_endpoint *e;
 		enum fmd_sysfs_kind kind;
 		struct fmd_retry *retry;
 
-		/* the first time discovery sees it: kept from now on */
-		if (!endpoint_record(ep, true)) {
+		/* the first time cxl-fmd sees it, if not opened by it: kept */
+		e = endpoint_record(ep, true);
+		if (!e) {
 			fmd_err(ctx, "out of memory: an endpoint is not "
 				"discovered before the next re-scan");
 			continue;
 		}
-		if (endpoint_known(ep))
+		if (e->known)
 			continue;
 		retry = endpoint_retry(ctx, ep, false);
 		if (retry && !fmd_retry_due(retry))
 			continue;
-		n = ioctl_node(ctx, ep);
-		kind = n ? n->kind : FMD_SYSFS_IDENTIFY;
+		kind = e->ioctl ? e->kind : FMD_SYSFS_IDENTIFY;
 		if (kind == FMD_SYSFS_SKIP) {
-			fmd_warn(ctx, "/dev/cxl/%s is not a CXL Type 3 memory "
-				 "device, nor of class 0C0B00h: not discovered",
-				 n->name);
+			/* said when it was opened (fmd_endpoint_attach_ioctl()) */
 			endpoint_mark_known(ctx, ep);
 			continue;
 		}
 		found[nfound].ep = ep;
 		if (kind == FMD_SYSFS_TYPE3) {
-			found[nfound].identify = n->identify;
+			found[nfound].identify = e->identify;
 			found[nfound].rc = 0;
 			found[nfound].from_sysfs = true;
 		} else {

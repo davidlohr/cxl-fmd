@@ -2354,33 +2354,16 @@ struct fmd_ctx {
 	/*
 	 * What cxl-fmd keeps of each endpoint is hung off it, with
 	 * cxlmi_endpoint_set_userdata() (struct fmd_endpoint, in
-	 * src/discovery.c). How many endpoints have been discovered, or
-	 * found to be a known device, which numbers the next; and how many
-	 * answered Identify but could not be discovered for the moment, and
-	 * are asked again.
+	 * src/discovery.c): whether it is known or to be retried, and
+	 * whether it was opened through the kernel's mailbox (/dev/cxl),
+	 * whose event logs are not the FM's (fmd_endpoint_owns_events()),
+	 * with what its device in sysfs says it is (fmd_sysfs_identify()).
+	 * How many endpoints have been discovered, or found to be a known
+	 * device, which numbers the next; and how many answered Identify but
+	 * could not be discovered for the moment, and are asked again.
 	 */
 	int nknown_eps;
 	int nretry_eps;
-
-	/*
-	 * Endpoints opened through the kernel's mailbox (/dev/cxl). Their
-	 * event logs are not the FM's: see fmd_endpoint_owns_events().
-	 */
-	struct cxlmi_endpoint **ioctl_eps;
-	int nioctl_eps;
-	/*
-	 * The /dev/cxl node each of them was opened from, and its device in
-	 * sysfs, where what Identify would say of a memory device is read
-	 * (see fmd_sysfs_identify()), once, when it is opened
-	 */
-	struct fmd_ioctl_node {
-		struct cxlmi_endpoint *ep;
-		char name[NAME_MAX + 1];	/* under /dev/cxl */
-		char *sysfs_dir;		/* NULL if not found */
-		enum fmd_sysfs_kind kind;
-		struct cxlmi_cmd_identify_rsp identify;	/* FMD_SYSFS_TYPE3 */
-	} *ioctl_nodes;
-	int nioctl_nodes;
 	/*
 	 * Serializes DCD state changes (refresh, event drain, add/release)
 	 * across the event loop and the Redfish threads. The topology rwlock
@@ -4849,9 +4832,10 @@ bool fmd_mctp_restricted(uint16_t opcode);
  * one of its LDs, or a Multi-Headed device). Always for a command note 4
  * does not cover, and for any when the operator started cxl-fmd with
  * --allow-mctp-restricted. Otherwise only to an SLD attached directly
- * through the kernel's mailbox (ctx->ioctl_eps), which is not MCTP: the
- * FM cannot tell whether the device's mailboxes are operational, and
- * cxl-fmd takes every other route as MCTP (see the definition).
+ * through the kernel's mailbox (fmd_endpoint_attach_ioctl()), which is
+ * not MCTP: the FM cannot tell whether the device's mailboxes are
+ * operational, and cxl-fmd takes every other route as MCTP (see the
+ * definition).
  */
 bool fmd_mctp_restricted_allowed(struct fmd_ctx *ctx,
 				 const struct fmd_component *dev,
@@ -4897,18 +4881,20 @@ bool fmd_endpoint_owns_events(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);
 /*
  * Record @ep as opened through the kernel's mailbox, from /dev/cxl/@name,
  * a character device whose device is at @sysfs_dir in sysfs (NULL if not
- * found; copied), and what it is, read from there
- * (fmd_sysfs_identify()). Returns 0, or -1 if out of memory, with nothing
- * recorded.
+ * found), and what it is, read from there (fmd_sysfs_identify()), with
+ * what cxl-fmd keeps of @ep; one that is not discovered is said to be so.
+ * Neither @name nor @sysfs_dir is kept. Returns 0, or -1 if out of memory,
+ * with nothing recorded.
  */
 int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			      const char *name, const char *sysfs_dir);
 
 /*
- * What @n is, and for FMD_SYSFS_TYPE3, what Identify would say of it in
+ * What /dev/cxl/@name, whose device is at @sysfs_dir in sysfs (NULL if not
+ * found), is, and for FMD_SYSFS_TYPE3, what Identify would say of it in
  * @id. Sends no command.
  */
-enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
+enum fmd_sysfs_kind fmd_sysfs_identify(const char *name, const char *sysfs_dir,
 				       struct cxlmi_cmd_identify_rsp *id);
 
 /*

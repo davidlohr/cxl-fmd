@@ -2204,18 +2204,17 @@ static uint64_t security_cmds(void)
 	return cmds;
 }
 
-/* Put @ep among the endpoints opened through the kernel's mailbox */
+/*
+ * Put @ep among the endpoints opened through the kernel's mailbox: a node
+ * with no sysfs, not named as a memory device, is sent Identify as an
+ * endpoint that is not the kernel's is
+ */
 static void mark_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
-	struct cxlmi_endpoint **eps = realloc(ctx->ioctl_eps,
-			(ctx->nioctl_eps + 1) * sizeof(*eps));
-
-	if (!eps) {
+	if (fmd_endpoint_attach_ioctl(ctx, ep, "mailbox0", NULL)) {
 		printf("FAIL  out of memory\n");
 		exit(1);
 	}
-	ctx->ioctl_eps = eps;
-	ctx->ioctl_eps[ctx->nioctl_eps++] = ep;
 }
 
 /* The Memory actions served for @mem of @id: how many */
@@ -7149,9 +7148,7 @@ static void test_dc_retry_on_tick(void)
 		goto out;
 
 	/* as if the scan of /dev/cxl had opened it: the log is the host's */
-	ctx->ioctl_eps = calloc(1, sizeof(*ctx->ioctl_eps));
-	if (ctx->ioctl_eps)
-		ctx->ioctl_eps[ctx->nioctl_eps++] = ep;
+	mark_ioctl(ctx, ep);
 
 	/* host 1 is read and fails, as after an accepted command */
 	answer_rc(ep, 0x5601, CXLMI_RET_INTERNAL);
@@ -10393,9 +10390,7 @@ static void test_mailbox_events_are_the_hosts(void)
 	fmd_discover(ctx);
 
 	/* as if the scan of /dev/cxl had opened it */
-	ctx->ioctl_eps = calloc(1, sizeof(*ctx->ioctl_eps));
-	if (ctx->ioctl_eps)
-		ctx->ioctl_eps[ctx->nioctl_eps++] = ep;
+	mark_ioctl(ctx, ep);
 	CHECK(!fmd_endpoint_owns_events(ctx, ep), "a mailbox endpoint owns its events");
 
 	/* nor are its notifications asked for: they are the host's too */
@@ -20090,6 +20085,35 @@ static void ioctl_node_at(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	}
 }
 
+/* ioctl_node_at(), with what it logs at info level and above in @buf */
+static void ioctl_node_logged(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			      const char *name, const char *dir, char *buf,
+			      size_t len)
+{
+	enum fmd_log_level level = ctx->log_level;
+	FILE *tmp = tmpfile();
+	int saved;
+	size_t n;
+
+	if (!tmp) {
+		printf("FAIL  cannot make a temporary file\n");
+		exit(1);
+	}
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	dup2(fileno(tmp), STDERR_FILENO);
+	ctx->log_level = FMD_LOG_INFO;
+	ioctl_node_at(ctx, ep, name, dir);
+	ctx->log_level = level;
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+	rewind(tmp);
+	n = fread(buf, 1, len - 1, tmp);
+	buf[n] = '\0';
+	fclose(tmp);
+}
+
 /*
  * What would tell that Identify (0001h) or Get Response Message Limit
  * (0003h) was sent to @ep: a switch of serial 0x1111, and a limit of 2^8.
@@ -20306,14 +20330,21 @@ static void test_ioctl_memdev_not_type3(void)
 		struct cxlmi_endpoint *ep = new_device(ctx);
 		struct sysfs_tree t;
 		unsigned int sent;
+		char log[8192];
 
 		sysfs_tree_new(&t);
 		sysfs_memdev(&t, classes[i], NULL, NULL);
-		ioctl_node_at(ctx, ep, "mem0", t.mem);
+		ioctl_node_logged(ctx, ep, "mem0", t.mem, log, sizeof(log));
+		CHECK(occurrences(log, "/dev/cxl/mem0 is not a CXL Type 3 "
+				  "memory device") == 1,
+		      "class %s: not said when it is opened:\n%s",
+		      classes[i] ? classes[i] : "(none)", log);
 		answer_poisoned(ep);
 		answer_memdev_identify(ep, 64, 64, 0);
 
-		fmd_discover(ctx);
+		discover_logged(ctx, log, sizeof(log));
+		CHECK(!occurrences(log, "is not a CXL Type 3"),
+		      "said again at discovery:\n%s", log);
 		sent = commands_sent(ep);
 		CHECK(sent == 0, "class %s: %u commands sent",
 		      classes[i] ? classes[i] : "(none)", sent);
@@ -20555,6 +20586,65 @@ static void test_ioctl_ld_and_mctp_mld(void)
 	fmd_ctx_free(ctx);
 	sysfs_tree_free(&t);
 	report("LD through the kernel of an MLD on MCTP", before);
+}
+
+/*
+ * What is read of a /dev/cxl node when it is opened is kept with what
+ * cxl-fmd keeps of its endpoint, from then on: before discovery, through
+ * a re-scan, and freed with it when it is closed, or at shutdown,
+ * discovered or not (under ASan, what is not freed is a leak).
+ */
+static void test_ioctl_record_lifetime(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *mem = new_device(ctx);
+	struct cxlmi_endpoint *gone = new_device(ctx);
+	struct cxlmi_endpoint *sw_ep = new_switch(ctx, 0x5007);
+	struct cxlmi_endpoint *next;
+	struct sysfs_tree t;
+	int before = failures, added;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0xdeadbeef\n", "2048\n");
+	ioctl_node_at(ctx, mem, "mem0", t.mem);
+	answer_poisoned(mem);
+	answer_memdev_identify(mem, 64, 64, 0);
+	ioctl_node_at(ctx, gone, "mem1", NULL);
+	CHECK(cxlmi_endpoint_get_userdata(mem) && cxlmi_endpoint_get_userdata(gone),
+	      "nothing kept of an endpoint opened through the kernel");
+	CHECK(!fmd_endpoint_owns_events(ctx, mem) &&
+	      !fmd_endpoint_owns_events(ctx, gone) &&
+	      fmd_endpoint_owns_events(ctx, sw_ep),
+	      "the event logs of a kernel's mailbox are taken for the FM's");
+
+	/* closed before discovery, and what was read of it with it */
+	fmd_endpoint_close(ctx, gone);
+	next = new_device(ctx);
+	CHECK(fmd_endpoint_owns_events(ctx, next) &&
+	      !cxlmi_endpoint_get_userdata(next),
+	      "an endpoint opened after the close is taken for the kernel's");
+
+	/* the sysfs read when it was opened, gone by the time it is discovered */
+	sysfs_tree_free(&t);
+	answer_identify(next, 0xf0c0, 0x03);
+	answer_rc(next, 0x5400, CXLMI_RET_UNSUPPORTED);
+	answer_memdev_identify(next, 64, 64, 0);
+	fmd_discover(ctx);
+	device_id(id, sizeof(id), 0xdeadbeef);
+	CHECK(fmd_topology_find_sld(&ctx->topology, id), "no SLD %s", id);
+	CHECK(!fmd_endpoint_owns_events(ctx, mem) &&
+	      fmd_endpoint_owns_events(ctx, next),
+	      "after discovery: whose event logs are whose");
+	added = fmd_rescan(ctx);
+	CHECK(added == 0 && !fmd_endpoint_owns_events(ctx, mem),
+	      "after a re-scan: %d added", added);
+
+	/* and one opened through the kernel that discovery has not seen */
+	ioctl_node_at(ctx, new_device(ctx), "mem2", NULL);
+	fmd_ctx_free(ctx);
+	report("what is read of a /dev/cxl node is kept as long as it is open",
+	       before);
 }
 
 /* A number as sysfs prints it, and what is not one */
@@ -41307,6 +41397,7 @@ int main(int argc, char **argv)
 	test_ioctl_no_sysfs();
 	test_ioctl_memdev_and_mctp();
 	test_ioctl_ld_and_mctp_mld();
+	test_ioctl_record_lifetime();
 	test_sysfs_parse();
 	test_sysfs_char_dir();
 

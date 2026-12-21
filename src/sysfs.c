@@ -138,7 +138,7 @@ static uint8_t payload_max_n(const char *dir)
 	return n;
 }
 
-enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
+enum fmd_sysfs_kind fmd_sysfs_identify(const char *name, const char *sysfs_dir,
 				       struct cxlmi_cmd_identify_rsp *id)
 {
 	char pci[PATH_MAX];
@@ -156,8 +156,8 @@ enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
 	 * gives a memory device is all there is to go on. Nothing else
 	 * is known of it, the serial number least of all.
 	 */
-	if (!n->sysfs_dir)
-		return memdev_name(n->name) ? FMD_SYSFS_TYPE3 : FMD_SYSFS_IDENTIFY;
+	if (!sysfs_dir)
+		return memdev_name(name) ? FMD_SYSFS_TYPE3 : FMD_SYSFS_IDENTIFY;
 
 	/*
 	 * A memory device is a child of its PCI function, of class 050210h
@@ -171,12 +171,12 @@ enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
 	 * Anything else, such as a Type 2 device's memory device, cxl-fmd
 	 * does not discover.
 	 */
-	if (snprintf(pci, sizeof(pci), "%s/..", n->sysfs_dir) >= (int)sizeof(pci))
+	if (snprintf(pci, sizeof(pci), "%s/..", sysfs_dir) >= (int)sizeof(pci))
 		return FMD_SYSFS_SKIP;
 	has_class = sysfs_read_u64(pci, "class", &class) == 0;
 	if (has_class && class == 0x0c0b00)
 		return FMD_SYSFS_IDENTIFY;
-	has_serial = sysfs_read_u64(n->sysfs_dir, "serial", &serial) == 0;
+	has_serial = sysfs_read_u64(sysfs_dir, "serial", &serial) == 0;
 	if (!(has_class && class == 0x050210) && !has_serial)
 		return FMD_SYSFS_SKIP;
 
@@ -191,7 +191,7 @@ enum fmd_sysfs_kind fmd_sysfs_identify(const struct fmd_ioctl_node *n,
 		id->subsys_vendor_id = v;
 	if (sysfs_read_u64(pci, "subsystem_device", &v) == 0)
 		id->subsys_id = v;
-	id->max_msg_size = payload_max_n(n->sysfs_dir);
+	id->max_msg_size = payload_max_n(sysfs_dir);
 
 	return FMD_SYSFS_TYPE3;
 }
