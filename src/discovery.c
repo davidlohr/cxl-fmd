@@ -2858,15 +2858,79 @@ static int endpoint_append(struct cxlmi_endpoint ***eps, int *n,
 	return 0;
 }
 
-/* The endpoints that have been discovered, or found to be a known device */
-static bool endpoint_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+/*
+ * What cxl-fmd keeps of an endpoint libcxlmi has open, hung off it with
+ * cxlmi_endpoint_set_userdata(): made when discovery first sees the
+ * endpoint (endpoint_record()), and freed before the endpoint is closed
+ * (fmd_endpoint_close()) or at shutdown (fmd_endpoints_free()), as
+ * libcxlmi drops it with the endpoint without freeing it. An endpoint
+ * opened later at the address of one that was closed is new to cxl-fmd.
+ */
+struct fmd_endpoint {
+	bool known;		/* discovered, or found to be a known device */
+	bool retrying;		/* not discovered for the moment: retry */
+	struct fmd_retry retry;	/* when it is asked again */
+};
+
+/* What cxl-fmd keeps of @ep, made if @make; NULL if none (or no memory) */
+static struct fmd_endpoint *endpoint_record(struct cxlmi_endpoint *ep,
+					    bool make)
 {
-	return endpoint_in(ctx->known_eps, ctx->nknown_eps, ep);
+	struct fmd_endpoint *e = cxlmi_endpoint_get_userdata(ep);
+
+	if (e || !make)
+		return e;
+	e = calloc(1, sizeof(*e));
+	if (e)
+		cxlmi_endpoint_set_userdata(ep, e);
+	return e;
+}
+
+static void endpoint_record_free(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+{
+	struct fmd_endpoint *e = cxlmi_endpoint_get_userdata(ep);
+
+	if (!e)
+		return;
+	/* nknown_eps numbers the endpoints: it is not taken back */
+	if (e->retrying)
+		ctx->nretry_eps--;
+	cxlmi_endpoint_set_userdata(ep, NULL);
+	free(e);
+}
+
+void fmd_endpoint_close(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+{
+	endpoint_record_free(ctx, ep);
+	cxlmi_close(ep);
+}
+
+void fmd_endpoints_free(struct fmd_ctx *ctx)
+{
+	struct cxlmi_endpoint *ep;
+
+	if (!ctx->cxlmi)
+		return;
+	cxlmi_for_each_endpoint(ctx->cxlmi, ep)
+		endpoint_record_free(ctx, ep);
+}
+
+/* The endpoints that have been discovered, or found to be a known device */
+static bool endpoint_known(struct cxlmi_endpoint *ep)
+{
+	struct fmd_endpoint *e = endpoint_record(ep, false);
+
+	return e && e->known;
 }
 
 static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
-	(void)endpoint_append(&ctx->known_eps, &ctx->nknown_eps, ep);
+	struct fmd_endpoint *e = endpoint_record(ep, false);
+
+	if (e && !e->known) {
+		e->known = true;
+		ctx->nknown_eps++;
+	}
 }
 
 int fmd_endpoint_attach_ioctl(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
@@ -3041,7 +3105,7 @@ static void scan_ioctl_nodes(struct fmd_ctx *ctx)
 		if (fmd_endpoint_attach_ioctl(ctx, ep, de->d_name, sysfs_dir)) {
 			/* not known as the kernel's: not kept, opened again later */
 			fmd_err(ctx, "%s: out of memory", path);
-			cxlmi_close(ep);
+			fmd_endpoint_close(ctx, ep);
 		} else {
 			nopen++;
 		}
@@ -3078,29 +3142,25 @@ static void scan_endpoints(struct fmd_ctx *ctx)
 static struct fmd_retry *endpoint_retry(struct fmd_ctx *ctx,
 					struct cxlmi_endpoint *ep, bool make)
 {
-	struct fmd_ep_retry *tmp;
+	struct fmd_endpoint *e = endpoint_record(ep, false);
 
-	for (int i = 0; i < ctx->nretry_eps; i++) {
-		if (ctx->retry_eps[i].ep == ep)
-			return &ctx->retry_eps[i].retry;
+	if (!e || (!e->retrying && !make))
+		return NULL;
+	if (!e->retrying) {
+		e->retrying = true;
+		fmd_retry_reset(&e->retry);
+		ctx->nretry_eps++;
 	}
-	if (!make)
-		return NULL;
-	tmp = realloc(ctx->retry_eps, (ctx->nretry_eps + 1) * sizeof(*tmp));
-	if (!tmp)
-		return NULL;
-	ctx->retry_eps = tmp;
-	tmp[ctx->nretry_eps] = (struct fmd_ep_retry){ .ep = ep };
-	return &tmp[ctx->nretry_eps++].retry;
+	return &e->retry;
 }
 
 static void endpoint_retry_drop(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 {
-	for (int i = 0; i < ctx->nretry_eps; i++) {
-		if (ctx->retry_eps[i].ep == ep) {
-			ctx->retry_eps[i] = ctx->retry_eps[--ctx->nretry_eps];
-			return;
-		}
+	struct fmd_endpoint *e = endpoint_record(ep, false);
+
+	if (e && e->retrying) {
+		e->retrying = false;
+		ctx->nretry_eps--;
 	}
 }
 
@@ -3239,7 +3299,13 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 		enum fmd_sysfs_kind kind;
 		struct fmd_retry *retry;
 
-		if (endpoint_known(ctx, ep))
+		/* the first time discovery sees it: kept from now on */
+		if (!endpoint_record(ep, true)) {
+			fmd_err(ctx, "out of memory: an endpoint is not "
+				"discovered before the next re-scan");
+			continue;
+		}
+		if (endpoint_known(ep))
 			continue;
 		retry = endpoint_retry(ctx, ep, false);
 		if (retry && !fmd_retry_due(retry))

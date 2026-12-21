@@ -2351,18 +2351,15 @@ struct fmd_ctx {
 	int64_t next_dc_poll_ms;	/* CLOCK_MONOTONIC, 0 = not armed */
 	int64_t next_rescan_ms;		/* likewise, for fmd_rescan() */
 
-	/* Endpoints that have been discovered (src/discovery.c) */
-	struct cxlmi_endpoint **known_eps;
-	int nknown_eps;
-
 	/*
-	 * Endpoints whose device answered Identify but could not be
-	 * discovered for the moment, and when each is asked again
+	 * What cxl-fmd keeps of each endpoint is hung off it, with
+	 * cxlmi_endpoint_set_userdata() (struct fmd_endpoint, in
+	 * src/discovery.c). How many endpoints have been discovered, or
+	 * found to be a known device, which numbers the next; and how many
+	 * answered Identify but could not be discovered for the moment, and
+	 * are asked again.
 	 */
-	struct fmd_ep_retry {
-		struct cxlmi_endpoint *ep;
-		struct fmd_retry retry;
-	} *retry_eps;
+	int nknown_eps;
 	int nretry_eps;
 
 	/*
@@ -4875,6 +4872,16 @@ int fmd_rescan(struct fmd_ctx *ctx);
  * before. Returns how many reads failed. fabric_lock held exclusively.
  */
 int fmd_refresh_health(struct fmd_ctx *ctx, struct fmd_component *dev);
+
+/*
+ * Close @ep, which nothing in the topology is on, with what cxl-fmd keeps
+ * of it: libcxlmi drops what is hung off an endpoint, and frees none of it.
+ * Every endpoint cxl-fmd closes is closed so.
+ */
+void fmd_endpoint_close(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);
+
+/* What cxl-fmd keeps of every endpoint, freed: before cxlmi_free_ctx() */
+void fmd_endpoints_free(struct fmd_ctx *ctx);
 
 /*
  * Whether cxl-fmd may read and clear the event logs of a component reached

@@ -199,8 +199,6 @@ void fmd_ctx_free(struct fmd_ctx *ctx)
 	/* what is under way is not ended: the next start looks at it */
 	fmd_tasks_free(ctx);
 	fmd_journal_close(ctx);
-	free(ctx->known_eps);
-	free(ctx->retry_eps);
 	fmd_pbr_cleanup(ctx);
 	free(ctx->ioctl_eps);
 	for (int i = 0; i < ctx->nioctl_nodes; i++)
@@ -220,6 +218,8 @@ void fmd_ctx_free(struct fmd_ctx *ctx)
 		free(ctx->config.mock_topology_path);
 	free(ctx->config.state_dir);
 
+	/* libcxlmi drops what cxl-fmd hangs off its endpoints: freed first */
+	fmd_endpoints_free(ctx);
 	if (ctx->cxlmi)
 		cxlmi_free_ctx(ctx->cxlmi);
 

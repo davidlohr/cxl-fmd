@@ -5257,6 +5257,64 @@ static void test_discovery_retry_cap(void)
 }
 
 /*
+ * What cxl-fmd keeps of an endpoint is hung off it, from the first time it
+ * is seen to its close: one that is closed while it is to be retried takes
+ * its retry along, and the endpoint opened after it, whatever address it
+ * is given, is new to discovery. Freed at shutdown, discovered or not:
+ * under ASan, a record that is not freed is a leak.
+ */
+static void test_endpoint_record_lifetime(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *gone = new_device(ctx);
+	struct cxlmi_endpoint *sld = new_device(ctx);
+	struct cxlmi_endpoint *next;
+	int before = failures, rc;
+
+	answer_identify(gone, 0xf0b0, 0x03);
+	answer_rc(gone, 0x5400, CXLMI_RET_RETRY);
+	answer_identify(sld, 0xf0b1, 0x03);
+	answer_rc(sld, 0x5400, CXLMI_RET_UNSUPPORTED);
+	answer_memdev_identify(sld, 64, 64, 0);
+	CHECK(!cxlmi_endpoint_get_userdata(gone) &&
+	      !cxlmi_endpoint_get_userdata(sld), "a record before discovery");
+
+	rc = fmd_discover(ctx);
+	CHECK(rc == 1 && ctx->nknown_eps == 1 && ctx->nretry_eps == 1,
+	      "discovered %d, %d known, %d to retry", rc, ctx->nknown_eps,
+	      ctx->nretry_eps);
+	CHECK(cxlmi_endpoint_get_userdata(gone) && cxlmi_endpoint_get_userdata(sld),
+	      "no record of an endpoint discovery has seen");
+
+	/* closed while it was to be retried */
+	fmd_endpoint_close(ctx, gone);
+	CHECK(ctx->nretry_eps == 0, "%d to retry after the close", ctx->nretry_eps);
+
+	next = new_device(ctx);
+	answer_identify(next, 0xf0b2, 0x03);
+	answer_rc(next, 0x5400, CXLMI_RET_UNSUPPORTED);
+	answer_memdev_identify(next, 64, 64, 0);
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 1 && find_serial(ctx, 0xf0b2), "the endpoint opened after "
+	      "the close: re-scan added %d", rc);
+	CHECK(ctx->nknown_eps == 2 && ctx->nretry_eps == 0, "%d known, "
+	      "%d to retry", ctx->nknown_eps, ctx->nretry_eps);
+
+	/* a re-scan keeps what is known: nothing sent, nothing added */
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0, "a second re-scan added %d", rc);
+
+	/* one to retry, and one known, at shutdown */
+	gone = new_device(ctx);
+	answer_identify(gone, 0xf0b3, 0x03);
+	answer_rc(gone, 0x5400, CXLMI_RET_RETRY);
+	fmd_rescan(ctx);
+	CHECK(ctx->nretry_eps == 1, "%d to retry at shutdown", ctx->nretry_eps);
+	fmd_ctx_free(ctx);
+	report("an endpoint's record lives as long as it is open", before);
+}
+
+/*
  * The event logs of a switch (Section 7.6.8). A page of Get Event Records
  * (Table 8-232) with one record in the Common Event Record Format (Table
  * 8-221): the identifier at 00h, the handle at 14h, and from 30h on what
@@ -41041,6 +41099,7 @@ int main(int argc, char **argv)
 	test_rescan();
 	test_discovery_transient();
 	test_discovery_retry_cap();
+	test_endpoint_record_lifetime();
 	test_dcd_info_transient();
 	test_health_refresh();
 	test_switch_events();
