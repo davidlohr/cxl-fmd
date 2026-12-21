@@ -583,6 +583,11 @@ static void notify_failed(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
  * whose AF_MCTP cannot listen to one endpoint, Linux before 6.17: an
  * endpoint reached over MCTP, as an ioctl one fails with EOPNOTSUPP too.
  * Decided once, by the first: said then, at info level.
+ *
+ * Told by whether @ep has an MCTP address, which only an MCTP endpoint has
+ * of the two, not by cxlmi_endpoint_get_transport(): a libcxlmi mock is of
+ * neither transport, and the tests' mocks stand for an MCTP endpoint when
+ * given an address, and for an ioctl one when not.
  */
 static bool notify_wildcard(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			    int err)
