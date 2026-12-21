@@ -5314,6 +5314,191 @@ static void test_endpoint_record_lifetime(void)
 }
 
 /*
+ * An endpoint whose probe failed when libcxlmi opened it has FM-API off
+ * (cxlmi_endpoint_has_fmapi()), and each FM-API command fails on it with
+ * EOPNOTSUPP, which discovery takes as a command set the device does not
+ * have: an MLD would be an SLD, a switch would have no ports. A mock
+ * endpoint with FM-API disabled is such an endpoint. It is probed again
+ * (cxlmi_endpoint_probe(), which sends Identify) before it is discovered,
+ * and sent nothing else until a probe has answered: one that fails is a
+ * device that is not ready, with that backoff and cap.
+ */
+#ifdef FMD_HAVE_MOCK_HANDLER
+static unsigned int probe_lost;
+
+/* the first @probe_lost Identify requests get no reply */
+static void identify_lost(struct cxlmi_endpoint *ep,
+			  const struct cxlmi_mock_req *req,
+			  struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	(void)ep;
+	(void)priv;
+	if (req->command_set != 0x00 || req->command != 0x01 || !probe_lost)
+		return;
+	probe_lost--;
+	rsp->action = CXLMI_MOCK_LOST;		/* ETIMEDOUT */
+}
+#endif
+
+static void test_fmapi_probe(void)
+{
+	/*
+	 * Identify's "Possible Command Return Codes" are Success, Internal
+	 * Error and Retry Required (Section 8.2.10.1.1). Busy is none of
+	 * them: it is there to show that any code but Success is not ready.
+	 */
+	static const struct { uint16_t rc; const char *name; } fail[] = {
+		{ CXLMI_RET_RETRY, "Retry Required" },
+		{ CXLMI_RET_BUSY, "Busy" },
+		{ CXLMI_RET_INTERNAL, "Internal Error" },
+	};
+	struct fmd_ctx *ctx;
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *c;
+	char id[FMD_MAX_ID_LEN];
+	int before = failures, tries, next, gap, rc;
+	unsigned int sent;
+
+	/* A: the probe fails, then answers: the MLD it is, not an SLD */
+	for (size_t i = 0; i < sizeof(fail) / sizeof(fail[0]); i++) {
+		ctx = new_ctx();
+		ep = new_device(ctx);
+		cxlmi_endpoint_disable_fmapi(ep);
+		answer_rc(ep, 0x0001, fail[i].rc);
+		rc = fmd_discover(ctx);
+		CHECK(rc == 0, "%s: fmd_discover %d", fail[i].name, rc);
+		check_not_added(ctx, 0xf0b0, fail[i].name);
+		CHECK(commands_sent(ep) == 1 && last_opcode(ep) == 0x0001,
+		      "%s: %u commands sent, the last %04xh", fail[i].name,
+		      commands_sent(ep), last_opcode(ep));
+		CHECK(!cxlmi_endpoint_has_fmapi(ep), "%s: FM-API on",
+		      fail[i].name);
+		answer_identify(ep, 0xf0b0, 0x03);	/* the probe */
+		queue_good_mld(ep, 0xf0b0);
+		check_mld_whole(ctx, 0xf0b0, fmd_rescan(ctx), fail[i].name);
+		CHECK(cxlmi_endpoint_has_fmapi(ep), "%s: FM-API off",
+		      fail[i].name);
+		CHECK(ctx->nknown_eps == 1 && ctx->nretry_eps == 0,
+		      "%s: %d endpoints known, %d backing off", fail[i].name,
+		      ctx->nknown_eps, ctx->nretry_eps);
+		fmd_ctx_free(ctx);
+	}
+
+#ifdef FMD_HAVE_MOCK_HANDLER
+	/* B: no reply to the probe (ETIMEDOUT) is not an answer either */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	cxlmi_endpoint_disable_fmapi(ep);
+	probe_lost = 1;
+	cxlmi_mock_set_handler(ep, identify_lost, NULL);
+	answer_identify(ep, 0xf0b1, 0x03);	/* used up by nothing */
+	cxlmi_mock_clear_responses(ep);
+	fmd_discover(ctx);
+	check_not_added(ctx, 0xf0b1, "timeout");
+	CHECK(commands_sent(ep) == 1, "timeout: %u commands sent",
+	      commands_sent(ep));
+	answer_identify(ep, 0xf0b1, 0x03);
+	queue_good_mld(ep, 0xf0b1);
+	check_mld_whole(ctx, 0xf0b1, fmd_rescan(ctx), "timeout");
+	cxlmi_mock_set_handler(ep, NULL, NULL);
+	fmd_ctx_free(ctx);
+#endif
+
+	/* C: a switch whose probe failed has its ports, once it answers */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	cxlmi_endpoint_disable_fmapi(ep);
+	answer_rc(ep, 0x0001, CXLMI_RET_RETRY);
+	fmd_discover(ctx);
+	CHECK(ctx->nknown_eps == 0 && commands_sent(ep) == 1,
+	      "switch: %d endpoints known, %u commands sent", ctx->nknown_eps,
+	      commands_sent(ep));
+	answer_identify(ep, 0x5f0b, 0x00);	/* the probe */
+	answer_identify(ep, 0x5f0b, 0x00);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	fmd_rescan(ctx);
+	device_id(id, sizeof(id), 0x5f0b);
+	CHECK(fmd_topology_find_switch(&ctx->topology, id) &&
+	      fmd_topology_find_port(&ctx->topology, id, 2) &&
+	      fmd_topology_find_port(&ctx->topology, id, 5),
+	      "switch: no switch, or not its ports");
+	fmd_ctx_free(ctx);
+
+	/*
+	 * D: one that never answers is probed with the backoff of a device
+	 * that is not ready, nothing else sent, and not after FMD_RETRY_MAX
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	cxlmi_endpoint_disable_fmapi(ep);
+	answer_rc(ep, 0x0001, CXLMI_RET_RETRY);
+	fmd_discover(ctx);
+	tries = 1;
+	next = 1;
+	gap = 1;
+	for (int scan = 1; scan <= 80; scan++) {
+		bool due = tries < FMD_RETRY_MAX && scan == next;
+
+		cxlmi_mock_clear_responses(ep);
+		answer_rc(ep, 0x0001, CXLMI_RET_RETRY);
+		sent = commands_sent(ep);
+		fmd_rescan(ctx);
+		CHECK(commands_sent(ep) - sent == (due ? 1u : 0u),
+		      "never: re-scan %d: %u commands, a probe %sdue", scan,
+		      commands_sent(ep) - sent, due ? "" : "not ");
+		if (due) {
+			tries++;
+			gap = gap < 16 ? gap * 2 : 16;
+			next = scan + gap;
+		}
+	}
+	CHECK(tries == FMD_RETRY_MAX, "never: %d tries", tries);
+	CHECK(ctx->nknown_eps == 1 && ctx->topology.root->device_count == 0 &&
+	      !cxlmi_endpoint_has_fmapi(ep),
+	      "never: %d endpoints known after the last try, %d devices",
+	      ctx->nknown_eps, ctx->topology.root->device_count);
+	fmd_ctx_free(ctx);
+
+	/*
+	 * E: a probe that answers and leaves FM-API off (a GFD, a reserved
+	 * Component Type) is what the component is: it is discovered as it
+	 * is, once, and not probed again
+	 */
+	for (uint8_t type = 0x04; type <= 0x05; type++) {
+		ctx = new_ctx();
+		ep = new_device(ctx);
+		cxlmi_endpoint_disable_fmapi(ep);
+		answer_identify(ep, 0xf0be, type);	/* the probe */
+		answer_identify(ep, 0xf0be, type);
+		fmd_discover(ctx);
+		CHECK(ctx->nknown_eps == 1 && commands_sent(ep) == 2 &&
+		      !cxlmi_endpoint_has_fmapi(ep),
+		      "type %02xh: %d endpoints known, %u commands sent", type,
+		      ctx->nknown_eps, commands_sent(ep));
+		sent = commands_sent(ep);
+		fmd_rescan(ctx);
+		CHECK(commands_sent(ep) == sent, "type %02xh: probed again",
+		      type);
+		fmd_ctx_free(ctx);
+	}
+
+	/* F: one with FM-API on is not probed: Identify only, then 5500h */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	queue_good_mld(ep, 0xf0bf);
+	rc = fmd_discover(ctx);
+	c = find_serial(ctx, 0xf0bf);
+	CHECK(rc == 1 && c && c->type == FMD_COMPONENT_MLD,
+	      "FM-API on: fmd_discover %d, %p", rc, (void *)c);
+	fmd_ctx_free(ctx);
+
+	report("an endpoint with FM-API off is probed again before it is "
+	       "discovered", before);
+}
+
+/*
  * The event logs of a switch (Section 7.6.8). A page of Get Event Records
  * (Table 8-232) with one record in the Common Event Record Format (Table
  * 8-221): the identifier at 00h, the handle at 14h, and from 30h on what
@@ -20177,6 +20362,39 @@ static void test_ioctl_memdev_no_identify(void)
 	fmd_ctx_free(ctx);
 	sysfs_tree_free(&t);
 	report("ioctl memory device: no Identify", before);
+}
+
+/*
+ * A memory device opened through the kernel with FM-API off is not probed
+ * (cxlmi_endpoint_probe()) either: it is discovered from sysfs, as with
+ * FM-API on, and FM-API stays off.
+ */
+static void test_ioctl_memdev_fmapi_off(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct sysfs_tree t;
+	int before = failures;
+	char id[FMD_MAX_ID_LEN];
+
+	sysfs_tree_new(&t);
+	sysfs_memdev(&t, "0x050210\n", "0xdeadbeef\n", "2048\n");
+	ioctl_node_at(ctx, ep, "mem0", t.mem);
+	cxlmi_endpoint_disable_fmapi(ep);
+	answer_poisoned(ep);
+	answer_memdev_identify(ep, 64, 64, 0);
+
+	fmd_discover(ctx);
+
+	device_id(id, sizeof(id), 0xdeadbeef);
+	CHECK(fmd_topology_find_sld(&ctx->topology, id), "no SLD %s", id);
+	CHECK(!cxlmi_endpoint_has_fmapi(ep), "FM-API on: probed");
+	device_id(id, sizeof(id), 0x1111);
+	CHECK(!fmd_topology_find(&ctx->topology, id), "%s: Identify was sent", id);
+
+	fmd_ctx_free(ctx);
+	sysfs_tree_free(&t);
+	report("ioctl memory device, FM-API off: not probed", before);
 }
 
 /*
@@ -41189,6 +41407,7 @@ int main(int argc, char **argv)
 	test_rescan();
 	test_discovery_transient();
 	test_discovery_retry_cap();
+	test_fmapi_probe();
 	test_endpoint_record_lifetime();
 	test_dcd_info_transient();
 	test_health_refresh();
@@ -41388,6 +41607,7 @@ int main(int argc, char **argv)
 	test_pbr_port_peer();
 	test_pbr_redfish_links();
 	test_ioctl_memdev_no_identify();
+	test_ioctl_memdev_fmapi_off();
 	test_ioctl_memdev_payload_max();
 	test_ioctl_memdev_serial_zero();
 	test_ioctl_memdev_cxl_test();

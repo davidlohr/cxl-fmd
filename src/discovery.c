@@ -3125,6 +3125,56 @@ static void endpoint_retry_drop(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 	}
 }
 
+/*
+ * Probe again an endpoint whose FM-API is off (cxlmi_endpoint_probe()),
+ * before it is discovered. libcxlmi probes an MCTP endpoint when it opens
+ * it, with Identify, and turns FM-API on for a switch or a Type 3 device;
+ * one whose probe failed is opened with FM-API off, and each FM-API
+ * command then fails with EOPNOTSUPP, which discovery takes as a command
+ * set the device does not have (fmd_probe_result()): an MLD would be added
+ * as an SLD, a switch with no ports. "When a component is discovered, the
+ * FM shall issue the Identify command ... prior to issuing any other
+ * commands ... A return of "Retry Required" indicates that the component
+ * is not yet ready to accept commands" (CXL r4.0 Section 7.6.6.1).
+ *
+ * A probe that fails, however (Retry Required, Internal Error, no reply),
+ * is a device that is not ready: it is sent nothing else, and probed
+ * again with the backoff and the cap of one (struct fmd_retry). That is
+ * the endpoint's one budget: the failed probes count against the cap of
+ * the discovery that follows them (-EAGAIN), as tries of the same device
+ * that was not ready. Only a
+ * probe that answers decides: FM-API on, or still off for a component
+ * that has none (a GFD, a reserved Component Type), which is then
+ * discovered as it is. libcxlmi does not probe again by itself.
+ *
+ * Returns whether to discover @ep now.
+ */
+static bool probe_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+{
+	struct fmd_retry *retry;
+	int rc;
+
+	errno = 0;
+	rc = cxlmi_endpoint_probe(ep);
+	if (rc == 0)
+		return true;
+	if (rc < 0)
+		fmd_warn(ctx, "an endpoint with FM-API off could not be probed: "
+			 "%s", strerror(errno));
+	else
+		fmd_warn(ctx, "an endpoint with FM-API off could not be probed: "
+			 "Identify returned %d", rc);
+	retry = endpoint_retry(ctx, ep, true);
+	if (retry && !fmd_retry_failed(retry))
+		return false;
+	fmd_err(ctx, "an endpoint with FM-API off could not be probed in %d "
+		"tries: not tried again until cxl-fmd is restarted",
+		FMD_RETRY_MAX);
+	endpoint_retry_drop(ctx, ep);
+	endpoint_mark_known(ctx, ep);
+	return false;
+}
+
 /* The switch that said first that it has no PID, first */
 static int assign_due_cmp(const void *a, const void *b)
 {
@@ -3209,7 +3259,9 @@ static void assign_remote_pids(struct fmd_ctx *ctx)
  * with backoff and up to a cap (struct fmd_retry): nothing of it is added
  * until it is. A memory device opened through the kernel is not sent
  * Identify: what it would say was read from sysfs when it was opened,
- * which does not fail.
+ * which does not fail. Any other endpoint whose FM-API libcxlmi has off is
+ * probed first (probe_endpoint()), and not discovered until a probe has
+ * answered.
  */
 static int discover_new_endpoints(struct fmd_ctx *ctx)
 {
@@ -3278,6 +3330,9 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 			endpoint_mark_known(ctx, ep);
 			continue;
 		}
+		if (kind != FMD_SYSFS_TYPE3 && !cxlmi_endpoint_has_fmapi(ep) &&
+		    !probe_endpoint(ctx, ep))
+			continue;
 		found[nfound].ep = ep;
 		if (kind == FMD_SYSFS_TYPE3) {
 			found[nfound].identify = e->identify;

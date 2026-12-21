@@ -4029,6 +4029,20 @@ Mock topologies, discovery and start-up:
   discovered. Get DCD Info (5600h) is read the same way, but the device
   is added without it: whether it is a DCD is asked again on the same
   terms, on the `--rescan` timer only (with `--rescan 0`, not at all).
+  An endpoint whose probe failed when libcxlmi opened it (its Identify
+  was answered Retry Required or Internal Error, or not at all) has
+  FM-API off, and libcxlmi fails each FM-API command on it with
+  EOPNOTSUPP, which would make an MLD or a Multi-Headed device an SLD
+  and leave a switch with no ports. Such an endpoint is probed again
+  (`cxlmi_endpoint_probe()`, which sends Identify) before anything else
+  is sent to it, and is not discovered until a probe has answered: a
+  probe that fails is tried again on the same terms, and counts as one
+  of the endpoint's failed tries, with those of its discovery after it.
+  With libcxlmi's probing disabled (`LIBCXLMI_PROBE_ENABLED=0`), every
+  endpoint is opened with FM-API off, and so is probed by cxl-fmd before
+  it is discovered, but a memory device read from sysfs. Only one that
+  answers, and leaves FM-API off (a GFD, a reserved Component Type), has
+  the endpoint discovered without it.
 
 
 ### Requests after the follow-up review

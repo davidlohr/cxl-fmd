@@ -572,6 +572,12 @@ seconds the switches are read again in full and new endpoints are looked for,
 and a device that was not ready before is tried again, less often as its
 failed tries add up, and not after the 8th until a restart (or, on a switch
 port, until the port reports another device).
+So is an endpoint whose probe failed when libcxlmi opened it, which has its
+FM-API commands off: it is probed again before anything else is sent to it,
+and discovered once a probe answers; its failed probes count among its tries.
+With libcxlmi's probing disabled (\fBLIBCXLMI_PROBE_ENABLED\fR=0), every
+endpoint has its FM-API commands off, and so is probed this way, but a memory
+device read from sysfs.
 A binding made elsewhere that the switch logged nothing for is seen then.
 .IP \(bu 2
 Every
