@@ -580,9 +580,9 @@ its LD Map unknown, with a warning; a reply cut short is tried again.
 So is an endpoint whose probe failed when libcxlmi opened it, which has its
 FM-API commands off: it is probed again before anything else is sent to it,
 and discovered once a probe answers; its failed probes count among its tries.
-With libcxlmi's probing disabled (\fBLIBCXLMI_PROBE_ENABLED\fR=0), every
-endpoint has its FM-API commands off, and so is probed this way, but a memory
-device read from sysfs.
+cxl-fmd leaves libcxlmi's probing on, so only an MCTP endpoint has its FM-API
+commands off when it is opened: one whose probe failed, or found a component
+without them.
 A binding made elsewhere that the switch logged nothing for is seen then.
 .IP \(bu 2
 Every

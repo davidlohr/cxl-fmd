@@ -4047,11 +4047,11 @@ Mock topologies, discovery and start-up:
   is sent to it, and is not discovered until a probe has answered: a
   probe that fails is tried again on the same terms, and counts as one
   of the endpoint's failed tries, with those of its discovery after it.
-  With libcxlmi's probing disabled (`LIBCXLMI_PROBE_ENABLED=0`), every
-  endpoint is opened with FM-API off, and so is probed by cxl-fmd before
-  it is discovered, but a memory device read from sysfs. Only one that
-  answers, and leaves FM-API off (a GFD, a reserved Component Type), has
-  the endpoint discovered without it.
+  cxl-fmd leaves libcxlmi's probing on (it does not call
+  `cxlmi_set_probe_enabled()`), so only an MCTP endpoint is opened with
+  FM-API off: one whose probe failed, or found a component without it.
+  Only a probe that answers, and leaves FM-API off (a GFD, a reserved
+  Component Type), has the endpoint discovered without it.
 
 
 ### Requests after the follow-up review
