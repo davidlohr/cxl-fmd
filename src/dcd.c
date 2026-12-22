@@ -2914,7 +2914,7 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 		req.block_size = block_size;
 		req.sanitize_on_release = sanitize_on_release ? 1 : 0;
 
-		rc = cxlmi_cmd_fmapi_set_dc_region_config(ep, ti, &req);
+		rc = cxlmi_cmd_fmapi_set_dc_region_config(ep, ti, &req, NULL);
 		return dc_cmd_done(ctx, dev, -1, "Set DC Region Configuration", rc, true);
 	}
 

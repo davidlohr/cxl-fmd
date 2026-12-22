@@ -556,7 +556,8 @@ are ignored.
 ```c
 int cxlmi_cmd_fmapi_set_dc_region_config(struct cxlmi_endpoint *ep,
                                          struct cxlmi_tunnel_info *ti,
-                                         struct cxlmi_cmd_fmapi_set_dc_region_config_req *in);
+                                         struct cxlmi_cmd_fmapi_set_dc_region_config_req *in,
+                                         struct cxlmi_cmd_fmapi_set_dc_region_config_rsp *ret);
 ```
 
 | Request field | From |

@@ -602,7 +602,7 @@ static int wildcard_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		return -err;
 	}
 	return cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL,
-							 &pol);
+							 &pol, NULL);
 }
 
 int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
