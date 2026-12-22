@@ -212,7 +212,7 @@ static int get_supported_commands(struct fmd_ctx *ctx,
 		return -1;
 
 	/* Get Supported Logs (0400h) */
-	rc = cxlmi_cmd_get_supported_logs(ep, ti, logs_rsp);
+	rc = cxlmi_cmd_get_supported_logs(ep, ti, logs_rsp, UINT16_MAX);
 	if (rc) {
 		fmd_dbg(ctx, "Get Supported Logs failed: %d", rc);
 		goto out;

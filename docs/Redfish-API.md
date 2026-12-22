@@ -3135,10 +3135,11 @@ In summary:
     MCTP messages unless the operator allows it with
     `--allow-mctp-restricted`, and then the operator is trusted (see
     "Commands restricted on MCTP").
-12. libcxlmi fails a Get Event Records response that reports more than 20
-    records (`CXLMI_MAX_SUPPORTED_EVENT_RECORDS`). A component "shall limit
-    the output payload size of commands with variably sized outputs such
-    that the Message Payload does not exceed" its Response Message Limit
+12. cxl-fmd gives Get Event Records room for 20 records
+    (`CXLMI_MAX_SUPPORTED_EVENT_RECORDS`), and libcxlmi fails a response
+    that reports more. A component "shall limit the output payload size
+    of commands with variably sized outputs such that the Message Payload
+    does not exceed" its Response Message Limit
     (Section 8.2.10.1.3), at most 1024 bytes (Table 8-218), so a page from a
     component that keeps to it holds at most 7 records; cxl-fmd does not
     check that one does. A page read through the kernel's mailbox (ioctl)

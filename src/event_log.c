@@ -314,7 +314,8 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 	}
 
 	for (int page = 0; page < EVENT_MAX_PAGES; page++) {
-		rc = cxlmi_cmd_get_event_records(comp->ep, ti, &req, rsp);
+		rc = cxlmi_cmd_get_event_records(comp->ep, ti, &req, rsp,
+						 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
 		if (rc)
 			break;
 		if (rsp->flags & FMD_EVENT_FLAG_OVERFLOW) {

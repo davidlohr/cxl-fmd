@@ -2556,7 +2556,8 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 	pthread_mutex_lock(&ctx->dcd_lock);
 
 	for (int page = 0; page < DC_EVENT_MAX_PAGES; page++) {
-		rc = cxlmi_cmd_get_event_records(ep, ti, &req, rsp);
+		rc = cxlmi_cmd_get_event_records(ep, ti, &req, rsp,
+						 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
 		if (rc && !page)
 			goto out;
 		/*
