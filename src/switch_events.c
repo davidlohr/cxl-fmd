@@ -56,9 +56,9 @@
 #define EVENT_LOG_WARNING	1
 #define EVENT_LOG_FATAL		3
 
-/* Event Record Identifiers, Table 8-221, as RFC 4122 lays a UUID out */
-static const uint8_t physical_switch_uuid[0x10] = FMD_PHYSICAL_SWITCH_EVENT_UUID;
-static const uint8_t virtual_switch_uuid[0x10] = FMD_VIRTUAL_SWITCH_EVENT_UUID;
+/* Event Record Identifiers, Table 8-221 */
+static const uint8_t physical_switch_uuid[0x10] = CXLMI_EVENT_UUID_PHYSICAL_SWITCH;
+static const uint8_t virtual_switch_uuid[0x10] = CXLMI_EVENT_UUID_VIRTUAL_SWITCH;
 
 /* what the logs of one switch said */
 struct switch_events {

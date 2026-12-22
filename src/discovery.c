@@ -90,10 +90,7 @@ bool fmd_retry_failed(struct fmd_retry *r)
 /*
  * Command Effects Log (CEL) UUID
  */
-static const uint8_t cel_uuid[16] = {
-	0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
-	0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
-};
+static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
 
 /*
  * Map CCI opcode to supported_cmds bitmask
@@ -3765,7 +3762,7 @@ static uint64_t timespec_ns(const struct timespec *ts)
 void fmd_mock_binding_record(struct fmd_switch *sw, int which, uint8_t vcs_id,
 			     const struct fmd_vppb *vppb)
 {
-	static const uint8_t vs_uuid[16] = FMD_VIRTUAL_SWITCH_EVENT_UUID;
+	static const uint8_t vs_uuid[16] = CXLMI_EVENT_UUID_VIRTUAL_SWITCH;
 	struct cxlmi_event_record rec = { 0 };
 	struct timespec ts;
 

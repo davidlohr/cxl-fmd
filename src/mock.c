@@ -270,7 +270,7 @@ static int parse_uuid(const char *str, uint8_t uuid[16])
 static int parse_dc_record(struct fmd_component *comp, size_t idx,
 			   json_t *item, struct cxlmi_event_record *rec)
 {
-	static const uint8_t dc_uuid[16] = FMD_DC_EVENT_UUID;
+	static const uint8_t dc_uuid[16] = CXLMI_EVENT_UUID_DYNAMIC_CAPACITY;
 	int host = fmd_dc_event_host_id(rec);
 
 	if (!fmd_memdev_dcd(comp) || comp->type == FMD_COMPONENT_MHD) {

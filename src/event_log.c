@@ -63,57 +63,34 @@
 /* Common Event Record Format, Table 8-221: Event Record Flags Bit[7] */
 #define EVENT_RECORD_LD_ID_VALID	(1 << 7)
 
-enum {
-	KIND_GENERAL_MEDIA, KIND_DRAM, KIND_MEMORY_MODULE, KIND_MEMORY_SPARING,
-	KIND_PHYSICAL_SWITCH, KIND_VIRTUAL_SWITCH, KIND_MLD_PORT,
-	KIND_DYNAMIC_CAPACITY,
-};
-
 /*
- * Event Record Identifiers (Table 8-221), as RFC 4122 lays a UUID out, and
- * the name fmd_event_record_kind_from_name() takes for each
+ * The name fmd_event_record_kind_from_name() takes for each kind of record
+ * that CXL r4.0 defines, and its Event Record Identifier (Table 8-221)
  */
 static const struct {
 	uint8_t uuid[16];
-	const char *name;
 	const char *key;
 } record_kinds[] = {
-	[KIND_GENERAL_MEDIA] = { { 0xfb, 0xcd, 0x0a, 0x77, 0xc2, 0x60, 0x41, 0x7f,
-	    0x85, 0xa9, 0x08, 0x8b, 0x16, 0x21, 0xeb, 0xa6 }, "General Media Event Record",
+	[CXLMI_EVENT_RECORD_GENERAL_MEDIA] = { CXLMI_EVENT_UUID_GENERAL_MEDIA,
 	    "general_media" },
-	[KIND_DRAM] = { { 0x60, 0x1d, 0xcb, 0xb3, 0x9c, 0x06, 0x4e, 0xab,
-	    0xb8, 0xaf, 0x4e, 0x9b, 0xfb, 0x5c, 0x96, 0x24 }, "DRAM Event Record",
-	    "dram" },
-	[KIND_MEMORY_MODULE] = { { 0xfe, 0x92, 0x74, 0x75, 0xdd, 0x59, 0x43, 0x39,
-	    0xa5, 0x86, 0x79, 0xba, 0xb1, 0x13, 0xb7, 0x74 }, "Memory Module Event Record",
+	[CXLMI_EVENT_RECORD_DRAM] = { CXLMI_EVENT_UUID_DRAM, "dram" },
+	[CXLMI_EVENT_RECORD_MEMORY_MODULE] = { CXLMI_EVENT_UUID_MEMORY_MODULE,
 	    "memory_module" },
-	[KIND_MEMORY_SPARING] = { { 0xe7, 0x1f, 0x3a, 0x40, 0x2d, 0x29, 0x40, 0x92,
-	    0x8a, 0x39, 0x4d, 0x1c, 0x96, 0x6c, 0x7c, 0x65 }, "Memory Sparing Event Record",
+	[CXLMI_EVENT_RECORD_MEMORY_SPARING] = { CXLMI_EVENT_UUID_MEMORY_SPARING,
 	    "memory_sparing" },
-	[KIND_PHYSICAL_SWITCH] = { FMD_PHYSICAL_SWITCH_EVENT_UUID,
-	    "Physical Switch Event Record", "physical_switch" },
-	[KIND_VIRTUAL_SWITCH] = { FMD_VIRTUAL_SWITCH_EVENT_UUID,
-	    "Virtual Switch Event Record", "virtual_switch" },
-	[KIND_MLD_PORT] = { { 0x8d, 0xc4, 0x43, 0x63, 0x0c, 0x96, 0x47, 0x10,
-	    0xb7, 0xbf, 0x04, 0xbb, 0x99, 0x53, 0x4c, 0x3f }, "MLD Port Event Record",
-	    "mld_port" },
-	[KIND_DYNAMIC_CAPACITY] = { FMD_DC_EVENT_UUID, "Dynamic Capacity Event Record",
-	    "dynamic_capacity" },
+	[CXLMI_EVENT_RECORD_PHYSICAL_SWITCH] = { CXLMI_EVENT_UUID_PHYSICAL_SWITCH,
+	    "physical_switch" },
+	[CXLMI_EVENT_RECORD_VIRTUAL_SWITCH] = { CXLMI_EVENT_UUID_VIRTUAL_SWITCH,
+	    "virtual_switch" },
+	[CXLMI_EVENT_RECORD_MLD_PORT] = { CXLMI_EVENT_UUID_MLD_PORT, "mld_port" },
+	[CXLMI_EVENT_RECORD_DYNAMIC_CAPACITY] = {
+	    CXLMI_EVENT_UUID_DYNAMIC_CAPACITY, "dynamic_capacity" },
 };
-
-static int record_kind(const uint8_t uuid[16])
-{
-	for (size_t i = 0; i < ARRAY_SIZE(record_kinds); i++) {
-		if (!memcmp(uuid, record_kinds[i].uuid, 16))
-			return (int)i;
-	}
-	return -1;
-}
 
 int fmd_event_record_kind_from_name(const char *name, uint8_t uuid[16])
 {
 	for (size_t i = 0; i < ARRAY_SIZE(record_kinds); i++) {
-		if (!strcmp(name, record_kinds[i].key)) {
+		if (record_kinds[i].key && !strcmp(name, record_kinds[i].key)) {
 			memcpy(uuid, record_kinds[i].uuid, 16);
 			return 0;
 		}
@@ -735,7 +712,8 @@ void fmd_dc_record_keep(struct fmd_component *dev,
 	struct fmd_component *comp;
 	uint8_t type = rec->data[0];
 
-	if (record_kind(rec->uuid) != KIND_DYNAMIC_CAPACITY ||
+	if (cxlmi_event_record_uuid_to_type(rec->uuid) !=
+	    CXLMI_EVENT_RECORD_DYNAMIC_CAPACITY ||
 	    !fmd_dc_event_is_fm(type) || dev->type == FMD_COMPONENT_MHD)
 		return;
 
@@ -838,26 +816,26 @@ static void entry_message(const struct fmd_log_entry *entry, char *buf, size_t l
 		"non-fatal error message received",
 		"fatal error message received",
 	};
-	int kind = record_kind(rec->uuid);
+	enum cxlmi_event_record_type kind = cxlmi_event_record_uuid_to_type(rec->uuid);
 
 	switch (kind) {
-	case KIND_PHYSICAL_SWITCH:	/* Table 7-79 */
+	case CXLMI_EVENT_RECORD_PHYSICAL_SWITCH:	/* Table 7-79 */
 		snprintf(buf, len, "Physical port %d: %s", rec->data[0],
 			 rec->data[1] == 0 ? "link state change" :
 			 rec->data[1] == 1 ? "slot status register updated" :
 			 "event of a reserved type");
 		return;
-	case KIND_VIRTUAL_SWITCH:	/* Table 7-80 */
+	case CXLMI_EVENT_RECORD_VIRTUAL_SWITCH:	/* Table 7-80 */
 		snprintf(buf, len, "vPPB %d of VCS %d: %s", rec->data[1],
 			 rec->data[0], rec->data[2] < 4 ? vcs_events[rec->data[2]] :
 			 "event of a reserved type");
 		return;
-	case KIND_MLD_PORT:		/* Table 7-81 */
+	case CXLMI_EVENT_RECORD_MLD_PORT:	/* Table 7-81 */
 		snprintf(buf, len, "MLD port %d: %s", rec->data[1],
 			 rec->data[0] < 3 ? mld_events[rec->data[0]] :
 			 "event of a reserved type");
 		return;
-	case KIND_DYNAMIC_CAPACITY:	/* Table 8-229: 30h Type, 32h Host ID */
+	case CXLMI_EVENT_RECORD_DYNAMIC_CAPACITY:	/* Table 8-229: 30h Type, 32h Host ID */
 		snprintf(buf, len, "Host %d: %s", fmd_dc_event_host_id(rec),
 			 rec->data[0] == FMD_DC_EVENT_ADD_RESPONSE ?
 				"Add Capacity Response" :
@@ -865,7 +843,7 @@ static void entry_message(const struct fmd_log_entry *entry, char *buf, size_t l
 				"Capacity Released" :
 			 "Dynamic Capacity event of a type for the host");
 		return;
-	case -1:
+	case CXLMI_EVENT_RECORD_UNKNOWN:
 		snprintf(buf, len, "Event record "
 			 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
 			 rec->uuid[0], rec->uuid[1], rec->uuid[2], rec->uuid[3],
@@ -874,7 +852,7 @@ static void entry_message(const struct fmd_log_entry *entry, char *buf, size_t l
 			 rec->uuid[12], rec->uuid[13], rec->uuid[14], rec->uuid[15]);
 		return;
 	default:
-		snprintf(buf, len, "%s", record_kinds[kind].name);
+		snprintf(buf, len, "%s", cxlmi_event_record_type_tostr(kind));
 		return;
 	}
 }
@@ -1010,11 +988,11 @@ static const char *switch_origin(struct fmd_switch *sw, const struct fmd_log_ent
 {
 	const struct cxlmi_event_record *rec = &e->record;
 	struct fmd_port *p;
-	int kind = record_kind(rec->uuid);
-	int port = kind == KIND_PHYSICAL_SWITCH ? rec->data[0] :
-		   kind == KIND_MLD_PORT ? rec->data[1] : -1;
+	enum cxlmi_event_record_type kind = cxlmi_event_record_uuid_to_type(rec->uuid);
+	int port = kind == CXLMI_EVENT_RECORD_PHYSICAL_SWITCH ? rec->data[0] :
+		   kind == CXLMI_EVENT_RECORD_MLD_PORT ? rec->data[1] : -1;
 
-	if (kind == KIND_VIRTUAL_SWITCH) {
+	if (kind == CXLMI_EVENT_RECORD_VIRTUAL_SWITCH) {
 		struct fmd_vcs *vcs = fmd_switch_find_vcs(sw, rec->data[0]);
 
 		if (!vcs || !fmd_vcs_find_vppb(vcs, rec->data[1]))

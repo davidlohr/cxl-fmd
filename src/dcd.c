@@ -34,7 +34,7 @@
 #define DC_EVENT_LOG		4
 #define DC_EVENT_MAX_PAGES	16
 
-static const uint8_t dc_event_uuid[0x10] = FMD_DC_EVENT_UUID;
+static const uint8_t dc_event_uuid[0x10] = CXLMI_EVENT_UUID_DYNAMIC_CAPACITY;
 
 static inline bool dev_is_hw(struct fmd_component *dev)
 {

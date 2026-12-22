@@ -5028,11 +5028,6 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 #define FMD_LOG_DYNAMIC_CAPACITY	4
 /* Flags of Get Event Records, Table 8-232: Bit[0] Overflow */
 #define FMD_EVENT_FLAG_OVERFLOW		(1 << 0)
-/* Event Record Identifier of a Dynamic Capacity Event Record (Table 8-229) */
-#define FMD_DC_EVENT_UUID {						\
-	0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,			\
-	0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a,			\
-}
 /* The Host ID of a Dynamic Capacity Event Record, Bytes 32h-33h (Table 8-229) */
 static inline int fmd_dc_event_host_id(const struct cxlmi_event_record *rec)
 {
@@ -5049,15 +5044,6 @@ static inline bool fmd_dc_event_is_fm(uint8_t type)
 {
 	return type == FMD_DC_EVENT_ADD_RESPONSE ||
 	       type == FMD_DC_EVENT_RELEASED;
-}
-/* Event Record Identifiers of Physical and Virtual Switch Event Records (Table 8-221) */
-#define FMD_PHYSICAL_SWITCH_EVENT_UUID {				\
-	0x77, 0xcf, 0x92, 0x71, 0x9c, 0x02, 0x47, 0x0b,			\
-	0x9f, 0xe4, 0xbc, 0x7b, 0x75, 0xf2, 0xda, 0x97,			\
-}
-#define FMD_VIRTUAL_SWITCH_EVENT_UUID {					\
-	0x40, 0xd2, 0x64, 0x25, 0x33, 0x96, 0x4c, 0x4d,			\
-	0xa5, 0xda, 0x3d, 0x47, 0x26, 0x3a, 0xf4, 0x25,			\
 }
 void fmd_dc_record_keep(struct fmd_component *dev,
 			const struct cxlmi_event_record *rec);
