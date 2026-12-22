@@ -2682,10 +2682,7 @@ out:
  */
 static void test_security_cel(void)
 {
-	static const uint8_t cel_uuid[16] = {
-		0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
-		0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
-	};
+	static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
 	static const uint16_t listed[] = { 0x4000, 0x4500, 0x4501, 0x4503, 0x4505 };
 	uint8_t logs[8 + 20] = { 0 }, cel[4 * 5] = { 0 };
 	struct fmd_ctx *ctx = new_ctx();
@@ -5504,14 +5501,10 @@ static void test_fmapi_probe(void)
  * 8-221): the identifier at 00h, the handle at 14h, and from 30h on what
  * the kind of record defines.
  */
-static const uint8_t physical_switch_event[16] = {	/* 77cf9271-9c02-470b-... */
-	0x77, 0xcf, 0x92, 0x71, 0x9c, 0x02, 0x47, 0x0b,
-	0x9f, 0xe4, 0xbc, 0x7b, 0x75, 0xf2, 0xda, 0x97,
-};
-static const uint8_t virtual_switch_event[16] = {	/* 40d26425-3396-4c4d-... */
-	0x40, 0xd2, 0x64, 0x25, 0x33, 0x96, 0x4c, 0x4d,
-	0xa5, 0xda, 0x3d, 0x47, 0x26, 0x3a, 0xf4, 0x25,
-};
+static const uint8_t physical_switch_event[16] =
+	CXLMI_EVENT_UUID_PHYSICAL_SWITCH;
+static const uint8_t virtual_switch_event[16] =
+	CXLMI_EVENT_UUID_VIRTUAL_SWITCH;
 
 static void answer_event(struct cxlmi_endpoint *ep, const uint8_t *uuid,
 			 uint16_t handle, const uint8_t *data, size_t len)
@@ -5844,10 +5837,8 @@ out:
  * Records are kept before they are cleared: the component has no other
  * copy afterwards. Those of a device go to the LD they are about.
  */
-static const uint8_t general_media_event[16] = {	/* fbcd0a77-c260-... */
-	0xfb, 0xcd, 0x0a, 0x77, 0xc2, 0x60, 0x41, 0x7f,
-	0x85, 0xa9, 0x08, 0x8b, 0x16, 0x21, 0xeb, 0xa6,
-};
+static const uint8_t general_media_event[16] =
+	CXLMI_EVENT_UUID_GENERAL_MEDIA;
 static const uint8_t unknown_event[16] = { 0x12, 0x34 };
 
 /*
@@ -6734,10 +6725,7 @@ out:
  * ID), and are kept in that LD's log; the host's events (00h-03h) are not
  * the FM's.
  */
-static const uint8_t dc_event[16] = {	/* ca95afa7-f183-4018-... */
-	0xca, 0x95, 0xaf, 0xa7, 0xf1, 0x83, 0x40, 0x18,
-	0x8c, 0x2f, 0x95, 0x26, 0x8e, 0x10, 0x1a, 0x2a,
-};
+static const uint8_t dc_event[16] = CXLMI_EVENT_UUID_DYNAMIC_CAPACITY;
 
 static void test_dc_records(void)
 {
@@ -8948,10 +8936,7 @@ static void test_rescan_reads_new_logs(void)
  */
 static void answer_cel_set_partition(struct cxlmi_endpoint *ep, int effect)
 {
-	static const uint8_t cel_uuid[16] = {
-		0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
-		0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
-	};
+	static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
 	static const uint16_t ops[] = { 0x4000, 0x4100, 0x4200, 0x4101 };
 	uint8_t logs[8 + 20] = { 0 }, cel[4 * 4] = { 0 };
 	size_t n = effect < 0 ? 3 : 4;
@@ -21273,10 +21258,7 @@ static void answer_pbr_lists(struct cxlmi_endpoint *ep, int drts, int tables)
 static void answer_cel(struct cxlmi_endpoint *ep, const uint16_t *opcodes,
 		       size_t n)
 {
-	static const uint8_t cel_uuid[16] = {
-		0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
-		0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
-	};
+	static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
 	uint8_t logs[8 + 20] = { 0 }, cel[4 * 32] = { 0 };
 
 	logs[0] = 1;				/* Number of Supported Log Entries */
@@ -25770,10 +25752,7 @@ static bool sim_no_reply(int rc)
 static int sim_cel(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
 		   uint16_t *opcodes, int max)
 {
-	static const uint8_t cel_uuid[16] = {
-		0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
-		0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
-	};
+	static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
 	uint8_t buf[8 + CXLMI_MAX_SUPPORTED_LOGS * 0x14];
 	struct cxlmi_cmd_get_supported_logs_rsp *logs = (void *)buf;
 	struct cxlmi_cmd_get_log_cel_rsp cel[64];

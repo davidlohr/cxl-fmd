@@ -210,10 +210,7 @@ static const uint16_t sim_opcodes[] = {
 #define SIM_NOPEN 5
 
 /* Command Effects Log, Table 8-250 */
-static const uint8_t cel_uuid[16] = {
-	0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
-	0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17
-};
+static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
 
 /* little-endian fields of a payload */
 
