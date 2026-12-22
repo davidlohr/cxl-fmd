@@ -1291,8 +1291,8 @@ static void test_overcount_mhd(bool at_probe)
 
 /*
  * A Multi-Headed device whose Get Multi-Headed Info (5500h) reply, when it
- * is probed, is cut short: no LD Map entry, where at least one is always
- * returned. libcxlmi cannot read it (-EPROTO), which says nothing of the
+ * is probed, is cut short: no LD Map entry, where its LD Map Length says
+ * one. libcxlmi cannot read it (-EPROTO), which says nothing of the
  * device: it is not taken for a device of one head, nor added, but
  * discovered again later. The mock checks a reply's length as a transport
  * does only when it is strict.
@@ -1333,7 +1333,7 @@ static void test_mhd(bool overcount)
 {
 	struct fmd_ctx *ctx = new_ctx();
 	struct cxlmi_endpoint *ep = new_device(ctx);
-	uint8_t probe[8 + 1] = { 0 }, info[8 + 4] = { 0 };
+	uint8_t probe[8 + 1] = { 0 }, info[8 + 200] = { 0 };
 	uint8_t heads[4 + 2 * 9] = { 0 };
 	int before = failures;
 	char id[FMD_MAX_ID_LEN];
@@ -1348,14 +1348,20 @@ static void test_mhd(bool overcount)
 
 	info[0] = 4;
 	info[1] = 2;
-	/* LD Map Length: of the 255 asked for (test_overcount_mhd() asks fewer) */
+	/*
+	 * LD Map Length: of the 255 asked for (test_overcount_mhd() asks
+	 * fewer), and more than the 4 LDs Min(LD Map List Limit, Number of
+	 * LDs - Start LD ID) allows (CXL r4.0 Table 7-61). The reply holds
+	 * every entry it counts, as libcxlmi refuses one that does not
+	 * (-EPROTO): those past LD 3 are unassigned.
+	 */
 	info[5] = overcount ? 200 : 4;
 	/* the LD Map names a head by its port number, not by its index */
 	info[8] = 1;				/* LD 0: port 1, head 0 */
 	info[9] = 1;				/* LD 1: port 1, head 0 */
 	info[10] = 2;				/* LD 2: port 2, head 1 */
-	info[11] = 0xff;			/* LD 3: unassigned */
-	answer(ep, 0x5500, info, sizeof(info));
+	memset(info + 11, 0xff, sizeof(info) - 11);	/* LD 3 on: unassigned */
+	answer(ep, 0x5500, info, 8 + info[5]);
 
 	/* Identify Memory Device (4000h), tunnelled to each LD of the pool */
 	for (int i = 0; i < 4; i++)
