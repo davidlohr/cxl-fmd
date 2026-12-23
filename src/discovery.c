@@ -2079,6 +2079,14 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			break;
 		}
 		FMD_CCI_LIST_CLAMP(port_rsp->num_ports, want);
+		/* none of the ports asked for: the ones read so far are kept */
+		if (!port_rsp->num_ports) {
+			fmd_warn(ctx, "%s: get physical port state: no ports",
+				 sw->base.id);
+			if (!done)
+				rc = -EIO;
+			break;
+		}
 
 		nlinks = 0;
 		for (int i = 0; i < port_rsp->num_ports; i++) {
@@ -2099,7 +2107,8 @@ static int read_switch_ports(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			}
 			add_switch_port(ctx, sw, &port_rsp->ports[i], lp);
 		}
-		done += want;
+		/* the blocks are of the first ports asked for: the rest next */
+		done += port_rsp->num_ports;
 	}
 
 	free(port_req);

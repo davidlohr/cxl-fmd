@@ -1584,6 +1584,58 @@ static void test_paging_ports(void)
 	report("more ports than fit a response", before);
 }
 
+/*
+ * Get Physical Port State (5101h) returns a block for each port it reports,
+ * "Number of Ports: Number of port information blocks returned" (CXL r4.0
+ * Table 7-20), which libcxlmi takes as the reply's own count even when it
+ * is fewer than were asked for. The ports a reply leaves out are asked for
+ * next; a reply of none ends it, and the ports read so far are kept.
+ */
+static void test_ports_short_reply(bool none)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	uint8_t id[0x49] = { 0 }, ports[4 + 4 * 16] = { 0 };
+	uint8_t set = 0, cmd = 0, pl[64] = { 0 };
+	size_t size = sizeof(pl);
+	int before = failures, found = 0;
+	char name[FMD_MAX_ID_LEN];
+
+	answer_identify(ep, 0x5005, 0x00);
+
+	id[0x02] = 4;				/* Number of Physical Ports */
+	id[0x04] = 0x0f;			/* Active Port Bitmask: 0 to 3 */
+	answer(ep, 0x5100, id, sizeof(id));
+
+	/* asked for 4, it returns 2, and then the other 2, or none */
+	ports[0] = 2;
+	for (int i = 0; i < 2; i++)
+		port_block(ports + 4 + i * 16, i, 0x03, 0, 0x00, 0x00, 0);
+	answer(ep, 0x5101, ports, 4 + 2 * 16);
+	ports[0] = none ? 0 : 2;
+	for (int i = 0; i < ports[0]; i++)
+		port_block(ports + 4 + i * 16, 2 + i, 0x03, 0, 0x00, 0x00, 0);
+	answer(ep, 0x5101, ports, 4 + ports[0] * 16);
+
+	fmd_discover(ctx);
+
+	device_id(name, sizeof(name), 0x5005);
+	for (int i = 0; i < 4; i++)
+		if (fmd_topology_find_port(&ctx->topology, name, i))
+			found++;
+	CHECK(found == (none ? 2 : 4), "%d of %d ports", found, none ? 2 : 4);
+
+	/* the second request is for the 2 ports the first left out */
+	cxlmi_mock_get_last_command(ep, &set, &cmd, pl, &size);
+	CHECK(set == 0x51 && cmd == 0x01, "last command %02x%02xh", set, cmd);
+	CHECK(pl[0] == 2 && pl[1] == 2 && pl[2] == 3,
+	      "last request: %d ports from port %d", pl[0], pl[1]);
+
+	fmd_ctx_free(ctx);
+	report(none ? "port state reply of no ports" :
+		      "port state reply of fewer ports than asked for", before);
+}
+
 static void test_paging_lds(bool large)
 {
 	struct fmd_ctx *ctx = new_ctx();
@@ -41853,6 +41905,8 @@ int main(int argc, char **argv)
 	test_dc_pending_unlisted();
 	test_dc_list_stale_keeps_old();
 	test_paging_ports();
+	test_ports_short_reply(false);
+	test_ports_short_reply(true);
 	test_paging_lds(false);
 	test_paging_lds(true);
 	test_same_device_twice();
