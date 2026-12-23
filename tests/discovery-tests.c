@@ -3655,7 +3655,7 @@ static void test_dc_return_codes(void)
 {
 	static const struct { uint16_t rc; int err; } add[] = {
 		{ CXLMI_RET_INPUT, -EINVAL },
-		{ CXLMI_RET_EXTLIST, -EINVAL },
+		{ CXLMI_RET_EXTENT_LIST, -EINVAL },
 		{ CXLMI_RET_RESOURCEEXHAUSTED, -ENOSPC },
 		{ CXLMI_RET_RETRY, -EAGAIN },
 		{ CXLMI_RET_BUSY, -EAGAIN },

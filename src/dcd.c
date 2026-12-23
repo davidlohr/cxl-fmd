@@ -1632,7 +1632,7 @@ static int dc_cmd_errno(int rc, bool unsupported_is_busy)
 
 	switch (rc) {
 	case CXLMI_RET_INPUT:
-	case CXLMI_RET_EXTLIST:
+	case CXLMI_RET_EXTENT_LIST:
 	case CXLMI_RET_PADDR:
 		return -EINVAL;
 	case CXLMI_RET_RESOURCEEXHAUSTED:
@@ -1934,8 +1934,8 @@ static int hw_refresh_extents(struct fmd_ctx *ctx, struct fmd_component *dev,
 			      struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
 			      int host_id)
 {
-	struct cxlmi_cmd_fmapi_get_dc_region_ext_list_req req;
-	struct cxlmi_cmd_fmapi_get_dc_region_ext_list_rsp *rsp;
+	struct cxlmi_cmd_fmapi_get_dc_region_extent_lists_req req;
+	struct cxlmi_cmd_fmapi_get_dc_region_extent_lists_rsp *rsp;
 	struct fmd_component *child, *next;
 	typeof(rsp->extents[0]) *list = NULL;
 	uint32_t n = 0, cap = 0;
@@ -1953,9 +1953,10 @@ static int hw_refresh_extents(struct fmd_ctx *ctx, struct fmd_component *dev,
 		req.extent_count = fmd_cci_list_fit(dev, sizeof(*rsp),
 						    sizeof(rsp->extents[0]),
 						    DC_EXT_LIST_PAGE);
-		req.start_ext_index = start;
+		req.start_extent_index = start;
 
-		rc = cxlmi_cmd_fmapi_get_dc_region_ext_list(ep, ti, &req, rsp);
+		rc = cxlmi_cmd_fmapi_get_dc_region_extent_lists(ep, ti, &req,
+								rsp);
 		if (rc) {
 			fmd_warn(ctx, "%s: get host %d DC extent list failed: %d",
 				 dev->id, host_id, rc);
@@ -2975,7 +2976,7 @@ static int hw_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id
 	}
 	if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS)
 		req->length = length;
-	req->ext_count = n;
+	req->extent_count = n;
 	for (int i = 0; i < n; i++) {
 		if (!extents[i]) {
 			free(req);
@@ -3073,7 +3074,7 @@ static int hw_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int hos
 		if (tag)
 			memcpy(req->tag, tag, FMD_DC_TAG_LEN);
 	}
-	req->ext_count = n;
+	req->extent_count = n;
 	for (int i = 0; i < n; i++) {
 		if (!extents[i]) {
 			free(req);

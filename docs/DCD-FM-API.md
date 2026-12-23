@@ -595,16 +595,16 @@ curl -X PATCH .../CXLLogicalDevices/0/MemoryRegions/0 \
 Read once per host. Each entry is one extent of that host (Comment 2);
 together they are the `MemoryExtents` collection of the `PCIeDevice`, and
 each host's are its regions' `MemoryExtents[]`. Page with
-`start_ext_index`/`extent_count` until `extents_returned` accumulates to
+`start_extent_index`/`extent_count` until `extents_returned` accumulates to
 `total_extents`, into a scratch list; restart from index 0 if
 `list_generation_num` changes between pages, and apply the list only once
 it is complete (Comment 6).
 
 ```c
-int cxlmi_cmd_fmapi_get_dc_region_ext_list(struct cxlmi_endpoint *ep,
-                                           struct cxlmi_tunnel_info *ti,
-                                           struct cxlmi_cmd_fmapi_get_dc_region_ext_list_req *in,
-                                           struct cxlmi_cmd_fmapi_get_dc_region_ext_list_rsp *ret);
+int cxlmi_cmd_fmapi_get_dc_region_extent_lists(struct cxlmi_endpoint *ep,
+                                               struct cxlmi_tunnel_info *ti,
+                                               struct cxlmi_cmd_fmapi_get_dc_region_extent_lists_req *in,
+                                               struct cxlmi_cmd_fmapi_get_dc_region_extent_lists_rsp *ret);
 ```
 
 | Response field | Redfish `MemoryExtent` property |
@@ -660,7 +660,7 @@ int cxlmi_cmd_fmapi_initiate_dc_add(struct cxlmi_endpoint *ep,
 | `region_num` | region index; reserved for Prescriptive (Table 7-72) | `RegionNumber` (required for Free, Contiguous, EnableSharedAccess); sent as 0 for Prescriptive |
 | `length` | bytes, block-size multiple; reserved for Prescriptive and Enable Shared Access | `Length` in MiB (required for Free, Contiguous; sent as 0 for the other policies); the schema leaves the unit unannotated, cxl-fmd treats it as MiB like every other size property |
 | `tag` | 16 bytes; reserved for Prescriptive | `Tag` UUID string (required for Free, Contiguous, EnableSharedAccess; sent as zeros for Prescriptive). An empty or all-zero `Tag` is refused with `400` for EnableSharedAccess: cxl-fmd takes all zeros for no tag, its own convention, as CXL r4.0 gives a zero Tag no reserved meaning (Open Question 5) |
-| `ext_count` + `extents[]` | DPA/length/tag/shared_seq per extent | `ExtentList[]` of `MemoryExtent` links (required for Prescriptive); every link is refused, see Prescriptive below |
+| `extent_count` + `extents[]` | DPA/length/tag/shared_seq per extent | `ExtentList[]` of `MemoryExtent` links (required for Prescriptive); every link is refused, see Prescriptive below |
 
 Policy semantics (CXL r4.0 Section 7.6.7.6.5):
 
@@ -752,7 +752,7 @@ int cxlmi_cmd_fmapi_initiate_dc_release(struct cxlmi_endpoint *ep,
 | `flags[5]` | Sanitize on Release | `SanitizeOnRelease` (required). If set, the device "shall sanitize all released capacity", for shared capacity "after the last host has released the capacity" (Table 7-73). A device that does not support it refuses the request: 5605h fails with Invalid Input "When Sanitize on Release is set but is not supported by the device" (Section 7.6.7.6.6), which is `400` |
 | `length` | bytes; "Shall be > 0" and reserved for Prescriptive (Table 7-73) | `Length` MiB (required for TagBased, and greater than 0: there is no "release everything"; sent as 0 for Prescriptive). More than the host holds with the tag is Resources Exhausted, `409` |
 | `tag` | 16 bytes; reserved for Prescriptive | `Tag` (required for TagBased; sent as zeros for Prescriptive) |
-| `ext_count` + `extents[]` | DPA/length/tag/shared_seq per extent, in the host's DPA space | `ExtentList[]` (required for Prescriptive). Each link must be to an extent of this LD's host: a link to another LD's extent is refused with `400` ("An extent in ExtentList belongs to another logical device") before anything is sent. The payload carries that host's own DPA, length, Tag and Shared Extent Sequence of each extent |
+| `extent_count` + `extents[]` | DPA/length/tag/shared_seq per extent, in the host's DPA space | `ExtentList[]` (required for Prescriptive). Each link must be to an extent of this LD's host: a link to another LD's extent is refused with `400` ("An extent in ExtentList belongs to another logical device") before anything is sent. The payload carries that host's own DPA, length, Tag and Shared Extent Sequence of each extent |
 
 ```bash
 curl -X POST .../CXLLogicalDevices/0/Actions/CXLLogicalDevice.DynamicCapacityRelease \
