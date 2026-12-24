@@ -3800,8 +3800,10 @@ static bool all_zero(const uint8_t *p, size_t n)
  * is set to Prescriptive", Length (04h) "when the Selection Policy is set to
  * Prescriptive or Enable Shared Access". Table 7-73 (5605h): Length (04h)
  * and Tag (0Ch) are reserved "when the Removal Policy is set to
- * Prescriptive". The device refuses each command, so that it is the last
- * one sent. A Free Length that is not a multiple of the region's block size
+ * Prescriptive". Extent Count and the Extent List are "Present only when"
+ * the policy is Prescriptive: a request of another policy ends at 1Ch.
+ * The device refuses each command, so that it is the last one sent. A Free
+ * Length that is not a multiple of the region's block size
  * is not sent.
  */
 static void test_dc_reserved_fields(void)
@@ -3835,7 +3837,7 @@ static void test_dc_reserved_fields(void)
 	fmd_dc_add(ctx, dev, 0, FMD_DC_POLICY_SHARED_ACCESS, 0, 1ULL << 28,
 		   dc_tag, NULL, 0);
 	n = last_payload(ep, &op, pl, sizeof(pl));
-	CHECK(op == 0x5604 && n >= 0x20 && pl[0x02] == 3 &&
+	CHECK(op == 0x5604 && n == 0x1c && pl[0x02] == 3 &&
 	      all_zero(pl + 0x04, 8) && !memcmp(pl + 0x0c, dc_tag, 16),
 	      "Enable Shared Access: %04xh, length %" PRIu64, op, get64(pl + 0x04));
 
@@ -7998,8 +8000,8 @@ static void dc_tasks_whole_tag_delete(void)
 		n = last_payload(ep, &op, pl, sizeof(pl));
 		switch (c) {
 		case 0:
-			CHECK(op == 0x5605 && n >= 0x20 && (pl[2] & 0xf) == 0 &&
-			      get64(pl + 4) == 2 * mb256 && pl[0x1c] == 0,
+			CHECK(op == 0x5605 && n == 0x1c && (pl[2] & 0xf) == 0 &&
+			      get64(pl + 4) == 2 * mb256,
 			      "DELETE, %s: last %04xh, policy %u, Length 0x%" PRIx64
 			      ": want Tag-based of the whole tag, 0x20000000", what[c], op,
 			      pl[2] & 0xf, get64(pl + 4));
