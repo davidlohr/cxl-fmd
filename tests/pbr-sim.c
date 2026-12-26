@@ -516,7 +516,7 @@ static bool match_sets(const struct cxlmi_tunnel_info *ti,
 		for (i = 0; i < depth; i++)
 			path->hop[i] = set[i]->hop[idx[i]];
 		cand = fmd_path_tunnel(path, &buf);
-		if (cand && !memcmp(ti, cand, sizeof(*cand)))
+		if (cand && cxlmi_tunnel_equal(ti, cand))
 			return true;
 		for (i = depth - 1; i >= 0; i--) {
 			if (++idx[i] < set[i]->n)

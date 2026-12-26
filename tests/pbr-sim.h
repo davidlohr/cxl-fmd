@@ -72,7 +72,8 @@
  *
  * The tunnel of a request is never read. The simulator makes the tunnels
  * of the paths a request could have come along, with fmd_path_tunnel(),
- * and compares each whole with the request's (memcmp()): see sim_handle().
+ * and compares each with the request's (cxlmi_tunnel_equal()): see
+ * sim_handle().
  */
 #ifndef FMD_TESTS_PBR_SIM_H
 #define FMD_TESTS_PBR_SIM_H

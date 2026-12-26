@@ -153,18 +153,16 @@ static uint16_t last_opcode(struct cxlmi_endpoint *ep)
 
 /*
  * Whether the last command @ep was sent went through the tunnel @want,
- * CXLMI_NO_TUNNEL for none. A libcxlmi tunnel has no padding, so it is
- * compared whole, with none of its fields read.
+ * CXLMI_NO_TUNNEL for none
  */
 static bool last_tunnel_is(struct cxlmi_endpoint *ep,
 			   const struct cxlmi_tunnel_info *want)
 {
-	struct cxlmi_tunnel_info ti, none;
+	struct cxlmi_tunnel_info ti;
 
-	memset(&none, 0, sizeof(none));
 	if (cxlmi_mock_get_last_tunnel(ep, &ti))
 		return false;
-	return !memcmp(&ti, want ? want : &none, sizeof(ti));
+	return cxlmi_tunnel_equal(&ti, want);
 }
 
 /* the last command sent to @ep and its payload; returns the payload size */
@@ -21595,7 +21593,7 @@ static void test_path_helpers(void)
 				    { CXLMI_TUNNEL_HOP_PORT, 3 });
 
 		CHECK(fmd_path_tunnel(&p, &buf) == &buf &&
-		      !memcmp(&buf, &want, sizeof(buf)),
+		      cxlmi_tunnel_equal(&buf, &want),
 		      "the tunnel of an appended path is not [PBR_PID 20h][PORT 3]");
 	}
 
