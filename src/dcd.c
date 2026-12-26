@@ -1762,9 +1762,10 @@ static int apply_host_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
  * page at a time, and change the table only once every page has been read
  * (cxl-fmd's choice). 5601h has no generation number, unlike 5603h, so a
  * table that changes between pages cannot be told from one that does not:
- * what is staged is what the pages said. A page that fails leaves the
- * table, and the host's counters, as they were, and the host is marked
- * stale by the caller.
+ * what is staged is what the pages said; a page with no regions short of
+ * the Number of Available Regions is not an end. A page that fails, or such
+ * a page, leaves the table, and the host's counters, as they were, and the
+ * host is marked stale by the caller.
  */
 static int hw_refresh_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
 			      struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
@@ -1811,6 +1812,20 @@ static int hw_refresh_regions(struct fmd_ctx *ctx, struct fmd_component *dev,
 			fmd_warn(ctx, "%s: host %d: %d DC regions returned, %d requested",
 				 dev->id, host_id, rsp->regions_returned, want);
 			return -EIO;
+		}
+		/*
+		 * No regions, while the host has more from this index on:
+		 * Region Count is "The maximum number of region
+		 * configurations to return" (Table 7-66), never 0 here, and
+		 * this page says nothing of the regions after it. They were
+		 * not read to their end: taking the ones not reached as gone
+		 * would remove them, and their extents with them.
+		 */
+		if (!rsp->regions_returned && start < rsp->num_regions) {
+			fmd_warn(ctx, "%s: host %d DC regions: none of the %d "
+				 "regions from index %d returned", dev->id, host_id,
+				 rsp->num_regions - start, start);
+			return -EAGAIN;
 		}
 
 		for (int i = 0; i < rsp->regions_returned; i++) {
@@ -2109,9 +2124,11 @@ static void dc_tags_check(struct fmd_ctx *ctx, struct fmd_component *dev)
  * when the Generation Number, which "shall change every time the remainder
  * of the command's payload would change" (Table 7-77), changes on a later
  * page. Total Number of Tags is described as "Maximum number of tags to
- * return in the response payload", the text of Max Tags: the read stops at
- * it, or at a page with no tags, whichever comes first, and keeps at most
- * DC_TAG_LIST_MAX entries.
+ * return in the response payload", the text of Max Tags; it is taken as its
+ * name says, the number of tags in the list, which the command returns
+ * whole, "a list of all existing tags" (cxl-fmd's reading). The read stops
+ * at it, and keeps at most DC_TAG_LIST_MAX entries; a page with no tags
+ * before it is not an end, and fails the read.
  *
  * Only a complete read replaces the list. 5608h is "DCO" and "DCS" in
  * Table 8-397, as every 56xxh command is: "Optional for DCDs", and
@@ -2174,6 +2191,19 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 			n = 0;
 			start = 0;
 			continue;
+		}
+
+		/*
+		 * No tags, while the list has more from this index on: Max
+		 * Tags is the "Maximum number of tags to return" (Table 7-76),
+		 * never 0 here, and this page says nothing of the tags after
+		 * it. The list was not read to its end.
+		 */
+		if (!rsp->num_tags_returned && start < rsp->total_num_tags) {
+			fmd_warn(ctx, "%s: DC tag list: none of the %u tags from "
+				 "index %u returned", dev->id,
+				 rsp->total_num_tags - start, start);
+			goto failed;
 		}
 
 		if (n + rsp->num_tags_returned > DC_TAG_LIST_MAX) {

@@ -7381,6 +7381,153 @@ static struct fmd_component *dc_retry_dev(struct fmd_ctx *ctx, struct cxlmi_endp
 }
 
 /*
+ * One page of Get Host DC Region Configuration (5601h, Table 7-67) for
+ * answer_dc_regions()'s regions, Number of Available Regions 2: @n regions
+ * from index @start, region 0 with no length and region 1 at 1 GiB.
+ */
+static void answer_dc_regions_page(struct cxlmi_endpoint *ep, int start, int n)
+{
+	uint8_t pl[0x04 + 2 * 0x28 + 0x10] = { 0 };
+	uint8_t *tail = pl + 0x04 + n * 0x28;
+
+	pl[0x02] = 2;				/* Number of Available Regions */
+	pl[0x03] = n;				/* Number of Regions Returned */
+	for (int i = 0; i < n; i++) {
+		uint8_t *r = pl + 0x04 + i * 0x28;
+
+		if (start + i != 1)
+			continue;
+		put64(r + 0x00, 1ULL << 30);	/* Region Base */
+		put64(r + 0x08, 4);		/* Region Decode Length */
+		put64(r + 0x10, 1ULL << 30);	/* Region Length */
+		put64(r + 0x18, 1ULL << 28);	/* Region Block Size */
+		r[0x20] = 0x08;			/* Attributes1 */
+	}
+	put16(tail + 0x00, 64);			/* Number of Extents Supported */
+	put16(tail + 0x04, 63);			/* Number of Extents Available */
+	put16(tail + 0x08, 16);			/* Number of Tags Supported */
+	put16(tail + 0x0c, 15);			/* Number of Tags Available */
+	answer(ep, 0x5601, pl, 0x04 + n * 0x28 + 0x10);
+}
+
+/*
+ * A 5601h page with no regions while the host has more from its Starting
+ * Region Index on. Region Count is "The maximum number of region
+ * configurations to return" (CXL r4.0 Table 7-66), never 0 here, so the
+ * device may return fewer, and such a page says nothing of the regions
+ * after it: the regions were not read to their end. Neither at index 0,
+ * nor after a page that had region 0: host 1 keeps region 1 and its
+ * extent, and is stale; read whole, it is current again.
+ */
+static void test_dc_regions_short_page(void)
+{
+	struct dc_ext e = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	int before = failures;
+
+	for (int at = 0; at < 2; at++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep;
+		struct fmd_component *dev = dc_retry_dev(ctx, &ep, 0x5601a + at, &e, 1);
+		const char *what = at ? "after a page of 1 of 2" : "at index 0, 0 of 2";
+		int rc;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		CHECK(fmd_dc_find_region(dev, 1, 1) != NULL, "%s: no region 1 to start", what);
+
+		cxlmi_mock_clear_responses(ep);
+		if (at) {
+			answer_dc_regions_page(ep, 0, 1);
+			answer_dc_regions_page(ep, 1, 0);
+		} else {
+			answer_dc_regions_page(ep, 0, 0);
+		}
+		answer_dc_extents(ep, 1, 0, 1, &e, 1);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		rc = fmd_dcd_refresh(ctx, dev, 1);
+		CHECK(rc != 0 && fmd_dc_host_sync(dev, 1) == FMD_DC_SYNC_STALE &&
+		      fmd_dc_find_region(dev, 1, 1) && fmd_dc_find_extent(dev, 1, e.dpa),
+		      "%s: rc %d, stale %d, region 1 kept %d, extent kept %d", what, rc,
+		      fmd_dc_host_sync(dev, 1) == FMD_DC_SYNC_STALE,
+		      !!fmd_dc_find_region(dev, 1, 1), !!fmd_dc_find_extent(dev, 1, e.dpa));
+
+		/* read to its end: current again */
+		cxlmi_mock_clear_responses(ep);
+		answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
+		answer_dc_extents(ep, 1, 0, 1, &e, 1);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(fmd_dc_host_sync(dev, 1) == FMD_DC_SYNC_OK && fmd_dc_find_region(dev, 1, 1),
+		      "%s, then read whole: sync %d, region 1 %d", what,
+		      fmd_dc_host_sync(dev, 1), !!fmd_dc_find_region(dev, 1, 1));
+		fmd_ctx_free(ctx);
+	}
+	report("a 5601h page with no regions short of the total is not the end", before);
+}
+
+/*
+ * A 5608h page with no tags while the list has more from its Starting
+ * Index on, the Generation Number unchanged. Max Tags is the "Maximum
+ * number of tags to return" (CXL r4.0 Table 7-76), never 0 here, so the
+ * device may return fewer, and such a page says nothing of the tags after
+ * it: the list was not read to its end. Neither at index 0, nor after a
+ * page of one of two tags: the last list, of both tags, is kept and is not
+ * known to be current. Read whole, it is.
+ */
+static void test_dc_tags_short_page(void)
+{
+	struct dc_ext e = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_tag_row rows[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, true, { 1 }, 1, { 0 }, 0 },
+	};
+	int before = failures;
+
+	for (int at = 0; at < 2; at++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep;
+		struct fmd_component *dev = hw_dcd_mld(ctx, &ep, 0x5608a + at, 2);
+		const char *what = at ? "after a page of 1 of 2" : "at index 0, 0 of 2";
+		const struct fmd_dc_tags *tags;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		tags = &fmd_memdev_dcd(dev)->tags;
+		answer_dc_tags(ep, 7, 2, 0x03, rows, 2);
+		dc_refresh_host_tags(ctx, ep, dev, 0, &e, 1);
+		CHECK(tags->known && tags->n == 2, "%s: the first list: known %d, %u tags",
+		      what, tags->known, tags->n);
+
+		if (at) {
+			answer_dc_tags(ep, 8, 2, 0x03, rows, 1);
+			answer_dc_tags(ep, 8, 2, 0x03, NULL, 0);
+		} else {
+			answer_dc_tags(ep, 8, 2, 0x03, NULL, 0);
+		}
+		dc_refresh_host_tags(ctx, ep, dev, 0, &e, 1);
+		/* the last list, which fmd_dc_tag_find() does not search now */
+		CHECK(fmd_dc_tags_failed(tags) && tags->n == 2 && tags->gen == 7 &&
+		      !memcmp(tags->v[1].tag, dc_tag_b, 16) && !fmd_dc_tag_find(dev, dc_tag_b),
+		      "%s: failed %d, %u tags, generation %u", what,
+		      fmd_dc_tags_failed(tags), tags->n, tags->gen);
+
+		/* read to its end: known again */
+		answer_dc_tags(ep, 8, 2, 0x03, rows, 2);
+		dc_refresh_host_tags(ctx, ep, dev, 0, &e, 1);
+		CHECK(tags->known && tags->n == 2 && tags->gen == 8 &&
+		      fmd_dc_tag_find(dev, dc_tag_b),
+		      "%s, then read whole: known %d, %u tags, generation %u", what,
+		      tags->known, tags->n, tags->gen);
+		fmd_ctx_free(ctx);
+	}
+	report("a 5608h page with no tags short of the total is not the end", before);
+}
+
+/*
  * The review's reproduction (F07): host 1's Add Capacity Response is read
  * and cleared ("Clear Event Records provides a mechanism for the host to
  * clear events that it has consumed from the device's Event Log", CXL r4.0
@@ -41989,6 +42136,8 @@ int main(int argc, char **argv)
 	test_dc_prescriptive_release_payload();
 	test_dc_set_region_busy_any_host();
 	test_dc_tags_pending();
+	test_dc_regions_short_page();
+	test_dc_tags_short_page();
 	test_dc_tags_accepted_and_pending();
 	test_dc_tags_unreadable();
 	test_dc_ld_size();

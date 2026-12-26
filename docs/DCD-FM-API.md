@@ -330,7 +330,10 @@ end: the device "can return fewer extents" than asked for (Table 7-70),
 and such a page says nothing of the extents after it, so the read is one
 that fails, below. The
 regions (5601h) are read a page at a time too, and the region table
-changes only once every page has been read: a region still there is
+changes only once every page has been read; a page with no regions while
+the Number of Available Regions says more remain is not an end either,
+as Region Count is "The maximum number of region configurations to
+return" (Table 7-66). A region still there is
 updated in place, one gone is removed, and the host's extents take the
 region their DPA is in now. 5601h has no generation number, so a table
 that changes between pages cannot be detected (cxl-fmd's choice, as the
@@ -1114,9 +1117,13 @@ Bitmap. The list is read a page at a time, with Starting Index, and read
 again from index 0 when
 the Generation Number changes on a later page, up to three times. Total
 Number of Tags is described as "Maximum number of tags to return in the
-response payload" (Table 7-77), the text of Max Tags, so the read stops at
-it or at a page with no tags, whichever comes first, and keeps at most 4096
-tags (cxl-fmd's limit). Only a complete read replaces the list. A device
+response payload" (Table 7-77), the text of Max Tags; cxl-fmd takes it as
+its name says, the number of tags in the list, as the command returns "a
+list of all existing tags" (cxl-fmd's reading). The read stops at it, and
+keeps at most 4096 tags (cxl-fmd's limit). A page with no tags before it is
+not an end, as Max Tags is the "Maximum number of tags to return" (Table
+7-76): the read fails, below. A device that put Max Tags in the field would
+fail every read of a list shorter than a page. Only a complete read replaces the list. A device
 that answers Unsupported has no list (`TagsKnown` `false`); on any other
 failure the last list is kept, not known to be current (`TagsKnown`
 `false`, `Tags` left out, and the device's regions and tagged extents
