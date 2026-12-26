@@ -1922,7 +1922,8 @@ static void dc_host_dirty(struct fmd_component *dev, int host_id)
  * specified host" (Table 7-71). The list is read a page at a time, and from
  * Starting Extent Index 0 again when the Extent List Generation Number, "a
  * device-generated value that is used to indicate that the list has
- * changed", changes on a later page. Only a list read to its end is used:
+ * changed", changes on a later page; a page with no extents short of its
+ * Total Extent Count is not an end. Only a list read to its end is used:
  * new DPAs are added, the host's extents the device no longer lists are
  * dropped, and the rest are updated in place so their identity survives the
  * refresh. A read that fails leaves the host's extents as they were, marked
@@ -1978,6 +1979,22 @@ static int hw_refresh_extents(struct fmd_ctx *ctx, struct fmd_component *dev,
 			n = 0;
 			start = 0;
 			continue;
+		}
+
+		/*
+		 * No extents, while the list has more from this index on:
+		 * the device "can return fewer extents" than the Extent Count
+		 * asked for, never 0 here (Table 7-70), and this page says
+		 * nothing of the ones after it. The list was not read to its
+		 * end: dropping the extents it did not reach, as if the host
+		 * had released them, would be wrong.
+		 */
+		if (!rsp->extents_returned && start < rsp->total_extents) {
+			fmd_warn(ctx, "%s: host %d DC extent list: none of the "
+				 "%u extents from index %u returned", dev->id,
+				 host_id, rsp->total_extents - start, start);
+			rc = -EAGAIN;
+			goto out;
 		}
 
 		if (n + rsp->extents_returned > cap) {

@@ -324,7 +324,11 @@ shown only in the tag view, as `PendingLDs` (Comment 4). Why:
 Extent List Generation Number is "A device-generated value that is used to
 indicate that the list has changed" (Table 7-71). The pages are read into a
 scratch list, read again from the start when the generation changes, up to
-three times, and applied only when the list was read to its end. The
+three times, and applied only when the list was read to its end. A page
+with no extents while its Total Extent Count says more remain is not an
+end: the device "can return fewer extents" than asked for (Table 7-70),
+and such a page says nothing of the extents after it, so the read is one
+that fails, below. The
 regions (5601h) are read a page at a time too, and the region table
 changes only once every page has been read: a region still there is
 updated in place, one gone is removed, and the host's extents take the

@@ -7718,9 +7718,7 @@ out:
 /* A read of hw_dcd()'s host: 5601h, 5603h (@n extents, generation @gen),
  * and 5608h with @nr rows, or Unsupported for @nr < 0, or failing 5603h
  * for @gen 0 */
-static void answer_dcd_host(struct cxlmi_endpoint *ep, uint32_t gen,
-			    const struct dc_ext *e, int n,
-			    const struct dc_tag_row *r, int nr)
+static void answer_dcd_regions(struct cxlmi_endpoint *ep)
 {
 	uint8_t regions[0x04 + 0x28 + 0x10] = { 0 };
 
@@ -7735,6 +7733,13 @@ static void answer_dcd_host(struct cxlmi_endpoint *ep, uint32_t gen,
 	put16(regions + 0x34, 16);
 	put16(regions + 0x38, 15);
 	answer(ep, 0x5601, regions, sizeof(regions));
+}
+
+static void answer_dcd_host(struct cxlmi_endpoint *ep, uint32_t gen,
+			    const struct dc_ext *e, int n,
+			    const struct dc_tag_row *r, int nr)
+{
+	answer_dcd_regions(ep);
 	if (!gen)
 		answer_rc(ep, 0x5603, CXLMI_RET_INTERNAL);
 	else
@@ -8206,6 +8211,94 @@ static void dc_tasks_hw_release_in_parts(void)
 	fmd_ctx_free(ctx);
 }
 
+/*
+ * A 5603h page with no extents while the list has more from its Starting
+ * Extent Index on. The device may return fewer extents than the Extent
+ * Count asked for, which is never 0 here, "however, it can return fewer
+ * extents" (CXL r4.0 Table 7-70): such a page says nothing of the extents
+ * after it, so the list was not read to its end. Neither at index 0, nor
+ * after a page that had some: the host's extents are kept, it is stale,
+ * and a Tag-based release of 512 MiB is not judged from it. A list read
+ * to its end, all of it released, completes the task.
+ */
+static void dc_tasks_hw_release_short_page(void)
+{
+	struct dc_ext two[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag, 0 },
+	};
+	static const char *rel =
+		"{\"Policy\": \"TagBased\", \"ForcedRemoval\": false, "
+		"\"SanitizeOnRelease\": false, \"Length\": 512, "
+		"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
+
+	for (int at = 0; at < 2; at++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1ac, 0x00);
+		const char *what = at ? "after a page of 1 of 2" : "at index 0, 0 of 1";
+		char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+		const char *msg = NULL;
+		json_t *task = NULL, *t;
+		int rc, monitor;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0x1ac);
+		answer_dcd_host(ep, 2, two, 2, NULL, -1);
+		fmd_dcd_refresh(ctx, dev, 0);
+		answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, two, 2, NULL, -1);
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel,
+						   strlen(rel), &msg, &task);
+		dc_task_id(task, tid);
+		json_decref(task);
+		CHECK(rc == FMD_OP_STARTED, "%s: release %d", what, rc);
+
+		/*
+		 * the host the task follows is read again on the next tick,
+		 * and its list ends short
+		 */
+		answer_dcd_regions(ep);
+		if (at) {
+			answer_dc_extents(ep, 3, 0, 2, two, 1);
+			answer_dc_extents(ep, 3, 1, 2, NULL, 0);
+		} else {
+			answer_dc_extents(ep, 3, 0, 1, NULL, 0);
+		}
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202 &&
+		      json_array_size(dc_task_oem(t, "ReleasedExtents")) == 0,
+		      "%s: %s, monitor %d, %zu extents released", what,
+		      dc_task_state(t), monitor,
+		      json_array_size(dc_task_oem(t, "ReleasedExtents")));
+		CHECK(fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_STALE &&
+		      fmd_dc_find_extent(dev, 0, two[0].dpa) &&
+		      fmd_dc_find_extent(dev, 0, two[1].dpa),
+		      "%s: stale %d, extents kept %d %d", what,
+		      fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_STALE,
+		      !!fmd_dc_find_extent(dev, 0, two[0].dpa),
+		      !!fmd_dc_find_extent(dev, 0, two[1].dpa));
+		json_decref(t);
+
+		/* read to its end: none left, all released */
+		answer_dcd_host(ep, 4, NULL, 0, NULL, -1);
+		fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
+		      json_array_size(dc_task_oem(t, "ReleasedExtents")) == 2 &&
+		      fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_OK,
+		      "%s, then read whole: %s, monitor %d", what,
+		      dc_task_state(t), monitor);
+		json_decref(t);
+		fmd_ctx_free(ctx);
+	}
+}
+
 static void test_dc_tasks_hw(void)
 {
 	struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
@@ -8314,6 +8407,7 @@ static void test_dc_tasks_hw(void)
 	dc_tasks_hw_one_per_tag(seed);
 	dc_tasks_hw_baseline_unread(with_b);
 	dc_tasks_hw_release_in_parts();
+	dc_tasks_hw_release_short_page();
 
 	/*
 	 * The read for the baseline frees the extents the device no longer
