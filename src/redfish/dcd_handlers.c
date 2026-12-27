@@ -41,6 +41,18 @@
 	"is read again on the next event poll: check its state before sending this again"
 
 /*
+ * A Prescriptive Extent List is sent whole, in one request (fmd_dc_extents_fit()):
+ * one that does not fit is refused before it is sent. It is not split: for a
+ * Tag of sharable capacity a part is Invalid Input (CXL r4.0 Section 7.6.7.6.6).
+ */
+#define EXTENT_LIST_TOO_LONG_MSG \
+	"ExtentList has more extents than the device takes in one request: " \
+	"nothing was sent"
+#define TAG_TOO_MANY_EXTENTS_MSG \
+	"The host has more extents with this Tag than one Prescriptive release " \
+	"carries, and the device has no TagBased release: nothing was sent"
+
+/*
  * The message for what the four DC operations return in common, or NULL
  * for the rest, which each handler words itself.
  */
@@ -927,6 +939,12 @@ static int delete_dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chass
 				      policy == FMD_DC_REL_POLICY_PRESCRIPTIVE,
 				      &extents, &n, &length))
 			goto nomem;
+		if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE &&
+		    !fmd_dc_extents_fit(dev, n)) {
+			*msg = TAG_TOO_MANY_EXTENTS_MSG;
+			rc = -EINVAL;
+			goto out;
+		}
 	}
 
 	task = dc_task_new(ctx, FMD_TASK_DC_RELEASE, dev, host_id, chassis_id, NULL,
@@ -966,6 +984,12 @@ static int delete_dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chass
 				      policy == FMD_DC_REL_POLICY_PRESCRIPTIVE,
 				      &extents, &n, &length))
 			goto nomem;
+		if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE &&
+		    !fmd_dc_extents_fit(dev, n)) {
+			*msg = TAG_TOO_MANY_EXTENTS_MSG;
+			rc = -EINVAL;
+			goto out;
+		}
 		free(task->dc->req);
 		task->dc->req = NULL;
 		task->dc->n_req = 0;
@@ -1540,6 +1564,12 @@ static int action_dc_release_locked(struct fmd_ctx *ctx, const char *chassis_id,
 	}
 	if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE && ext_count == 0) {
 		*msg = "ExtentList is required for Prescriptive";
+		return -EINVAL;
+	}
+	if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE &&
+	    !fmd_dc_extents_fit(dev, ext_count)) {
+		free(extents);
+		*msg = EXTENT_LIST_TOO_LONG_MSG;
 		return -EINVAL;
 	}
 

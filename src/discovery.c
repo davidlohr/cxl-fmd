@@ -5022,22 +5022,38 @@ int fmd_mld_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mld *mld,
  * LD Pool CCI, Target Type 1, "The LD Pool CCI in Multi-Headed devices is
  * targeted using the Target Type field" (Section 7.6.7.3.1). A head's
  * FM-owned LD, or a CCI whose role is not known, is never taken for one.
+ * NULL if there is none.
  */
+static const struct fmd_route *mhd_pool_route(const struct fmd_mhd *mhd)
+{
+	for (int i = 0; i < mhd->nroutes; i++) {
+		const struct fmd_route *r = &mhd->routes[i];
+
+		if (r->ep && (r->role == FMD_CCI_POOL ||
+			      r->role == FMD_CCI_HEAD_MAILBOX))
+			return r;
+	}
+	return NULL;
+}
+
 int fmd_mhd_pool_route(struct fmd_mhd *mhd, struct cxlmi_endpoint **ep,
 		       struct cxlmi_tunnel_info **ti,
 		       struct cxlmi_tunnel_info *buf)
 {
-	for (int i = 0; i < mhd->nroutes; i++) {
-		struct fmd_route *r = &mhd->routes[i];
+	const struct fmd_route *r = mhd_pool_route(mhd);
 
-		if (!r->ep || (r->role != FMD_CCI_POOL &&
-			       r->role != FMD_CCI_HEAD_MAILBOX))
-			continue;
-		*ep = r->ep;
-		*ti = fmd_path_tunnel(&r->path, buf);
-		return 0;
-	}
-	return -EOPNOTSUPP;
+	if (!r)
+		return -EOPNOTSUPP;
+	*ep = r->ep;
+	*ti = fmd_path_tunnel(&r->path, buf);
+	return 0;
+}
+
+uint16_t fmd_mhd_pool_route_msg_limit(const struct fmd_mhd *mhd)
+{
+	const struct fmd_route *r = mhd_pool_route(mhd);
+
+	return r ? r->msg_limit : 0;
 }
 
 /*

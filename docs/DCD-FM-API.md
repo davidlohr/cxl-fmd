@@ -760,7 +760,7 @@ int cxlmi_cmd_fmapi_initiate_dc_release(struct cxlmi_endpoint *ep,
 | `flags[5]` | Sanitize on Release | `SanitizeOnRelease` (required). If set, the device "shall sanitize all released capacity", for shared capacity "after the last host has released the capacity" (Table 7-73). A device that does not support it refuses the request: 5605h fails with Invalid Input "When Sanitize on Release is set but is not supported by the device" (Section 7.6.7.6.6), which is `400` |
 | `length` | bytes; "Shall be > 0" and reserved for Prescriptive (Table 7-73) | `Length` MiB (required for TagBased, and greater than 0: there is no "release everything"; sent as 0 for Prescriptive). More than the host holds with the tag is Resources Exhausted, `409` |
 | `tag` | 16 bytes; reserved for Prescriptive | `Tag` (required for TagBased; sent as zeros for Prescriptive) |
-| `extent_count` + `extents[]` | DPA/length/tag/shared_seq per extent, in the host's DPA space | `ExtentList[]` (required for Prescriptive). Each link must be to an extent of this LD's host: a link to another LD's extent is refused with `400` ("An extent in ExtentList belongs to another logical device") before anything is sent. The payload carries that host's own DPA, length, Tag and Shared Extent Sequence of each extent |
+| `extent_count` + `extents[]` | DPA/length/tag/shared_seq per extent, in the host's DPA space | `ExtentList[]` (required for Prescriptive). Each link must be to an extent of this LD's host: a link to another LD's extent is refused with `400` ("An extent in ExtentList belongs to another logical device") before anything is sent. The list goes in one request, 20h bytes and 28h for each extent (Table 7-73), and a list longer than cxl-fmd's Message Payload limit for the device is refused with `400` before anything is sent: the release is not split into several. That limit is the smaller of what the device takes in a request (Identify) and what it sends in a response (Get Response Message Limit), so a list the device would take may be refused (cxl-fmd's choice). The payload carries that host's own DPA, length, Tag and Shared Extent Sequence of each extent |
 
 ```bash
 curl -X POST .../CXLLogicalDevices/0/Actions/CXLLogicalDevice.DynamicCapacityRelease \
@@ -851,7 +851,11 @@ region (`false` when the extent is in no region of the host):
   considered; the maintainer kept the wider release (Open Question 19).
 - On a device whose `ReleaseCapacityPoliciesSupported` lacks `TagBased`,
   the same capacity is released Prescriptive instead: a list of every
-  extent the host has with the tag (cxl-fmd's choice).
+  extent the host has with the tag (cxl-fmd's choice). A list longer
+  than one request carries (see `ExtentList` under
+  [Initiate Dynamic Capacity Release](#initiate-dynamic-capacity-release-5605h)) is refused
+  with `400` and nothing is sent: splitting it would release the
+  "portion" the specification fails.
   `mock/dcd-prescriptive-release.json` is such a device.
 - Any other extent (no tag, a region that is not Sharable, or no region
   of the host): a Prescriptive release of that one extent. An extent

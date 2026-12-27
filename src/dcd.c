@@ -3074,6 +3074,9 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 	 */
 	if (policy == FMD_DC_POLICY_SHARED_ACCESS && fmd_dc_tag_is_zero(tag))
 		return -EINVAL;
+	if (policy == FMD_DC_POLICY_PRESCRIPTIVE &&
+	    !fmd_dc_extents_fit(dev, ext_count))
+		return -E2BIG;
 
 	if (unlikely(!dev_is_hw(dev))) {
 		int rc = mock_dc_add(ctx, dev, host_id, policy, region_id, length,
@@ -3085,6 +3088,22 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 
 	return hw_dc_add(ctx, dev, host_id, policy, region_id, length, tag,
 			 extents, ext_count);
+}
+
+bool fmd_dc_extents_fit(struct fmd_component *dev, int n)
+{
+	size_t limit;
+
+	if (!dev_is_hw(dev))
+		return true;
+	if (dev->type == FMD_COMPONENT_MHD) {
+		limit = fmd_mhd_pool_route_msg_limit(fmd_to_mhd(dev));
+		if (!limit)
+			limit = FMD_CCI_MSG_MIN;
+	} else {
+		limit = fmd_cci_msg_limit(dev);
+	}
+	return n >= 0 && 0x20 + (size_t)n * 0x28 <= limit;
 }
 
 /* Initiate Dynamic Capacity Release (5605h) on the device */
@@ -3179,6 +3198,9 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 				return -ENOENT;
 		}
 	}
+	if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE &&
+	    !fmd_dc_extents_fit(dev, ext_count))
+		return -E2BIG;
 
 	if (unlikely(!dev_is_hw(dev))) {
 		int rc = mock_dc_release(ctx, dev, host_id, policy, forced, length,

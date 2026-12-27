@@ -8305,6 +8305,181 @@ static void dc_tasks_hw_baseline_unread(const struct dc_ext *with_b)
 	fmd_ctx_free(ctx);
 }
 
+/*
+ * A Prescriptive Extent List is sent in one request, 20h bytes and 28h for
+ * each extent (CXL r4.0 Table 7-73), within the Message Payload the device
+ * takes: a longer one is refused with nothing sent, from the action and
+ * from a DELETE of a whole tag, and the device layer refuses it too
+ */
+static void dc_release_list_too_long(void)
+{
+	const uint64_t mb256 = 1ULL << 28, first = 1ULL << 30, second = first + mb256;
+	struct dc_ext two[2] = {
+		{ first, mb256, dc_tag, 0 },
+		{ second, mb256, dc_tag, 0 },
+	};
+
+	for (int c = 0; c < 2; c++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x2a0 + c, 0x00);
+		struct fmd_dc_extent *ext[2];
+		char id[FMD_MAX_ID_LEN], rel[1024];
+		const char *msg = NULL;
+		json_t *task = NULL;
+		unsigned int sent;
+		int rc;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0x2a0 + c);
+		answer_dcd_host(ep, 2, two, 2, NULL, -1);
+		fmd_dcd_refresh(ctx, dev, 0);
+		ext[0] = fmd_dc_find_extent(dev, 0, first);
+		ext[1] = fmd_dc_find_extent(dev, 0, second);
+		CHECK(ext[0] && ext[1], "host 0 without its two extents");
+		/* one extent fits, two do not */
+		dev->msg_limit = 0x20 + 0x28;
+		CHECK(fmd_dc_extents_fit(dev, 1) && !fmd_dc_extents_fit(dev, 2),
+		      "msg_limit %u: one extent fits %d, two %d", dev->msg_limit,
+		      fmd_dc_extents_fit(dev, 1), fmd_dc_extents_fit(dev, 2));
+
+		answer_dcd_host(ep, 2, two, 2, NULL, -1);
+		sent = commands_sent(ep);
+		if (c == 0) {
+			snprintf(rel, sizeof(rel), "{\"Policy\": \"Prescriptive\", "
+				 "\"ForcedRemoval\": false, \"SanitizeOnRelease\": false, "
+				 "\"ExtentList\": ["
+				 "{\"@odata.id\": \"/redfish/v1/Chassis/%s/PCIeDevices/%s/"
+				 "MemoryExtents/ext_0_40000000\"}, "
+				 "{\"@odata.id\": \"/redfish/v1/Chassis/%s/PCIeDevices/%s/"
+				 "MemoryExtents/ext_0_50000000\"}]}", id, id, id, id);
+			rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
+							   &msg, &task);
+			CHECK(rc == -EINVAL && !task && !ctx->tasks &&
+			      commands_sent(ep) == sent && msg &&
+			      strstr(msg, "more extents than the device takes") &&
+			      strstr(msg, "nothing was sent"),
+			      "a Prescriptive release of two extents, one fits: %d, "
+			      "%u sent, %s", rc, commands_sent(ep) - sent, msg ? msg : "");
+		} else {
+			rc = fmd_dc_release(ctx, dev, 0, FMD_DC_REL_POLICY_PRESCRIPTIVE,
+					    false, false, 0, NULL, ext, 2);
+			CHECK(rc == -E2BIG && commands_sent(ep) == sent,
+			      "fmd_dc_release() of two extents, one fits: %d, %u sent",
+			      rc, commands_sent(ep) - sent);
+			/* and an add of them (5604h, Table 7-72) */
+			rc = fmd_dc_add(ctx, dev, 0, FMD_DC_POLICY_PRESCRIPTIVE, 0, 0,
+					NULL, ext, 2);
+			CHECK(rc == -E2BIG && commands_sent(ep) == sent,
+			      "fmd_dc_add() of two extents, one fits: %d, %u sent",
+			      rc, commands_sent(ep) - sent);
+		}
+		json_decref(task);
+		task = NULL;
+
+		/*
+		 * two fit: the release is sent, refused, so that nothing is
+		 * read after it and it is the last command
+		 */
+		dev->msg_limit = 0x20 + 2 * 0x28;
+		answer_rc(ep, 0x5605, CXLMI_RET_INPUT);
+		if (c == 0) {
+			rc = fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
+							   &msg, &task);
+			CHECK(rc == -EINVAL && last_opcode(ep) == 0x5605,
+			      "a Prescriptive release of two extents, two fit: %d, "
+			      "last %04xh", rc, last_opcode(ep));
+		} else {
+			rc = fmd_dc_release(ctx, dev, 0, FMD_DC_REL_POLICY_PRESCRIPTIVE,
+					    false, false, 0, NULL, ext, 2);
+			CHECK(rc == -EINVAL && last_opcode(ep) == 0x5605,
+			      "fmd_dc_release() of two extents, two fit: %d, last %04xh",
+			      rc, last_opcode(ep));
+		}
+		json_decref(task);
+		fmd_ctx_free(ctx);
+	}
+
+	/* DELETE of an extent of a tag: the whole tag, Prescriptive */
+	{
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		char id[FMD_MAX_ID_LEN];
+		struct fmd_component *dev = dc_sharable_stale(ctx, ep, 0x2a2, id,
+							      sizeof(id));
+		const char *msg = NULL;
+		json_t *task = NULL;
+		unsigned int sent;
+		int rc;
+
+		if (dev) {
+			fmd_memdev_dcd(dev)->release_policies =
+				fmd_dc_policy_cap_bit(true, FMD_DC_REL_POLICY_PRESCRIPTIVE);
+			dc_sharable_regions(ep);
+			answer_dc_extents(ep, 5, 0, 2, two, 2);
+			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(fmd_dc_find_extent(dev, 0, first) &&
+			      fmd_dc_find_extent(dev, 0, second),
+			      "host 0 without the two extents of its tag");
+			dev->msg_limit = 0x20 + 0x28;
+			answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+			sent = commands_sent(ep);
+			rc = fmd_redfish_delete_dc_memory_extent(ctx, id, id,
+								 "ext_0_40000000",
+								 &msg, &task);
+			CHECK(rc == -EINVAL && !task && !ctx->tasks &&
+			      commands_sent(ep) == sent && msg &&
+			      strstr(msg, "more extents with this Tag"),
+			      "DELETE of a tag of two extents, one fits: %d, %u sent, %s",
+			      rc, commands_sent(ep) - sent, msg ? msg : "");
+			json_decref(task);
+		}
+		fmd_ctx_free(ctx);
+	}
+
+	/*
+	 * DELETE of a tag of one extent, which fits, that the read for the
+	 * task's baseline finds has two: refused once it is read, the 5605h
+	 * not sent and no journal record left
+	 */
+	{
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		char id[FMD_MAX_ID_LEN];
+		struct fmd_component *dev = dc_sharable_stale(ctx, ep, 0x2a3, id,
+							      sizeof(id));
+		const char *msg = NULL;
+		json_t *task = NULL;
+		int rc;
+
+		if (dev) {
+			fmd_memdev_dcd(dev)->release_policies =
+				fmd_dc_policy_cap_bit(true, FMD_DC_REL_POLICY_PRESCRIPTIVE);
+			dev->msg_limit = 0x20 + 0x28;
+			/* the read for the baseline, an extent a page at this limit */
+			dc_sharable_regions(ep);
+			answer_dc_extents(ep, 5, 0, 2, &two[0], 1);
+			answer_dc_extents(ep, 5, 1, 2, &two[1], 1);
+			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+			answer_rc(ep, 0x5605, CXLMI_RET_SUCCESS);
+			rc = fmd_redfish_delete_dc_memory_extent(ctx, id, id,
+								 "ext_0_40000000",
+								 &msg, &task);
+			CHECK(rc == -EINVAL && !task && !ctx->tasks &&
+			      last_opcode(ep) != 0x5605 && msg &&
+			      strstr(msg, "more extents with this Tag"),
+			      "DELETE of a tag that grew to two extents, one fits: %d, "
+			      "last %04xh, %s", rc, last_opcode(ep), msg ? msg : "");
+			json_decref(task);
+		}
+		fmd_ctx_free(ctx);
+	}
+}
+
 /* a Tag-based release the host carries out in two parts */
 static void dc_tasks_hw_release_in_parts(void)
 {
@@ -8605,6 +8780,7 @@ static void test_dc_tasks_hw(void)
 	}
 
 	dc_tasks_whole_tag_delete();
+	dc_release_list_too_long();
 	report("Dynamic Capacity tasks follow the host", before);
 }
 
@@ -15814,6 +15990,17 @@ static void test_mhd_route_head_mailbox(void)
 	mhd->nroutes = 0;
 	fmd_mhd_add_route(mhd, ep, &FMD_PATH({ CXLMI_TUNNEL_HOP_LD_POOL, 0 }),
 			  FMD_CCI_HEAD_MAILBOX, 0, 256);
+	/* an Extent List is held to the route's limit: 20h + 5 * 28h of 256 */
+	CHECK(fmd_mhd_pool_route_msg_limit(mhd) == 256 &&
+	      fmd_dc_extents_fit(&mhd->base, 5) && !fmd_dc_extents_fit(&mhd->base, 6),
+	      "MHD route limit %u: 5 extents fit %d, 6 %d",
+	      fmd_mhd_pool_route_msg_limit(mhd), fmd_dc_extents_fit(&mhd->base, 5),
+	      fmd_dc_extents_fit(&mhd->base, 6));
+	mhd->routes[0].msg_limit = 0x20 + 0x28;
+	CHECK(fmd_dc_extents_fit(&mhd->base, 1) && !fmd_dc_extents_fit(&mhd->base, 2),
+	      "MHD route limit %u: 1 extent fits %d, 2 %d", mhd->routes[0].msg_limit,
+	      fmd_dc_extents_fit(&mhd->base, 1), fmd_dc_extents_fit(&mhd->base, 2));
+	mhd->routes[0].msg_limit = 256;
 
 	answer_get_ld(ep, 3, 4);
 	rc = fmd_mhd_set_ld_allocation(ctx, mhd, 0, 2ULL << 30);

@@ -5295,6 +5295,13 @@ int fmd_mhd_pool_route(struct fmd_mhd *mhd, struct cxlmi_endpoint **ep,
 		       struct cxlmi_tunnel_info *buf);
 
 /*
+ * The Message Payload limit of the route fmd_mhd_pool_route() takes to the
+ * LD Pool CCI of @mhd (fmd_route.msg_limit), or 0 if it is not known or
+ * there is no such route.
+ */
+uint16_t fmd_mhd_pool_route_msg_limit(const struct fmd_mhd *mhd);
+
+/*
  * Record a route to @mhd (struct fmd_route), along @path (NULL for none);
  * one known already is not
  */
@@ -5588,7 +5595,9 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
  * Initiate Dynamic Capacity Add (5604h)
  * @policy: FMD_DC_POLICY_*; @extents/@ext_count used for Prescriptive.
  * Returns 0, -EINVAL, -ENOSPC (no room), -ENOENT (region/extent missing),
- * -EEXIST, -EBUSY, -EAGAIN, -EIO.
+ * -EEXIST, -EBUSY, -EAGAIN, -EIO; -E2BIG, and nothing sent, for a
+ * Prescriptive Extent List that does not fit in one request
+ * (fmd_dc_extents_fit()).
  */
 int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 	       uint8_t policy, uint8_t region_id, uint64_t length,
@@ -5596,8 +5605,22 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 	       struct fmd_dc_extent **extents, int ext_count);
 
 /*
+ * Whether an Extent List of @n extents fits in one Initiate Dynamic Capacity
+ * Add or Release (5604h, 5605h) request to @dev: 20h bytes, then 28h for
+ * each extent (CXL r4.0 Tables 7-72, 7-73 and 8-230), within the limit
+ * cxl-fmd keeps for the CCI the request is sent to, along its path
+ * (fmd_cci_msg_limit(), fmd_route.msg_limit). That limit is the smaller of
+ * the request and the response limits, so a list the device would take
+ * may be refused (cxl-fmd's choice). The request is all or nothing, so a
+ * longer list is not split. A mock device takes any.
+ */
+bool fmd_dc_extents_fit(struct fmd_component *dev, int n);
+
+/*
  * Initiate Dynamic Capacity Release (5605h)
  * @policy: FMD_DC_REL_POLICY_*; @extents/@ext_count used for Prescriptive.
+ * -E2BIG, and nothing sent, for a Prescriptive Extent List that does not
+ * fit in one request (fmd_dc_extents_fit()).
  */
 int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		   uint8_t policy, bool forced, bool sanitize, uint64_t length,
