@@ -217,7 +217,8 @@ Content-Type: application/json
 ```
 
 The target is an SLD's Endpoint (`{device}`) or an LD's (`{device}_ld{N}`);
-`MemoryChunkInfo` can be left out, as the whole SLD or LD is bound. The
+`MemoryChunkInfo` can be left out, as the whole SLD or LD is bound; if
+given, it names every chunk of it (some and not all is `400`). The
 answer is `201 Created`, `202 Accepted` with a `Task` when the switch binds
 in the background (see "Binds and unbinds in the background" in
 `docs/Redfish-API.md`), or `200 OK` with the Connection the host has
@@ -446,10 +447,11 @@ POST /redfish/v1/Fabrics/CXL/Connections
     "Links": {
         "InitiatorEndpoints": [{"@odata.id": ".../Endpoints/host2"}],
         "TargetEndpoints": [{"@odata.id": ".../Endpoints/mld_2_ld0"}]
-    },
-    "MemoryChunkInfo": [{"MemoryChunk": {"@odata.id": "{the new chunk's URI}"}}]
+    }
 }
-→ vPPB automatically bound to Host 2's VCS
+→ vPPB automatically bound to Host 2's VCS: the whole of LD 0, the new
+  chunk and any it had (no MemoryChunkInfo; one that named the new chunk
+  alone would be 400)
 ```
 
 #### MLD LD-Level Pooling
@@ -526,12 +528,10 @@ POST /Fabrics/CXL/Connections  # Bind LD 3 (Endpoints/mld_0_ld3) to host3
        "Links": {
            "InitiatorEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/hostA"}],
            "TargetEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/mld_0_ld1"}]
-       },
-       "MemoryChunkInfo": [{
-           "MemoryChunk": {"@odata.id": "/redfish/v1/Chassis/mld_0/MemoryDomains/mld_0_domain0/MemoryChunks/{chunk}"}
-       }]
+       }
    }
-   → cxl-fmd performs vPPB binding for switch-attached devices
+   → cxl-fmd performs vPPB binding for switch-attached devices: the
+     whole LD, every chunk of it
      (201, or 202 and a Task while the switch binds)
 
 5. Host A kernel detects new memory via hotplug
@@ -694,13 +694,13 @@ POST /Fabrics/CXL/Connections
 {
     "Links": {
         "InitiatorEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/hostA"}],
-        "TargetEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/mhd_0"}]
-    },
-    "MemoryChunkInfo": [{"MemoryChunk": {"@odata.id": "/redfish/v1/Chassis/mhd_0/MemoryDomains/mhd_0_domain0/MemoryChunks/{chunk of mhd_0_ld0}"}}]
+        "TargetEndpoints": [{"@odata.id": "/redfish/v1/Fabrics/CXL/Endpoints/mhd_0_ld0"}]
+    }
 }
 → 200 OK: a directly attached head has its Connection already
-  ("mhd_0" with a chunk of one LD is accepted for compatibility; the
-  Endpoint of the LD is "mhd_0_ld0")
+  (no MemoryChunkInfo: the whole of LD 0; one that is given names every
+  chunk of the LD, and the chunk made above alone is 400 if LD 0 had
+  another)
 
 # Host A attempts to access Host B's memory - DENIED
 POST /Fabrics/CXL/Connections
@@ -1034,13 +1034,9 @@ func (a *MFMNodeAgent) NodePrepareResources(ctx context.Context, req *drav1.Node
                     {"@odata.id": fmt.Sprintf("/redfish/v1/Fabrics/CXL/Endpoints/%s", alloc.Device)},
                 },
             },
-            "MemoryChunkInfo": []map[string]interface{}{{
-                "MemoryChunk": map[string]string{
-                    "@odata.id": fmt.Sprintf("/redfish/v1/Chassis/%s/MemoryDomains/%s/MemoryChunks/%s",
-                        alloc.Device, alloc.Domain, alloc.Chunk),
-                },
-                "AccessCapabilities": []string{"Read", "Write"},
-            }},
+            // no MemoryChunkInfo: the whole device is bound (an SLD; an
+            // MLD is bound per LD, by the Endpoint of the LD), and one that
+            // named alloc.Chunk alone is 400 if the device has other chunks
         })
         if err != nil {
             return nil, fmt.Errorf("failed to create connection: %w", err)
@@ -1631,11 +1627,9 @@ class CXLMemoryDriver:
                     "Links": {
                         "InitiatorEndpoints": [{"@odata.id": f"/Fabrics/CXL/Endpoints/{self.host_id}"}],
                         "TargetEndpoints": [{"@odata.id": chassis["@odata.id"]}]
-                    },
-                    "MemoryChunkInfo": [{
-                        "MemoryChunk": {"@odata.id": chunk["@odata.id"]},
-                        "AccessCapabilities": ["Read", "Write"]
-                    }]
+                    }
+                    # no MemoryChunkInfo: the whole device is bound (naming
+                    # this chunk alone is 400 if the device has others)
                 })
                 return {"connection": connection["Id"], "chunk": chunk["Id"]}
 

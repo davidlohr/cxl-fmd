@@ -8597,6 +8597,50 @@ static int post_direct(struct fmd_ctx *ctx, const struct fmd_host *host,
 }
 
 /*
+ * Whether the chunks @req names are every chunk a binding of @dev (of @ld
+ * of it, for an MLD or a Multi-Headed device) gives: those a Connection of
+ * it lists (fmd_conn_for_each_chunk()), a staged one not among them. A
+ * binding has no smaller unit (Bind vPPB, CXL r4.0 Table 7-35), so a
+ * request that names some of them would be answered with more than it
+ * asked for. An entry given twice is one chunk. A direct-attached MLD or
+ * head is not bound by a POST: its one Connection, which post_direct()
+ * answers with, lists the chunks of its other LDs too.
+ */
+static bool chunks_are_whole(struct fmd_ctx *ctx, struct fmd_component *dev,
+			     const struct fmd_ld *ld,
+			     const struct post_request *req)
+{
+	struct fmd_component *dom, *child;
+	int have = 0, named = 0;
+
+	fmd_topology_rdlock(&ctx->topology);
+	fmd_for_each_child_type(dev, dom, FMD_COMPONENT_DOMAIN) {
+		fmd_for_each_child_type(dom, child, FMD_COMPONENT_CHUNK) {
+			const struct fmd_mem_chunk *c = fmd_to_chunk(child);
+
+			if (c->staged)
+				continue;
+			if (dev->type != FMD_COMPONENT_SLD &&
+			    fmd_chunk_ld(dev, c) != ld)
+				continue;
+			have++;
+			for (int i = 0; i < req->nchunks; i++) {
+				if (req->chunks[i] == c) {
+					named++;
+					break;
+				}
+			}
+		}
+	}
+	fmd_topology_rdunlock(&ctx->topology);
+	if (named != have) {
+		fmd_warn(ctx, "Connection rejected: %d of the %d chunks of %s named",
+			 named, have, dev->id);
+	}
+	return named == have;
+}
+
+/*
  * POST /redfish/v1/Fabrics/{fabricId}/Connections
  *
  * Give a host a memory target: bind it to a vPPB of the host's VCS. The
@@ -8684,10 +8728,12 @@ static int post_direct(struct fmd_ctx *ctx, const struct fmd_host *host,
  *     or unbound, by PID): try again
  * -37 ... whose Downstream ES VCS is bound by PID over an Inter-Switch
  *     Link that is down: try again once it is resolved
+ * -38 MemoryChunkInfo names some of the chunks the binding gives, and not
+ *     all (chunks_are_whole())
  * FMD_JOURNAL_UNAVAILABLE the journal's record of the bind could not be
  *     written (src/journal.c)
  * Nothing is sent, nor changed, for any of -1 to -5, -8 to -28 and -30 to
- * -37, nor for FMD_JOURNAL_UNAVAILABLE; but for -34, -36 and -37 found once
+ * -38, nor for FMD_JOURNAL_UNAVAILABLE; but for -34, -36 and -37 found once
  * the VCSs were read again, which reads them (Get Virtual CXL Switch Info).
  */
 int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
@@ -8770,6 +8816,8 @@ int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
 	/* an MLD or Multi-Headed device is bound per LD: one has to be named */
 	if (dev->type != FMD_COMPONENT_SLD && !ld)
 		return -13;
+	if (req.nchunks && !chunks_are_whole(ctx, dev, ld, &req))
+		return -38;
 
 	if (dev->type == FMD_COMPONENT_MHD) {
 		head = fmd_ld_head(ld);

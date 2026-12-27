@@ -805,7 +805,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_event_logs.py` | Event records as log entries | 8 |
 | `test_concurrency.py` | Requests served on several threads | 24 |
 | `test_memory_lifecycle.py` | Memory chunk CRUD operations | 68 |
-| `test_connections.py` | Connection management | 54 |
+| `test_connections.py` | Connection management | 61 |
 | `test_cxl_business_rules.py` | CXL-specific rules (VCS, LD limits, health) | 34 |
 | `test_error_handling.py` | Error responses (404, 400, 409) | 31 |
 | `test_fuzzing.py` | Input fuzzing and boundary tests | 28 |
@@ -831,7 +831,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1405** |
+| **Total** | | **1412** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

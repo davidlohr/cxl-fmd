@@ -1052,7 +1052,7 @@ All error responses follow the Redfish error format: an `error` object with a `c
 | 201 Created | Resource created | POST to collections (MemoryChunks; a Connection whose bind the switch finished before answering, and the read after it shows); the task monitor of a bind once it has succeeded |
 | 202 Accepted | Started, not finished | POST and DELETE of a Connection, and `#Cxl.ForceUnbind`, when the switch binds or unbinds in the background, or answered Success and the read of the VCS after it does not show it done, or its response could not be read (the `Task` `Interrupted`), with a `Task` and its monitor in `Location`; a `POST` of a Connection that is being bound (`Starting`), with the task of that bind; the task monitor while the task runs or is `Interrupted` (see "Binds and unbinds in the background"); `DynamicCapacityAdd`, `DynamicCapacityRelease` and a `MemoryExtent` `DELETE` the device accepted, or whose response could not be read, with a `Task` that follows the host (see [Tasks of an add or a release](DCD-FM-API.md#tasks-of-an-add-or-a-release)) |
 | 204 No Content | Success, no body | DELETE requests, and `#Cxl.ForceUnbind`, finished at once (for an unbind, read back unbound); the task monitor of an unbind, or of a `MemoryExtent` `DELETE`, once it has succeeded |
-| 400 Bad Request | Invalid request | Malformed JSON, missing required fields, invalid values; a Connection `POST` with other than one initiator and one target, whose host and device are not on the same switch (nor the device on a Downstream ES VCS bound by PID to the host's VCS, or that one without `--pbr-manage` and the operation journal), whose direct-attached host has no Connection to the device or head, whose chunk is not on the target, whose chunks are on more than one LD, whose MLD target names no LD (no chunk), whose `AccessCapabilities` are not `Read` and `Write`, whose `AccessState` is not `Optimized`, that has `VolumeInfo`, or whose target is, or is reached through, a head that presents an MLD; a chunk `POST` that does not name exactly one LD of its device by its URI, or asks for what an allocation cannot be (see "Creating Memory Chunks"); a bind or unbind the switch answered Invalid Input, at once or at the end of the background operation (the task monitor); `#Cxl.ForceUnbind` of a direct-attached Connection; `ResetPPB` on a port that is not a DSP |
+| 400 Bad Request | Invalid request | Malformed JSON, missing required fields, invalid values; a Connection `POST` with other than one initiator and one target, whose host and device are not on the same switch (nor the device on a Downstream ES VCS bound by PID to the host's VCS, or that one without `--pbr-manage` and the operation journal), whose direct-attached host has no Connection to the device or head, whose chunk is not on the target, whose chunks are on more than one LD, whose `MemoryChunkInfo` names some of the target's chunks and not all, whose MLD target names no LD (no chunk), whose `AccessCapabilities` are not `Read` and `Write`, whose `AccessState` is not `Optimized`, that has `VolumeInfo`, or whose target is, or is reached through, a head that presents an MLD; a chunk `POST` that does not name exactly one LD of its device by its URI, or asks for what an allocation cannot be (see "Creating Memory Chunks"); a bind or unbind the switch answered Invalid Input, at once or at the end of the background operation (the task monitor); `#Cxl.ForceUnbind` of a direct-attached Connection; `ResetPPB` on a port that is not a DSP |
 | 404 Not Found | Resource not found | Invalid resource ID or path; the initiator, target or chunk a Connection `POST` names; a Connection whose vPPB no longer holds what its ID names (a stale ID), on GET, DELETE and `#Cxl.ForceUnbind`, at the request's read or at the read just before Unbind vPPB (nothing sent); on hardware, an extent a Prescriptive release or `MemoryExtent` `DELETE` names that the read of its host for the task's baseline no longer lists, or, for the whole-tag `DELETE` of a tagged extent in a Sharable region, lists with another Tag, length or region (nothing sent) |
 | 405 Method Not Allowed | Method not supported, with an `Allow` header | A method a resource does not take (`PUT` of any, `PATCH` of a Chassis, `POST` to a collection that takes none, `DELETE` of a Chassis, `HEAD`, `OPTIONS`), "If the resource exists but does not support the requested operation" (DSP0266 Section 7.5.3); `Allow` lists the methods it takes: `GET`, and `POST` for the `MemoryChunks` of a Chassis and the Connections, `PATCH` for a `PCIeDevice`, a `Memory` and a DCD `MemoryRegion`, `DELETE` for a Chassis chunk, a DCD `MemoryExtent`, a switch-attached Connection, and the monitor of a Dynamic Capacity task whose response could not be read. `PATCH` of a Connection (`Allow: GET, DELETE`, `GET` for a direct-attached one); `DELETE` of a direct-attached Connection (`Allow: GET`); `DELETE` of a task monitor but that of a Dynamic Capacity task whose response could not be read, while it runs (`Allow: GET`). A URI that is not a resource is `404` whatever the method |
 | 409 Conflict | Resource conflict | Capacity exceeded, invalid state transition; a chunk `DELETE` or `POST` on a pool LD whose head has a Connection; a chunk `DELETE` of a chunk larger than its LD's allocation; a Connection to a port or LD bound, or being bound or unbound, for another vPPB (another host's VCS, or the whole port while an LD of it is, or the reverse); for a host whose VCS has no unbound vPPB, or is not read whole (more than 32 vPPBs, or past the 8 VCSs read; nothing sent); a `POST` of a Connection the host has that is being unbound (`Updating`); a Connection `POST` of a device on a Downstream ES that is not this FM's PBR switch, is not read whole as one, or has two Downstream ES VCSs bound to the host's VCS (nothing sent); a chunk `DELETE`, or a chunk `POST` that would change a bound LD or SLD, while a switch-attached Connection exposes it, or a vPPB the switch reads just before binds it or is Busy, or the switch is not read whole, or which head of a Multi-Headed device a binding there reaches cannot be told (see "Deleting Memory Chunks"; nothing sent); a Connection `POST` naming a staged chunk, or a pool LD of a head whose presentation is not known (see "MHD Memory Model"; nothing sent); without `--allow-mctp-restricted`, a request that would send a command Table 8-308 marks O4 for MCTP as an MCTP message (see "Commands restricted on MCTP"); a security action the device answered Invalid Security State; a Dynamic Capacity add, release or `MemoryExtent` `DELETE` for a host and Tag a `Task` already follows, or an add of a Tag whose `PendingLDs` has the host (`ResourceInUse`, nothing sent); the task monitor of an add the host was seen to accept none of |
@@ -1643,11 +1643,12 @@ Port or, for a Downstream ES VCS, a Fabric Port, whatever the Id of that
 `Port`; a USP ID that names no port of the switch gives no `Links.Port`.
 
 `POST /redfish/v1/Fabrics/CXL/Connections` takes an LD Endpoint as the
-target, with or without chunks of that LD (400 for a chunk on another LD),
-and a head Endpoint is refused with 400. For compatibility, the ID of an
-MLD or of a Multi-Headed device, which have no Endpoint any more, is still
-accepted as the target, with `MemoryChunkInfo` naming chunks of one LD,
-which is then the target.
+target, with no chunks or with every chunk of that LD (400 for a chunk on
+another LD, and for some of its chunks and not all), and a head Endpoint is
+refused with 400. For compatibility, the ID of an MLD or of a Multi-Headed
+device, which have no Endpoint any more, is still accepted as the target,
+with `MemoryChunkInfo` naming every chunk of one LD, which is then the
+target.
 
 **Initiator Endpoints (Hosts)**
 - Represent host systems that issue CXL.mem requests
@@ -1984,7 +1985,8 @@ CXL command to a chunk `POST`. In cxl-fmd:
   Allocations), and a `DELETE` shrinks it by the chunk's size; an LD can
   have several chunks;
 - a chunk is not a unit of access: a Connection binds a whole LD, and
-  exposes every chunk of it (its `MemoryChunkInfo`);
+  exposes every chunk of it (its `MemoryChunkInfo`); a Connection `POST`
+  that names some of them and not all is `400`;
 - the chunk of an SLD is cxl-fmd's own division of the device: a `"PMEM"`
   one sends nothing, a reservation in cxl-fmd's record only.
 
@@ -2372,7 +2374,7 @@ Content-Type: application/json
 | `Links.InitiatorEndpoints` | array | Yes | Exactly one: the host's Endpoint |
 | `Links.TargetEndpoints` | array | Yes | Exactly one: an SLD's Endpoint, or an LD's (`{dev}_ld{N}`). Accepted for compatibility: `/redfish/v1/Fabrics/CXL/Endpoints/{id}` with the ID of an MLD or a Multi-Headed device, which have no Endpoint, with `MemoryChunkInfo` naming the LD |
 | `Links.InitiatorEndpointGroups`, `Links.TargetEndpointGroups` | array | No | Not supported: a body with either is 400 |
-| `MemoryChunkInfo` | array | With an MLD or Multi-Headed device's ID | Chunks of the target; with an SLD or LD Endpoint it can be left out. It does not choose what is bound: a binding gives the whole SLD or LD |
+| `MemoryChunkInfo` | array | With an MLD or Multi-Headed device's ID | Chunks of the target; with an SLD or LD Endpoint it can be left out (or `[]`). It does not choose what is bound: a binding gives the whole SLD or LD, so if given it names every chunk of it that is not staged (an entry given twice is one): some and not all is 400, with nothing bound, and so it is of a target the host has already. A direct-attached MLD or head has one Connection for all its LDs: a `POST` naming one LD of it is answered `200` with that Connection, the chunks of the other LDs listed too (nothing is bound by it) |
 | `MemoryChunkInfo[].MemoryChunk` | object | Yes, in each entry | Reference to the MemoryChunk |
 | `MemoryChunkInfo[].AccessCapabilities` | array | No | `["Read", "Write"]` only: anything else is 400 |
 | `MemoryChunkInfo[].AccessState` | string | No | `"Optimized"` only: anything else is 400 (see below) |
@@ -3803,6 +3805,7 @@ types has to change.
 | `POST` with `AccessCapabilities` other than `Read` and `Write` | taken, and served as asked | `400` |
 | `POST` naming a chunk that is not the target's | taken | `400` |
 | `POST` with chunks on two LDs of one device | taken (only the first entry was read) | `400` |
+| `POST` naming some of the target's chunks and not all | `201` (`202`; `200` of a target the host has) and the whole target, every chunk of it listed | `400`, nothing bound |
 | `POST` with an SLD or LD Endpoint and no `MemoryChunkInfo` | `400` | taken |
 | `POST` or `DELETE` the switch answers Unsupported | `500` | `501` |
 | `POST` or `DELETE` the switch answers Invalid Input | `500` | `400` |

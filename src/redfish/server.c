@@ -1989,6 +1989,10 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 			return send_vppb_failure(conn, FMD_TASK_BIND, -EOPNOTSUPP);
 		if (rc == -18)
 			return send_vppb_failure(conn, FMD_TASK_BIND, -EPROTO);
+		if (rc == -38)
+			return send_error(conn, MHD_HTTP_BAD_REQUEST,
+					  "MemoryChunkInfo names some of the target's chunks and not all: a binding gives the whole of it",
+					  RF_PROPERTY("MemoryChunkInfo"));
 		if (rc == -19)
 			return send_error(conn, MHD_HTTP_BAD_REQUEST,
 					  "The memory chunks are on more than one logical device",

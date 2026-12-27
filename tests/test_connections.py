@@ -181,6 +181,111 @@ class TestChunkIdsInConnections:
         assert sorted(listed) == chunks_of(api_client, dev)
 
 
+@pytest.mark.mock_topology("mock/switch-attached.json")
+class TestChunksNamedAreTheWholeTarget:
+    """A binding gives the whole SLD or LD (Bind vPPB has no smaller unit,
+    CXL r4.0 Table 7-35), so a POST whose MemoryChunkInfo names some of the
+    target's chunks and not all would be answered with more than it asked
+    for: it is 400, and nothing is bound."""
+
+    MLD = "cxl_switch0_mld"
+    CHUNKS = f"/redfish/v1/Chassis/{MLD}/MemoryDomains/{MLD}_domain0/MemoryChunks"
+
+    def two_chunks_on_ld2(self, api_client):
+        """Free LD3's allocation, and give LD2 a second chunk."""
+        assert api_client.delete(f"{self.CHUNKS}/{self.MLD}_ld3_chunk") == 204
+        status, data, _ = api_client.post(self.CHUNKS, {
+            "MemoryChunkSizeMiB": 4096,
+            "Links": {"CXLLogicalDevices": [{"@odata.id":
+                f"/redfish/v1/Chassis/{self.MLD}/PCIeDevices/{self.MLD}"
+                "/CXLLogicalDevices/2"}]}})
+        assert status == 201, data
+        first, second = f"{self.CHUNKS}/{self.MLD}_ld2_chunk", data["@odata.id"]
+        assert first != second
+        return first, second
+
+    def count(self, api_client):
+        return api_client.get(CONNECTIONS)[1]["Members@odata.count"]
+
+    @pytest.mark.parametrize("target", ["cxl_switch0_mld_ld2", "cxl_switch0_mld"])
+    def test_some_of_an_lds_chunks_is_400(self, api_client, target):
+        first, second = self.two_chunks_on_ld2(api_client)
+        before = self.count(api_client)
+        for named in ([first], [second], [second, second]):
+            status, data, _ = post(api_client, HOST0, target, named)
+            assert status == 400, data
+            assert check_error(data) == ["PropertyValueError"]
+            assert "MemoryChunkInfo" in json.dumps(data)
+        assert self.count(api_client) == before
+
+    @pytest.mark.parametrize("target", ["cxl_switch0_mld_ld2", "cxl_switch0_mld"])
+    def test_all_of_an_lds_chunks_is_taken(self, api_client, target):
+        first, second = self.two_chunks_on_ld2(api_client)
+        status, conn, location = post(api_client, HOST0, target, [second, first])
+        assert status == 201, conn
+        listed = sorted(i["MemoryChunk"]["@odata.id"] for i in conn["MemoryChunkInfo"])
+        assert listed == sorted([first, second])
+        # the host has it now: the same question, asked of a binding
+        status, again, where = post(api_client, HOST0, target, [first, second, first])
+        assert status == 200 and where == location
+        status, data, _ = post(api_client, HOST0, target, [first])
+        assert status == 400, data
+        assert api_client.get(location)[0] == 200
+
+    def test_no_chunks_named_is_the_whole_ld(self, api_client):
+        first, second = self.two_chunks_on_ld2(api_client)
+        for chunks in (None, []):
+            status, conn, location = post(api_client, HOST0, "cxl_switch0_mld_ld2", chunks)
+            assert status in (201, 200), conn
+            assert len(conn["MemoryChunkInfo"]) == 2
+
+    def test_some_of_an_slds_chunks_is_400(self, api_client):
+        dev = "cxl_switch0_dev0"
+        chunks = f"/redfish/v1/Chassis/{dev}/MemoryDomains/{dev}_domain0/MemoryChunks"
+        cid = "cxl_switch_0_vcs0_vppb1_p1"
+        assert api_client.delete(f"{CONNECTIONS}/{cid}") == 204
+        assert api_client.delete(f"{chunks}/{dev}_chunk0") == 204
+        made = []
+        for _ in range(2):
+            status, data, _ = api_client.post(chunks, {"MemoryChunkSizeMiB": 1024})
+            assert status == 201, data
+            made.append(data["@odata.id"])
+        status, data, _ = post(api_client, HOST0, dev, made[:1])
+        assert status == 400, data
+        assert api_client.get(f"{CONNECTIONS}/{cid}")[0] == 404
+        status, conn, _ = post(api_client, HOST0, dev, made)
+        assert status == 201, conn
+        # and of a binding the host has
+        status, data, _ = post(api_client, HOST0, dev, made[1:])
+        assert status == 400, data
+
+
+@pytest.mark.mock_topology("mock/background-bind.json")
+class TestChunksNamedBeforeABackgroundBind:
+
+    def test_some_chunks_is_400_and_no_task(self, api_client):
+        """Checked before Bind vPPB is sent: no Task is made for it. With
+        every chunk named the bind is sent (202, as the switch binds in
+        the background)."""
+        chunks = "/redfish/v1/Chassis/mld_0/MemoryDomains/mld_0_domain0/MemoryChunks"
+        tasks = "/redfish/v1/TaskService/Tasks"
+        assert api_client.delete(f"{chunks}/mld_0_ld3_chunk") == 204
+        status, data, _ = api_client.post(chunks, {
+            "MemoryChunkSizeMiB": 4096,
+            "InterleaveSets": [{"Memory": {
+                "@odata.id": "/redfish/v1/Chassis/mld_0/Memory/mld_0_ld0"}}]})
+        assert status == 201, data
+        new = data["@odata.id"]
+        before = api_client.get(tasks)[1]["Members@odata.count"]
+        status, data, _ = post(api_client, "switch_0_host1", "mld_0_ld0", [new])
+        assert status == 400, data
+        assert check_error(data) == ["PropertyValueError"]
+        assert api_client.get(tasks)[1]["Members@odata.count"] == before
+        status, data, _ = post(api_client, "switch_0_host1", "mld_0_ld0",
+                               chunks_of(api_client, "mld_0", 0) + [new])
+        assert status == 202, data
+
+
 @pytest.mark.mock_topology("mock/fm-boots-first.json")
 class TestPostIdempotent:
 
