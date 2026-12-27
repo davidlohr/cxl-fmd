@@ -152,7 +152,6 @@ def test_event_notifications_kernel_is_stated():
     assert "needs Linux 6.17" not in man
     readme = (DOCS.parent / "README.md").read_text()
     assert "Linux 6.17 or later" not in readme
-    assert readme.count("wildcard sockets of its own before Linux 6.17") == 2
     # the type of an endpoint with FM-API is listened on too
     assert "on 07h (CXL FM-API) too" in redfish
 

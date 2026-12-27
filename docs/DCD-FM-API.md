@@ -1673,8 +1673,8 @@ where it says so), not the specification's.
     block size the host's 5601h reports for the region; a release's is
     left to the device.
 24. **GFD.** The GFAM equivalents (4907h-490Bh) share the same shapes but
-    address the device via PBR. Out of scope here and listed separately in
-    `TODO`.
+    address the device via PBR. Out of scope here and listed separately on
+    the wiki's [TODO](https://github.com/davidlohr/cxl-fmd/wiki/TODO) page.
 25. **DC sizes below 1 MiB.** A region's block size may be any power of
     two from 2^6 bytes ("Bits[5:0] and bits[63:52] shall be 0", Table
     7-65), and its Region Length, extent offsets and extent lengths follow
