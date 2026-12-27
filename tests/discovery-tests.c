@@ -604,8 +604,9 @@ static const uint8_t port2[3] = { 0x02, 2, 0xff };
  * Identify Switch Device and Get Physical Port State of that switch, with
  * port 4 as given: its Connected Device Type and LTSSM State.
  */
-static void answer_switch_ports(struct cxlmi_endpoint *ep, uint8_t claimed_ports,
-				uint8_t port4_type, uint8_t port4_ltssm)
+static void answer_switch_ports_mld(struct cxlmi_endpoint *ep,
+				    uint8_t claimed_ports, uint8_t port4_type,
+				    uint8_t port4_ltssm, uint8_t port5_ltssm)
 {
 	uint8_t id[0x49] = { 0 }, ports[4 + 6 * 16] = { 0 };
 
@@ -627,9 +628,17 @@ static void answer_switch_ports(struct cxlmi_endpoint *ep, uint8_t claimed_ports
 	port_block(ports + 4 + 3 * 16, 3, 0x00, 0, 0x00, 0x00, 0x0004);
 	port_block(ports + 4 + 4 * 16, 4, 0x03, port4_type ? 0x02 : 0,
 		   port4_type, port4_ltssm, port4_type ? 0x0004 : 0x0000);
-	port_block(ports + 4 + 5 * 16, 5, 0x03, 0x02, 0x05, 0x04, 0x0004);
+	port_block(ports + 4 + 5 * 16, 5, 0x03, 0x02, 0x05, port5_ltssm, 0x0004);
 	ports[4 + 5 * 16 + 0xf] = 1;		/* Supported LD Count: 1 more */
 	answer(ep, 0x5101, ports, sizeof(ports));
+}
+
+/* the same, with the link of the MLD on port 5 up: LTSSM L0 (04h) */
+static void answer_switch_ports(struct cxlmi_endpoint *ep, uint8_t claimed_ports,
+				uint8_t port4_type, uint8_t port4_ltssm)
+{
+	answer_switch_ports_mld(ep, claimed_ports, port4_type, port4_ltssm,
+				0x04);
 }
 
 static struct cxlmi_endpoint *new_switch_claiming(struct fmd_ctx *ctx,
@@ -5374,6 +5383,130 @@ static void check_mld_whole(struct fmd_ctx *ctx, uint64_t serial, int rc,
 	      what, ctx->topology.root->domain_count);
 }
 
+/*
+ * An MLD on a switch port is replaced by another MLD: the port reports an
+ * MLD before and after, so it is its Identify, sent again to the port each
+ * time the port is read, that tells: "Device Serial Number: Unique
+ * identifier for this device" (Table 8-216).
+ */
+static void test_mld_replaced_on_port(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, 0x50e0);
+	struct fmd_component *a, *b, *c;
+	char sw_id[FMD_MAX_ID_LEN], id[FMD_MAX_ID_LEN + 16];
+	int before = failures, rc;
+	unsigned int removed;
+	struct fmd_port *port;
+
+	/* A, tunnelled to port 5: two LDs of 1 GB */
+	answer_identify(ep, 0xaaaa0001, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x50e0);
+	port = fmd_topology_find_port(&ctx->topology, sw_id, 5);
+	a = find_serial(ctx, 0xaaaa0001);
+	CHECK(a && a->type == FMD_COMPONENT_MLD && port &&
+	      a->parent == &port->base && count_lds(a) == 2,
+	      "A is not an MLD of 2 LDs on port 5 (%d LDs)", count_lds(a));
+
+	/* read again, the port has the same device: it is kept as it is */
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_identify(ep, 0xaaaa0001, 0x03);
+	removed = ctx->topology.removed;
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && ctx->topology.removed == removed,
+	      "the same MLD: %d components added, %u removed", rc,
+	      ctx->topology.removed - removed);
+	CHECK(find_serial(ctx, 0xaaaa0001) == a, "the same MLD was not kept");
+
+	/* its Identify fails: nothing says it is another, and it is kept */
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_rc(ep, 0x0001, CXLMI_RET_RETRY);
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && ctx->topology.removed == removed &&
+	      find_serial(ctx, 0xaaaa0001) == a,
+	      "an MLD whose Identify fails was not kept (%d added)", rc);
+
+	/*
+	 * the link is down and the port still reports its MLD, a surprise
+	 * Link Down: the device could not answer and is not asked, so the
+	 * Identify of another that is queued is not taken for its own
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports_mld(ep, 6, 0x00, 0x00, 0x00);
+	answer_identify(ep, 0xbbbb0002, 0x03);
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && ctx->topology.removed == removed &&
+	      find_serial(ctx, 0xaaaa0001) == a,
+	      "an MLD whose link is down was not kept (%d added)", rc);
+	CHECK(port && port->link_status == FMD_LINK_DOWN,
+	      "the link of port 5 is not down");
+
+	/*
+	 * B is on the port, which reports an MLD as before: four LDs of 2
+	 * GB. Identify is asked twice, to see who is there and to discover it.
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_identify(ep, 0xbbbb0002, 0x03);
+	answer_identify(ep, 0xbbbb0002, 0x03);
+	answer_ld_info(ep, 4ULL * 8 << 28, 4);
+	answer_ld_allocations(ep, 4, 0, 8);
+	rc = fmd_rescan(ctx);
+	b = find_serial(ctx, 0xbbbb0002);
+	CHECK(!find_serial(ctx, 0xaaaa0001),
+	      "the MLD that was replaced is still there");
+	CHECK(ctx->topology.removed > removed, "nothing was removed");
+	CHECK(b && b->type == FMD_COMPONENT_MLD && port &&
+	      b->parent == &port->base, "no MLD B on port 5 (%d added)", rc);
+	CHECK(count_lds(b) == 4, "B has %d LDs", count_lds(b));
+	if (b) {
+		CHECK(fmd_to_mld(b)->identify.serial_num == 0xbbbb0002,
+		      "B's serial number %#" PRIx64,
+		      (uint64_t)fmd_to_mld(b)->identify.serial_num);
+		fmd_for_each_child_type(b, c, FMD_COMPONENT_LD)
+			CHECK(fmd_to_ld(c)->memory_size == 2ULL << 30,
+			      "an LD of B of %" PRIu64 " bytes",
+			      (uint64_t)fmd_to_ld(c)->memory_size);
+	}
+	if (port)
+		CHECK(port->base.first_child &&
+		      !port->base.first_child->next_sibling,
+		      "port 5 does not have exactly one device");
+	fmd_ctx_free(ctx);
+
+	/*
+	 * An MLD with no serial number is named by its port, and has nothing
+	 * to compare: it is not asked, and is kept whatever would answer.
+	 */
+	ctx = new_ctx();
+	ep = new_switch(ctx, 0x50e1);
+	answer_rc(ep, 0x0001, CXLMI_RET_UNSUPPORTED);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x50e1);
+	snprintf(id, sizeof(id), "%.32s_port5_dev", sw_id);
+	a = fmd_topology_find(&ctx->topology, id);
+	CHECK(a && a->type == FMD_COMPONENT_MLD, "no MLD %s", id);
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_identify(ep, 0xbbbb0003, 0x03);
+	removed = ctx->topology.removed;
+	rc = fmd_rescan(ctx);
+	CHECK(rc == 0 && ctx->topology.removed == removed &&
+	      fmd_topology_find(&ctx->topology, id) == a &&
+	      !find_serial(ctx, 0xbbbb0003),
+	      "an MLD named by its port was not kept (%d added)", rc);
+	fmd_ctx_free(ctx);
+
+	report("an MLD replaced by another on a switch port", before);
+}
+
 static void test_discovery_transient(void)
 {
 	static const struct { uint16_t rc; const char *name; } probe[] = {
@@ -6697,6 +6830,251 @@ static const char *connection_state(struct fmd_ctx *ctx, const char *id,
 		      json_object_get(c, "MemoryChunkInfo");
 	json_decref(c);
 	return buf;
+}
+
+/* Get Physical Port State (5101h) of port 5 alone: a DSP with an MLD */
+static void answer_port5_mld(struct cxlmi_endpoint *ep, uint8_t ltssm)
+{
+	uint8_t ports[4 + 16] = { 1 };
+
+	port_block(ports + 4, 5, 0x03, 0x02, 0x05, ltssm, 0x0004);
+	ports[4 + 0xf] = 1;			/* Supported LD Count: 1 more */
+	answer(ep, 0x5101, ports, sizeof(ports));
+}
+
+#ifdef FMD_HAVE_MOCK_HANDLER
+/* Identify (0001h) sent to port 5 through the switch, and sent otherwise */
+static struct {
+	unsigned int port5, other;
+} identify_seen;
+
+static void identify_count(struct cxlmi_endpoint *ep,
+			   const struct cxlmi_mock_req *req,
+			   struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	(void)ep;
+	(void)rsp;
+	(void)priv;
+	if (req->command_set != 0x00 || req->command != 0x01)
+		return;
+	if (req->ti && cxlmi_tunnel_equal(req->ti, CXLMI_TUNNEL_SWITCH(5)))
+		identify_seen.port5++;
+	else
+		identify_seen.other++;
+}
+#endif
+
+/*
+ * An MLD on a switch port is replaced by another, and the switch says so
+ * in Physical Switch Event Records (Table 7-79) of the port: the port is
+ * read again (fmd_switch_refresh_ports()) and reports an MLD as before. A
+ * record of the removal and one of the insertion drained in one poll read
+ * the port once.
+ */
+static void test_mld_replaced_event(void)
+{
+	static const uint8_t ld1[3] = { 0x03, 5, 1 };
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, 0x50e2);
+	struct fmd_component *a, *b, *c;
+	char sw_id[FMD_MAX_ID_LEN];
+	int before = failures;
+	unsigned int removed, sent;
+	struct fmd_switch *sw;
+	struct fmd_port *port;
+	struct fmd_vcs *vcs;
+	struct fmd_vppb *vppb;
+
+	answer_identify(ep, 0xaaaa0011, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x50e2);
+	sw = fmd_topology_find_switch(&ctx->topology, sw_id);
+	port = fmd_topology_find_port(&ctx->topology, sw_id, 5);
+	a = find_serial(ctx, 0xaaaa0011);
+	CHECK(sw && a && a->type == FMD_COMPONENT_MLD && port &&
+	      a->parent == &port->base && count_lds(a) == 2,
+	      "A is not an MLD of 2 LDs on port 5 (%d LDs)", count_lds(a));
+	if (!sw || !a || !port)
+		goto out;
+
+	/* LD 1 of A is bound to vPPB 1 of VCS 2 */
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, ld1, unbound);
+	fmd_vcs_refresh(ctx, sw);
+	vcs = fmd_switch_find_vcs(sw, 2);
+	vppb = vcs ? fmd_vcs_find_vppb(vcs, 1) : NULL;
+	CHECK(vppb && vppb->ld, "the vPPB does not point at LD 1 of A");
+
+	/* a record of port 5, which has the device it had: kept, asked once */
+	cxlmi_mock_clear_responses(ep);
+	answer_event(ep, physical_switch_event, 0x41, (uint8_t[2]){ 5, 0x00 }, 2);
+	answer_port5_mld(ep, 0x04);
+	answer_identify(ep, 0xaaaa0011, 0x03);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, ld1, unbound);
+	removed = ctx->topology.removed;
+#ifdef FMD_HAVE_MOCK_HANDLER
+	memset(&identify_seen, 0, sizeof(identify_seen));
+	cxlmi_mock_set_handler(ep, identify_count, NULL);
+#endif
+	fmd_switch_events_poll(ctx);
+#ifdef FMD_HAVE_MOCK_HANDLER
+	cxlmi_mock_set_handler(ep, NULL, NULL);
+	CHECK(identify_seen.port5 == 1 && !identify_seen.other,
+	      "Identify sent %u time(s) to port 5 and %u otherwise",
+	      identify_seen.port5, identify_seen.other);
+#endif
+	CHECK(ctx->topology.removed == removed &&
+	      find_serial(ctx, 0xaaaa0011) == a && count_lds(a) == 2,
+	      "the same MLD was not kept after an event of its port");
+
+	/*
+	 * A is pulled out and B put in, a record of each in the log and
+	 * both drained by one poll: the port is read once, and reports an
+	 * MLD whose link is up. The switch has unbound the LD that is gone.
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_event(ep, physical_switch_event, 0x42, (uint8_t[2]){ 5, 0x00 }, 2);
+	answer_event(ep, physical_switch_event, 0x43, (uint8_t[2]){ 5, 0x00 }, 2);
+	answer_port5_mld(ep, 0x04);
+	answer_identify(ep, 0xbbbb0012, 0x03);
+	answer_identify(ep, 0xbbbb0012, 0x03);
+	answer_ld_info(ep, 4ULL * 8 << 28, 4);
+	answer_ld_allocations(ep, 4, 0, 8);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	sent = commands_sent(ep);
+	fmd_switch_events_poll(ctx);
+	b = find_serial(ctx, 0xbbbb0012);
+	CHECK(!find_serial(ctx, 0xaaaa0011),
+	      "the MLD that was replaced is still there after the events");
+	CHECK(ctx->topology.removed > removed, "nothing was removed");
+	CHECK(b && b->type == FMD_COMPONENT_MLD && b->parent == &port->base,
+	      "no MLD B on port 5 after the events (%u commands)",
+	      commands_sent(ep) - sent);
+	CHECK(count_lds(b) == 4, "B has %d LDs", count_lds(b));
+	if (b)
+		fmd_for_each_child_type(b, c, FMD_COMPONENT_LD)
+			CHECK(fmd_to_ld(c)->memory_size == 2ULL << 30,
+			      "an LD of B of %" PRIu64 " bytes",
+			      (uint64_t)fmd_to_ld(c)->memory_size);
+	CHECK(port->base.first_child && !port->base.first_child->next_sibling,
+	      "port 5 does not have exactly one device");
+	vcs = fmd_switch_find_vcs(sw, 2);
+	vppb = vcs ? fmd_vcs_find_vppb(vcs, 1) : NULL;
+	CHECK(vppb && !vppb->ld, "the vPPB still points at an LD of A");
+
+	/*
+	 * B is replaced by C and the record finds the link still down: it
+	 * is not asked, so the Identify queued is not taken, and B stays
+	 * until the record of the link coming up.
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_event(ep, physical_switch_event, 0x44, (uint8_t[2]){ 5, 0x00 }, 2);
+	answer_port5_mld(ep, 0x00);
+	answer_identify(ep, 0xcccc0013, 0x03);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	removed = ctx->topology.removed;
+	fmd_switch_events_poll(ctx);
+	CHECK(ctx->topology.removed == removed &&
+	      find_serial(ctx, 0xbbbb0012) == b,
+	      "an MLD whose link is down was not kept after an event");
+	cxlmi_mock_clear_responses(ep);
+	answer_event(ep, physical_switch_event, 0x45, (uint8_t[2]){ 5, 0x00 }, 2);
+	answer_port5_mld(ep, 0x04);
+	answer_identify(ep, 0xcccc0013, 0x03);
+	answer_identify(ep, 0xcccc0013, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	fmd_switch_events_poll(ctx);
+	c = find_serial(ctx, 0xcccc0013);
+	CHECK(!find_serial(ctx, 0xbbbb0012) && c &&
+	      c->parent == &port->base && count_lds(c) == 2,
+	      "C did not replace B when its link came up (%d LDs)",
+	      count_lds(c));
+out:
+	fmd_ctx_free(ctx);
+	report("an MLD replaced by another, told by switch event records", before);
+}
+
+/* the Identify sent to each of the two LDs of an MLD is not answered */
+static void lds_not_identified(struct cxlmi_endpoint *ep)
+{
+	answer_rc(ep, 0x0001, CXLMI_RET_UNSUPPORTED);
+	answer_rc(ep, 0x0001, CXLMI_RET_UNSUPPORTED);
+}
+
+/*
+ * Two MLDs on two ports of a switch change places between two reads of
+ * the ports. Port 4, read first, has the device that was on port 5, which
+ * is still known there: port 5 is asked who it has, and each device ends
+ * on the port it is on, in the one read.
+ */
+static void test_mlds_change_places(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *a, *b;
+	char sw_id[FMD_MAX_ID_LEN];
+	struct fmd_port *p4, *p5;
+	int before = failures;
+
+	answer_identify(ep, 0x50e3, 0x00);
+	answer_switch_ports(ep, 6, 0x05, 0x04);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	answer_identify(ep, 0xaaaa0021, 0x03);		/* port 4 */
+	lds_not_identified(ep);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	answer_identify(ep, 0xbbbb0022, 0x03);		/* port 5 */
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_discover(ctx);
+	device_id(sw_id, sizeof(sw_id), 0x50e3);
+	p4 = fmd_topology_find_port(&ctx->topology, sw_id, 4);
+	p5 = fmd_topology_find_port(&ctx->topology, sw_id, 5);
+	a = find_serial(ctx, 0xaaaa0021);
+	b = find_serial(ctx, 0xbbbb0022);
+	CHECK(p4 && p5 && a && b && a->parent == &p4->base &&
+	      b->parent == &p5->base, "A is not on port 4 and B on port 5");
+	if (!p4 || !p5)
+		goto out;
+
+	/*
+	 * Identify, in the order sent: port 4 (B: A is no longer there),
+	 * port 4 again to discover it (B, known on port 5), port 5 (A: B
+	 * is no longer there), then each LD of B; port 5, which now has
+	 * no device, to discover it (A).
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_switch_ports(ep, 6, 0x05, 0x04);
+	answer_identify(ep, 0xbbbb0022, 0x03);
+	answer_identify(ep, 0xbbbb0022, 0x03);
+	answer_identify(ep, 0xaaaa0021, 0x03);
+	lds_not_identified(ep);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	answer_identify(ep, 0xaaaa0021, 0x03);
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_rescan(ctx);
+	a = find_serial(ctx, 0xaaaa0021);
+	b = find_serial(ctx, 0xbbbb0022);
+	CHECK(b && b->parent == &p4->base, "B is not on port 4");
+	CHECK(a && a->parent == &p5->base, "A is not on port 5");
+	CHECK(count_lds(a) == 2 && count_lds(b) == 2, "%d and %d LDs",
+	      count_lds(a), count_lds(b));
+	CHECK(ctx->topology.root->device_count == 2, "%d devices",
+	      ctx->topology.root->device_count);
+out:
+	fmd_ctx_free(ctx);
+	report("two MLDs that change places on a switch", before);
 }
 
 /*
@@ -42515,6 +42893,9 @@ int main(int argc, char **argv)
 	test_bind_task(false);
 	test_bind_busy();
 	test_rescan();
+	test_mld_replaced_on_port();
+	test_mld_replaced_event();
+	test_mlds_change_places();
 	test_discovery_transient();
 	test_discovery_retry_cap();
 	test_fmapi_probe();

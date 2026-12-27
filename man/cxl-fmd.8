@@ -600,6 +600,10 @@ the extents of the hosts it names are brought up to date.
 A device on a switch port is removed when the port reports no device, or a
 device of another kind, in its place: with its logical devices, memory domains
 and chunks.
+A multi-logical device known by its serial number is also sent Identify
+through the switch each time its port is read with its link up, and is removed
+when the answer has another serial number: another device is then on the
+port, and is discovered.
 That rule is
 .BR cxl-fmd 's;
 the CXL specification does not say what a port reports after a removal.

@@ -3137,6 +3137,23 @@ it (a surprise Link Down). Its `Endpoint`, `PCIeDevice`,
 `CXLLogicalDevice`s, `Memory`, `MemoryDomains` and `MemoryChunks` go, and
 the event records kept for it with them.
 
+An MLD replaced by another leaves the port reporting an MLD as before, and
+Get Physical Port State has no field that identifies the device: every
+field can be as it was. So each
+time the port is read again, an MLD known by its serial number is sent
+Identify through the switch, as when it was found: "Device Serial Number:
+Unique identifier for this device" (CXL r4.0 Table 8-216). One that
+answers with another serial number is another device: the one that was
+there is removed, as above, and the one that is there is discovered under
+its own ID. That is cxl-fmd's choice; the specification asks for Identify
+"When a component is discovered" (Section 7.6.6.1). An Identify that fails
+changes nothing, and a port whose link is not up (down, or training) is not
+asked. Until the port
+is read again, the device that was there is still what is served. Not told
+apart: an MLD found with no serial number, which is named by its port; an
+SLD on a switch port, which cannot be asked anything through the switch; a
+head of a Multi-Headed device; and a device on an endpoint of its own.
+
 The port is read again when a Physical Switch Event Record names it, after a
 log overflowed, or on the `--rescan` timer. Which record the switch makes
 depends on the removal (CXL r4.0): from an unbound port, "The switch

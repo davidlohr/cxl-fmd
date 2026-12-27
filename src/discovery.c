@@ -1305,6 +1305,51 @@ static void serial_dev_id(char id[FMD_MAX_ID_LEN], uint64_t serial)
 }
 
 /*
+ * Whether the MLD on @port is no longer @dev, the one that was found there,
+ * but another.
+ *
+ * A port that had an MLD and has one again says nothing of which: Get
+ * Physical Port State has no field that identifies the device (Table
+ * 7-21), and a device taken out and another put in between two reads of
+ * the port can leave every field as it was. So the device is asked,
+ * each time the port is read, as it was when it was found: "Device Serial
+ * Number: Unique identifier for this device" (Identify, Table 8-216). That
+ * is cxl-fmd's choice; the specification asks for Identify only "When a
+ * component is discovered" (Section 7.6.6.1).
+ *
+ * Only an answer that names another device says so. An Identify that
+ * fails says nothing, and the device is kept. One that was found with no
+ * serial number is named by its port and has nothing to compare: it is
+ * not asked. Nor is one whose link is not up (down, or training), which
+ * could not answer.
+ */
+static bool port_mld_replaced(struct fmd_ctx *ctx, struct fmd_port *port,
+			      struct fmd_component *dev)
+{
+	struct cxlmi_cmd_identify_rsp identify = { 0 };
+	struct cxlmi_tunnel_info tbuf;
+	struct fmd_path path;
+	uint64_t serial;
+
+	if (dev->type != FMD_COMPONENT_MLD)
+		return false;
+	serial = fmd_to_mld(dev)->identify.serial_num;
+	if (!serial || port->link_status != FMD_LINK_UP ||
+	    !fmd_port_dev_path(port, &path))
+		return false;
+	if (cxlmi_cmd_identify(port->base.ep, fmd_path_tunnel(&path, &tbuf),
+			       &identify))
+		return false;
+	if (identify.serial_num == serial)
+		return false;
+
+	fmd_info(ctx, "%s: the MLD on port %d is no longer %s: its serial "
+		 "number is %#018" PRIx64, port->base.parent->id,
+		 port->port_number, dev->id, (uint64_t)identify.serial_num);
+	return true;
+}
+
+/*
  * Discover devices attached to a switch port
  *
  * An SLD is added as the switch reports it. An MLD is identified through
@@ -1401,6 +1446,26 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 						FMD_CCI_HEAD_FMLD,
 						tunnelled_msg_limit(&port->base), port);
 				break;
+			}
+			/*
+			 * It was found on another switch port, which may
+			 * not have it any more: two MLDs that changed
+			 * places are each on the port the other had, and
+			 * the port read first would be left with none
+			 * until it is read again. That port's device is
+			 * asked, and removed if it is another.
+			 */
+			if (known && known->type == FMD_COMPONENT_MLD &&
+			    known->parent && known->parent != &port->base &&
+			    known->parent->type == FMD_COMPONENT_PORT &&
+			    known->parent->parent &&
+			    known->parent->parent->type == FMD_COMPONENT_SWITCH &&
+			    port_mld_replaced(ctx, fmd_to_port(known->parent),
+					      known)) {
+				fmd_switch_port_device_removed(ctx,
+					fmd_to_switch(known->parent->parent),
+					fmd_to_port(known->parent), known);
+				known = NULL;
 			}
 			if (known) {
 				fmd_info(ctx, "%s: MLD %s on port %d is already known",
@@ -1986,7 +2051,8 @@ static void add_switch_port(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	if (port->state != FMD_PORT_DSP)
 		return;
 
-	if (dev && port->conn_dev_type != memdev_conn_type(dev)) {
+	if (dev && (port->conn_dev_type != memdev_conn_type(dev) ||
+		    port_mld_replaced(ctx, port, dev))) {
 		fmd_switch_port_device_removed(ctx, sw, port, dev);
 		dev = NULL;
 	}
