@@ -490,9 +490,14 @@ does allow one under each `CXLLogicalDevice`, and this is cxl-fmd's mapping:
   itself, as it did before libcxlmi could, and says so once: with wildcard
   sockets of its own, one for MCTP message type 08h and one for 07h, on
   every network, opened before the first Set MCTP Event Interrupt Policy,
-  which it then sends itself; one that could not be opened for another
-  reason than a missing CAP_NET_BIND_SERVICE is tried again for the next
-  component asked. It acknowledges each notification that libcxlmi would
+  which it then sends itself, only to a component whose types, as
+  libcxlmi would listen on them, are open: 08h, and 07h too for one with
+  FM-API. One that could not be opened for another reason than a missing
+  CAP_NET_BIND_SERVICE is tried again for the next component asked, and
+  at the end of each `--rescan`, which then asks the components it was
+  missing for, once it opens: until then they are sent nothing. With
+  `--rescan 0` they are not asked again, and their logs are read on the
+  `--event-poll` timer. It acknowledges each notification that libcxlmi would
   take, drops the others, and tells its sender by the network and EID it
   came from, an endpoint on that network before one opened on any: one from
   an address that is none of cxl-fmd's endpoints has every log read. Such a kernel does

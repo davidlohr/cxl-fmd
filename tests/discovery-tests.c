@@ -10673,9 +10673,9 @@ static void test_notification_wildcard_denied(void)
 /*
  * Wildcard listeners that cannot be bound for another reason than
  * EACCES, such as no descriptor left (EMFILE), are tried again by the next
- * endpoint asked, and each failure of a type is warned of once; one of
- * the two that fails for EACCES is still warned of, as that alone may be
- * the reason.
+ * endpoint asked, and each failure of a type is warned of once; one that
+ * an endpoint needs (both, for a mock one, which has FM-API) and that
+ * fails for EACCES is still warned of, as that alone may be the reason.
  */
 static void test_notification_wildcard_retried(void)
 {
@@ -10749,6 +10749,233 @@ static void test_notification_wildcard_retried(void)
 	wild_reset();
 	report("wildcard listeners that could not be bound are tried again, "
 	       "and EACCES of either is warned of", before);
+}
+
+/*
+ * A component is asked for notifications only when the wildcard listeners
+ * of the MCTP types it may send them on are open, as libcxlmi's listener
+ * of one endpoint is opened all or none: 08h (CXL CCI) for every
+ * endpoint, and 07h (CXL FM-API) too for one with FM-API, such as a
+ * switch's (a mock endpoint has FM-API unless disabled). One that would send them where no one listens is not asked
+ * (Section 8.2.10.2.7: they go to the requester), and is asked once the
+ * listener it lacks opens.
+ */
+static void test_notification_wildcard_partial(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx), *sw_ep, *sld_ep;
+	char id[FMD_MAX_ID_LEN + 16], log[8192];
+	struct fmd_component *dev;
+	struct fmd_switch *sw;
+	int before = failures;
+
+	/* a memory device, with 07h open and 08h not: not asked */
+	wild_reset();
+	wild.fail[0] = EMFILE;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	answer_identify(ep, 0xe0, 0x03);
+	answer_memdev_identify(ep, 64, 64, 0);
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_mctp_addr(ep, 1, 60);
+	cxlmi_mock_set_handler(ep, enable_refused_once, NULL);
+	discover_logged(ctx, log, sizeof(log));
+	CHECK(wild.opened[1] == 1 && enable_seen.seen == 1 &&
+	      !enable_seen.passed,
+	      "08h not open: 07h listeners %u, %u 0105h, %u of cxl-fmd's",
+	      wild.opened[1], enable_seen.seen, enable_seen.passed);
+
+	/* 08h opens: the next time it is asked */
+	wild.fail[0] = 0;
+	device_id(id, sizeof(id), 0xe0);
+	dev = fmd_topology_find(&ctx->topology, id);
+	CHECK(dev != NULL, "no device %s", id);
+	if (dev) {
+		answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+		fmd_device_events_enable(ctx, dev);
+		CHECK(wild.opened[0] == 1 && enable_seen.passed == 1 &&
+		      !enable_seen.unheard && last_policy_set(ep) == 0x000f,
+		      "08h opened: listeners %u/%u, %u 0105h of cxl-fmd's, the "
+		      "last %04xh", wild.opened[0], wild.opened[1],
+		      enable_seen.passed, last_policy_set(ep));
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * 07h not open: no endpoint with FM-API is asked, a mock one (which
+	 * has it) or a switch, until 07h opens; one without FM-API is
+	 */
+	ctx = new_ctx();
+	sw_ep = new_switch(ctx, 0x5017);
+	sld_ep = new_device(ctx);
+	wild_reset();
+	wild.fail[1] = EMFILE;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	answer_identify(sld_ep, 0xe1, 0x03);
+	answer_memdev_identify(sld_ep, 64, 64, 0);
+	answer(sld_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(sld_ep, 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_mctp_addr(sw_ep, 1, 61);
+	cxlmi_mock_set_mctp_addr(sld_ep, 1, 62);
+	cxlmi_mock_set_handler(sld_ep, enable_refused_once, NULL);
+	cxlmi_mock_set_handler(sw_ep, enable_refused_once, NULL);
+	discover_logged(ctx, log, sizeof(log));
+	CHECK(wild.opened[0] == 1 && !wild.opened[1] && enable_seen.seen == 1 &&
+	      !enable_seen.passed,
+	      "07h not open, the device with FM-API: listeners %u/%u, %u 0105h, "
+	      "%u of cxl-fmd's", wild.opened[0], wild.opened[1],
+	      enable_seen.seen, enable_seen.passed);
+
+	device_id(id, sizeof(id), 0xe1);
+	dev = fmd_topology_find(&ctx->topology, id);
+	CHECK(dev != NULL, "no device %s", id);
+	if (dev) {
+		/* the queued 0105h is still there, unsent */
+		cxlmi_endpoint_disable_fmapi(sld_ep);
+		answer(sld_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		fmd_device_events_enable(ctx, dev);
+		CHECK(!wild.opened[1] && enable_seen.passed == 1 &&
+		      last_policy_set(sld_ep) == 0x000f &&
+		      last_opcode(sld_ep) == 0x0105,
+		      "07h not open, the device without FM-API: 07h listeners "
+		      "%u, %u 0105h of cxl-fmd's, the last command %04xh",
+		      wild.opened[1], enable_seen.passed, last_opcode(sld_ep));
+	}
+
+	device_id(id, sizeof(id), 0x5017);
+	sw = fmd_topology_find_switch(&ctx->topology, id);
+	CHECK(sw != NULL, "no switch %s", id);
+	if (sw) {
+		answer(sw_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		answer_rc(sw_ep, 0x0105, CXLMI_RET_SUCCESS);
+		fmd_switch_events_enable(ctx, sw);
+		CHECK(enable_seen.passed == 1 && last_opcode(sw_ep) != 0x0105,
+		      "07h not open, the switch: %u 0105h of cxl-fmd's, the last "
+		      "command %04xh", enable_seen.passed, last_opcode(sw_ep));
+
+		/* the queued 0105h is still there, unsent */
+		wild.fail[1] = 0;
+		answer(sw_ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+		fmd_switch_events_enable(ctx, sw);
+		CHECK(wild.opened[1] == 1 && enable_seen.passed == 2 &&
+		      last_opcode(sw_ep) == 0x0105,
+		      "07h opened, the switch: 07h listeners %u, %u 0105h of "
+		      "cxl-fmd's, the last command %04xh", wild.opened[1],
+		      enable_seen.passed, last_opcode(sw_ep));
+	}
+	fmd_ctx_free(ctx);
+	wild_reset();
+	report("a component is asked for notifications only with the wildcard "
+	       "listeners of the types it may send them on open", before);
+}
+
+/*
+ * The Get MCTP Event Interrupt Policy (0104h) requests, and the policy of
+ * the last Set (0105h) sent, then as enable_refused_once()
+ */
+static unsigned int policy_gets;
+static uint16_t policy_set;
+
+static void count_gets(struct cxlmi_endpoint *ep,
+		       const struct cxlmi_mock_req *req,
+		       struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	const uint8_t *pl = req->payload;
+
+	if (req->command_set == 0x01 && req->command == 0x04)
+		policy_gets++;
+	if (req->command_set == 0x01 && req->command == 0x05 &&
+	    req->payload_size >= 2)
+		policy_set = pl[0] | pl[1] << 8;
+	enable_refused_once(ep, req, rsp, priv);
+}
+
+/*
+ * A component not asked for notifications because a wildcard listener it
+ * needs could not be opened, for a reason that may pass (no descriptor or
+ * no memory left), is asked by the first re-scan that opens it: it is sent
+ * nothing before, not even the Get of its policy (0104h), and nothing after,
+ * once asked. One that could not be for want of CAP_NET_BIND_SERVICE,
+ * which the process does not gain, is not asked again.
+ */
+static void test_notification_wildcard_reask(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	char log[8192];
+	int before = failures;
+	unsigned int gets;
+
+	wild_reset();
+	wild.fail[1] = EMFILE;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	policy_gets = 0;
+	policy_set = 0xffff;
+	answer_identify(ep, 0xe2, 0x03);
+	answer_memdev_identify(ep, 64, 64, 0);
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_mctp_addr(ep, 1, 63);
+	cxlmi_mock_set_handler(ep, count_gets, NULL);
+	discover_logged(ctx, log, sizeof(log));
+	CHECK(!wild.opened[1] && enable_seen.seen == 1 && !enable_seen.passed,
+	      "07h not open: 07h listeners %u, %u 0105h, %u of cxl-fmd's",
+	      wild.opened[1], enable_seen.seen, enable_seen.passed);
+
+	/* still not: the re-scan sends it nothing of the policy */
+	gets = policy_gets;
+	fmd_rescan(ctx);
+	CHECK(policy_gets == gets && !enable_seen.passed && !wild.opened[1],
+	      "07h still not open: %u 0104h, %u 0105h of cxl-fmd's, 07h "
+	      "listeners %u", policy_gets - gets, enable_seen.passed,
+	      wild.opened[1]);
+
+	/* 07h opens: the next re-scan asks it */
+	wild.fail[1] = 0;
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	fmd_rescan(ctx);
+	CHECK(wild.opened[1] == 1 && enable_seen.passed == 1 &&
+	      !enable_seen.unheard && policy_set == 0x000f,
+	      "07h opened: 07h listeners %u, %u 0105h of cxl-fmd's, the policy "
+	      "set %04xh", wild.opened[1], enable_seen.passed, policy_set);
+
+	/* asked: not again */
+	gets = policy_gets;
+	fmd_rescan(ctx);
+	CHECK(policy_gets == gets && enable_seen.passed == 1,
+	      "asked, then re-scanned: %u 0104h, %u 0105h of cxl-fmd's",
+	      policy_gets - gets, enable_seen.passed);
+	fmd_ctx_free(ctx);
+
+	/* 07h refused for want of the capability: never asked again */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	wild_reset();
+	wild.fail[1] = EACCES;
+	memset(&enable_seen, 0, sizeof(enable_seen));
+	policy_gets = 0;
+	answer_identify(ep, 0xe3, 0x03);
+	answer_memdev_identify(ep, 64, 64, 0);
+	answer(ep, 0x0104, (uint8_t[2]){ 0, 0 }, 2);
+	answer_rc(ep, 0x0105, CXLMI_RET_SUCCESS);
+	cxlmi_mock_set_mctp_addr(ep, 1, 64);
+	cxlmi_mock_set_handler(ep, count_gets, NULL);
+	discover_logged(ctx, log, sizeof(log));
+	gets = policy_gets;
+	wild.fail[1] = 0;
+	fmd_rescan(ctx);
+	CHECK(policy_gets == gets && !enable_seen.passed && !wild.opened[1] &&
+	      occurrences(log, "CAP_NET_BIND_SERVICE") == 1,
+	      "07h refused for EACCES, re-scanned: %u 0104h, %u 0105h of "
+	      "cxl-fmd's, 07h listeners %u, said %u times:\n%s",
+	      policy_gets - gets, enable_seen.passed, wild.opened[1],
+	      occurrences(log, "CAP_NET_BIND_SERVICE"), log);
+
+	fmd_ctx_free(ctx);
+	wild_reset();
+	report("a component not asked for want of a listener is asked by the "
+	       "re-scan that opens it, and only then", before);
 }
 
 /*
@@ -39239,6 +39466,60 @@ out:
 }
 
 /*
+ * The line of three, brought up under --pbr-manage, on a kernel before
+ * Linux 6.17 (cxl-fmd's wildcard listeners), with S0, the switch on the
+ * endpoint, not asked for notifications for want of a listener that has
+ * opened since (notify_unheard). Then another FM is S0's primary FM: the
+ * next re-scan reads that with 0700h, and does not ask S0 for its
+ * notifications, before or after: no Get (0104h) nor Set (0105h) of its
+ * MCTP Event Interrupt Policy (Section 7.7.12.2: a switch another FM owns
+ * takes only Identify, Get Supported Logs, Get Log, Identify PBR Component
+ * and Claim Ownership).
+ */
+static void test_rescan_lost_reask(void)
+{
+	struct cxlmi_endpoint *ep;
+	struct sim_fabric *sim;
+	struct fmd_switch *s0;
+	unsigned int n0;
+	int before = failures;
+	struct fmd_ctx *ctx;
+	char dir[64];
+	bool ok;
+
+	ctx = claim_ctx(dir, sizeof(dir));
+	ctx->pbr.budget = 1000;
+	ep = new_device(ctx);
+	sim = sim_line(ep, 3);
+	ok = rescan_up(ctx, sim);
+	s0 = crawl_switch(ctx, 0);
+	CHECK(ok && s0 && !fmd_path_len(&s0->path),
+	      "the line is not brought up");
+	if (!ok || !s0 || fmd_path_len(&s0->path))
+		goto out;
+
+	wild_reset();
+	ctx->notify_wildcard = true;
+	s0->base.notify_unheard = true;
+	sim_own(sim, 0, SIM_PID + 1, 0x003, pbr_other_uuid);
+	n0 = sim->nlog;
+	fmd_rescan(ctx);
+	CHECK(s0->pbr.owner == FMD_PBR_OTHER &&
+	      !crawl_count(sim, n0, 0, 0x0104, NULL) &&
+	      !crawl_count(sim, n0, 0, 0x0105, NULL),
+	      "S0, another FM's: owner %d, %u 0104h, %u 0105h", s0->pbr.owner,
+	      crawl_count(sim, n0, 0, 0x0104, NULL),
+	      crawl_count(sim, n0, 0, 0x0105, NULL));
+out:
+	wild_reset();
+	sim_free(sim);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+	report("PBR re-scan: a switch another FM has taken is not asked for "
+	       "notifications it was not asked for before", before);
+}
+
+/*
  * The line of three, brought up under --pbr-manage. Then S1 is reset: no
  * PID, no primary FM, no route in its DRTs. The next re-scan reads that
  * with 0700h; S1 is claimed again, out port 5 of S0, with the PID it had
@@ -40162,6 +40443,7 @@ static void test_pbr_sim(void)
 	test_rgt_fallback();
 	test_rgt_journal();
 	test_rescan_lost();
+	test_rescan_lost_reask();
 	test_rescan_lost_task();
 	test_rescan_reset();
 	test_rescan_pid();
@@ -42274,6 +42556,8 @@ int main(int argc, char **argv)
 	test_notification_unsupported_ioctl();
 	test_notification_wildcard_denied();
 	test_notification_wildcard_retried();
+	test_notification_wildcard_partial();
+	test_notification_wildcard_reask();
 	test_notification_denied();
 #endif
 	test_chunk_delete_partition_refused();

@@ -583,30 +583,49 @@ static bool notify_wildcard(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 }
 
 /*
- * Linux before 6.17: cxl-fmd's own listeners take the notifications
- * (fmd_events_listen()), opened before the 0105h is sent, which cxl-fmd
- * sends itself, with @events. With no listener there is no 0105h: the
- * component would have no one to send to.
+ * Linux before 6.17: whether cxl-fmd's own listeners of the types @ep may
+ * send notifications on are open (fmd_events_listen()): the types
+ * libcxlmi would listen on (fmd_event_interrupts_enable()), 08h, and 07h
+ * too for an endpoint with FM-API. 0, or a negative errno, with
+ * *@unheard set when it is a failure that may pass: one for want of
+ * CAP_NET_BIND_SERVICE does not.
+ */
+static int wildcard_listen(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			   bool *unheard)
+{
+	int err;
+
+	if (fmd_events_listen(ctx, cxlmi_endpoint_has_fmapi(ep)) == 0)
+		return 0;
+	err = errno ? errno : EIO;
+	notify_failed(ctx, ep, err);
+	if (unheard)
+		*unheard = err != EACCES;
+	return -err;
+}
+
+/*
+ * Linux before 6.17: cxl-fmd's own listeners take the notifications,
+ * opened before the 0105h is sent, which cxl-fmd sends itself, with
+ * @events. With one of those @ep needs not open there is no 0105h: the
+ * component could send to no one.
  */
 static int wildcard_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
-			   uint16_t events)
+			   uint16_t events, bool *unheard)
 {
 	struct cxlmi_cmd_set_mctp_event_interrupt_policy_req pol = {
 		.event_interrupt_settings = events,
 	};
-	int err;
+	int rc = wildcard_listen(ctx, ep, unheard);
 
-	if (fmd_events_listen(ctx) < 0) {
-		err = errno ? errno : EIO;
-		notify_failed(ctx, ep, err);
-		return -err;
-	}
+	if (rc)
+		return rc;
 	return cxlmi_cmd_set_mctp_event_interrupt_policy(ep, CXLMI_NO_TUNNEL,
 							 &pol, NULL);
 }
 
 int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
-				uint16_t want)
+				uint16_t want, bool *unheard)
 {
 	struct cxlmi_notify_config cfg = {
 		.size = sizeof(cfg),
@@ -615,6 +634,14 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	uint16_t cur = 0;
 	int rc;
 
+	if (unheard)
+		*unheard = false;
+	/* no Get either, for a component that could be sent no Set */
+	if (ctx->notify_wildcard) {
+		rc = wildcard_listen(ctx, ep, unheard);
+		if (rc)
+			return rc;
+	}
 	rc = cxlmi_notify_get_enabled(ep, &cur);
 	if (rc)
 		return rc;
@@ -634,7 +661,7 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	 */
 	cfg.events = (cur | want) & CXLMI_EVENT_NOTIFY_DEFINED;
 	if (ctx->notify_wildcard)
-		return wildcard_enable(ctx, ep, cfg.events);
+		return wildcard_enable(ctx, ep, cfg.events, unheard);
 	/*
 	 * Which MCTP message type a component sends Event Notification on is
 	 * the DMTF bindings' to say, and the CXL text does not: on an
@@ -648,7 +675,7 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	rc = cxlmi_notify_enable(ep, &cfg);
 	if (rc < 0) {
 		if (notify_wildcard(ctx, ep, -rc))
-			return wildcard_enable(ctx, ep, cfg.events);
+			return wildcard_enable(ctx, ep, cfg.events, unheard);
 		notify_failed(ctx, ep, -rc);
 	}
 	return rc;
@@ -674,6 +701,7 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 	uint16_t want = 0;
 	int rc;
 
+	dev->notify_unheard = false;
 	if (unlikely(!dev->ep) || !fmd_endpoint_owns_events(ctx, dev->ep) ||
 	    (dev->parent && dev->parent->type == FMD_COMPONENT_PORT))
 		return;
@@ -686,13 +714,42 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev)
 	if (!want)
 		return;
 
-	rc = fmd_event_interrupts_enable(ctx, dev->ep, want);
+	rc = fmd_event_interrupts_enable(ctx, dev->ep, want,
+					 &dev->notify_unheard);
 	if (rc)
 		fmd_dbg(ctx, "%s: no MCTP event notifications (%d%s%s)", dev->id,
 			rc, rc < 0 ? ": " : "", rc < 0 ? strerror(-rc) : "");
 	else
 		fmd_dbg(ctx, "%s: MCTP event notifications for logs %#x", dev->id,
 			want);
+}
+
+/*
+ * Linux before 6.17: a component not asked for notifications because a
+ * wildcard listener it needs could not be opened, for a reason that may
+ * pass, is asked again, by each re-scan until it is. While that listener
+ * still cannot be opened it is sent nothing (fmd_event_interrupts_enable()).
+ */
+void fmd_events_reask(struct fmd_ctx *ctx)
+{
+	static const enum fmd_component_type types[] = {
+		FMD_COMPONENT_SWITCH, FMD_COMPONENT_SLD, FMD_COMPONENT_MLD,
+		FMD_COMPONENT_MHD,
+	};
+	struct fmd_component *comp;
+
+	if (!ctx->notify_wildcard)
+		return;
+	for (size_t i = 0; i < ARRAY_SIZE(types); i++) {
+		fmd_for_each_type(&ctx->topology, comp, types[i]) {
+			if (!comp->notify_unheard)
+				continue;
+			if (comp->type == FMD_COMPONENT_SWITCH)
+				fmd_switch_events_enable(ctx, fmd_to_switch(comp));
+			else
+				fmd_device_events_enable(ctx, comp);
+		}
+	}
 }
 
 /*

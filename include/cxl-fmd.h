@@ -322,6 +322,13 @@ struct fmd_component {
 	 */
 	struct fmd_log *log;
 
+	/*
+	 * Not asked for MCTP Event Notifications because a wildcard listener
+	 * it needs could not be opened, for a reason that may pass: asked
+	 * again by the next re-scan (fmd_events_reask())
+	 */
+	bool notify_unheard;
+
 	/* Hash table linkage for O(1) lookup, hash by string ID */
 	uint32_t hash;
 	struct fmd_component *hash_next; /* handle collisions */
@@ -5030,10 +5037,18 @@ void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
  * Set the MCTP Event Interrupt Policy (0105h) of @ep to its bits and @want,
  * with libcxlmi listening for the notifications (cxlmi_notify_enable()), or
  * on Linux before 6.17 cxl-fmd's wildcard listeners (fmd_events_listen()):
- * 0, or the return code of the Get or Set that failed, or a negative errno
+ * 0, or the return code of the Get or Set that failed, or a negative errno.
+ * *@unheard (if not NULL) says whether it failed because a wildcard
+ * listener could not be opened, for a reason that may pass.
  */
 int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
-				uint16_t want);
+				uint16_t want, bool *unheard);
+
+/*
+ * Linux before 6.17: ask again the components not asked for want of a
+ * wildcard listener that may open now (notify_unheard); for the re-scan
+ */
+void fmd_events_reask(struct fmd_ctx *ctx);
 
 /* The log of a kept record that came from the Dynamic Capacity Event Log */
 #define FMD_LOG_DYNAMIC_CAPACITY	4
@@ -5535,10 +5550,11 @@ void fmd_events_free(struct fmd_ctx *ctx);
 
 /*
  * Linux before 6.17: open cxl-fmd's wildcard listeners of MCTP types 08h
- * and 07h on every network, tried once: 0 if one is open, else -1 with the
- * errno of the bind that failed
+ * and 07h on every network: 0 if 08h is open, and 07h too with @fmapi
+ * (the types an endpoint with FM-API may send notifications on), else -1
+ * with the errno of a bind of those that failed
  */
-int fmd_events_listen(struct fmd_ctx *ctx);
+int fmd_events_listen(struct fmd_ctx *ctx, bool fmapi);
 
 /*
  * The AF_MCTP calls of the wildcard listeners of Linux before 6.17

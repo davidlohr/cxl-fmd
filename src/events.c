@@ -111,23 +111,27 @@ static void bind_listener(struct fmd_ctx *ctx, size_t i, uint8_t type)
 /*
  * A listener that is not open is bound by the next call, unless it could
  * not be for want of CAP_NET_BIND_SERVICE, which the process does not
- * gain: no descriptor or no memory left can be for the moment. One of the
- * two open is enough; with neither, errno is EACCES if either was
- * refused it, as that alone may be why.
+ * gain: no descriptor or no memory left can be for the moment. Both are
+ * tried; what is needed open is 08h, and 07h too with @fmapi, as libcxlmi
+ * opens its listener of one endpoint. When one of them is not, errno is
+ * EACCES if one of them was refused it, as that alone may be why.
  */
-int fmd_events_listen(struct fmd_ctx *ctx)
+int fmd_events_listen(struct fmd_ctx *ctx, bool fmapi)
 {
 	static const uint8_t type[] = { MCTP_TYPE_CXL_CCI, MCTP_TYPE_CXL_FMAPI };
-	bool denied = false;
+	size_t needed = fmapi ? 2 : 1;
+	int err = 0;
 
 	for (size_t i = 0; i < ARRAY_SIZE(ctx->notify_sd); i++) {
 		if (ctx->notify_sd[i] < 0 && ctx->notify_wildcard_err[i] != EACCES)
 			bind_listener(ctx, i, type[i]);
-		if (ctx->notify_wildcard_err[i] == EACCES)
-			denied = true;
+		if (i >= needed || ctx->notify_sd[i] >= 0)
+			continue;
+		if (!err || ctx->notify_wildcard_err[i] == EACCES)
+			err = ctx->notify_wildcard_err[i];
 	}
-	if (ctx->notify_sd[0] < 0 && ctx->notify_sd[1] < 0) {
-		errno = denied ? EACCES : ctx->notify_wildcard_err[0];
+	if (err) {
+		errno = err;
 		return -1;
 	}
 	return 0;

@@ -3711,6 +3711,14 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	/* and one that two of this FM's have, the one's alone */
 	fmd_pbr_pid_update(ctx);
 
+	/*
+	 * Before Linux 6.17: the components not asked for notifications for
+	 * want of a wildcard listener that may open now, a listener a new
+	 * component's ask opened above too. Last: a switch is sent nothing
+	 * before it is known to be this FM's still (fmd_pbr_recheck()).
+	 */
+	fmd_events_reask(ctx);
+
 	added = ctx->topology.added - added;
 	removed = ctx->topology.removed - removed;
 	if (added || removed)

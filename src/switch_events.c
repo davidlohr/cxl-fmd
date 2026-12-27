@@ -289,11 +289,13 @@ void fmd_switch_events_enable(struct fmd_ctx *ctx, struct fmd_switch *sw)
 			CXLMI_EVENT_NOTIFY_BG_OP;
 	int rc;
 
+	sw->base.notify_unheard = false;
 	if (unlikely(!sw->base.ep) || !fmd_endpoint_owns_events(ctx, sw->base.ep) ||
 	    fmd_path_len(&sw->path) || fmd_pbr_observe_only(sw))
 		return;
 
-	rc = fmd_event_interrupts_enable(ctx, sw->base.ep, want);
+	rc = fmd_event_interrupts_enable(ctx, sw->base.ep, want,
+					 &sw->base.notify_unheard);
 	if (rc)
 		fmd_dbg(ctx, "%s: no MCTP event notifications (%d%s%s)",
 			sw->base.id, rc, rc < 0 ? ": " : "",
