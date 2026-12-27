@@ -996,6 +996,22 @@ int fmd_redfish_task_monitor(struct fmd_ctx *ctx, const char *id, json_t **respo
 		return 204;
 
 	task_connection_uri(task, location, len);
+	/*
+	 * The Connection the bind made, and not one made later under its
+	 * ID, whose entity tag a client would take for that of its own
+	 * binding: once undone, this task's Connection is not found.
+	 */
+	if (task->binding_seq) {
+		struct fmd_conn_view v;
+		bool same;
+
+		fmd_topology_rdlock(&ctx->topology);
+		same = !fmd_conn_lookup(ctx, task->connection_id, &v) &&
+		       fmd_conn_seq(ctx, &v) == task->binding_seq;
+		fmd_topology_rdunlock(&ctx->topology);
+		if (!same)
+			return 404;
+	}
 	*response = fmd_redfish_connection(ctx, "CXL", task->connection_id);
 	return *response ? 201 : 404;
 }
@@ -1944,7 +1960,9 @@ json_t *fmd_redfish_connections_collection(struct fmd_ctx *ctx, const char *fabr
  * Computed when it is asked for, from the VCS tables as last read and the
  * binds and unbinds under way: an ID whose vPPB no longer holds what the
  * ID names is not found. GET sends no command, so it is as old as the
- * last time the switch was read (cxl-fmd's choice).
+ * last time the switch was read (cxl-fmd's choice). It has an entity tag,
+ * @odata.etag (fmd_conn_etag()), which the server sends as the ETag field
+ * too and evaluates If-Match and If-None-Match against.
  */
 json_t *fmd_redfish_connection(struct fmd_ctx *ctx, const char *fabric_id,
 			       const char *connection_id)
@@ -1958,6 +1976,12 @@ json_t *fmd_redfish_connection(struct fmd_ctx *ctx, const char *fabric_id,
 	fmd_topology_rdlock(&ctx->topology);
 	if (!fmd_conn_lookup(ctx, connection_id, &v))
 		result = conn_json(&v);
+	if (result) {
+		char etag[FMD_ETAG_LEN];
+
+		fmd_conn_etag(ctx, &v, result, etag, sizeof(etag));
+		json_object_set_new(result, "@odata.etag", json_string(etag));
+	}
 	fmd_topology_rdunlock(&ctx->topology);
 	return result;
 }
@@ -8958,8 +8982,11 @@ static int unbind_connection(struct fmd_ctx *ctx, const char *connection_id,
 	struct fmd_task *task;
 	enum fmd_conn_kind kind;
 	bool busy, lost;
+	/* read for the request's condition already: not again */
+	bool read = !strcmp(ctx->unbind_read, connection_id);
 	int rc;
 
+	ctx->unbind_read[0] = '\0';
 	/*
 	 * What the switch has now. A VCS that could not be read is not
 	 * looked up as it was last known: the switch may have changed it
@@ -8972,7 +8999,8 @@ static int unbind_connection(struct fmd_ctx *ctx, const char *connection_id,
 			rc = unbind_pbr_gate(ctx, sw, key.vcs_id);
 			if (rc)
 				return rc;
-			fmd_vcs_refresh(ctx, sw);
+			if (!read)
+				fmd_vcs_refresh(ctx, sw);
 			if (fmd_vcs_check(sw, key.vcs_id) == FMD_VCS_UNREAD)
 				return -7;
 		}
@@ -9108,6 +9136,38 @@ static int unbind_connection(struct fmd_ctx *ctx, const char *connection_id,
 		fmd_err(ctx, "Connection %s: vPPB unbind failed: %d", connection_id, rc);
 		return -2;
 	}
+}
+
+/*
+ * Read the switch of Connection @connection_id for the DELETE of it, or
+ * the #Cxl.ForceUnbind, that the request under way is, before its
+ * If-Match or If-None-Match is evaluated: the read unbind_connection()
+ * makes first, made here instead, and not made again there
+ * (ctx->unbind_read). The condition is then evaluated against what the
+ * switch has now, and the Connection unbind_connection() looks up is the
+ * one it was evaluated against: read again there, a binding made
+ * meanwhile would be undone under a condition that named another, or that
+ * was dropped because no Connection was there. fmd_vppb_unbind() still
+ * reads once more, just before the command, and sends it only if the vPPB
+ * holds the ID's port and LD. Nothing is read where the request sends
+ * nothing (the PBR gate), or for an ID that names no vPPB of a switch
+ * there is. Returns false if the VCS could not be read: nothing is
+ * evaluated against what it last was, and unbind_connection() answers for
+ * it, 503.
+ */
+bool fmd_redfish_connection_read(struct fmd_ctx *ctx, const char *connection_id)
+{
+	struct fmd_bind_key key;
+	struct fmd_switch *sw;
+
+	if (fmd_conn_id_parse(connection_id, &key))
+		return true;
+	sw = fmd_topology_find_switch(&ctx->topology, key.switch_id);
+	if (!sw || unbind_pbr_gate(ctx, sw, key.vcs_id))
+		return true;
+	fmd_vcs_refresh(ctx, sw);
+	snprintf(ctx->unbind_read, sizeof(ctx->unbind_read), "%s", connection_id);
+	return fmd_vcs_check(sw, key.vcs_id) != FMD_VCS_UNREAD;
 }
 
 /*

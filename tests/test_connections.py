@@ -12,6 +12,9 @@ Memory Model:
 """
 
 import json
+import http.client
+import re
+import time
 
 import pytest
 import requests
@@ -645,6 +648,257 @@ class TestForceUnbind:
         assert api_client.get(f"{CONNECTIONS}/{cid}")[1]["Oem"]["Cxl"]["Origin"] == "Service"
 
 
+# =============================================================================
+# A Connection's entity tag, and If-Match on what unbinds it
+# =============================================================================
+
+def etag_of(api_client, cid):
+    """The ETag header of a GET of Connection @cid, which the body's
+    @odata.etag repeats."""
+    r = requests.get(f"{api_client.base_url}{CONNECTIONS}/{cid}", timeout=30)
+    assert r.status_code == 200, r.text
+    tag = r.headers["ETag"]
+    assert r.json()["@odata.etag"] == tag
+    return tag
+
+
+def is_412(response):
+    assert response.status_code == 412, response.text
+    info = response.json()["error"]["@Message.ExtendedInfo"]
+    assert [m["MessageId"] for m in info] == ["Base.1.24.GeneralError"]
+
+
+@pytest.mark.mock_topology("mock/switch-attached.json")
+class TestConnectionETag:
+    """A Connection's ID is computed from the binding, so a binding made
+    again has the ID, and the URI, of the one before it. Its entity tag
+    is the binding's own: If-Match with it keeps a DELETE or a
+    #Cxl.ForceUnbind meant for an earlier binding from undoing this one
+    (RFC 9110 Section 13.1.1)."""
+
+    CID = "cxl_switch_0_vcs0_vppb3_p3"
+    DEV = "cxl_switch0_dev2"
+
+    def url(self, api_client, cid=None):
+        return f"{api_client.base_url}{CONNECTIONS}/{cid or self.CID}"
+
+    def rebind(self, api_client):
+        """Unbind the Connection and bind it again: the same ID"""
+        assert api_client.delete(f"{CONNECTIONS}/{self.CID}") == 204
+        status, data, _ = post(api_client, HOST0, self.DEV)
+        assert status == 201 and data["Id"] == self.CID, data
+        return data
+
+    def test_get_gives_a_strong_entity_tag(self, api_client):
+        tag = etag_of(api_client, self.CID)
+        assert re.fullmatch(r'"[0-9a-f]{16}"', tag), tag
+        assert etag_of(api_client, self.CID) == tag
+        # each Connection its own
+        assert etag_of(api_client, "cxl_switch_0_vcs0_vppb2_p2") != tag
+
+    def test_only_a_connection_has_one(self, api_client):
+        for path in (CONNECTIONS, "/redfish/v1/Fabrics/CXL",
+                     "/redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs/0/VPPBs/3"):
+            r = requests.get(api_client.base_url + path, timeout=30)
+            assert r.status_code == 200
+            assert "ETag" not in r.headers and "@odata.etag" not in r.json()
+
+    def test_post_answers_with_it(self, api_client):
+        assert api_client.delete(f"{CONNECTIONS}/{self.CID}") == 204
+        body = {"ConnectionType": "Memory", "Links": {
+            "InitiatorEndpoints": [{"@odata.id": f"/redfish/v1/Fabrics/CXL/Endpoints/{HOST0}"}],
+            "TargetEndpoints": [{"@odata.id": f"/redfish/v1/Fabrics/CXL/Endpoints/{self.DEV}"}]}}
+        made = requests.post(api_client.base_url + CONNECTIONS, json=body, timeout=30)
+        assert made.status_code == 201, made.text
+        assert made.headers["ETag"] == made.json()["@odata.etag"]
+        assert etag_of(api_client, self.CID) == made.headers["ETag"]
+        # the host has it: 200, and the tag it has
+        again = requests.post(api_client.base_url + CONNECTIONS, json=body, timeout=30)
+        assert again.status_code == 200
+        assert again.headers["ETag"] == made.headers["ETag"]
+
+    def test_a_binding_made_again_has_another(self, api_client):
+        """Not told apart by anything else in the Connection: the same
+        ID, host, target and Origin."""
+        first = self.rebind(api_client)
+        tag = etag_of(api_client, self.CID)
+        second = self.rebind(api_client)
+        assert etag_of(api_client, self.CID) != tag
+        first.pop("@odata.etag"), second.pop("@odata.etag")
+        assert first == second
+
+    def test_delete_meant_for_an_earlier_binding_is_412(self, api_client):
+        self.rebind(api_client)
+        stale = etag_of(api_client, self.CID)
+        self.rebind(api_client)
+        is_412(requests.delete(self.url(api_client), headers={"If-Match": stale},
+                               timeout=30))
+        status, vppb = api_client.get(
+            "/redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs/0/VPPBs/3")
+        assert vppb["BindingStatus"] != "Unbound"
+        # with the tag of the binding there is, it is carried out
+        tag = etag_of(api_client, self.CID)
+        r = requests.delete(self.url(api_client), headers={"If-Match": tag}, timeout=30)
+        assert r.status_code == 204, r.text
+        assert api_client.get(f"{CONNECTIONS}/{self.CID}")[0] == 404
+
+    def test_force_unbind_meant_for_an_earlier_binding_is_412(self, api_client):
+        """An action of a Connection is evaluated against the Connection
+        (cxl-fmd's choice): it is what the action undoes."""
+        self.rebind(api_client)
+        stale = etag_of(api_client, self.CID)
+        self.rebind(api_client)
+        target = self.url(api_client) + "/Actions/Oem/Cxl.ForceUnbind"
+        is_412(requests.post(target, json={}, headers={"If-Match": stale}, timeout=30))
+        assert api_client.get(f"{CONNECTIONS}/{self.CID}")[0] == 200
+        tag = etag_of(api_client, self.CID)
+        r = requests.post(target, json={}, headers={"If-Match": tag}, timeout=30)
+        assert r.status_code == 204, r.text
+        assert api_client.get(f"{CONNECTIONS}/{self.CID}")[0] == 404
+
+    def test_if_match_star_on_the_action(self, api_client):
+        """True while the Connection is there, as on the Connection"""
+        target = self.url(api_client) + "/Actions/Oem/Cxl.ForceUnbind"
+        r = requests.post(target, json={}, headers={"If-Match": "*"}, timeout=30)
+        assert r.status_code == 204, r.text
+
+    def test_lists_and_weak_tags(self, api_client):
+        """If-Match: any of the list, compared strongly, so a weak tag
+        matches nothing (RFC 9110 Sections 13.1.1 and 8.8.3.2); a value
+        that is not a list of entity tags is false."""
+        tag = etag_of(api_client, self.CID)
+        for value in ("W/" + tag, tag.strip('"'), f'*, {tag}', f'{tag} "x"', '"x", "y"'):
+            is_412(requests.delete(self.url(api_client), headers={"If-Match": value},
+                                   timeout=30))
+            assert api_client.get(f"{CONNECTIONS}/{self.CID}")[0] == 200
+        r = requests.delete(self.url(api_client),
+                            headers={"If-Match": f'"x" ,\t{tag}, W/"y"'}, timeout=30)
+        assert r.status_code == 204, r.text
+
+    def test_if_none_match(self, api_client):
+        """False if one of the listed tags matches, compared weakly
+        (Section 13.1.2): the request is not carried out."""
+        tag = etag_of(api_client, self.CID)
+        for value in (tag, "W/" + tag, f'"x", W/{tag}'):
+            is_412(requests.delete(self.url(api_client),
+                                   headers={"If-None-Match": value}, timeout=30))
+        r = requests.delete(self.url(api_client),
+                            headers={"If-Match": tag, "If-None-Match": '"x"'},
+                            timeout=30)
+        assert r.status_code == 204, r.text
+
+    def test_another_connections_tag_does_not_match(self, api_client):
+        other = etag_of(api_client, "cxl_switch_0_vcs0_vppb2_p2")
+        is_412(requests.delete(self.url(api_client), headers={"If-Match": other},
+                               timeout=30))
+
+    def test_without_a_condition_nothing_changes(self, api_client):
+        assert api_client.delete(f"{CONNECTIONS}/{self.CID}") == 204
+
+    def test_a_write_elsewhere_leaves_the_tag(self, api_client):
+        """A binding there was at the start has its tag from the start:
+        another Connection of the switch undone, which has the switch
+        read again, does not change it, and If-Match with it holds."""
+        tag = etag_of(api_client, self.CID)
+        assert api_client.delete(f"{CONNECTIONS}/cxl_switch_0_vcs0_vppb9_p9") == 404
+        assert etag_of(api_client, self.CID) == tag
+        assert api_client.delete(f"{CONNECTIONS}/cxl_switch_0_vcs0_vppb2_p2") == 204
+        assert etag_of(api_client, self.CID) == tag
+        r = requests.delete(self.url(api_client), headers={"If-Match": tag}, timeout=30)
+        assert r.status_code == 204, r.text
+
+    def test_if_none_match_on_the_action(self, api_client):
+        """Against the Connection too: false while it is there, with *
+        and with its tag."""
+        target = self.url(api_client) + "/Actions/Oem/Cxl.ForceUnbind"
+        tag = etag_of(api_client, self.CID)
+        for value in ("*", tag, "W/" + tag):
+            is_412(requests.post(target, json={}, headers={"If-None-Match": value},
+                                 timeout=30))
+        assert api_client.get(f"{CONNECTIONS}/{self.CID}")[0] == 200
+        r = requests.post(target, json={}, headers={"If-None-Match": '"x"'}, timeout=30)
+        assert r.status_code == 204, r.text
+
+    def test_an_action_it_does_not_have_is_404(self, api_client):
+        """Whatever the condition, as without one (RFC 9110 Section
+        13.2.1): only the action it has is evaluated against it."""
+        target = self.url(api_client) + "/Actions/Bogus"
+        tag = etag_of(api_client, self.CID)
+        for headers in ({}, {"If-Match": '"x"'}, {"If-Match": "*"}, {"If-Match": tag},
+                        {"If-None-Match": "*"}, {"If-None-Match": tag}):
+            r = requests.post(target, json={}, headers=headers, timeout=30)
+            assert r.status_code == 404, (headers, r.text)
+
+    def test_the_message_names_what_is_false(self, api_client):
+        tag = etag_of(api_client, self.CID)
+
+        def message(headers):
+            r = requests.delete(self.url(api_client), headers=headers, timeout=30)
+            is_412(r)
+            return r.json()["error"]["message"]
+
+        assert "none of its entity tags is the one" in message({"If-Match": '"x"'})
+        for value in (f"*, {tag}", f"{tag}, junk", ","):
+            assert "neither * nor a list of entity tags" in message({"If-Match": value})
+        assert "one of its entity tags is the one" in message({"If-None-Match": tag})
+        assert "has a current representation" in message({"If-None-Match": "*"})
+
+    def test_a_list_on_two_field_lines(self, api_client):
+        """One list (RFC 9110 Section 5.3): the tag on the second line
+        matches, and * with a tag is no value If-Match has."""
+        tag = etag_of(api_client, self.CID)
+        host, port = api_client.base_url.split("//")[1].split(":")
+
+        def delete(first, second):
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            c.putrequest("DELETE", f"{CONNECTIONS}/{self.CID}")
+            c.putheader("If-Match", first)
+            c.putheader("If-Match", second)
+            c.endheaders()
+            status = c.getresponse().status
+            c.close()
+            return status
+
+        assert delete("*", tag) == 412
+        assert delete('"x"', '"y"') == 412
+        assert delete('"x"', tag) == 204
+
+    def test_get_is_not_conditional(self, api_client):
+        """A GET with If-None-Match is answered as one without: the
+        conditional GET is "If supported by the service" (DSP0266 1.25.0
+        Section 7.2.1), and cxl-fmd does not (it is no 304)."""
+        tag = etag_of(api_client, self.CID)
+        for value in (tag, "*"):
+            r = requests.get(self.url(api_client), headers={"If-None-Match": value},
+                             timeout=30)
+            assert r.status_code == 200 and r.headers["ETag"] == tag
+
+
+@pytest.mark.mock_topology("mock/background-bind.json")
+class TestConnectionETagBackground:
+
+    def test_a_bind_in_the_background_has_a_tag_of_its_own(self, api_client):
+        """The Connection is there while the switch binds (Starting): its
+        tag is not the one it has once bound, as its Status is another."""
+        status, data, location = post(api_client, "switch_0_host1", "mld_0_ld1",
+                                      ["/redfish/v1/Chassis/mld_0/MemoryDomains/"
+                                       "mld_0_domain0/MemoryChunks/mld_0_ld1_chunk"])
+        assert status == 202, data
+        members = api_client.get(CONNECTIONS)[1]["Members"]
+        cid = [m["@odata.id"].rsplit("/", 1)[1] for m in members
+               if "_ld1" in m["@odata.id"]][0]
+        starting = etag_of(api_client, cid)
+        for _ in range(100):
+            if api_client.get(f"{CONNECTIONS}/{cid}")[1]["Status"]["State"] == "Enabled":
+                break
+            time.sleep(0.1)
+        assert api_client.get(f"{CONNECTIONS}/{cid}")[1]["Status"]["State"] == "Enabled"
+        assert etag_of(api_client, cid) != starting
+        r = requests.delete(f"{api_client.base_url}{CONNECTIONS}/{cid}",
+                            headers={"If-Match": starting}, timeout=30)
+        is_412(r)
+
+
 @pytest.mark.mock_topology("mock/unit/unit-direct-sld.json")
 class TestForceUnbindDirect:
 
@@ -660,6 +914,18 @@ class TestForceUnbindDirect:
             f"{CONNECTIONS}/{cid}/Actions/Oem/Cxl.ForceUnbind", {})
         assert status == 400
         assert api_client.get(f"{CONNECTIONS}/{cid}")[0] == 200
+
+    def test_a_condition_does_not_change_the_400(self, api_client):
+        """It has an entity tag, and no request to send it with: the
+        action it does not offer is 400 whatever the condition (RFC 9110
+        Section 13.2.1), and a DELETE 405."""
+        uri = f"{api_client.base_url}{CONNECTIONS}/local_direct_sld_0"
+        tag = etag_of(api_client, "local_direct_sld_0")
+        for headers in ({"If-Match": '"x"'}, {"If-Match": tag}, {"If-None-Match": "*"}):
+            r = requests.post(uri + "/Actions/Oem/Cxl.ForceUnbind", json={},
+                              headers=headers, timeout=30)
+            assert r.status_code == 400, (headers, r.text)
+            assert requests.delete(uri, headers=headers, timeout=30).status_code == 405
 
 
 # =============================================================================

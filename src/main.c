@@ -410,6 +410,13 @@ int main(int argc, char *argv[])
 		fmd_switch_events_poll(ctx);
 	}
 
+	/*
+	 * Every binding there is has its sequence number before a Connection
+	 * is served: one given later would change the entity tag of a
+	 * Connection that did not change (fmd_conn_etag()).
+	 */
+	fmd_binding_marks_prune(ctx, NULL);
+
 	/* Start Redfish server */
 	if (fmd_redfish_start(ctx) < 0) {
 		fmd_err(ctx, "Failed to start Redfish server");

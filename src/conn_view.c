@@ -15,6 +15,7 @@
  * see for_each_direct().
  */
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,10 +249,22 @@ struct fmd_binding_op *fmd_binding_op_add(struct fmd_ctx *ctx,
 		op->before.ld_id = FMD_LD_NONE;
 	if (task_id)
 		snprintf(op->task_id, sizeof(op->task_id), "%s", task_id);
+	/*
+	 * An unbind is of the binding the vPPB holds, and has its number; a
+	 * bind, or an unbind of a binding that has none (the vPPB reads 01h
+	 * already), is given one no binding had.
+	 */
+	if (kind == FMD_BIND_OP_UNBIND)
+		op->seq = fmd_binding_inst_seq(ctx, key);
+	if (!op->seq)
+		op->seq = ++ctx->binding_seq;
 	op->next = ctx->binding_ops;
 	ctx->binding_ops = op;
 	return op;
 }
+
+static void binding_forget_unheld(struct fmd_ctx *ctx,
+				  const struct fmd_bind_key *key);
 
 void fmd_binding_op_remove(struct fmd_ctx *ctx, struct fmd_binding_op *op)
 {
@@ -259,8 +272,14 @@ void fmd_binding_op_remove(struct fmd_ctx *ctx, struct fmd_binding_op *op)
 
 	for (pp = &ctx->binding_ops; *pp; pp = &(*pp)->next) {
 		if (*pp == op) {
+			struct fmd_bind_key key = op->key;
+			bool unbind = op->kind == FMD_BIND_OP_UNBIND;
+
 			*pp = op->next;
 			free(op);
+			/* what the unbind kept of a binding that is gone */
+			if (unbind)
+				binding_forget_unheld(ctx, &key);
 			return;
 		}
 	}
@@ -280,16 +299,125 @@ bool fmd_binding_mark_find(const struct fmd_ctx *ctx, const struct fmd_bind_key 
 int fmd_binding_mark_add(struct fmd_ctx *ctx, const struct fmd_bind_key *key)
 {
 	struct fmd_binding_mark *m;
+	/* a binding this run made is no binding there was before */
+	int rc = fmd_binding_inst_renew(ctx, key);
 
 	if (fmd_binding_mark_find(ctx, key))
-		return 0;
+		return rc;
 	m = calloc(1, sizeof(*m));
 	if (!m)
 		return -ENOMEM;
 	m->key = *key;
 	m->next = ctx->binding_marks;
 	ctx->binding_marks = m;
+	return rc;
+}
+
+static struct fmd_binding_inst *inst_find(const struct fmd_ctx *ctx,
+					  const struct fmd_bind_key *key)
+{
+	struct fmd_binding_inst *b;
+
+	for (b = ctx->binding_insts; b; b = b->next) {
+		if (fmd_bind_key_eq(&b->key, key))
+			return b;
+	}
+	return NULL;
+}
+
+int fmd_binding_inst_renew(struct fmd_ctx *ctx, const struct fmd_bind_key *key)
+{
+	struct fmd_binding_inst *b = inst_find(ctx, key);
+
+	if (!b) {
+		b = calloc(1, sizeof(*b));
+		if (!b)
+			return -ENOMEM;
+		b->key = *key;
+		b->next = ctx->binding_insts;
+		ctx->binding_insts = b;
+	}
+	b->seq = ++ctx->binding_seq;
 	return 0;
+}
+
+/*
+ * Whether cxl-fmd's unbind of the binding of @key is under way. The vPPB
+ * reads 01h meanwhile and holds nothing, and the binding is not undone
+ * yet: its mark and its sequence number stay until the unbind is over
+ * (fmd_binding_op_remove()), so that the Connection, Updating, is the one
+ * it was, and still is if the unbind fails.
+ */
+static bool unbinding(const struct fmd_ctx *ctx, const struct fmd_bind_key *key)
+{
+	const struct fmd_binding_op *op = fmd_binding_op_find(ctx, key->switch_id,
+							      key->vcs_id,
+							      key->vppb_id);
+
+	return op && op->kind == FMD_BIND_OP_UNBIND &&
+	       fmd_bind_key_eq(&op->key, key);
+}
+
+void fmd_binding_unknown(struct fmd_ctx *ctx, const struct fmd_bind_key *key)
+{
+	struct fmd_binding_mark **mp;
+	struct fmd_binding_op *op = fmd_binding_op_find(ctx, key->switch_id,
+							key->vcs_id, key->vppb_id);
+
+	for (mp = &ctx->binding_marks; *mp; mp = &(*mp)->next) {
+		if (fmd_bind_key_eq(&(*mp)->key, key)) {
+			struct fmd_binding_mark *m = *mp;
+
+			*mp = m->next;
+			free(m);
+			break;
+		}
+	}
+	fmd_binding_inst_renew(ctx, key);
+	if (op && fmd_bind_key_eq(&op->key, key))
+		op->seq = fmd_binding_inst_seq(ctx, key);
+}
+
+uint64_t fmd_conn_seq(const struct fmd_ctx *ctx, const struct fmd_conn_view *v)
+{
+	if (v->kind != FMD_CONN_SWITCH)
+		return 0;
+	return v->op && v->op->seq ? v->op->seq :
+				     fmd_binding_inst_seq(ctx, &v->key);
+}
+
+uint64_t fmd_binding_inst_seq(const struct fmd_ctx *ctx,
+			      const struct fmd_bind_key *key)
+{
+	const struct fmd_binding_inst *b = inst_find(ctx, key);
+
+	return b ? b->seq : 0;
+}
+
+/* FNV-1a, 64 bits, of @len bytes of @data, carried on from @h */
+static uint64_t fnv1a(uint64_t h, const void *data, size_t len)
+{
+	const unsigned char *p = data;
+
+	while (len--) {
+		h ^= *p++;
+		h *= 0x100000001b3ULL;
+	}
+	return h;
+}
+
+void fmd_conn_etag(const struct fmd_ctx *ctx, const struct fmd_conn_view *v,
+		   const json_t *json, char *buf, size_t len)
+{
+	uint64_t h = 0xcbf29ce484222325ULL, seq = fmd_conn_seq(ctx, v);
+	char *body = json_dumps(json, JSON_COMPACT | JSON_SORT_KEYS);
+
+	h = fnv1a(h, ctx->topology.boot_id, strlen(ctx->topology.boot_id));
+	h = fnv1a(h, &seq, sizeof(seq));
+	if (body)
+		h = fnv1a(h, body, strlen(body));
+	free(body);
+	snprintf(buf, len, "\"%016" PRIx64 "\"", h);
 }
 
 /* The key vPPB @vppb of VCS @vcs of @sw holds, false if it is not bound */
@@ -315,6 +443,96 @@ static const struct fmd_switch *find_switch(const struct fmd_ctx *ctx, const cha
 	return fmd_topology_find_switch((struct fmd_topology *)&ctx->topology, id);
 }
 
+/* Whether a vPPB of @sw holds @key */
+static bool key_held(const struct fmd_switch *sw, const struct fmd_bind_key *key)
+{
+	struct fmd_bind_key now;
+
+	for (int v = 0; sw && v < sw->num_vcs; v++) {
+		const struct fmd_vcs *vcs = &sw->vcs[v];
+
+		if (vcs->vcs_id != key->vcs_id)
+			continue;
+		for (int i = 0; i < vcs->num_vppbs; i++) {
+			if (vcs->vppbs[i].vppb_id == key->vppb_id &&
+			    vppb_key(sw, vcs, &vcs->vppbs[i], &now) &&
+			    fmd_bind_key_eq(&now, key))
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * The sequence numbers of switch @switch_id (each switch's, if NULL), as
+ * its vPPBs are now: those of bindings no vPPB holds are dropped, and a
+ * binding that has none is given one. A failed allocation leaves a
+ * binding with none (0), as one never seen.
+ */
+static void insts_sync(struct fmd_ctx *ctx, const char *switch_id)
+{
+	struct fmd_binding_inst **pp = &ctx->binding_insts;
+	struct fmd_component *c;
+
+	while (*pp) {
+		struct fmd_binding_inst *b = *pp;
+
+		if ((switch_id && strcmp(b->key.switch_id, switch_id)) ||
+		    unbinding(ctx, &b->key) ||
+		    key_held(find_switch(ctx, b->key.switch_id), &b->key)) {
+			pp = &b->next;
+			continue;
+		}
+		*pp = b->next;
+		free(b);
+	}
+	fmd_for_each_type(&ctx->topology, c, FMD_COMPONENT_SWITCH) {
+		const struct fmd_switch *sw = fmd_to_switch(c);
+		struct fmd_bind_key key;
+
+		if (switch_id && strcmp(sw->base.id, switch_id))
+			continue;
+		for (int v = 0; v < sw->num_vcs; v++) {
+			const struct fmd_vcs *vcs = &sw->vcs[v];
+
+			for (int i = 0; i < vcs->num_vppbs; i++) {
+				if (vppb_key(sw, vcs, &vcs->vppbs[i], &key) &&
+				    !inst_find(ctx, &key))
+					fmd_binding_inst_renew(ctx, &key);
+			}
+		}
+	}
+}
+
+/* The unbind of @key is over: its mark and number go unless the vPPB holds it */
+static void binding_forget_unheld(struct fmd_ctx *ctx,
+				  const struct fmd_bind_key *key)
+{
+	struct fmd_binding_mark **mp = &ctx->binding_marks;
+	struct fmd_binding_inst **ip = &ctx->binding_insts;
+
+	if (key_held(find_switch(ctx, key->switch_id), key))
+		return;
+	for (; *mp; mp = &(*mp)->next) {
+		if (fmd_bind_key_eq(&(*mp)->key, key)) {
+			struct fmd_binding_mark *m = *mp;
+
+			*mp = m->next;
+			free(m);
+			break;
+		}
+	}
+	for (; *ip; ip = &(*ip)->next) {
+		if (fmd_bind_key_eq(&(*ip)->key, key)) {
+			struct fmd_binding_inst *b = *ip;
+
+			*ip = b->next;
+			free(b);
+			break;
+		}
+	}
+}
+
 void fmd_binding_marks_prune(struct fmd_ctx *ctx, const char *switch_id)
 {
 	struct fmd_binding_mark **pp = &ctx->binding_marks;
@@ -323,7 +541,7 @@ void fmd_binding_marks_prune(struct fmd_ctx *ctx, const char *switch_id)
 		struct fmd_binding_mark *m = *pp;
 		const struct fmd_switch *sw;
 		struct fmd_bind_key now;
-		bool keep = false;
+		bool keep = unbinding(ctx, &m->key);
 
 		if (switch_id && strcmp(m->key.switch_id, switch_id)) {
 			pp = &m->next;
@@ -349,6 +567,7 @@ void fmd_binding_marks_prune(struct fmd_ctx *ctx, const char *switch_id)
 			free(m);
 		}
 	}
+	insts_sync(ctx, switch_id);
 }
 
 void fmd_binding_state_free(struct fmd_ctx *ctx)
@@ -364,6 +583,12 @@ void fmd_binding_state_free(struct fmd_ctx *ctx)
 
 		ctx->binding_marks = m->next;
 		free(m);
+	}
+	while (ctx->binding_insts) {
+		struct fmd_binding_inst *b = ctx->binding_insts;
+
+		ctx->binding_insts = b->next;
+		free(b);
 	}
 }
 

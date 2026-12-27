@@ -805,7 +805,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_event_logs.py` | Event records as log entries | 8 |
 | `test_concurrency.py` | Requests served on several threads | 24 |
 | `test_memory_lifecycle.py` | Memory chunk CRUD operations | 68 |
-| `test_connections.py` | Connection management | 61 |
+| `test_connections.py` | Connection management | 80 |
 | `test_cxl_business_rules.py` | CXL-specific rules (VCS, LD limits, health) | 34 |
 | `test_error_handling.py` | Error responses (404, 400, 409) | 31 |
 | `test_fuzzing.py` | Input fuzzing and boundary tests | 28 |
@@ -818,7 +818,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_config_file.py` | The configuration file: its port served, the command line overriding it, every setting taken and the set of settings that of `--help`, unknown keys, command-line-only keys, wrong types, values out of range refused with the command line's message, the two ends of the `--event-poll` range taken and a value past it, or past a long, named, syntax errors and duplicate keys placed, a file `--config` names that is not there, a default one that need not be, files others can write, of another owner or that are not regular refused, an unknown option reported once, an argument that is no option refused, the last `--config` the one read, the transports of the command line replacing the file's, the checks across options on the two together, `--pbr-manage`, `lock-file` and `state-dir` of the file used, relative paths refused, `--help` not reading it, `--check` reporting it, and `docs/cxl-fmd.conf.example` naming every setting and valid | 115 |
 | `test_pbr_options.py` | `--pbr-manage`, `--fm-pid`, `--pbr-pids` and `--no-pbr`: the values refused, `--check` managing nothing, and the FM UUID drawn once, kept across restarts, and a malformed one refusing the start | 83 |
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
-| `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 17 |
+| `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 29 |
 | `test_conditions.py` | `Status.Conditions` from Get Health Info, and the `CxlHealth` registry | 20 |
 | `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; a Downstream ES VCS with no host, its Fabric Port and its targets; the role of a VCS and the PID binding of a Downstream ES VCS, the VCS a vPPB bound to a PID leads to, the Zone of a Host ES VCS with the switch and the targets of the Downstream ES VCS bound to it, and a vPPB bound in that VCS a Connection of the Host ES's host, none of which is so when the binding is missing or unbound; their shapes against `Port.v1_20_0` and `Switch.v1_11_0`; `#Cxl.BindPID` and `#Cxl.UnbindPID` of a vDSP with `--pbr-manage`: their ActionInfo, a task whose monitor is 204 and the binding then resolved, in the background too, 400 for a parameter missing or out of range and for a binding the bind rule refuses, `ActionNotSupported` without `--pbr-manage`, a second step that fails (`pbr_faults`) undone, a first refused Busy at once, half a binding finished with the Host ES step alone, 409 for a second bind while one runs and 503 for one the switch is Busy for, and the latency and bandwidth computed when they are left out, the latency only with `--pbr-isl-latency-ns`; a Connection of the host and the SLD on the Downstream ES with `--pbr-manage`, bound in the Downstream ES VCS (201, then 200), named after that VCS when its ID is not the host's VCS's, and 200 for one bound there already, 400 without `--pbr-manage` and when that VCS is bound to no PID, nothing bound; its `DELETE` 204 with `--pbr-manage`, and 400 without, the vPPB still bound | 57 |
 | `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch, of a port and of a VCS of one, and `Links.Oem.Cxl` of a vPPB, from the mock topologies and as the discovery harness has it served | 13 |
@@ -831,7 +831,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1412** |
+| **Total** | | **1443** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

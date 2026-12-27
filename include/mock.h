@@ -109,6 +109,7 @@ struct fmd_mock_external {
 	uint8_t port_id;
 	uint16_t ld_id;              /* FFFFh: the whole port */
 	bool emit_event;
+	bool on_read;                /* made at the next read of the switch */
 };
 
 /*
@@ -138,5 +139,10 @@ int fmd_mock_unplug_next(struct fmd_ctx *ctx);
  * none left. Takes fabric_lock.
  */
 int fmd_mock_external_next(struct fmd_ctx *ctx);
+/*
+ * The read of @sw's VCSs (fmd_vcs_refresh()): if the next of the list is
+ * "on_read" and of @sw, it is made now. fabric_lock held for writing.
+ */
+void fmd_mock_external_on_read(struct fmd_ctx *ctx, struct fmd_switch *sw);
 
 #endif /* FMD_MOCK_H */

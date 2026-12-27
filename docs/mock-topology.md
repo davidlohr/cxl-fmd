@@ -1305,6 +1305,7 @@ kill -USR2 $(pidof cxl-fmd)
 | `port` | integer | **Required** for `bind` | The physical port bound |
 | `ld` | integer | - | The LD-ID, for a port with an MLD only, as Bind vPPB's LD ID is (Table 7-35) |
 | `emit_event` | boolean | true | Keep a Binding Change in the switch's Informational log ("Successful bind and unbind operations generate events to the Informational Event Log", Table 7-80), and act on it as on one read from a switch. `false` changes the vPPB and nothing else: whether a switch records a bind made elsewhere in a log this FM reads, the specification does not say |
+| `on_read` | boolean | false | The entry waits for no signal: it is made, with no record, when it is the next of the list and cxl-fmd next reads the switch's VCSs: for a request (a Connection `POST`, `DELETE` or `#Cxl.ForceUnbind`, a chunk `POST` or `DELETE` that reads the switch), or for a task that follows a bind or unbind. It stands for a change the switch has made that cxl-fmd has not read, which a mock, whose table is what cxl-fmd reads, cannot otherwise show. A signal while it is next is logged and changes nothing |
 
 The vPPB is changed whatever it is now; nothing checks that the port or LD is
 not bound elsewhere, so an entry can make a table a switch would not. One

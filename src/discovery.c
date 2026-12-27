@@ -1638,6 +1638,7 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		return -EINVAL;
 	if (unlikely(fmd_is_mock(ctx))) {
 		/* mock: the table is all there is */
+		fmd_mock_external_on_read(ctx, sw);
 		fmd_binding_marks_prune(ctx, sw->base.id);
 		fmd_tasks_reconcile(ctx, sw, 0);
 		return 0;

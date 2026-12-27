@@ -91,8 +91,9 @@ fail:
  * response can or cannot be cached" (DSP0266 1.25.0 Table 13, both
  * required). Its value, no-store, is cxl-fmd's choice: a response is the
  * fabric as it was when it was read, which a host, a switch or another
- * request changes under it, and cxl-fmd gives no validator (no ETag, no
- * Last-Modified) a cache could check one it kept against.
+ * request changes under it, and cxl-fmd gives no validator a cache could
+ * check one it kept against (no Last-Modified, and an ETag of a
+ * Connection only).
  */
 static void add_common_headers(struct MHD_Response *response)
 {
@@ -137,13 +138,21 @@ static struct MHD_Response *make_response(const void *data, size_t len,
 
 /*
  * A response of @json, which is consumed, or of {} for none; NULL if none
- * could be made
+ * could be made. The @odata.etag of a resource that has one is its ETag
+ * field too ("An identifier for a specific version of a resource",
+ * DSP0266 1.25.0 Table 13).
  */
 static struct MHD_Response *json_response(json_t *json)
 {
+	struct MHD_Response *response;
+	char etag[FMD_ETAG_LEN] = "";
 	char *body;
 
 	if (json) {
+		const char *tag = json_string_value(json_object_get(json, "@odata.etag"));
+
+		if (tag)
+			snprintf(etag, sizeof(etag), "%s", tag);
 		body = json_dumps(json, JSON_INDENT(2));
 		json_decref(json);
 	} else {
@@ -151,7 +160,10 @@ static struct MHD_Response *json_response(json_t *json)
 	}
 	if (!body)
 		return NULL;
-	return make_response(body, strlen(body), MHD_RESPMEM_MUST_FREE, JSON_TYPE);
+	response = make_response(body, strlen(body), MHD_RESPMEM_MUST_FREE, JSON_TYPE);
+	if (response && etag[0])
+		MHD_add_response_header(response, "ETag", etag);
+	return response;
 }
 
 /* Queue @response with @status, and drop it */
@@ -1031,7 +1043,12 @@ static enum MHD_Result route_get(struct fmd_ctx *ctx,
 			return MHD_YES;
 		}
 		if (status == 404)
-			return send_not_found(conn, url, "Task not found");
+			return send_not_found(conn, url, location[0] ?
+					      "The Connection this bind made is no "
+					      "longer there, or not known to be: "
+					      "it has been unbound since, or may "
+					      "have been. Its Task is still served" :
+					      "Task not found");
 		if (status == 204)
 			return send_no_content(conn);
 		if (status >= 400)
@@ -1293,7 +1310,8 @@ static enum MHD_Result send_method_not_allowed(struct fmd_ctx *ctx,
 /*
  * Whether @method on @url is one a handler takes, of a resource that is
  * there: what would be answered 2xx were it not for a precondition, and
- * not 404 or 405. An action is taken to be there when its resource is.
+ * not 404 or 405. An action is taken to be there when its resource is,
+ * but on a Connection, where it has to be the one the Connection has.
  */
 static bool takes_method(struct fmd_ctx *ctx, const char *method,
 			 const char *url)
@@ -1304,8 +1322,26 @@ static bool takes_method(struct fmd_ctx *ctx, const char *method,
 	if (!norm_url)
 		return false;
 	if (!strcmp(method, "POST")) {
+		const char *params[ROUTE_PARAMS] = {0};
+		bool unbind = match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}"
+					  "/Actions/Oem/Cxl.ForceUnbind",
+					  norm_url, params, ROUTE_PARAMS);
+
+		free_params(params, ROUTE_PARAMS);
 		if (cut_actions(norm_url)) {
 			takes = route_exists(ctx, norm_url);
+			/*
+			 * A Connection's action is evaluated against the
+			 * Connection (precondition_target()), so it has to
+			 * be one the Connection has: one it does not is 404,
+			 * or 400 on a direct-attached Connection, whatever
+			 * the precondition.
+			 */
+			if (takes && match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}",
+						 norm_url, params, ROUTE_PARAMS)) {
+				free_params(params, ROUTE_PARAMS);
+				takes = unbind && deletable(ctx, norm_url);
+			}
 		} else {
 			takes = matches_any(post_routes, ARRAY_SIZE(post_routes), norm_url) &&
 				route_exists(ctx, norm_url);
@@ -1324,14 +1360,82 @@ static bool takes_method(struct fmd_ctx *ctx, const char *method,
 /* The field lines of one precondition header of a request */
 struct precondition {
 	const char *name;	/* "If-Match" or "If-None-Match" */
+	const char *etag;	/* the entity tag there is to match, if any */
 	unsigned int lines;	/* field lines of it, empty ones too */
 	unsigned int values;	/* those that are not empty */
 	bool star;		/* the one that is not empty is "*" */
+	bool other;		/* a value is not a list of entity tags */
+	unsigned int tags;	/* entity tags listed */
+	bool strong;		/* a listed tag is @etag, neither of them weak */
+	bool weak;		/* a listed tag is @etag, weak or not */
 };
 
 static bool ows(char c)
 {
 	return c == ' ' || c == '\t';
+}
+
+/*
+ * The entity tags of @len bytes of @value, a field line of @p: "entity-tag
+ * = [ weak ] opaque-tag", "weak = %s"W/"", "opaque-tag = DQUOTE *etagc
+ * DQUOTE" (RFC 9110 Section 8.8.3), in a list ("#entity-tag", Sections
+ * 13.1.1 and 13.1.2) whose empty elements are ignored (Section 5.6.1.2).
+ * A tag that is @p->etag is noted, as the strong comparison has it ("two
+ * entity tags are equivalent if both are not weak and their opaque-tags
+ * match character-by-character") and as the weak one has ("if their
+ * opaque-tags match character-by-character, regardless of either or both
+ * being tagged as "weak"", Section 8.8.3.2); cxl-fmd's own are never weak.
+ * Anything that is not such a list is noted too.
+ */
+static void list_entity_tags(struct precondition *p, const char *value, size_t len)
+{
+	size_t i = 0;
+
+	while (i < len) {
+		bool weak = false;
+		size_t start, end;
+
+		if (ows(value[i]) || value[i] == ',') {
+			i++;
+			continue;
+		}
+		if (len - i >= 2 && value[i] == 'W' && value[i + 1] == '/') {
+			weak = true;
+			i += 2;
+		}
+		start = i;
+		if (i == len || value[i] != '"') {
+			p->other = true;
+			return;
+		}
+		for (i++; i < len && value[i] != '"'; i++) {
+			unsigned char c = value[i];
+
+			/* etagc: %x21 / %x23-7E / obs-text */
+			if (c < 0x21 || c == 0x7f) {
+				p->other = true;
+				return;
+			}
+		}
+		if (i == len) {
+			p->other = true;
+			return;
+		}
+		end = ++i;
+		while (i < len && ows(value[i]))
+			i++;
+		if (i < len && value[i] != ',') {
+			p->other = true;
+			return;
+		}
+		p->tags++;
+		if (p->etag && strlen(p->etag) == end - start &&
+		    !memcmp(p->etag, value + start, end - start)) {
+			p->weak = true;
+			if (!weak)
+				p->strong = true;
+		}
+	}
 }
 
 /*
@@ -1360,6 +1464,7 @@ static enum MHD_Result count_precondition(void *cls, enum MHD_ValueKind kind,
 		return MHD_YES;
 	p->values++;
 	p->star = len == 1 && value[0] == '*';
+	list_entity_tags(p, value, len);
 	return MHD_YES;
 }
 
@@ -1377,15 +1482,91 @@ static bool precondition_star(const struct precondition *p)
 }
 
 /*
+ * A condition on the DELETE of a Connection, or on its #Cxl.ForceUnbind,
+ * is evaluated against the Connection the switch has now: its VCSs are
+ * read first, and the request, carried out, looks its Connection up in
+ * that same read (fmd_redfish_connection_read()). Evaluated against the
+ * last read, a binding undone and made again since would be taken for no
+ * Connection (and the condition ignored, as for a 404) or for the one
+ * before it, and the request then undo it. No other request to a
+ * Connection reads. Returns false if the VCS could not be read.
+ */
+static bool connection_read(struct fmd_ctx *ctx, const char *method,
+			    const char *url)
+{
+	const char *params[ROUTE_PARAMS] = {0};
+	char *norm_url = normalize_url(url);
+	bool match = false, read = true;
+
+	if (!norm_url)
+		return true;
+	if (!strcmp(method, "DELETE"))
+		match = match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}",
+				    norm_url, params, ROUTE_PARAMS);
+	else if (!strcmp(method, "POST"))
+		match = match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}"
+				    "/Actions/Oem/Cxl.ForceUnbind",
+				    norm_url, params, ROUTE_PARAMS);
+	if (match && !strcmp(params[0], "CXL"))
+		read = fmd_redfish_connection_read(ctx, params[1]);
+	if (match)
+		free_params(params, ROUTE_PARAMS);
+	free(norm_url);
+	return read;
+}
+
+/*
+ * What a condition of a request for @url is evaluated against. A resource
+ * or a collection is its own; an action has no representation, but one of
+ * a Connection is evaluated against the Connection (cxl-fmd's choice):
+ * #Cxl.ForceUnbind undoes it as a DELETE of it does, and a client that
+ * means the binding it read can say so of either. Returns whether there
+ * is a current representation; the entity tag of it, if it has one, is
+ * put into @etag, which is left empty if not. Only a Connection has one.
+ */
+static bool precondition_target(struct fmd_ctx *ctx, const char *url,
+				char *etag, size_t len)
+{
+	const char *params[ROUTE_PARAMS] = {0};
+	char *norm_url = normalize_url(url);
+	bool action, exists;
+	json_t *conn = NULL;
+
+	etag[0] = '\0';
+	if (!norm_url)
+		return false;
+	action = cut_actions(norm_url);
+	exists = !action;
+	if (match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}", norm_url,
+			params, ROUTE_PARAMS)) {
+		conn = fmd_redfish_connection(ctx, params[0], params[1]);
+		free_params(params, ROUTE_PARAMS);
+	}
+	if (conn) {
+		const char *tag = json_string_value(json_object_get(conn, "@odata.etag"));
+
+		exists = true;
+		if (tag)
+			snprintf(etag, len, "%s", tag);
+		json_decref(conn);
+	}
+	free(norm_url);
+	return exists;
+}
+
+/*
  * A POST, PATCH or DELETE with If-Match or If-None-Match is carried out
  * or answered 412, nothing done, as RFC 9110 has the conditions evaluated
  * ("the origin server MUST evaluate the If-Match condition per Section
  * 13.2 prior to performing the method", Section 13.1.1, and the same of
  * If-None-Match, Section 13.1.2), in the order of Section 13.2.2: If-Match
  * first, then If-None-Match; If-Unmodified-Since and the others are not
- * evaluated (cxl-fmd keeps no modification dates). cxl-fmd returns no
- * ETag header and no @odata.etag, so no entity tag a client sends can
- * match the one of a representation:
+ * evaluated (cxl-fmd keeps no modification dates). Only a Connection has
+ * an entity tag (fmd_conn_etag()): of any other resource no entity tag a
+ * client sends can match the one of a representation. What a condition is
+ * evaluated against is precondition_target()'s: under fabric_lock held
+ * for writing, as the request is carried out, so that the binding a tag
+ * is compared with is the one the request then undoes.
  *
  * - If-Match: "1. If the field value is "*", the condition is true if the
  *   origin server has a current representation for the target resource.
@@ -1393,15 +1574,21 @@ static bool precondition_star(const struct precondition *p)
  *   if any of the listed tags match the entity tag of the selected
  *   representation. 3. Otherwise, the condition is false." So "*" is true
  *   on a resource or collection there is (a GET of it answers 200), and
- *   false on an action, which has no representation (a GET of it is 404);
- *   a list of entity tags is false, and so is anything else.
+ *   false on an action, which has no representation (a GET of it is 404),
+ *   but on one of a Connection; a list of entity tags is true if one of
+ *   them is the Connection's ("An origin server MUST use the strong
+ *   comparison function when comparing entity tags for If-Match"), and
+ *   false of anything else; and so is any other value.
  * - If-None-Match: "1. If the field value is "*", the condition is false
  *   if the origin server has a current representation for the target
  *   resource. 2. If the field value is a list of entity tags, the
  *   condition is false if one of the listed tags matches the entity tag
  *   of the selected representation. 3. Otherwise, the condition is true."
  *   So "*" is false on a resource or collection there is, and true on an
- *   action; anything else is true.
+ *   action but one of a Connection; a list is false if one of its tags is
+ *   the Connection's ("A recipient MUST use the weak comparison function
+ *   when comparing entity tags for If-None-Match"); anything else is
+ *   true.
  *
  * A condition that is false: "An origin server that evaluates an If-Match
  * condition MUST NOT perform the requested method if the condition
@@ -1416,10 +1603,14 @@ static bool precondition_star(const struct precondition *p)
  * status code other than a 2xx (Successful) or 412 (Precondition
  * Failed)", Section 13.2.1); takes_method() takes an action as there when
  * its resource is, so a POST to an action a resource that is there does
- * not have, with If-Match, is 412, and 404 without (cxl-fmd's
- * simplification). A GET is not checked: a conditional GET is "If
- * supported by the service" (DSP0266 1.25.0 Section 7.2.1), and cxl-fmd
- * answers it as one without. The 412 is "Precondition check, such as
+ * not have, with a condition that is false, is 412, and 404 without
+ * (cxl-fmd's simplification; not so on a Connection, whose action has to
+ * be the one it has). So is a request refused for the state its resource
+ * is in (a DELETE of a Connection being bound, 503 without). A GET is not
+ * checked, and is never 304: a conditional GET is "If supported by the
+ * service" (DSP0266 1.25.0 Section 7.2.1), and cxl-fmd answers it as one
+ * without, where RFC 9110 Section 13.1.2 has an origin server evaluate
+ * If-None-Match on it. The 412 is "Precondition check, such as
  * check of the OData-Version, If-Match, or If-None-Match header, failed."
  * (DSP0266 Table 14), its message GeneralError: Base PreconditionFailed
  * "shall only be used in responses for deep operations, since HTTP status
@@ -1434,33 +1625,56 @@ static bool send_precondition_failed(struct fmd_ctx *ctx,
 {
 	struct precondition match = { .name = "If-Match" };
 	struct precondition none = { .name = "If-None-Match" };
+	char etag[FMD_ETAG_LEN];
 	const char *msg;
 	bool exists;
 
+	/* whether either is there, before anything is looked up for them */
 	MHD_get_connection_values(conn, MHD_HEADER_KIND, count_precondition, &match);
 	MHD_get_connection_values(conn, MHD_HEADER_KIND, count_precondition, &none);
 	if (!match.lines && !none.lines)
 		return false;
+	/* not read: the request is answered for that, 503 */
+	if (!connection_read(ctx, method, url))
+		return false;
 	if (!takes_method(ctx, method, url))
 		return false;
-	/* what has a current representation: not an action */
-	exists = !strstr(url, "/Actions/");
-	if (match.lines && !(precondition_star(&match) && exists))
-		msg = exists ?
-			"The If-Match condition is false: cxl-fmd returns no ETags, "
-			"so no entity tag matches. Nothing was done" :
+	exists = precondition_target(ctx, url, etag, sizeof(etag));
+	if (etag[0]) {
+		match = (struct precondition){ .name = "If-Match", .etag = etag };
+		none = (struct precondition){ .name = "If-None-Match", .etag = etag };
+		MHD_get_connection_values(conn, MHD_HEADER_KIND, count_precondition, &match);
+		MHD_get_connection_values(conn, MHD_HEADER_KIND, count_precondition, &none);
+	}
+	if (match.lines && !(precondition_star(&match) ? exists :
+			     !match.other && match.strong))
+		msg = !exists ?
 			"The If-Match condition is false: an action has no current "
-			"representation. Nothing was done";
-	else if (none.lines && precondition_star(&none) && exists)
-		msg = "The If-None-Match condition is false: the resource has a "
-		      "current representation. Nothing was done";
+			"representation. Nothing was done" :
+		      !precondition_star(&match) &&
+		      (match.other || !match.tags) ?
+			"The If-Match condition is false: its value is neither * "
+			"nor a list of entity tags. Nothing was done" :
+		      etag[0] ?
+			"The If-Match condition is false: none of its entity tags "
+			"is the one the Connection has now. Nothing was done" :
+			"The If-Match condition is false: the resource has no "
+			"entity tag, so none matches. Nothing was done";
+	else if (none.lines && (precondition_star(&none) ? exists :
+				!none.other && none.weak))
+		msg = precondition_star(&none) ?
+			"The If-None-Match condition is false: the resource has a "
+			"current representation. Nothing was done" :
+			"The If-None-Match condition is false: one of its entity "
+			"tags is the one the Connection has now. Nothing was done";
 	else
 		return false;
 	*result = send_error(conn, MHD_HTTP_PRECONDITION_FAILED, msg,
 			     RF_GENERAL("Resubmit the request without the If-Match or "
-					"If-None-Match condition that is false: cxl-fmd "
-					"returns no ETags, and If-Match: * holds only "
-					"for a resource that is there."));
+					"If-None-Match condition that is false, or with "
+					"the entity tag a GET of the Connection gives: "
+					"only a Connection has one, and If-Match: * "
+					"holds only for a resource that is there."));
 	return true;
 }
 
@@ -2665,6 +2879,8 @@ static enum MHD_Result handle_request(void *cls,
 		result = handle_request_delete(ctx, conn, url);
 	else
 		result = send_method_not_allowed(ctx, conn, method, url);
+	/* the read made for a condition is this request's alone */
+	ctx->unbind_read[0] = '\0';
 	pthread_rwlock_unlock(&ctx->fabric_lock);
 	free(collection);
 

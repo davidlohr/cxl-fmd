@@ -608,6 +608,7 @@ static void task_judge(struct fmd_ctx *ctx, struct fmd_task *task,
 
 			task_key(task, &key);
 			fmd_binding_mark_add(ctx, &key);
+			task->binding_seq = fmd_binding_inst_seq(ctx, &key);
 			snprintf(msg, sizeof(msg), "The vPPB is bound%s", how);
 			task_finish(ctx, task, true, msg);
 			return;
@@ -654,6 +655,17 @@ static void task_judge(struct fmd_ctx *ctx, struct fmd_task *task,
 	else
 		snprintf(msg, sizeof(msg), "Unbind vPPB completed and the vPPB "
 			 "is still bound");
+	/*
+	 * The switch did not say the unbind failed: it may have unbound,
+	 * and something else bound the vPPB to the same again since. It is
+	 * not known to be the binding there was.
+	 */
+	if (rc == CXLMI_RET_SUCCESS && !logged_failed) {
+		struct fmd_bind_key key;
+
+		task_key(task, &key);
+		fmd_binding_unknown(ctx, &key);
+	}
 	task_finish(ctx, task, false, msg);
 }
 

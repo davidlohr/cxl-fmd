@@ -2185,6 +2185,13 @@ struct fmd_binding_op {
 	 * (fmd_tasks_reconcile()), or its switch is gone.
 	 */
 	bool lost;
+	/*
+	 * The sequence number of the binding it is of (struct
+	 * fmd_binding_inst): of an unbind, the one the binding has; of a
+	 * bind, one given for the binding being made. The Connection's
+	 * entity tag is made of it while the op stands.
+	 */
+	uint64_t seq;
 	struct fmd_binding_op *next;
 };
 
@@ -2193,13 +2200,35 @@ struct fmd_binding_op {
  * Oem.Cxl.Origin of a switch-attached Connection ("Service" or
  * "Discovered"; a direct-attached one's is "Inferred" or "Configured"),
  * and never decides whether a Connection exists. Dropped when the vPPB
- * no longer holds the key, and lost on a restart: nothing the switch
+ * no longer holds the key (kept while cxl-fmd's unbind of it is under way,
+ * until it is over), and lost on a restart: nothing the switch
  * reports says who made a binding (Table 7-34, Table 7-80). Kept on
  * ctx->binding_marks, under fabric_lock as the operations are.
  */
 struct fmd_binding_mark {
 	struct fmd_bind_key key;
 	struct fmd_binding_mark *next;
+};
+
+/*
+ * A binding a vPPB holds, as one of the bindings there have been: a
+ * Connection's ID is computed from the key, so a binding that is undone
+ * and made again has the ID of the one before it, and @seq is what tells
+ * the two apart (the Connection's entity tag is made of it,
+ * fmd_conn_etag()). Given when the binding is first seen held (before the
+ * server starts, for those there are then), or made by this run
+ * (fmd_binding_mark_add()), and dropped when the vPPB no longer holds the
+ * key (fmd_binding_marks_prune()); while cxl-fmd's unbind of it is under
+ * way, and the vPPB reads 01h, it is kept until the unbind is over
+ * (fmd_binding_op_remove()), as its mark is. A binding undone
+ * and made again by something else between two reads of the switch is not
+ * told apart: the vPPB was never seen without it. Kept on
+ * ctx->binding_insts, under fabric_lock as the marks are.
+ */
+struct fmd_binding_inst {
+	struct fmd_bind_key key;
+	uint64_t seq;
+	struct fmd_binding_inst *next;
 };
 
 enum fmd_conn_kind {
@@ -2335,6 +2364,17 @@ struct fmd_ctx {
 	/* Binds and unbinds under way, and bindings made by this run (src/conn_view.c) */
 	struct fmd_binding_op *binding_ops;
 	struct fmd_binding_mark *binding_marks;
+	struct fmd_binding_inst *binding_insts;
+	uint64_t binding_seq;		/* the last one given */
+	/*
+	 * The Connection whose switch the request under way has read for
+	 * its If-Match or If-None-Match (fmd_redfish_connection_read()):
+	 * the unbind it then asks for does not read again before it looks
+	 * the Connection up, so that it is the one the condition was
+	 * evaluated against. Set and
+	 * cleared within one request, under fabric_lock held for writing.
+	 */
+	char unbind_read[FMD_CONN_ID_LEN];
 
 	/* Redfish HTTP server */
 	struct fmd_redfish redfish;
@@ -2791,12 +2831,49 @@ void fmd_binding_op_remove(struct fmd_ctx *ctx, struct fmd_binding_op *op);
 int fmd_binding_mark_add(struct fmd_ctx *ctx, const struct fmd_bind_key *key);
 bool fmd_binding_mark_find(const struct fmd_ctx *ctx, const struct fmd_bind_key *key);
 /*
- * Drop the marks of switch @switch_id (each switch's, if NULL) whose vPPB
- * no longer holds them, or whose switch is gone. Topology read lock held.
+ * Drop the marks and the sequence numbers of switch @switch_id (each
+ * switch's, if NULL) whose vPPB no longer holds them, or whose switch is
+ * gone, but those of a binding cxl-fmd's unbind of which is under way; and
+ * give a sequence number to each binding that has none. fabric_lock held
+ * for writing, or the server not started.
  */
 void fmd_binding_marks_prune(struct fmd_ctx *ctx, const char *switch_id);
 
-/* Free the operations and the marks */
+/*
+ * Take the binding of @key as one made now: it has a sequence number no
+ * binding had before. fabric_lock held for writing.
+ */
+int fmd_binding_inst_renew(struct fmd_ctx *ctx, const struct fmd_bind_key *key);
+/*
+ * The binding of @key is not known to be the one it was (an unbind the
+ * switch did not fail, and the vPPB not read unbound after it): not this
+ * run's, and one with a number no binding had, whatever its mark and
+ * number were. fabric_lock held for writing.
+ */
+void fmd_binding_unknown(struct fmd_ctx *ctx, const struct fmd_bind_key *key);
+/* The sequence number of the binding of @key; 0 if it was given none */
+uint64_t fmd_binding_inst_seq(const struct fmd_ctx *ctx,
+			      const struct fmd_bind_key *key);
+/*
+ * The sequence number of the binding Connection @v is of: its op's while a
+ * bind or an unbind of it is under way, else the one the vPPB's binding
+ * has; 0 for a direct-attached Connection, which is no binding.
+ */
+uint64_t fmd_conn_seq(const struct fmd_ctx *ctx, const struct fmd_conn_view *v);
+
+/*
+ * The entity tag of Connection @v, whose representation is @json: a
+ * strong one (RFC 9110 Section 8.8.1), quoted as the ETag field has it,
+ * into @buf, which holds FMD_ETAG_LEN bytes. It is made of this run's
+ * boot id, of the binding's sequence number and of @json, so that it is
+ * another whenever the representation is, and for a binding made again
+ * with the representation of the one before it.
+ */
+#define FMD_ETAG_LEN 19
+void fmd_conn_etag(const struct fmd_ctx *ctx, const struct fmd_conn_view *v,
+		   const json_t *json, char *buf, size_t len);
+
+/* Free the operations, the marks and the sequence numbers */
 void fmd_binding_state_free(struct fmd_ctx *ctx);
 
 /**
@@ -3002,6 +3079,13 @@ struct fmd_task {
 	struct fmd_vppb_seen before;         /* the vPPB before the command:
 						its op's (struct fmd_binding_op) */
 	char connection_id[FMD_CONN_ID_LEN];
+	/*
+	 * Of a bind that succeeded: the sequence number of the binding it
+	 * made (fmd_conn_seq()). Its monitor answers with the Connection
+	 * only while the Connection is of that binding, and not with one
+	 * made later under the same ID. 0: not known.
+	 */
+	uint64_t binding_seq;
 	time_t start;
 	time_t end;                          /* 0 while running */
 	char message[256];                   /* how it ended, or how it goes */
@@ -5864,6 +5948,7 @@ int fmd_redfish_delete_memory_chunk(struct fmd_ctx *ctx, const char *chassis_id,
 int fmd_redfish_post_connection(struct fmd_ctx *ctx, const char *fabric_id,
 				const char *body, size_t body_size,
 				json_t **response);
+bool fmd_redfish_connection_read(struct fmd_ctx *ctx, const char *connection_id);
 int fmd_redfish_delete_connection(struct fmd_ctx *ctx, const char *fabric_id,
 				  const char *connection_id, json_t **response);
 int fmd_redfish_action_force_unbind(struct fmd_ctx *ctx, const char *fabric_id,

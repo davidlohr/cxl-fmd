@@ -171,7 +171,8 @@ class TestDirectConnection:
 
 # Conditional requests (review F18 claim 4; follow-up review item 9,
 # decision 22): evaluated as RFC 9110 Sections 13.1.1, 13.1.2 and 13.2.2
-# have them. cxl-fmd returns no ETags, so no entity tag matches.
+# have them. Only a Connection has an entity tag (test_connections.py,
+# TestConnectionETag): of what is asked here, no entity tag matches.
 DCD = "/redfish/v1/Chassis/cxl_dcd0/PCIeDevices/cxl_dcd0"
 REGION = DCD + "/CXLLogicalDevices/0/MemoryRegions/0"
 EXTENT = DCD + "/MemoryExtents/ext_0_400000000"

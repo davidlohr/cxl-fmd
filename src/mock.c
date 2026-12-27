@@ -485,7 +485,12 @@ static void parse_unplug(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
  * port only, as Bind vPPB does (Table 7-35). "emit_event" (default true)
  * keeps a Binding Change in the switch's Informational log and acts on it
  * as on one read from a switch; false changes the table and nothing else,
- * the case where no record reaches this FM.
+ * the case where no record reaches this FM. "on_read" (default false): the
+ * entry waits for no signal, and is made when it is the next of the list
+ * and cxl-fmd next reads the switch's VCSs (fmd_vcs_refresh(): for a
+ * request, or for a task that follows a bind or unbind), with no record:
+ * a change the switch has made that cxl-fmd has not seen, as on hardware
+ * between two reads (a mock's table is otherwise what cxl-fmd last read).
  */
 static void parse_external(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 			   json_t *list)
@@ -514,7 +519,7 @@ static void parse_external(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 			fmd_topology_find_switch(&ctx->topology, sw_id) : NULL;
 		struct fmd_vcs *vcs;
 		struct fmd_port *port;
-		json_t *jemit;
+		json_t *jemit, *jread;
 
 		if (!json_is_object(item) || !sw) {
 			load_error("external %zu: no switch %s", idx,
@@ -571,6 +576,14 @@ static void parse_external(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 			continue;
 		}
 		e->emit_event = !jemit || json_is_true(jemit);
+		jread = json_object_get(item, "on_read");
+		if (jread && !json_is_boolean(jread)) {
+			load_error("external %zu: on_read is not true or false", idx);
+			continue;
+		}
+		e->on_read = json_is_true(jread);
+		if (e->on_read)
+			e->emit_event = false;
 		snprintf(e->switch_id, sizeof(e->switch_id), "%s", sw_id);
 		fabric->external_count++;
 	}
@@ -3636,6 +3649,9 @@ int fmd_mock_unplug_next(struct fmd_ctx *ctx)
 	return 0;
 }
 
+static void external_apply(struct fmd_ctx *ctx,
+			   const struct fmd_mock_external *e);
+
 /*
  * A bind or unbind made outside cxl-fmd: the next of the topology's
  * "external" list. The switch's table changes with no task. With
@@ -3647,26 +3663,59 @@ int fmd_mock_external_next(struct fmd_ctx *ctx)
 {
 	struct fmd_mock_fabric *fabric = ctx->mock_fabric;
 	struct fmd_mock_external *e;
+
+	if (!fabric)
+		return -1;
+	/* a request that reads the switch takes the next one too */
+	pthread_rwlock_wrlock(&ctx->fabric_lock);
+	if (fabric->external_next >= fabric->external_count) {
+		pthread_rwlock_unlock(&ctx->fabric_lock);
+		return -1;
+	}
+	e = &fabric->external[fabric->external_next];
+	if (e->on_read) {
+		pthread_rwlock_unlock(&ctx->fabric_lock);
+		fmd_warn(ctx, "mock: the next external entry waits for a read of "
+			 "%s, not for a signal", e->switch_id);
+		return 0;
+	}
+	fabric->external_next++;
+	external_apply(ctx, e);
+	pthread_rwlock_unlock(&ctx->fabric_lock);
+	return 0;
+}
+
+void fmd_mock_external_on_read(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	struct fmd_mock_fabric *fabric = ctx->mock_fabric;
+	struct fmd_mock_external *e;
+
+	if (!fabric || fabric->external_next >= fabric->external_count)
+		return;
+	e = &fabric->external[fabric->external_next];
+	if (!e->on_read || strcmp(e->switch_id, sw->base.id))
+		return;
+	fabric->external_next++;
+	external_apply(ctx, e);
+}
+
+/* Make @e: fabric_lock held for writing */
+static void external_apply(struct fmd_ctx *ctx, const struct fmd_mock_external *e)
+{
 	struct fmd_switch *sw;
 	struct fmd_vcs *vcs;
 	struct fmd_vppb *vppb;
 
-	if (!fabric || fabric->external_next >= fabric->external_count)
-		return -1;
-	e = &fabric->external[fabric->external_next++];
-
-	pthread_rwlock_wrlock(&ctx->fabric_lock);
 	sw = fmd_topology_find_switch(&ctx->topology, e->switch_id);
 	vcs = sw ? fmd_switch_find_vcs(sw, e->vcs_id) : NULL;
 	vppb = vcs ? fmd_vcs_find_vppb(vcs, e->vppb_id) : NULL;
 	if (!vppb || vppb->mock_done_ms) {
-		pthread_rwlock_unlock(&ctx->fabric_lock);
 		fmd_warn(ctx, "mock: external %s of vPPB %d of VCS %d of %s not "
 			 "made: %s", e->bind ? "bind" : "unbind", e->vppb_id,
 			 e->vcs_id, e->switch_id,
 			 vppb ? "the switch is binding or unbinding it" :
 				"it is not there");
-		return 0;
+		return;
 	}
 
 	if (e->bind) {
@@ -3698,7 +3747,4 @@ int fmd_mock_external_next(struct fmd_ctx *ctx)
 					 vppb->bound_port_id,
 					 vppb->bound_ld_id);
 	}
-
-	pthread_rwlock_unlock(&ctx->fabric_lock);
-	return 0;
 }
