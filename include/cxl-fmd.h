@@ -3960,7 +3960,7 @@ void fmd_pbr_isl_down(struct fmd_ctx *ctx, struct fmd_switch *sw);
  * an RGT it does not list, has pbr.rgt_off: its routes are each out one
  * port from the next pass on. Before anything is written in a pass, an RGT
  * entry of pbr.rgt_had that has a port that is down, and another that is
- * up, is written without it (CXL r4.0 Section 7.7.11.4.1: "clear any
+ * up, is written without it (CXL r4.0 Section 7.7.11.4.1: "Clearing any
  * affected multi-path in a switch's RGT").
  *
  * A pass spends FMD_PBR_PASS_BUDGET at the most (see there), and the next

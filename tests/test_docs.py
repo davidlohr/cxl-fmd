@@ -116,17 +116,11 @@ def test_zero_tag_is_cxl_fmds_convention():
 
 def test_trust_boundary_gaps_are_listed():
     """TLS, authentication and the listen address were deferred by the
-    maintainer (review F16): the Known Gaps list them as such, with the
-    DSP0266 requirements they leave unmet, and the man page says so."""
+    maintainer (review F16): the Authentication section and the man page
+    say so. The Known Gaps, which list them with the DSP0266 requirements
+    they leave unmet, are on the wiki, and the document points there."""
     text = (DOCS / "Redfish-API.md").read_text()
-    gaps = flat(section(text, "## Known Gaps"))
-    item = re.search(r" 13\. (.*?) 14\. ", gaps)
-    assert item, "no item 13 in the Known Gaps"
-    item = item.group(1)
-    for words in ("No TLS", "no authentication", "no choice of listen address",
-                  "deferred by the maintainer", "Section 13.1.1",
-                  "Section 13.3.1", "Section 13.3.2.1"):
-        assert words in item, words
+    assert "wiki/Known-Gaps" in flat(section(text, "## Known Gaps"))
     assert "deferred" in flat(section(text, "## Authentication"))
     man = flat((DOCS.parent / "man" / "cxl-fmd.8").read_text())
     assert "there is no TLS or authentication; adding them has been deferred" in man
@@ -158,22 +152,10 @@ def test_event_notifications_kernel_is_stated():
 
 def test_the_lock_file_fences_one_host_only():
     """The lock file keeps a second cxl-fmd off one host (review F13.C6b):
-    the Known Gaps say it fences nothing more, and why, with the
-    specification's words; the man page says so; and the Deployment shares
-    the node's lock directory, as a container's /run is its own."""
+    the man page says it fences nothing more, as item 15 of the Known
+    Gaps (on the wiki) does; and the Deployment shares the node's lock
+    directory, as a container's /run is its own."""
     text = (DOCS / "Redfish-API.md").read_text()
-    gaps = flat(section(text, "## Known Gaps"))
-    item = re.search(r" 15\. (.*?)(?: 16\. |$)", gaps)
-    assert item, "no item 15 in the Known Gaps"
-    item = item.group(1)
-    for words in ("One cxl-fmd per host, not per fabric", "--lock-file",
-                  "a cxl-fmd on another host", "another Fabric Manager",
-                  "is beyond the scope of this specification\" (Section 9.20.1)",
-                  "Management of a PBR device requires that a primary FM is "
-                  "registered.", "(Section 7.7.12.2)", "Section 8.2.10.8.2",
-                  "Without `--pbr-manage` cxl-fmd does not send Claim Ownership",
-                  "is cxl-fmd's reading of these sections"):
-        assert words in item, words
     assert "item 15" in flat(section(text, "## Changes for Clients"))
     man = flat((DOCS.parent / "man" / "cxl-fmd.8").read_text())
     assert ".SH ONE FABRIC MANAGER" in man
