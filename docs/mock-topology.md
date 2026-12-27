@@ -403,6 +403,7 @@ The FM accesses the FMLD implicitly via MLD Component commands (opcodes 5400h-54
 | `ld_id` | integer | array index | Logical Device identifier (0 to ld_count-1) |
 | `memory_size_mb` | integer | auto | Memory allocated to this LD (MiB) |
 | `volatile_capacity_mb`, `persistent_capacity_mb` | integer | 0, `memory_size_mb` | The LD's Volatile Only and Persistent Only capacity, as Identify Memory Device through the LD would give it: all persistent if neither is given. Its chunks' `AddressRangeType` follows (`PMEM`, `Volatile`, or `null` for both) |
+| `partition_align_mb` | integer | 0 | The LD's Partition Alignment, as Identify Memory Device through the LD would give it. With one, what is neither Volatile Only nor Persistent Only capacity is partitionable, and with neither capacity given all of the LD is: a `PATCH` of its `Memory` can stage a partition |
 | `qos_allocated_bw` | integer | 100 | Allocated bandwidth percentage (0-100) |
 | `qos_limit_bw` | integer | 100 | Bandwidth limit percentage (0-100) |
 | `health_info` | object | inherited | Per-LD health override (optional) |
@@ -1305,7 +1306,7 @@ kill -USR2 $(pidof cxl-fmd)
 | `port` | integer | **Required** for `bind` | The physical port bound |
 | `ld` | integer | - | The LD-ID, for a port with an MLD only, as Bind vPPB's LD ID is (Table 7-35) |
 | `emit_event` | boolean | true | Keep a Binding Change in the switch's Informational log ("Successful bind and unbind operations generate events to the Informational Event Log", Table 7-80), and act on it as on one read from a switch. `false` changes the vPPB and nothing else: whether a switch records a bind made elsewhere in a log this FM reads, the specification does not say |
-| `on_read` | boolean | false | The entry waits for no signal: it is made, with no record, when it is the next of the list and cxl-fmd next reads the switch's VCSs: for a request (a Connection `POST`, `DELETE` or `#Cxl.ForceUnbind`, a chunk `POST` or `DELETE` that reads the switch), or for a task that follows a bind or unbind. It stands for a change the switch has made that cxl-fmd has not read, which a mock, whose table is what cxl-fmd reads, cannot otherwise show. A signal while it is next is logged and changes nothing |
+| `on_read` | boolean | false | The entry waits for no signal: it is made, with no record, when it is the next of the list and cxl-fmd next reads the switch's VCSs: for a request (a Connection `POST`, `DELETE` or `#Cxl.ForceUnbind`, a chunk `POST` or `DELETE` or a `PATCH` of a `Memory` that reads the switch), or for a task that follows a bind or unbind. It stands for a change the switch has made that cxl-fmd has not read, which a mock, whose table is what cxl-fmd reads, cannot otherwise show. A signal while it is next is logged and changes nothing |
 
 The vPPB is changed whatever it is now; nothing checks that the port or LD is
 not bound elsewhere, so an entry can make a table a switch would not. One

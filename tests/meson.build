@@ -393,6 +393,23 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
+    # PATCH of a Memory while a binding exposes the device or LD
+    test(
+        'partition-bound',
+        python,
+        args: [
+            '-m', 'pytest',
+            '-v',
+            '--tb=short',
+            files('test_partition_bound.py'),
+        ],
+        env: {
+            'MESON_BUILD_ROOT': meson.project_build_root(),
+        },
+        timeout: 180,
+        suite: 'api',
+    )
+
     # The security actions of CXLLogicalDevice, and their Memory aliases
     test(
         'ld-security',

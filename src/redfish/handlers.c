@@ -7188,6 +7188,9 @@ static int memory_action_check(struct fmd_ctx *ctx, const char *chassis_id,
  *  -6 if Set Partition Info had an outcome that could not be told, and the
  *  partition could not be read back (fmd_memdev_set_partition()); an SLD
  *  has it read again on the next --rescan
+ *  -7 if a binding exposes the device or LD, -17 if a VCS that could bind
+ *  it could not be read, -18 if not all that could expose it is seen
+ *  (binding_coverage(), as for a chunk POST): nothing sent
  *  FMD_MCTP_RESTRICTED if Set Partition Info may not be sent to it
  *  (mctp_refused()), before the body is read
  *  FMD_JOURNAL_UNAVAILABLE if the journal's record of it could not be
@@ -7206,7 +7209,8 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx,
 	struct cxlmi_cmd_memdev_get_partition_info_rsp *partition = NULL;
 	struct fmd_ld *target_ld = NULL;
 	char jid[FMD_TASK_ID_LEN];
-	uint64_t total, next_volatile;
+	uint64_t total, next_volatile, part;
+	char what[FMD_MAX_ID_LEN + 32];
 	int rc;
 
 	comp = fmd_topology_find(&ctx->topology, chassis_id);
@@ -7287,10 +7291,45 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx,
 	struct cxlmi_endpoint *ep = NULL;
 	struct cxlmi_tunnel_info ti_buf, *ti = CXLMI_NO_TUNNEL;
 
+	/* an SLD on a switch port is sent nothing, bound or not */
+	if (likely(!fmd_is_mock(ctx)) && fmd_sld_behind_switch(comp))
+		return -4;
+
+	/*
+	 * A capacity the device cannot be partitioned to, or a device with
+	 * no Partition Alignment, is sent nothing, and is answered so
+	 * whether or not it is bound.
+	 */
+	rc = fmd_partition_volatile(memdev, next_volatile, &part);
+	if (rc)
+		return rc == -EOPNOTSUPP ? -5 : -2;
+
+	/*
+	 * The partition of a device or LD a vPPB has bound is not changed
+	 * under the host, as a chunk POST or DELETE that sends Set Partition
+	 * Info is not (cxl-fmd's choice, see chunk_user): the change is
+	 * staged for the next reset of memory the host has, and "Using
+	 * this command to change the size of the persistent capacity shall
+	 * result in the loss of data stored" (CXL r4.0 Section
+	 * 8.2.10.9.2.2). Checked on a mock too, and before anything is
+	 * sent: whatever would have Set Partition Info sent is checked.
+	 */
+	snprintf(what, sizeof(what), "a partition of %s", mem_id);
+	switch (binding_coverage(ctx, comp, target_ld, what)) {
+	case COVER_BOUND:
+		return -7;
+	case COVER_UNREAD:
+		return -17;
+	case COVER_INCOMPLETE:
+		return -18;
+	case COVER_NONE:
+		break;
+	}
+	if (ld_connected(ctx, comp, target_ld, what))
+		return -7;
+
 	/* mock mode: the same checks, local state only */
 	if (likely(!fmd_is_mock(ctx))) {
-		if (fmd_sld_behind_switch(comp))
-			return -4;
 		if (memory_endpoint_setup(ctx, chassis_id, mem_id, &ep, &ti_buf,
 					  &ti) != 0)
 			return -1;

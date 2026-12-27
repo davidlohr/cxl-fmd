@@ -845,6 +845,7 @@ static struct fmd_ld *parse_ld(json_t *jld, const char *dev_id, int ld_idx,
 	uint64_t total_mb;
 	uint64_t volatile_mb;
 	uint64_t persistent_mb;
+	uint64_t align_mb;
 	int alloc_pct;
 	int limit_pct;
 	int alloc_cxl;
@@ -866,13 +867,19 @@ static struct fmd_ld *parse_ld(json_t *jld, const char *dev_id, int ld_idx,
 	volatile_mb = json_uint_or(jld, "volatile_capacity_mb", 0);
 	persistent_mb = json_uint_or(jld, "persistent_capacity_mb", 0);
 
-	/* If no split specified, default all to persistent */
-	if (volatile_mb == 0 && persistent_mb == 0)
+	align_mb = json_uint_or(jld, "partition_align_mb", 0);
+
+	/*
+	 * If no split specified, default all to persistent: unless the LD
+	 * has a Partition Alignment, and what is neither is partitionable
+	 */
+	if (volatile_mb == 0 && persistent_mb == 0 && !align_mb)
 		persistent_mb = total_mb;
 
 	ld->memdev.total_capacity = total_mb / 256;      /* CCI uses 256MB units */
 	ld->memdev.volatile_capacity = volatile_mb / 256;
 	ld->memdev.persistent_capacity = persistent_mb / 256;
+	ld->memdev.partition_align = align_mb / 256;
 
 	/*
 	 * QoS - JSON specifies percentages (0-100), convert to CXL format.

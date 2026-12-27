@@ -830,8 +830,9 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_docs.py` | What the docs must keep saying, `schema/dmtf/json-schema`, and this table against collection | 10 |
 | `test_range_type.py` | `AddressRangeType` of a `MemoryChunk`, the same in every view | 7 |
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
+| `test_partition_bound.py` | `PATCH` of a `Memory` refused while a binding exposes the device or LD | 9 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1443** |
+| **Total** | | **1452** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

@@ -18345,6 +18345,72 @@ out:
 	report("a binding in a VCS with no host holds the chunk", before);
 }
 
+/*
+ * A PATCH of the Memory of an LD, which sends Set Partition Info (4101h),
+ * reads the switch that can bind the LD first, as a chunk POST does: an
+ * LD bound since the last read is refused (-7), a VCS that could not be
+ * read is -17, one not read whole -18, and nothing is sent; unbound, the
+ * command goes.
+ */
+static void test_patch_memory_guard(int how)
+{
+	static const char *const what[] = {
+		"a PATCH of Memory reads the switch: an LD bound since",
+		"a PATCH of Memory with the switch unread is 503",
+		"a PATCH of Memory with the switch not read whole is 409",
+		"a PATCH of Memory reads the switch: unbound, it goes on",
+	};
+	static const char body[] = "{\"CXL\": {\"StagedVolatileSizeMiB\": 256}}";
+	static const int want[] = { -7, -17, -18, 0 };
+	uint64_t serial = 0x5230 + how;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, serial);
+	char sw_id[FMD_MAX_ID_LEN], dev[FMD_MAX_ID_LEN + 16], dom[FMD_MAX_ID_LEN + 32];
+	char chunk[FMD_MAX_ID_LEN + 32], cid[FMD_CONN_ID_LEN], mem[FMD_MAX_ID_LEN + 32];
+	struct fmd_mld *mld;
+	struct fmd_ld *ld;
+	int before = failures, rc;
+	uint16_t op;
+
+	ctx->config.allow_mctp_restricted = true;
+	answer_ld_info(ep, (2ULL << 30) + (256ULL << 20), 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_discover(ctx);
+	w2_ids(serial, sw_id, dev, dom, chunk, cid);
+	snprintf(mem, sizeof(mem), "%s_ld0", dev);
+	mld = fmd_topology_find_mld(&ctx->topology, dev);
+	ld = mld ? fmd_device_find_ld(&mld->base, 0) : NULL;
+	CHECK(ld, "setup: no LD 0 of %s", dev);
+	if (!ld)
+		goto out;
+	/* all of the LD partitionable */
+	ld->memdev.total_capacity = 4;
+	ld->memdev.volatile_capacity = 0;
+	ld->memdev.persistent_capacity = 0;
+	ld->memdev.partition_align = 1;
+
+	answer_vcs(ep, 0, 0, port2, unbound);
+	if (how == 0)
+		answer_vcs(ep, 2, 1, w2_ld0, unbound);
+	else if (how == 1)
+		answer_rc(ep, 0x5200, CXLMI_RET_INTERNAL);
+	else if (how == 2)
+		w2_answer_vcs_wide(ep, 2, 1, 33);
+	else
+		answer_vcs(ep, 2, 1, unbound, unbound);
+	rc = fmd_redfish_patch_memory(ctx, dev, mem, body, strlen(body));
+	op = last_opcode(ep);
+	if (how < 3)
+		CHECK(rc == want[how] && op == 0x5200, "PATCH: %d (not %d), last %04xh",
+		      rc, want[how], op);
+	else
+		CHECK(rc != -7 && rc != -17 && rc != -18 && op == 0x4101,
+		      "PATCH: %d, last %04xh", rc, op);
+out:
+	fmd_ctx_free(ctx);
+	report(what[how], before);
+}
+
 
 /*
  * A VCS that could not be read is UNREAD, kept stale if it was read before;
@@ -43068,6 +43134,8 @@ int main(int argc, char **argv)
 		test_w2_stale(true, how);
 	}
 	test_w2_hostless_vcs();
+	for (int how = 0; how < 4; how++)
+		test_patch_memory_guard(how);
 	for (int mode = 0; mode < 3; mode++)
 		test_w2_mhd(mode);
 	test_vcs_check_unread_gone();

@@ -5193,9 +5193,8 @@ int fmd_mhd_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
  * capacity, or is not on the partition alignment: "The device shall
  * return Invalid Input if the specified capacity is not aligned".
  */
-static int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
-				  uint64_t next_volatile,
-				  uint64_t *volatile_capacity)
+int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
+			   uint64_t next_volatile, uint64_t *volatile_capacity)
 {
 	uint64_t fixed = id->volatile_capacity + id->persistent_capacity;
 	uint64_t part;

@@ -5418,6 +5418,15 @@ int fmd_mhd_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			      uint8_t pool_ld_id, uint64_t size_bytes);
 
 /*
+ * What Set Partition Info is sent for a total volatile capacity of
+ * @next_volatile, in *@volatile_capacity: 0, -EOPNOTSUPP if the device has
+ * no Partition Alignment, or -EINVAL if it cannot be partitioned so. See
+ * src/discovery.c.
+ */
+int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
+			   uint64_t next_volatile, uint64_t *volatile_capacity);
+
+/*
  * Set Partition Info (4101h). Capacities are in units of 256 MB, and
  * @next_volatile is the total volatile capacity wanted, Volatile Only
  * capacity included. See src/discovery.c.

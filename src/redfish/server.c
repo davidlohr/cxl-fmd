@@ -2407,6 +2407,18 @@ static enum MHD_Result handle_request_patch(struct fmd_ctx *ctx,
 			return send_error(conn, MHD_HTTP_BAD_REQUEST,
 					  "The device has no partitionable capacity (Partition Alignment is 0)",
 					  RF_GENERAL(FMD_RES_UNSUPPORTED));
+		if (rc == -7)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "A binding exposes the logical device: a Connection, or a vPPB the switch reads bound to it, or Busy; nothing was sent",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+						"Delete the Connection that binds the logical "
+						"device, or wait for the switch's vPPB to be "
+						"unbound or no longer Busy, and resubmit the "
+						"request.", NULL, 0));
+		if (rc == -17)
+			return send_chunk_unread(conn);
+		if (rc == -18)
+			return send_chunk_incomplete(conn);
 		if (rc == -6)
 			return send_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
 					  "Outcome unknown: Set Partition Info may or may not have been carried out, and the partition could not be read back: read the Memory again before sending this again",
