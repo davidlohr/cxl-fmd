@@ -340,7 +340,8 @@ bool fmd_task_cancellable(const struct fmd_task *task)
 		return task->state == FMD_TASK_RUNNING ||
 		       task->state == FMD_TASK_INTERRUPTED;
 	return task && fmd_task_is_dc(task) && task->state == FMD_TASK_RUNNING &&
-	       (task->dc->unknown_send || task->dc->ref_held);
+	       (task->dc->unknown_send || task->dc->ref_held ||
+		task->dc->ambiguous_record);
 }
 
 void fmd_task_remove(struct fmd_ctx *ctx, struct fmd_task *task)
@@ -353,6 +354,10 @@ void fmd_task_remove(struct fmd_ctx *ctx, struct fmd_task *task)
 			/* a bind's or unbind's hold on its vPPB goes with it */
 			if (fmd_task_is_vppb(task))
 				task_drop_op(ctx, task);
+			/* its device may yet log the host's answer to it */
+			if (fmd_task_is_dc(task) && task->kind == FMD_TASK_DC_ADD &&
+			    task->state == FMD_TASK_RUNNING)
+				fmd_dc_add_unanswered(ctx, task);
 			fmd_journal_end(ctx, task->id, "Deleted");
 			task_free(task);
 			return;

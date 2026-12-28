@@ -20405,6 +20405,40 @@ static void r6_answer_record(struct cxlmi_endpoint *ep, uint16_t handle,
 	answer(ep, 0x0100, page, sizeof(page));
 }
 
+/*
+ * A page of @n Add Capacity Responses (Table 8-229). One with a Length
+ * has 256 MB or less at 1.25 GiB; @more is Flags Bit[0], More, "1 = The
+ * next Event Record is also associated with this event, providing an
+ * additional extent".
+ */
+struct r6_rec {
+	uint16_t handle;
+	uint16_t host;
+	const uint8_t *tag;
+	uint64_t len;
+	bool more;
+};
+
+static void r6_answer_records(struct cxlmi_endpoint *ep, const struct r6_rec *r, int n)
+{
+	uint8_t page[0x20 + 4 * 0x80] = { 0 };
+
+	put16(page + 0x14, n);			/* Event Record Count */
+	for (int i = 0; i < n && i < 4; i++) {
+		uint8_t *rec = page + 0x20 + i * 0x80;
+
+		put_dc_record(rec, r[i].handle, 0x04, r[i].host, 0, 0, 0);
+		rec[0x35] = r[i].more;		/* Flags Bit[0]: More */
+		if (r[i].len) {
+			put64(rec + 0x38, (1ULL << 30) + (1ULL << 28));	/* Starting DPA */
+			put64(rec + 0x40, r[i].len);			/* Length */
+		}
+		if (r[i].tag)
+			memcpy(rec + 0x48, r[i].tag, 16);	/* the extent's Tag */
+	}
+	answer(ep, 0x0100, page, 0x20 + n * 0x80);
+}
+
 /* a drain of that record: cleared (@cleared) or not, then host 0 read */
 static void r6_drain(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep, uint16_t handle,
 		     const uint8_t *tag, bool cleared)
@@ -20431,6 +20465,193 @@ static struct fmd_task *r6_add(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	json_decref(task);
 	CHECK(rc == FMD_OP_STARTED && ctx->tasks, "the add: %d (%s)", rc, msg ? msg : "");
 	return rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+}
+
+/*
+ * A zero-length Add Capacity Response read late, that of an add that has
+ * already ended, is not the answer of an add sent since
+ * (fmd_dc_add_unanswered()). How 0: add A1 of Tag B is refused and ends
+ * on the Pending Reference Bitmap before its record is read; add A2 of
+ * Tag B is sent; the record is read after it. The host then accepts A2:
+ * its LD is in the tag's Reference Bitmap, and the extent list has the
+ * capacity a tick later. A2 is held on the Reference Bitmap and
+ * completes. How 1: the record has no Tag and A2 has none: A2 is not
+ * refused on it, and completes when its host accepts it a tick later.
+ */
+static void dc_none_record_late(void)
+{
+	static const uint8_t tag_zero[16] = { 0 };
+	struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	struct dc_ext with_b[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 },
+	};
+	struct dc_ext with_zero[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, tag_zero, 0 },
+	};
+	struct dc_tag_row pend_b[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 0, { 0 }, 1 },
+	};
+	struct dc_tag_row took_b[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	int before = failures;
+
+	for (int how = 0; how < 2; how++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x2c0 + how, 0x00);
+		char id[FMD_MAX_ID_LEN], tid1[FMD_TASK_ID_LEN] = "", tid2[FMD_TASK_ID_LEN] = "";
+		const char *msg = NULL;
+		json_t *task = NULL, *t;
+		int rc, monitor;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0x2c0 + how);
+		cxlmi_mock_clear_responses(ep);
+		/* the tag list before the adds: no row of Tag B */
+		answer_dcd_host(ep, 2, &seed, 1, pend_b, 1);
+		rc = fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(!rc, "the read before the adds: %d", rc);
+
+		/* A1 of Tag B: accepted by the device, its host pending */
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, pend_b, 2);
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		dc_task_id(task, tid1);
+		json_decref(task);
+		task = NULL;
+		CHECK(rc == FMD_OP_STARTED && ctx->tasks && ctx->tasks->dc->pend_seen,
+		      "A1 seen pending: %d", rc);
+
+		/*
+		 * The host refuses A1; the device logs its record. The host is
+		 * read before the log is (the read of a tick whose drain came
+		 * before the answer): pending no more, nothing listed
+		 */
+		answer_dcd_host(ep, 3, &seed, 1, pend_b, 1);
+		answer_dc_extents(ep, 3, 0, 1, &seed, 1);
+		fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid1, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Exception") && monitor == 409,
+		      "A1 refused on the bitmap: %s, %d", dc_task_state(t), monitor);
+		json_decref(t);
+
+		/* A2, sent before the next drain: Tag B again, or no Tag */
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 4, &seed, 1, pend_b, how ? 1 : 2);
+		if (how)
+			rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_zero_add,
+						       strlen(r6_zero_add), &msg, &task);
+		else
+			rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		dc_task_id(task, tid2);
+		json_decref(task);
+		task = NULL;
+		CHECK(rc == FMD_OP_STARTED && strcmp(tid1, tid2), "A2 sent: %d", rc);
+
+		/*
+		 * The tick: A1's zero-length record is read now (Tag B, or no
+		 * Tag), then the host: A2 not answered
+		 */
+		r6_answer_record(ep, 0x77, how ? NULL : dc_tag_b);
+		answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+		answer_no_events(ep, false);
+		answer_dcd_host(ep, 5, &seed, 1, pend_b, how ? 1 : 2);
+		fmd_dcd_poll_events(ctx);
+		t = dc_task_now(ctx, tid2, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202,
+		      "a late record, how %d: A2, which its host has not answered, after A1's late "
+		      "record: %s, monitor %d (%s)", how, dc_task_state(t), monitor,
+		      dc_task_msg(t));
+		json_decref(t);
+
+		if (!how) {
+			/*
+			 * The host accepts A2: in the Reference Bitmap, pending
+			 * no more, the extent list (read twice) not yet with it
+			 */
+			answer_dcd_regions(ep);
+			answer_dc_extents(ep, 6, 0, 1, &seed, 1);
+			answer_dc_tags(ep, 106, 2, 0x03, took_b, 2);
+			answer_dc_extents(ep, 6, 0, 1, &seed, 1);
+			fmd_dcd_retry_stale(ctx);
+			t = dc_task_now(ctx, tid2, &monitor);
+			CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202,
+			      "a late record, how 0: A2, its host in the Reference Bitmap, is not held "
+			      "after A1's late record: %s, monitor %d (%s)",
+			      dc_task_state(t), monitor, dc_task_msg(t));
+			json_decref(t);
+		}
+		/* a tick later the host's list has the capacity of A2 */
+		if (how)
+			answer_dcd_host(ep, 7, with_zero, 2, pend_b, 1);
+		else
+			answer_dcd_host(ep, 7, with_b, 2, took_b, 2);
+		answer_dc_extents(ep, 7, 0, 2, how ? with_zero : with_b, 2);
+		fmd_dcd_retry_stale(ctx);
+		fmd_dcd_refresh(ctx, dev, 0);
+		t = dc_task_now(ctx, tid2, &monitor);
+		CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 200,
+		      "a late record, how %d: A2 with its capacity in the host's list (extent at "
+		      "1.25 GiB listed: %d): %s, monitor %d (%s)", how,
+		      fmd_dc_find_extent(dev, 0, (1ULL << 30) + (1ULL << 28)) != NULL,
+		      dc_task_state(t), monitor, dc_task_msg(t));
+		json_decref(t);
+		fmd_ctx_free(ctx);
+	}
+	report("a late zero-length record and an add sent after it", before);
+}
+
+/*
+ * The same with no race. A1's 5604h response is lost; the task ends
+ * "nothing observed" after 3 quiet reads (the device had the command, its
+ * host is slow). The client sends the add again, A2. The host then
+ * answers A1, the first offer, with nothing: the zero-length record is
+ * not taken for A2, the one add followed.
+ */
+static void dc_none_record_after_quiet(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	int before = failures;
+
+	for (int how = 0; how < 2; how++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x2c8 + how, 0x08);
+		struct fmd_task *t, *t2;
+
+		device_id(id, sizeof(id), 0x2c8 + how);
+		t = dev ? r6_lost_add(ctx, ep, id) : NULL;
+		if (!t) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		for (int i = 1; i <= 3; i++) {
+			dc_quiet_wait(ctx, t);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_EXCEPTION, "A1 ended unobserved: %d",
+		      t->state);
+		t2 = r6_add(ctx, ep, id, r6_tag_add);
+		CHECK(t2 && t2 != t, "A2 sent");
+		if (t2 && t2 != t) {
+			/* the host answers A1, the first offer: nothing accepted */
+			r6_drain(ctx, ep, 0x77, how ? r6_tag_bb : NULL, true);
+			CHECK(t2->state == FMD_TASK_RUNNING,
+			      "a record after a quiet end, how %d: A2, which its host has not answered, after "
+			      "A1's record: state %d (%s)", how, t2->state, t2->message);
+		}
+		fmd_ctx_free(ctx);
+	}
+	report("the record of an add that ended unobserved", before);
 }
 
 static void test_r6_add_response_attribution(void)
@@ -20499,8 +20720,8 @@ static void test_r6_add_response_attribution(void)
 
 	/*
 	 * A zero-length, zero-Tag record while a release whose response was
-	 * lost is followed on the host: it may be the answer to something
-	 * else; the add runs on, saying so
+	 * lost is followed on the host: a release is not what an Add
+	 * Capacity Response answers, so the one add there is refused
 	 */
 	ctx = new_ctx();
 	ep = new_device(ctx);
@@ -20518,8 +20739,8 @@ static void test_r6_add_response_attribution(void)
 		t = r6_add(ctx, ep, id, r6_zero_add);
 		if (t) {
 			r6_drain(ctx, ep, 0x95, NULL, true);
-			CHECK(t->state == FMD_TASK_RUNNING && !t->dc->none_record &&
-			      strstr(t->message, "ambiguous"),
+			CHECK(t->state == FMD_TASK_EXCEPTION && t->dc->none_record &&
+			      t->outcome == FMD_TASK_DC_REFUSED,
 			      "a zero-Tag record beside a lost release: task %d (%s)",
 			      t->state, t->message);
 		}
@@ -20548,6 +20769,3240 @@ static void test_r6_add_response_attribution(void)
 	fmd_ctx_free(ctx);
 	report("an Add Capacity Response is not taken for an add sent after it",
 	       before);
+	dc_none_record_late();
+	dc_none_record_after_quiet();
+}
+
+/*
+ * The bookkeeping of zero-length Add Capacity Response records: an add
+ * left ambiguous has a way out, a release is not what such a record
+ * answers, and a handle kept as read before an add is kept no more once
+ * its record is cleared.
+ */
+static const char *const dc_book_cc_add =
+	"{\"Policy\": \"Free\", \"RegionNumber\": 0, \"Length\": 256, "
+	"\"Tag\": \"6f1a2c3e-0000-4000-8000-0000000000cc\"}";
+
+/* a tick with no record: host 0 read as before, nothing new */
+static void dc_book_tick(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
+{
+	cxlmi_mock_clear_responses(ep);
+	answer_no_events(ep, false);
+	fmd_dcd_poll_events(ctx);
+	cxlmi_mock_clear_responses(ep);
+	answer_dc_refresh(ep, 0x08);
+	fmd_dcd_retry_stale(ctx);
+}
+
+static void test_dc_add_response_bookkeeping(void)
+{
+	struct dc_ext with_bb[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+	};
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int before = failures, rc;
+
+	/*
+	 * An add of no Tag, then an add of a Tag, on one host. The host
+	 * refuses the first (a zero-length, zero-Tag record) and then
+	 * accepts the second (its capacity is listed).
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0x1a1, 0x08);
+	device_id(id, sizeof(id), 0x1a1);
+	if (dev) {
+		cxlmi_mock_clear_responses(ep);
+		a = r6_add(ctx, ep, id, r6_zero_add);
+		b = a ? r6_add(ctx, ep, id, r6_tag_add) : NULL;
+		CHECK(a && b && a != b, "a tagged add beside an add of no Tag was not sent");
+		if (a && b && a != b) {
+			r6_drain(ctx, ep, 0xa1, NULL, true);
+			CHECK(a->dc->ambiguous_record && b->dc->ambiguous_record,
+			      "a zero-Tag record with two adds followed: both ambiguous: %d %d",
+			      a->dc->ambiguous_record, b->dc->ambiguous_record);
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host_nt(ep, 3, with_bb, 2);
+			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(b->state == FMD_TASK_COMPLETED,
+			      "the tagged add, its capacity listed: %d (%s)", b->state, b->message);
+			for (int i = 0; i < 6; i++) {
+				cxlmi_mock_clear_responses(ep);
+				answer_no_events(ep, false);
+				fmd_dcd_poll_events(ctx);
+				cxlmi_mock_clear_responses(ep);
+				answer_dcd_host_nt(ep, 3, with_bb, 2);
+				answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+				fmd_dcd_retry_stale(ctx);
+			}
+			CHECK(a->state != FMD_TASK_RUNNING || fmd_task_cancellable(a),
+			      "the refused add of no Tag, its record read, the other add over: "
+			      "state %d, cancellable %d, none_record %d, ambiguous %d (%s)",
+			      a->state, fmd_task_cancellable(a), a->dc->none_record,
+			      a->dc->ambiguous_record, a->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * The same two adds, the device putting each add's Tag in its
+	 * record: the zero-Tag record, then one of Tag bb. Both refused.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0x1a2, 0x08);
+	device_id(id, sizeof(id), 0x1a2);
+	if (dev) {
+		cxlmi_mock_clear_responses(ep);
+		a = r6_add(ctx, ep, id, r6_zero_add);
+		b = a ? r6_add(ctx, ep, id, r6_tag_add) : NULL;
+		if (a && b && a != b) {
+			r6_drain(ctx, ep, 0xa1, NULL, true);
+			r6_drain(ctx, ep, 0xa2, r6_tag_bb, true);
+			CHECK(b->state == FMD_TASK_EXCEPTION && b->dc->none_record,
+			      "the tagged add refused by its record: %d", b->state);
+			for (int i = 0; i < 6; i++)
+				dc_book_tick(ctx, ep);
+			CHECK(a->state != FMD_TASK_RUNNING || fmd_task_cancellable(a),
+			      "the refused add of no Tag, both records read: "
+			      "state %d, cancellable %d, ambiguous %d (%s)",
+			      a->state, fmd_task_cancellable(a),
+			      a->dc->ambiguous_record, a->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * A record read and not cleared before the add (handle 91h),
+	 * read again and cleared after it; then the host's refusal, which
+	 * the device logs under the handle it has just freed.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0x1a3, 0x08);
+	device_id(id, sizeof(id), 0x1a3);
+	if (dev) {
+		cxlmi_mock_clear_responses(ep);
+		r6_drain(ctx, ep, 0x91, NULL, false);
+		a = r6_add(ctx, ep, id, r6_zero_add);
+		if (a) {
+			r6_drain(ctx, ep, 0x91, NULL, true);
+			CHECK(a->state == FMD_TASK_RUNNING && !a->dc->none_record,
+			      "the record from before the add, read again, is passed over");
+			r6_drain(ctx, ep, 0x91, NULL, true);
+			CHECK(a->state == FMD_TASK_EXCEPTION,
+			      "a new record under a handle cleared since the add: "
+			      "state %d, none_record %d, n_pre_handles %d, cancellable %d (%s)",
+			      a->state, a->dc->none_record, a->dc->n_pre_handles,
+			      fmd_task_cancellable(a), a->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * A release whose response was lost, then an add of no Tag the
+	 * host refuses. The release ends on its three quiet reads.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0x1a4, 0x08);
+	device_id(id, sizeof(id), 0x1a4);
+	if (dev) {
+		cxlmi_mock_clear_responses(ep);
+		answer(ep, 0x5605, (void *)r6_lost, sizeof(r6_lost));
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", r6_rel,
+						   strlen(r6_rel), &msg, &task);
+		json_decref(task);
+		task = NULL;
+		b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		answer_dc_refresh(ep, 0x08);
+		a = b ? r6_add(ctx, ep, id, r6_zero_add) : NULL;
+		if (a && b && a != b) {
+			r6_drain(ctx, ep, 0x95, NULL, true);
+			for (int i = 0; i < 6 && b->state == FMD_TASK_RUNNING; i++) {
+				dc_quiet_wait(ctx, b);
+				dc_book_tick(ctx, ep);
+			}
+			CHECK(b->state != FMD_TASK_RUNNING,
+			      "the lost release over: %d (%s)", b->state, b->message);
+			for (int i = 0; i < 6; i++)
+				dc_book_tick(ctx, ep);
+			CHECK(a->state != FMD_TASK_RUNNING || fmd_task_cancellable(a),
+			      "the refused add beside a lost release, the release over: "
+			      "state %d, cancellable %d, ambiguous %d (%s)",
+			      a->state, fmd_task_cancellable(a),
+			      a->dc->ambiguous_record, a->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * Two adds of two Tags, both refused, the device leaving the Tag
+	 * of a zero-length record zero: two records, one per add.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0x1a5, 0x08);
+	device_id(id, sizeof(id), 0x1a5);
+	if (dev) {
+		cxlmi_mock_clear_responses(ep);
+		a = r6_add(ctx, ep, id, r6_tag_add);
+		b = a ? r6_add(ctx, ep, id, dc_book_cc_add) : NULL;
+		if (a && b && a != b) {
+			r6_drain(ctx, ep, 0xa1, NULL, true);
+			r6_drain(ctx, ep, 0xa2, NULL, true);
+			for (int i = 0; i < 6; i++)
+				dc_book_tick(ctx, ep);
+			CHECK((a->state != FMD_TASK_RUNNING || fmd_task_cancellable(a)) &&
+			      (b->state != FMD_TASK_RUNNING || fmd_task_cancellable(b)),
+			      "two refused adds, two zero-Tag records: states %d %d, "
+			      "cancellable %d %d (%s)", a->state, b->state,
+			      fmd_task_cancellable(a), fmd_task_cancellable(b), a->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+	report("zero-length Add Capacity Response bookkeeping", before);
+}
+
+/*
+ * A zero-length Add Capacity Response that answers an earlier add of the
+ * host, one no task follows any more, read after a later add was sent.
+ * "The Add Dynamic Capacity Response acknowledgment must be sent in the
+ * same order as the Add Capacity Event Records" (Section 8.2.10.9.9.3),
+ * so the first record after both adds is the earlier add's: the later
+ * add, which its host has not answered, is not ended on it.
+ */
+static const char *const dc_earlier_cc_add =
+	"{\"Policy\": \"Free\", \"RegionNumber\": 0, \"Length\": 256, "
+	"\"Tag\": \"6f1a2c3e-0000-4000-8000-0000000000cc\"}";
+static const uint8_t dc_earlier_tag_cc[16] = {
+	0x6f, 0x1a, 0x2c, 0x3e, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0xcc,
+};
+
+/* the earlier add @body, its 5604h response lost; ended as @how says */
+static bool dc_earlier_add(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep, const char *id,
+			const char *body, int how)
+{
+	const char *msg = NULL;
+	json_t *task = NULL;
+	char tid[FMD_TASK_ID_LEN];
+	struct fmd_task *t;
+	int rc;
+
+	cxlmi_mock_clear_responses(ep);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
+	json_decref(task);
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t && t->dc->unknown_send, "the earlier add: %d", rc);
+	if (rc != FMD_OP_STARTED || !t)
+		return false;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	if (how == 0) {
+		/* three quiet reads: "Outcome unknown: nothing observed" */
+		for (int i = 0; i < 3; i++) {
+			dc_quiet_wait(ctx, t);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_EXCEPTION && t->outcome == FMD_TASK_UNKNOWN,
+		      "the earlier add did not end unobserved: %d (%s)", t->state,
+		      t->message);
+		return t->state == FMD_TASK_EXCEPTION;
+	}
+	/* a DELETE of its monitor */
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && !ctx->tasks, "the DELETE of the earlier add: %d", rc);
+	answer_dc_refresh(ep, 0x08);
+	return rc == 204;
+}
+
+/*
+ * @how: 0 the earlier add ended after 3 quiet reads, 1 by a DELETE.
+ * @first, @second: the bodies of the two adds; @rtag: the record's Tag.
+ */
+static void dc_earlier_case(uint64_t serial, int how, const char *first, const char *second,
+		     const uint8_t *rtag, const uint8_t *stag, const char *what)
+{
+	struct dc_ext with[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, stag, 0 },
+	};
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+	struct fmd_task *t;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	if (!hw_dcd(ctx, ep, serial, 0x08) || !dc_earlier_add(ctx, ep, id, first, how)) {
+		fmd_ctx_free(ctx);
+		return;
+	}
+	/* the hold is gone: the second add is sent, and the device takes it */
+	t = r6_add(ctx, ep, id, second);
+	if (t) {
+		CHECK(!t->dc->unknown_send && !t->dc->n_pre_handles,
+		      "%s: the second add", what);
+		/* the host answers the EARLIER add: none of it */
+		r6_drain(ctx, ep, 0x92, rtag, true);
+		CHECK(t->state == FMD_TASK_RUNNING,
+		      "%s: the earlier add's zero-length record ended the later "
+		      "add, which its host has not answered: state %d outcome %d (%s)",
+		      what, t->state, t->outcome, t->message);
+		/* then the host accepts the later add: its capacity is listed */
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host_nt(ep, 3, with, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(t->state == FMD_TASK_COMPLETED,
+		      "%s: the host HAS the later add's capacity, and its task "
+		      "says: state %d (%s)", what, t->state, t->message);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* a device with both bitmaps valid: the misattribution, then a lagging list */
+static void dc_earlier_pend_valid(uint64_t serial)
+{
+	const struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_ext with[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_earlier_tag_cc, 0 },
+	};
+	const struct dc_tag_row r0[1] = { { dc_tag, false, { 0 }, 1, { 0 }, 0 } };
+	const struct dc_tag_row ra[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ r6_tag_bb, false, { 0 }, 0, { 0 }, 1 },
+	};
+	const struct dc_tag_row rab[3] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ r6_tag_bb, false, { 0 }, 0, { 0 }, 1 },
+		{ dc_earlier_tag_cc, false, { 0 }, 0, { 0 }, 1 },
+	};
+	const struct dc_tag_row rb[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_earlier_tag_cc, false, { 0 }, 0, { 0 }, 1 },
+	};
+	const struct dc_tag_row rtook[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_earlier_tag_cc, false, { 0 }, 1, { 0 }, 0 },
+	};
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+	struct fmd_task *t;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	unsigned int sent;
+	int rc;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, r0, 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "an earlier add's record, both bitmaps: the tag list before: %d", rc);
+
+	/* A, Tag bb: lost, seen pending, its monitor DELETEd */
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add, strlen(r6_tag_add),
+				       &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	answer_dcd_host(ep, 2, &seed, 1, ra, 2);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(t->dc->pend_seen && t->state == FMD_TASK_RUNNING, "an earlier add's record, both bitmaps: A pending: %s",
+	      t->message);
+	/* the same Tag again is held by the pending bit, task or no task */
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204, "an earlier add's record, both bitmaps: DELETE of A: %d", rc);
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, ra, 2);
+	sent = commands_sent(ep);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add, strlen(r6_tag_add),
+				       &msg, &task);
+	json_decref(task);
+	task = NULL;
+	CHECK(rc == -EALREADY && last_opcode(ep) != 0x5604,
+	      "an earlier add's record, both bitmaps: the same Tag while its bit is pending: %d, %u sent", rc,
+	      commands_sent(ep) - sent);
+
+	/*
+	 * B, Tag cc: its host is not read before the 5604h, and after it
+	 * the tag list has both pending, in two pages (two rows are what
+	 * one 5608h response has room for here)
+	 */
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dcd_regions(ep);
+	answer_dc_extents(ep, 2, 0, 1, &seed, 1);
+	answer_dc_tags(ep, 102, 3, 0x03, rab, 2);
+	answer_dc_tags(ep, 102, 3, 0x03, rab + 2, 1);
+	sent = commands_sent(ep);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", dc_earlier_cc_add, strlen(dc_earlier_cc_add),
+				       &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t, "an earlier add's record, both bitmaps: B: %d (%s)", rc, msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	CHECK(commands_sent(ep) - sent == 5 && t->dc->pend_seen && !t->dc->unknown_send,
+	      "an earlier add's record, both bitmaps: B pending in the list read after its 5604h: %u sent, "
+	      "pend_seen %d (%s)", commands_sent(ep) - sent, t->dc->pend_seen, t->message);
+
+	/* the host refuses A: a zero-length record of no Tag; B still pending */
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_record(ep, 0x92, NULL);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dcd_host(ep, 2, &seed, 1, rb, 2);
+	fmd_dcd_poll_events(ctx);
+	CHECK(t->state == FMD_TASK_RUNNING, "an earlier add's record, both bitmaps: B, pending, after A's record: %d (%s)",
+	      t->state, t->message);
+	CHECK(!t->dc->none_record,
+	      "an earlier add's record, both bitmaps: A's zero-length record is kept as B's answer (none_record) "
+	      "while B is pending: %s", t->message);
+
+	/* the host accepts B: the Reference Bitmap has it, the extent list lags */
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, rtook, 2);
+	answer_dc_extents(ep, 2, 0, 1, &seed, 1);
+	sent = commands_sent(ep);
+	rc = fmd_dcd_retry_stale(ctx);
+	CHECK(rc == 1 && commands_sent(ep) - sent >= 3, "an earlier add's record, both bitmaps: the tick read nothing: %d, %u sent", rc, commands_sent(ep) - sent);
+	CHECK(t->state == FMD_TASK_RUNNING && t->dc->ref_held,
+	      "an earlier add's record, both bitmaps: B accepted per the Reference Bitmap, list lagging: state %d "
+	      "outcome %d (%s)", t->state, t->outcome, t->message);
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 3, with, 2, rtook, 2);
+	answer_dc_extents(ep, 3, 0, 2, with, 2);	/* the held add is read again */
+	fmd_dcd_retry_stale(ctx);
+	CHECK(t->state == FMD_TASK_COMPLETED,
+	      "an earlier add's record, both bitmaps: B's capacity is listed, and its task says: state %d (%s)",
+	      t->state, t->message);
+out:
+	fmd_ctx_free(ctx);
+}
+
+static void test_dc_earlier_add_record(void)
+{
+	int before = failures;
+
+	dc_earlier_case(0xa101, 0, r6_zero_add, r6_zero_add, NULL, NULL,
+		 "(a) untagged, quiet-ended");
+	dc_earlier_case(0xa102, 1, r6_zero_add, r6_zero_add, NULL, NULL,
+		 "(a) untagged, DELETEd");
+	dc_earlier_case(0xa103, 0, r6_tag_add, dc_earlier_cc_add, NULL, dc_earlier_tag_cc,
+		 "(b) tags bb then cc, zero-Tag record, quiet-ended");
+	dc_earlier_case(0xa104, 1, r6_tag_add, dc_earlier_cc_add, NULL, dc_earlier_tag_cc,
+		 "(b) tags bb then cc, zero-Tag record, DELETEd");
+	dc_earlier_case(0xa105, 0, r6_tag_add, r6_tag_add, r6_tag_bb, r6_tag_bb,
+		 "(c) Tag bb twice, record of Tag bb, quiet-ended");
+	dc_earlier_case(0xa106, 1, r6_tag_add, r6_tag_add, r6_tag_bb, r6_tag_bb,
+		 "(c) Tag bb twice, record of Tag bb, DELETEd");
+	dc_earlier_pend_valid(0xa107);
+	report("an earlier add's record is not the later add's answer", before);
+}
+
+/*
+ * An add is owed a record (fmd_dc_add_unanswered()) only while its answer
+ * has not been read: not one whose zero-length record was read while it
+ * was the one add of its host, nor one answered by a record with capacity
+ * and its Tag, nor one held on the tag's Reference Bitmap. A later add the
+ * host refuses is then ended by its own record.
+ */
+
+/*
+ * A drain of one Add Capacity Response with capacity (256 MB at 1.25 GiB)
+ * and @tag, cleared, then host 0 read with the @n extents @e
+ */
+static void dc_owed_cap_record(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep, uint16_t handle,
+			  const uint8_t *tag, const struct dc_ext *e, int n)
+{
+	uint8_t page[0x20 + 0x80] = { 0 };
+
+	put16(page + 0x14, 1);
+	put_dc_record(page + 0x20, handle, 0x04, 0, 0, 0, 0);
+	put64(page + 0x20 + 0x38, (1ULL << 30) + (1ULL << 28));	/* Starting DPA */
+	put64(page + 0x20 + 0x40, 1ULL << 28);			/* Length */
+	memcpy(page + 0x20 + 0x48, tag, 16);
+	answer(ep, 0x0100, page, sizeof(page));
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dcd_host_nt(ep, 3, e, n);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_poll_events(ctx);
+}
+
+static void test_dc_owed_answered(void)
+{
+	struct dc_ext with_bb[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+	};
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	int before = failures;
+
+	/*
+	 * A (Tag bb), its response lost, alone on its host. The host refuses
+	 * it: a zero-length record of no Tag is read, which could be no other
+	 * add's (own_record). A ends after 3 quiet reads and is owed nothing.
+	 * B (no Tag) is sent and refused: its record is its own.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0xb101, 0x08);
+	device_id(id, sizeof(id), 0xb101);
+	a = dev ? r6_lost_add(ctx, ep, id) : NULL;
+	if (a) {
+		r6_drain(ctx, ep, 0x71, NULL, true);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record,
+		      "A, its response lost, after a zero-length record: state %d, ambiguous %d", a->state, a->dc->ambiguous_record);
+		for (int i = 0; i < 4 && a->state == FMD_TASK_RUNNING; i++) {
+			dc_quiet_wait(ctx, a);
+			cxlmi_mock_clear_responses(ep);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(a->state == FMD_TASK_EXCEPTION, "A, its record read, after 3 quiet reads: %d", a->state);
+		cxlmi_mock_clear_responses(ep);
+		b = r6_add(ctx, ep, id, r6_zero_add);
+		if (b && b != a) {
+			r6_drain(ctx, ep, 0x72, NULL, true);
+			CHECK(b->state == FMD_TASK_EXCEPTION,
+			      "B, refused by its host, A's record read before A ended: "
+			      "state %d, none %d, ambiguous %d, owed %d (%s)", b->state,
+			      b->dc->none_record, b->dc->ambiguous_record,
+			      fmd_memdev_dcd(dev)->n_dc_owed, b->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * A (Tag bb), its response lost, ends after 3 quiet reads and is
+	 * owed a record. The host then accepts A: a record with capacity and
+	 * Tag bb is its answer, and A is owed none. B (no Tag) is sent and
+	 * refused: its record is its own.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0xb102, 0x08);
+	device_id(id, sizeof(id), 0xb102);
+	a = dev ? r6_lost_add(ctx, ep, id) : NULL;
+	if (a) {
+		for (int i = 0; i < 4 && a->state == FMD_TASK_RUNNING; i++) {
+			dc_quiet_wait(ctx, a);
+			cxlmi_mock_clear_responses(ep);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(a->state == FMD_TASK_EXCEPTION, "A, nothing seen of it, after 3 quiet reads: %d", a->state);
+		cxlmi_mock_clear_responses(ep);
+		dc_owed_cap_record(ctx, ep, 0x71, r6_tag_bb, with_bb, 2);
+		CHECK(fmd_dc_find_extent(dev, 0, (1ULL << 30) + (1ULL << 28)) != NULL,
+		      "A's capacity is not listed after its record");
+		CHECK(fmd_memdev_dcd(dev)->n_dc_owed == 0,
+		      "A answered with capacity, its record read: owed %d",
+		      fmd_memdev_dcd(dev)->n_dc_owed);
+		cxlmi_mock_clear_responses(ep);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host_nt(ep, 4, with_bb, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		{
+			const char *msg = NULL;
+			json_t *task = NULL;
+			int rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_zero_add,
+						strlen(r6_zero_add), &msg, &task);
+			json_decref(task);
+			b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+			CHECK(b && b != a, "B sent: %d (%s)", rc, msg ? msg : "");
+		}
+		if (b && b != a) {
+			cxlmi_mock_clear_responses(ep);
+			r6_answer_record(ep, 0x72, NULL);
+			answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+			answer_no_events(ep, false);
+			answer_dcd_host_nt(ep, 5, with_bb, 2);
+			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+			fmd_dcd_poll_events(ctx);
+			CHECK(b->state == FMD_TASK_EXCEPTION,
+			      "B, refused by its host, after A was accepted: state %d, "
+			      "none %d, ambiguous %d (%s)", b->state, b->dc->none_record,
+			      b->dc->ambiguous_record, b->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+	report("an add whose answer was read is owed no record", before);
+}
+
+/*
+ * A read of hw_dcd()'s host whose tag list has a Reference Bitmap and no
+ * Pending Reference Bitmap (Validity 01h), the extents read again after it
+ */
+static void dc_owed_host(struct cxlmi_endpoint *ep, uint32_t gen, const struct dc_ext *e, int n,
+			 const struct dc_tag_row *r, int nr)
+{
+	answer_dcd_regions(ep);
+	answer_dc_extents(ep, gen, 0, n, e, n);
+	answer_dc_tags(ep, gen + 100, nr, 0x01, r, nr);
+	answer_dc_extents(ep, gen, 0, n, e, n);
+}
+
+/*
+ * An add held on the tag's Reference Bitmap (its host accepted) and
+ * DELETEd is owed no record: the zero-length record of a later add the
+ * host refuses is that add's own.
+ */
+static void test_dc_owed_ref_held(void)
+{
+	const struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_tag_row r0[1] = { { dc_tag, false, { 0 }, 1, { 0 }, 0 } };
+	const struct dc_tag_row rtook[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_earlier_tag_cc, false, { 0 }, 1, { 0 }, 0 },
+	};
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+	struct fmd_task *t;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc, before = failures;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), 0xb103);
+	dev = hw_dcd(ctx, ep, 0xb103, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	dc_owed_host(ep, 2, &seed, 1, r0, 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	dc_owed_host(ep, 2, &seed, 1, r0, 1);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", dc_earlier_cc_add,
+				       strlen(dc_earlier_cc_add), &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t, "the add of Tag cc: %d (%s)", rc, msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	/* the host accepts it: the Reference Bitmap has it, the list lags */
+	cxlmi_mock_clear_responses(ep);
+	dc_owed_host(ep, 2, &seed, 1, rtook, 2);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(t->state == FMD_TASK_RUNNING && t->dc->ref_held && fmd_task_cancellable(t),
+	      "the add held on the Reference Bitmap: state %d, ref_held %d (%s)", t->state,
+	      t->dc->ref_held, t->message);
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204, "the DELETE of the held add: %d", rc);
+	CHECK(fmd_memdev_dcd(dev)->n_dc_owed == 0,
+	      "an add whose host accepted (Reference Bitmap), DELETEd, is owed a "
+	      "zero-length record: owed %d", fmd_memdev_dcd(dev)->n_dc_owed);
+	/* a later add, of no Tag, refused by its host */
+	cxlmi_mock_clear_responses(ep);
+	dc_owed_host(ep, 2, &seed, 1, rtook, 2);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	dc_owed_host(ep, 2, &seed, 1, rtook, 2);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_zero_add, strlen(r6_zero_add),
+				       &msg, &task);
+	json_decref(task);
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t, "the add of no Tag: %d (%s)", rc, msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_record(ep, 0x92, NULL);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	dc_owed_host(ep, 2, &seed, 1, rtook, 2);
+	fmd_dcd_poll_events(ctx);
+	CHECK(t->state == FMD_TASK_EXCEPTION,
+	      "an add refused by its host after the DELETE of an accepted add: state %d, "
+	      "none %d, ambiguous %d (%s)", t->state, t->dc->none_record,
+	      t->dc->ambiguous_record, t->message);
+out:
+	fmd_ctx_free(ctx);
+	report("a DELETEd add its host accepted is owed no record", before);
+}
+
+/*
+ * What is kept of the adds that ended unanswered (dc_owed), of the records
+ * read before an add (pre_handles), and of a record taken as an add's
+ * answer (none_record, ambiguous_record), on hw_dcd(.., 08h) unless said.
+ */
+static void journal_tmpdir(char *dir, size_t len);
+static void journal_rmdir(const char *dir);
+static struct fmd_ctx *journal_ctx(const char *dir);
+
+#define DC_REC_TAG_STR "6f1a2c3e-0000-4000-8000-0000000000"
+
+/* a drain of the @n records @r, cleared (@cleared) or not, then host 0 read */
+static void dc_rec_drain(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+			 const struct r6_rec *r, int n, bool cleared)
+{
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_records(ep, r, n);
+	answer_rc(ep, 0x0101, cleared ? CXLMI_RET_SUCCESS : CXLMI_RET_INTERNAL);
+	if (cleared)
+		answer_no_events(ep, false);
+	answer_dc_refresh(ep, 0x08);
+	fmd_dcd_poll_events(ctx);
+}
+
+/* a drain of one zero-length record of host 0 */
+static void dc_rec_zero(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep, uint16_t handle,
+			const uint8_t *tag, bool cleared)
+{
+	const struct r6_rec r = { handle, 0, tag, 0, false };
+
+	dc_rec_drain(ctx, ep, &r, 1, cleared);
+}
+
+/* an add of @body the device accepts, its host read before it if it must be */
+static struct fmd_task *dc_rec_add(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+				   const char *id, const char *body)
+{
+	struct fmd_task *was = ctx->tasks;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	cxlmi_mock_clear_responses(ep);
+	answer_dc_refresh(ep, 0x08);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dc_refresh(ep, 0x08);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
+	json_decref(task);
+	CHECK(rc == FMD_OP_STARTED && ctx->tasks && ctx->tasks != was,
+	      "an add the device accepts: %d (%s)", rc, msg ? msg : "");
+	return rc == FMD_OP_STARTED && ctx->tasks != was ? ctx->tasks : NULL;
+}
+
+/*
+ * An add of @body whose 5604h response is lost, ended by a DELETE of its
+ * monitor with nothing seen of it: it is owed a record
+ */
+static bool dc_rec_owe(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep, const char *id,
+		       const char *body)
+{
+	struct fmd_task *was = ctx->tasks;
+	char tid[FMD_TASK_ID_LEN];
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	cxlmi_mock_clear_responses(ep);
+	answer_dc_refresh(ep, 0x08);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
+	json_decref(task);
+	CHECK(rc == FMD_OP_STARTED && ctx->tasks && ctx->tasks != was &&
+	      ctx->tasks->dc->unknown_send, "an add whose response is lost: %d (%s)",
+	      rc, msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !ctx->tasks || ctx->tasks == was)
+		return false;
+	snprintf(tid, sizeof(tid), "%s", ctx->tasks->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && ctx->tasks == was, "the DELETE of an add whose response "
+	      "is lost: %d", rc);
+	return rc == 204;
+}
+
+/* an add of @body whose 5604h response is lost, left Running */
+static struct fmd_task *dc_rec_lost(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+				    const char *id, const char *body)
+{
+	struct fmd_task *was = ctx->tasks;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	cxlmi_mock_clear_responses(ep);
+	answer_dc_refresh(ep, 0x08);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
+	json_decref(task);
+	CHECK(rc == FMD_OP_STARTED && ctx->tasks && ctx->tasks != was &&
+	      ctx->tasks->dc->unknown_send && ctx->tasks->state == FMD_TASK_RUNNING,
+	      "an add whose response is lost, left Running: %d (%s)", rc,
+	      msg ? msg : "");
+	return rc == FMD_OP_STARTED && ctx->tasks != was ? ctx->tasks : NULL;
+}
+
+/* hw_dcd(@serial, 08h) in a new context, its Id in @id */
+static struct fmd_component *dc_rec_dev(struct fmd_ctx **ctx, struct cxlmi_endpoint **ep,
+					uint64_t serial, char *id)
+{
+	struct fmd_component *dev;
+
+	*ctx = new_ctx();
+	*ep = new_device(*ctx);
+	device_id(id, FMD_MAX_ID_LEN, serial);
+	dev = hw_dcd(*ctx, *ep, serial, 0x08);
+	cxlmi_mock_clear_responses(*ep);
+	return dev;
+}
+
+static int dc_rec_owed(struct fmd_component *dev)
+{
+	return fmd_memdev_dcd(dev)->n_dc_owed;
+}
+
+/* an add owed a record is taken by the host and the Tag it was sent with */
+static void dc_owed_match(void)
+{
+	static const char *const mld_add =
+		"{\"Policy\": \"Free\", \"RegionNumber\": 1, \"Length\": 256, "
+		"\"Tag\": \"" DC_REC_TAG_STR "bb\"}";
+	const struct r6_rec host1 = { 0xa1, 1, r6_tag_bb, 0, false };
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	/*
+	 * Two hosts of an MLD. An add of Tag bb to host 0 ends unanswered;
+	 * an add of Tag bb to host 1 is refused by host 1's record
+	 */
+	ctx = new_ctx();
+	dev = hw_dcd_mld(ctx, &ep, 0xc201, 2);
+	device_id(id, sizeof(id), 0xc201);
+	if (dev) {
+		rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, NULL, 0);
+		rc |= dc_refresh_host(ctx, ep, dev, 1, 2ULL << 30, 4, 0x08, NULL, 0);
+		CHECK(!rc, "the two hosts of the MLD read: %d", rc);
+		cxlmi_mock_clear_responses(ep);
+		answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+		rc = fmd_redfish_action_dc_add(ctx, id, id, "0", mld_add, strlen(mld_add),
+					       &msg, &task);
+		json_decref(task);
+		task = NULL;
+		a = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		CHECK(a && a->dc->host_id == 0 && a->dc->unknown_send,
+		      "an add to host 0 of the MLD, its response lost: %d (%s)", rc,
+		      msg ? msg : "");
+		if (a) {
+			snprintf(tid, sizeof(tid), "%s", a->id);
+			rc = fmd_redfish_task_monitor_delete(ctx, tid);
+			CHECK(rc == 204 && dc_rec_owed(dev) == 1 &&
+			      fmd_memdev_dcd(dev)->dc_owed[0].host_id == 0,
+			      "the add to host 0, DELETEd, is owed a record: %d, owed %d",
+			      rc, dc_rec_owed(dev));
+		}
+		cxlmi_mock_clear_responses(ep);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+		answer_dc_extents(ep, 1, 0, 0, NULL, 0);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		rc = fmd_redfish_action_dc_add(ctx, id, id, "1", mld_add, strlen(mld_add),
+					       &msg, &task);
+		json_decref(task);
+		b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		CHECK(b && b->dc->host_id == 1 && !b->dc->unknown_send,
+		      "an add to host 1 of the MLD: %d (%s)", rc, msg ? msg : "");
+		if (a && b) {
+			cxlmi_mock_clear_responses(ep);
+			r6_answer_records(ep, &host1, 1);
+			answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+			answer_no_events(ep, false);
+			answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+			answer_dc_extents(ep, 1, 0, 0, NULL, 0);
+			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+			fmd_dcd_poll_events(ctx);
+			CHECK(b->state == FMD_TASK_EXCEPTION && b->dc->none_record &&
+			      !b->dc->ambiguous_record,
+			      "an add host 1 refused, an add of host 0 owed a record: "
+			      "state %d, none_record %d, ambiguous %d (%s)", b->state,
+			      b->dc->none_record, b->dc->ambiguous_record, b->message);
+			CHECK(dc_rec_owed(dev) == 1 &&
+			      fmd_memdev_dcd(dev)->dc_owed[0].host_id == 0,
+			      "host 1's record left host 0's add owed its own: owed %d",
+			      dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * One host. An add of Tag bb ends unanswered; an add of Tag cc is
+	 * refused by a record of Tag cc
+	 */
+	dev = dc_rec_dev(&ctx, &ep, 0xc202, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		a = dc_rec_add(ctx, ep, id, dc_earlier_cc_add);
+		if (a) {
+			dc_rec_zero(ctx, ep, 0xa1, dc_earlier_tag_cc, true);
+			CHECK(a->state == FMD_TASK_EXCEPTION && a->dc->none_record &&
+			      !a->dc->ambiguous_record,
+			      "an add of Tag cc refused by a record of Tag cc, an add of "
+			      "Tag bb owed a record: state %d, none_record %d, ambiguous %d "
+			      "(%s)", a->state, a->dc->none_record,
+			      a->dc->ambiguous_record, a->message);
+			CHECK(dc_rec_owed(dev) == 1 &&
+			      !memcmp(fmd_memdev_dcd(dev)->dc_owed[0].tag, r6_tag_bb, 16),
+			      "a record of Tag cc left the add of Tag bb owed its own: "
+			      "owed %d", dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * And an add owed a record is of its host alone where a record of no Tag
+ * is read while an add of no Tag is followed. Two hosts of an MLD: an add
+ * of Tag bb to host 0 ends unanswered; an add of no Tag to host 1, the one
+ * add of its host, is refused by host 1's record of no Tag
+ */
+static void dc_owed_match_no_tag(void)
+{
+	static const char *const mld_add =
+		"{\"Policy\": \"Free\", \"RegionNumber\": 1, \"Length\": 256, "
+		"\"Tag\": \"" DC_REC_TAG_STR "bb\"}";
+	static const char *const mld_zero_add =
+		"{\"Policy\": \"Free\", \"RegionNumber\": 1, \"Length\": 256, "
+		"\"Tag\": \"00000000-0000-0000-0000-000000000000\"}";
+	const struct r6_rec host1 = { 0xa1, 1, NULL, 0, false };
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	ctx = new_ctx();
+	dev = hw_dcd_mld(ctx, &ep, 0xc252, 2);
+	device_id(id, sizeof(id), 0xc252);
+	if (!dev)
+		goto out;
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, NULL, 0);
+	rc |= dc_refresh_host(ctx, ep, dev, 1, 2ULL << 30, 4, 0x08, NULL, 0);
+	CHECK(!rc, "the two hosts of the MLD read: %d", rc);
+	cxlmi_mock_clear_responses(ep);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", mld_add, strlen(mld_add), &msg,
+				       &task);
+	json_decref(task);
+	task = NULL;
+	a = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(a && a->dc->host_id == 0 && a->dc->unknown_send,
+	      "an add to host 0 of the MLD, its response lost: %d (%s)", rc,
+	      msg ? msg : "");
+	if (!a)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", a->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && dc_rec_owed(dev) == 1 &&
+	      fmd_memdev_dcd(dev)->dc_owed[0].host_id == 0,
+	      "the add to host 0, DELETEd, is owed a record: %d, owed %d", rc,
+	      dc_rec_owed(dev));
+
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 1, 0, 0, NULL, 0);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "1", mld_zero_add,
+				       strlen(mld_zero_add), &msg, &task);
+	json_decref(task);
+	b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(b && b->dc->host_id == 1 && !b->dc->unknown_send &&
+	      fmd_dc_tag_is_zero(b->dc->tag),
+	      "an add of no Tag to host 1 of the MLD: %d (%s)", rc, msg ? msg : "");
+	if (!b)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_records(ep, &host1, 1);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 1, 0, 0, NULL, 0);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_poll_events(ctx);
+	CHECK(b->state == FMD_TASK_EXCEPTION && b->dc->none_record &&
+	      !b->dc->ambiguous_record,
+	      "an add of no Tag host 1 refused by a record of no Tag, an add of "
+	      "host 0 owed a record: state %d, none_record %d, ambiguous %d (%s)",
+	      b->state, b->dc->none_record, b->dc->ambiguous_record, b->message);
+	CHECK(dc_rec_owed(dev) == 1 && fmd_memdev_dcd(dev)->dc_owed[0].host_id == 0,
+	      "host 1's record of no Tag left host 0's add owed its own: owed %d",
+	      dc_rec_owed(dev));
+out:
+	fmd_ctx_free(ctx);
+}
+
+/* an add is owed one record, and none once its own answer was read */
+static void dc_owed_once(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	/*
+	 * An add of Tag bb ends unanswered. An add of Tag cc is sent, and a
+	 * record of no Tag read: the earlier add's, which is owed no more.
+	 * An add of Tag bb sent after it is refused by a record of Tag bb.
+	 */
+	dev = dc_rec_dev(&ctx, &ep, 0xc203, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		CHECK(dc_rec_owed(dev) == 1, "an add DELETEd with nothing seen of it "
+		      "is owed a record: owed %d", dc_rec_owed(dev));
+		a = dc_rec_add(ctx, ep, id, dc_earlier_cc_add);
+		if (a) {
+			dc_rec_zero(ctx, ep, 0xa1, NULL, true);
+			CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record &&
+			      !a->dc->none_record,
+			      "the later add after the earlier add's record: state %d, "
+			      "ambiguous %d, none_record %d", a->state,
+			      a->dc->ambiguous_record, a->dc->none_record);
+			CHECK(dc_rec_owed(dev) == 0, "the earlier add, its record read, "
+			      "is owed none: owed %d", dc_rec_owed(dev));
+		}
+		b = a ? dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+		if (b) {
+			dc_rec_zero(ctx, ep, 0xa2, r6_tag_bb, true);
+			CHECK(b->state == FMD_TASK_EXCEPTION && b->dc->none_record &&
+			      !b->dc->ambiguous_record,
+			      "an add refused by its record, the earlier add's read "
+			      "before it: state %d, none_record %d, ambiguous %d (%s)",
+			      b->state, b->dc->none_record, b->dc->ambiguous_record,
+			      b->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/* an add ended by its own record is owed none */
+	dev = dc_rec_dev(&ctx, &ep, 0xc204, id);
+	a = dev ? dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+	if (a) {
+		dc_rec_zero(ctx, ep, 0xa1, r6_tag_bb, true);
+		CHECK(a->state == FMD_TASK_EXCEPTION && a->dc->none_record,
+		      "an add refused by its record: state %d, none_record %d",
+		      a->state, a->dc->none_record);
+		CHECK(dc_rec_owed(dev) == 0, "an add ended by its own record is owed "
+		      "one more: owed %d", dc_rec_owed(dev));
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * A release whose response was lost, ended after 3 reads that show
+	 * nothing of it: an Add Capacity Response is not its answer
+	 */
+	dev = dc_rec_dev(&ctx, &ep, 0xc205, id);
+	if (dev) {
+		answer(ep, 0x5605, (void *)r6_lost, sizeof(r6_lost));
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", r6_rel,
+						   strlen(r6_rel), &msg, &task);
+		json_decref(task);
+		b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		CHECK(b && b->dc->unknown_send, "a release whose response is lost: %d", rc);
+		for (int i = 0; b && i < 6 && b->state == FMD_TASK_RUNNING; i++) {
+			dc_quiet_wait(ctx, b);
+			cxlmi_mock_clear_responses(ep);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(b && b->state == FMD_TASK_EXCEPTION && b->outcome == FMD_TASK_UNKNOWN,
+		      "the release, nothing seen of it: state %d", b ? (int)b->state : -1);
+		CHECK(dc_rec_owed(dev) == 0, "a release that ended unobserved is owed an "
+		      "Add Capacity Response: owed %d", dc_rec_owed(dev));
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* the last FMD_DC_OWED_MAX adds that ended unanswered are kept, the oldest first */
+static void dc_owed_overflow(void)
+{
+	char id[FMD_MAX_ID_LEN], body[160];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_dcd_info *dcd;
+	struct fmd_ctx *ctx;
+	bool ok = true;
+	int n, order = 0;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc206, id);
+	if (!dev) {
+		fmd_ctx_free(ctx);
+		return;
+	}
+	dcd = fmd_memdev_dcd(dev);
+	/* nine adds of Tags d1 to d9, each DELETEd with nothing seen of it */
+	for (int i = 0; ok && i < FMD_DC_OWED_MAX + 1; i++) {
+		snprintf(body, sizeof(body), "{\"Policy\": \"Free\", \"RegionNumber\": 0, "
+			 "\"Length\": 256, \"Tag\": \"" DC_REC_TAG_STR "%02x\"}", 0xd1 + i);
+		ok = dc_rec_owe(ctx, ep, id, body);
+		n = dcd->n_dc_owed;
+		CHECK(n == (i < FMD_DC_OWED_MAX ? i + 1 : FMD_DC_OWED_MAX),
+		      "%d add(s) ended unanswered: owed %d", i + 1, n);
+	}
+	n = dcd->n_dc_owed;
+	for (int i = 0; i < FMD_DC_OWED_MAX; i++)
+		order += dcd->dc_owed[i].host_id == 0 &&
+			 dcd->dc_owed[i].tag[15] == 0xd2 + i &&
+			 !memcmp(dcd->dc_owed[i].tag, r6_tag_bb, 15);
+	CHECK(ok && n == FMD_DC_OWED_MAX && dcd->dc_owed[0].tag[15] == 0xd2 &&
+	      dcd->dc_owed[FMD_DC_OWED_MAX - 1].tag[15] == 0xd9 &&
+	      order == FMD_DC_OWED_MAX,
+	      "nine adds ended unanswered: owed %d, the first of Tag ..%02x, the "
+	      "last of Tag ..%02x, %d in order", n, dcd->dc_owed[0].tag[15],
+	      dcd->dc_owed[FMD_DC_OWED_MAX - 1].tag[15], order);
+	/* said before the device is freed: a ninth entry would be past the array */
+	fflush(stdout);
+	fmd_ctx_free(ctx);
+}
+
+/* a mock device logs no record: an add of it that ends unanswered is owed none */
+static void dc_owed_mock(void)
+{
+	static const char topology[] =
+		"{\"devices\": [{\"id\": \"dcm\", \"component_type\": 3,"
+		" \"identify_memory_device\": {\"total_capacity_mb\": 256,"
+		" \"persistent_capacity_mb\": 256},"
+		" \"dcd\": {\"regions\": [{\"region_id\": 0, \"base_mb\": 1024,"
+		" \"region_len_mb\": 1024, \"block_size_mb\": 256}]}}]}";
+	char path[] = "/tmp/cxl-fmd-mock-XXXXXX", tid[FMD_TASK_ID_LEN];
+	struct fmd_ctx *ctx = new_ctx();
+	int fd = mkstemp(path), rc;
+	struct fmd_component *dev;
+	struct fmd_task *t;
+
+	if (fd < 0 || write(fd, topology, strlen(topology)) != (ssize_t)strlen(topology)) {
+		printf("FAIL  cannot write a mock topology\n");
+		exit(1);
+	}
+	close(fd);
+	ctx->config.mock_topology_path = strdup(path);
+	rc = ctx->config.mock_topology_path ? fmd_mock_load(ctx, path) : -1;
+	unlink(path);
+	dev = fmd_topology_find(&ctx->topology, "dcm");
+	CHECK(rc == 0 && dev && fmd_memdev_dcd(dev) && !dev->ep,
+	      "a mock DCD is not loaded: %d", rc);
+	t = dev && fmd_memdev_dcd(dev) ? fmd_dc_task_new(ctx, FMD_TASK_DC_ADD) : NULL;
+	if (t) {
+		/* an add following the mock's host 0, ended by a DELETE */
+		snprintf(t->dc->dev_id, sizeof(t->dc->dev_id), "%s", dev->id);
+		memcpy(t->dc->tag, r6_tag_bb, sizeof(r6_tag_bb));
+		t->dc->unknown_send = true;
+		fmd_dc_task_list(ctx, t);
+		snprintf(tid, sizeof(tid), "%s", t->id);
+		rc = fmd_redfish_task_monitor_delete(ctx, tid);
+		CHECK(rc == 204 && fmd_memdev_dcd(dev)->n_dc_owed == 0,
+		      "an add of a mock device, DELETEd while Running: %d, owed %d",
+		      rc, fmd_memdev_dcd(dev)->n_dc_owed);
+	}
+	if (dev && fmd_memdev_dcd(dev)) {
+		const char *msg = NULL;
+		json_t *task = NULL;
+
+		/* nor is one its host accepted due a record with capacity */
+		rc = fmd_redfish_action_dc_add(ctx, "dcm", "dcm", "0", r6_tag_add,
+					       strlen(r6_tag_add), &msg, &task);
+		json_decref(task);
+		t = ctx->tasks;
+		fmd_dc_tasks_poll(ctx);
+		CHECK(rc == FMD_OP_STARTED && t && t->state == FMD_TASK_COMPLETED &&
+		      fmd_memdev_dcd(dev)->n_dc_cap_due == 0,
+		      "an add of a mock device, ended on capacity: %d, state %d, %d "
+		      "due a record with capacity (%s)", rc, t ? (int)t->state : -1,
+		      fmd_memdev_dcd(dev)->n_dc_cap_due, msg ? msg : "");
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record read again after its clear failed is what it was taken for the
+ * first time: the earlier add's, which is owed none by then
+ */
+static void dc_owed_read_again(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+	struct fmd_task *a;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc207, id);
+	a = dev && dc_rec_owe(ctx, ep, id, r6_tag_add) ?
+		dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+	if (a) {
+		dc_rec_zero(ctx, ep, 0xa1, r6_tag_bb, false);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record &&
+		      !a->dc->none_record && dc_rec_owed(dev) == 0 &&
+		      fmd_memdev_dcd(dev)->n_dc_uncleared == 1,
+		      "the earlier add's record, not cleared: the later add state %d, "
+		      "ambiguous %d, none_record %d, owed %d", a->state,
+		      a->dc->ambiguous_record, a->dc->none_record, dc_rec_owed(dev));
+		dc_rec_zero(ctx, ep, 0xa1, r6_tag_bb, true);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record &&
+		      !a->dc->none_record && !fmd_memdev_dcd(dev)->n_dc_uncleared,
+		      "the earlier add's record, read again and cleared: the later add "
+		      "state %d, ambiguous %d, none_record %d (%s)", a->state,
+		      a->dc->ambiguous_record, a->dc->none_record, a->message);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record read again takes nothing, whatever has ended unanswered since
+ * its first read: what it was taken for then stands
+ */
+static void dc_owed_read_again_later(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc241, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, false);
+		CHECK(dc_rec_owed(dev) == 0 && fmd_memdev_dcd(dev)->n_dc_uncleared == 1,
+		      "a record of no Tag, not cleared, an add of Tag bb owed one: "
+		      "owed %d, %d uncleared", dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->n_dc_uncleared);
+		if (dc_rec_owe(ctx, ep, id, dc_earlier_cc_add)) {
+			dc_rec_zero(ctx, ep, 0x91, NULL, true);
+			CHECK(dc_rec_owed(dev) == 1,
+			      "the record read again and cleared, an add of Tag cc "
+			      "owed one since its first read: the add of Tag cc is "
+			      "owed its own still, owed %d", dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record with capacity is the answer of an add of its Tag, all zeros
+ * included, once: on the last record of the answer (Flags Bit[0], More)
+ */
+static void dc_owed_capacity(void)
+{
+	static const uint8_t zero[16];
+	const uint64_t mb128 = 1ULL << 27;
+	const struct r6_rec other = { 0xa1, 0, dc_earlier_tag_cc, 2 * mb128, false };
+	const struct r6_rec none = { 0xa2, 0, zero, 2 * mb128, false };
+	const struct r6_rec first = { 0xa3, 0, r6_tag_bb, mb128, true };
+	const struct r6_rec two[2] = {
+		{ 0xa4, 0, r6_tag_bb, mb128, true },
+		{ 0xa5, 0, r6_tag_bb, mb128, false },
+	};
+	const struct r6_rec last = { 0xa6, 0, r6_tag_bb, mb128, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+
+	/* two adds of Tag bb that ended unanswered */
+	dev = dc_rec_dev(&ctx, &ep, 0xc208, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add) &&
+	    dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		CHECK(dc_rec_owed(dev) == 2, "two adds of Tag bb ended unanswered: "
+		      "owed %d", dc_rec_owed(dev));
+		dc_rec_drain(ctx, ep, &other, 1, true);
+		CHECK(dc_rec_owed(dev) == 2, "a record with capacity of Tag cc is not "
+		      "the answer of an add of Tag bb: owed %d", dc_rec_owed(dev));
+		dc_rec_drain(ctx, ep, &none, 1, true);
+		CHECK(dc_rec_owed(dev) == 2, "a record with capacity of no Tag is not "
+		      "the answer of an add of Tag bb: owed %d", dc_rec_owed(dev));
+		dc_rec_drain(ctx, ep, &first, 1, true);
+		CHECK(dc_rec_owed(dev) == 2, "a record with capacity of Tag bb, More "
+		      "set, is not the last of its answer: owed %d", dc_rec_owed(dev));
+		dc_rec_drain(ctx, ep, two, 2, true);
+		CHECK(dc_rec_owed(dev) == 1, "an answer of two records with capacity "
+		      "of Tag bb is one add's: owed %d", dc_rec_owed(dev));
+		dc_rec_drain(ctx, ep, &last, 1, true);
+		CHECK(dc_rec_owed(dev) == 0, "a record with capacity of Tag bb, More "
+		      "clear, is the answer of the other add: owed %d", dc_rec_owed(dev));
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* a DELETE of the monitor of the Running add @t: its status */
+static int dc_rec_delete(struct fmd_ctx *ctx, const struct fmd_task *t)
+{
+	char tid[FMD_TASK_ID_LEN];
+
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	return fmd_redfish_task_monitor_delete(ctx, tid);
+}
+
+/*
+ * An add of Tag bb owed a record, and one of Tag bb followed: one record
+ * with capacity is one answer for the two, whether the capacity is read
+ * with the record or, @host_first, before it
+ */
+static void dc_owed_followed_order(bool host_first)
+{
+	const struct dc_ext with_bb[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+	};
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a0, *a1, *a2;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	dev = dc_rec_dev(&ctx, &ep, host_first ? 0xc20f : 0xc209, id);
+	a0 = dev ? r6_lost_add(ctx, ep, id) : NULL;
+	if (!a0)
+		goto out;
+	for (int i = 0; i < 4 && a0->state == FMD_TASK_RUNNING; i++) {
+		dc_quiet_wait(ctx, a0);
+		cxlmi_mock_clear_responses(ep);
+		answer_dc_refresh(ep, 0x08);
+		fmd_dcd_retry_stale(ctx);
+	}
+	CHECK(a0->state == FMD_TASK_EXCEPTION && dc_rec_owed(dev) == 1,
+	      "an add of Tag bb, its response lost, after 3 quiet reads: state %d, "
+	      "owed %d", a0->state, dc_rec_owed(dev));
+	a1 = dc_rec_add(ctx, ep, id, r6_tag_add);
+	if (!a1 || a1 == a0)
+		goto out;
+	/*
+	 * One record with capacity and Tag bb, and the extent list has it:
+	 * read with the record, or on a tick before the record is
+	 */
+	cxlmi_mock_clear_responses(ep);
+	if (host_first) {
+		answer_dcd_host_nt(ep, 3, with_bb, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(a1->state == FMD_TASK_COMPLETED && dc_rec_owed(dev) == 1 &&
+		      fmd_memdev_dcd(dev)->n_dc_cap_due == 1,
+		      "the followed add of Tag bb, the capacity listed before its "
+		      "record is read: state %d, owed %d, %d due a record with "
+		      "capacity", a1->state, dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->n_dc_cap_due);
+		cxlmi_mock_clear_responses(ep);
+	}
+	dc_owed_cap_record(ctx, ep, 0x71, r6_tag_bb, with_bb, 2);
+	CHECK(dc_rec_owed(dev) == 1 && fmd_memdev_dcd(dev)->n_dc_cap_due == 0,
+	      "a record with capacity of Tag bb, an add of Tag bb followed and one "
+	      "owed a record: one answer was read for the two, owed %d, %d due a "
+	      "record with capacity", dc_rec_owed(dev),
+	      fmd_memdev_dcd(dev)->n_dc_cap_due);
+	CHECK(a1->state == FMD_TASK_COMPLETED,
+	      "the followed add of Tag bb, the capacity in the extent list: state "
+	      "%d (%s)", a1->state, a1->message);
+	/* a third add of Tag bb, and a zero-length record of Tag bb */
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dcd_host_nt(ep, 4, with_bb, 2);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add, strlen(r6_tag_add),
+				       &msg, &task);
+	json_decref(task);
+	a2 = rc == FMD_OP_STARTED && ctx->tasks != a1 ? ctx->tasks : NULL;
+	CHECK(a2, "a third add of Tag bb: %d (%s)", rc, msg ? msg : "");
+	if (!a2)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_record(ep, 0x72, r6_tag_bb);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dcd_host_nt(ep, 5, with_bb, 2);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_poll_events(ctx);
+	CHECK(a2->state == FMD_TASK_RUNNING && a2->dc->ambiguous_record &&
+	      !a2->dc->none_record && dc_rec_owed(dev) == 0,
+	      "the third add of Tag bb after a zero-length record of Tag bb, one "
+	      "add of the Tag still owed a record: state %d, ambiguous %d, "
+	      "none_record %d, owed %d (%s)", a2->state, a2->dc->ambiguous_record,
+	      a2->dc->none_record, dc_rec_owed(dev), a2->message);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record with capacity is not the answer of an add that ended unanswered
+ * while an add of that host and Tag is followed: the followed add ends on
+ * that capacity in the extent list, so of the two adds one answer was read
+ * and one is still owed. The zero-length record read next is then not the
+ * answer of a third add of the Tag. An add of another Tag that is followed
+ * changes nothing.
+ */
+static void dc_owed_followed(void)
+{
+	const struct r6_rec cap = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a1;
+	struct fmd_ctx *ctx;
+
+	dc_owed_followed_order(false);
+	dc_owed_followed_order(true);
+
+	/* an add of Tag bb owed a record, an add of Tag cc followed */
+	dev = dc_rec_dev(&ctx, &ep, 0xc20a, id);
+	a1 = dev && dc_rec_owe(ctx, ep, id, r6_tag_add) ?
+		dc_rec_add(ctx, ep, id, dc_earlier_cc_add) : NULL;
+	if (a1) {
+		dc_rec_drain(ctx, ep, &cap, 1, true);
+		CHECK(dc_rec_owed(dev) == 0 && a1->state == FMD_TASK_RUNNING,
+		      "a record with capacity of Tag bb, an add of Tag cc followed: "
+		      "it is the answer of the add of Tag bb, owed %d; the add of "
+		      "Tag cc state %d", dc_rec_owed(dev), a1->state);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * An add of Tag bb that another host of the device follows changes nothing
+ * either: a record with capacity of host 0 and Tag bb is the answer of
+ * host 0's add that ended unanswered, and not a record of host 1's add
+ */
+static void dc_owed_followed_host(void)
+{
+	static const char *const mld_add =
+		"{\"Policy\": \"Free\", \"RegionNumber\": 1, \"Length\": 256, "
+		"\"Tag\": \"" DC_REC_TAG_STR "bb\"}";
+	const struct r6_rec cap = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	ctx = new_ctx();
+	dev = hw_dcd_mld(ctx, &ep, 0xc242, 2);
+	device_id(id, sizeof(id), 0xc242);
+	if (!dev)
+		goto out;
+	dcd = fmd_memdev_dcd(dev);
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, NULL, 0);
+	rc |= dc_refresh_host(ctx, ep, dev, 1, 2ULL << 30, 4, 0x08, NULL, 0);
+	CHECK(!rc, "the two hosts of the MLD read: %d", rc);
+	cxlmi_mock_clear_responses(ep);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", mld_add, strlen(mld_add), &msg,
+				       &task);
+	json_decref(task);
+	task = NULL;
+	a = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(a && a->dc->host_id == 0 && a->dc->unknown_send,
+	      "an add to host 0 of the MLD, its response lost: %d (%s)", rc,
+	      msg ? msg : "");
+	if (!a)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", a->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && dcd->n_dc_owed == 1,
+	      "the add to host 0, DELETEd, is owed a record: %d, owed %d", rc,
+	      dcd->n_dc_owed);
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 1, 0, 0, NULL, 0);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "1", mld_add, strlen(mld_add), &msg,
+				       &task);
+	json_decref(task);
+	b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(b && b->dc->host_id == 1, "an add to host 1 of the MLD: %d (%s)", rc,
+	      msg ? msg : "");
+	if (!b)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_records(ep, &cap, 1);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 2, 0, 0, NULL, 0);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_poll_events(ctx);
+	CHECK(dcd->n_dc_owed == 0 && !b->dc->cap_record && b->state == FMD_TASK_RUNNING,
+	      "a record with capacity of host 0 and Tag bb, an add of Tag bb "
+	      "followed on host 1: it is the answer of host 0's add, owed %d; host "
+	      "1's add cap_record %d, state %d", dcd->n_dc_owed, b->dc->cap_record,
+	      b->state);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * What an add the device never had costs (docs/DCD-FM-API.md, "An add that
+ * ended unanswered and that the device never had"): it is owed a record
+ * that never comes, so each later refusal of its host and Tag is taken as
+ * its own and leaves the add refused ambiguous; that add, ended by a
+ * DELETE of its monitor, is owed one in its turn. A record with capacity
+ * of the Tag, no add of it followed, ends that: the next refusal ends its
+ * add.
+ */
+static void dc_owed_never_sent(void)
+{
+	const struct r6_rec cap = { 0x9a, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+	struct fmd_task *t;
+	int rc, i;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc20b, id);
+	if (!dev || !dc_rec_owe(ctx, ep, id, r6_tag_add))
+		goto out;
+	for (i = 0; i < 3; i++) {
+		t = dc_rec_add(ctx, ep, id, r6_tag_add);
+		if (!t)
+			goto out;
+		dc_rec_zero(ctx, ep, 0x91 + i, r6_tag_bb, true);
+		CHECK(t->state == FMD_TASK_RUNNING && t->dc->ambiguous_record &&
+		      !t->dc->none_record && dc_rec_owed(dev) == 0,
+		      "refusal %d of Tag bb, an add of Tag bb owed a record: state "
+		      "%d, ambiguous %d, none_record %d, owed %d (%s)", i + 1, t->state,
+		      t->dc->ambiguous_record, t->dc->none_record, dc_rec_owed(dev),
+		      t->message);
+		if (t->state != FMD_TASK_RUNNING)
+			goto out;
+		rc = dc_rec_delete(ctx, t);
+		CHECK(rc == 204 && dc_rec_owed(dev) == 1,
+		      "the DELETE of the add left ambiguous by refusal %d: %d, owed %d",
+		      i + 1, rc, dc_rec_owed(dev));
+	}
+	dc_rec_drain(ctx, ep, &cap, 1, true);
+	CHECK(dc_rec_owed(dev) == 0, "a record with capacity of Tag bb, no add of "
+	      "it followed: owed %d", dc_rec_owed(dev));
+	t = dc_rec_add(ctx, ep, id, r6_tag_add);
+	if (t) {
+		dc_rec_zero(ctx, ep, 0x9b, r6_tag_bb, true);
+		CHECK(t->state == FMD_TASK_EXCEPTION && t->dc->none_record &&
+		      !t->dc->ambiguous_record,
+		      "a refusal of Tag bb once no add is owed a record: state %d, "
+		      "none_record %d, ambiguous %d (%s)", t->state, t->dc->none_record,
+		      t->dc->ambiguous_record, t->message);
+	}
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A zero-length record that could be no other add's (own_record) is one
+ * read with a single add followed on its host and none owed a record: not
+ * one an add that ended unanswered may own, nor one read with two adds
+ * followed. Such an add, DELETEd, is owed a record. A record of no Tag
+ * read while an add of no Tag is followed leaves an add of a Tag owed its
+ * own (dc_owed_cross_tag()).
+ */
+static void dc_owed_own(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	int rc;
+
+	/* an add of Tag bb owed a record, then an add of no Tag */
+	dev = dc_rec_dev(&ctx, &ep, 0xc20c, id);
+	b = dev && dc_rec_owe(ctx, ep, id, r6_tag_add) ?
+		dc_rec_add(ctx, ep, id, r6_zero_add) : NULL;
+	if (b) {
+		dc_rec_zero(ctx, ep, 0xa1, NULL, true);
+		CHECK(b->state == FMD_TASK_RUNNING && b->dc->ambiguous_record &&
+		      !b->dc->own_record && !b->dc->none_record && dc_rec_owed(dev) == 1,
+		      "the one add followed, of no Tag, after a record of no Tag the "
+		      "add of Tag bb owed one may own: state %d, ambiguous %d, "
+		      "own_record %d, none_record %d, owed %d", b->state,
+		      b->dc->ambiguous_record, b->dc->own_record, b->dc->none_record,
+		      dc_rec_owed(dev));
+		rc = b->state == FMD_TASK_RUNNING ? dc_rec_delete(ctx, b) : 0;
+		CHECK(rc == 204 && dc_rec_owed(dev) == 2,
+		      "its DELETE, the record read not known to be its own: it is "
+		      "owed one with the add of Tag bb: %d, owed %d", rc,
+		      dc_rec_owed(dev));
+	}
+	fmd_ctx_free(ctx);
+
+	/* adds of Tags bb and cc followed, none owed a record */
+	dev = dc_rec_dev(&ctx, &ep, 0xc20d, id);
+	a = dev ? dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+	b = a ? dc_rec_add(ctx, ep, id, dc_earlier_cc_add) : NULL;
+	if (a && b) {
+		dc_rec_zero(ctx, ep, 0xa1, NULL, true);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record &&
+		      !a->dc->own_record && b->state == FMD_TASK_RUNNING &&
+		      b->dc->ambiguous_record && !b->dc->own_record,
+		      "two adds followed, after a zero-length record of no Tag: "
+		      "states %d and %d, ambiguous %d and %d, own_record %d and %d",
+		      a->state, b->state, a->dc->ambiguous_record,
+		      b->dc->ambiguous_record, a->dc->own_record, b->dc->own_record);
+		if (a->state == FMD_TASK_RUNNING && b->state == FMD_TASK_RUNNING) {
+			rc = dc_rec_delete(ctx, b);
+			CHECK(rc == 204 && dc_rec_owed(dev) == 1,
+			      "the DELETE of the add of Tag cc: %d, owed %d", rc,
+			      dc_rec_owed(dev));
+			rc = dc_rec_delete(ctx, a);
+			CHECK(rc == 204 && dc_rec_owed(dev) == 2,
+			      "the DELETE of the add of Tag bb: one record was read "
+			      "for the two, each may be owed its own: %d, owed %d", rc,
+			      dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record that could be no other add's stays so (own_record) when a
+ * record read later could be another's: the add, DELETEd, is owed none
+ */
+static void dc_owed_own_kept(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	int rc;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc243, id);
+	a = dev ? dc_rec_lost(ctx, ep, id, dc_earlier_cc_add) : NULL;
+	if (a) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, true);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record &&
+		      a->dc->own_record,
+		      "the one add followed, its response lost, none owed a record, "
+		      "after a zero-length record of no Tag: state %d, ambiguous %d, "
+		      "own_record %d", a->state, a->dc->ambiguous_record,
+		      a->dc->own_record);
+		b = dc_rec_add(ctx, ep, id, r6_tag_add);
+		if (b && a->state == FMD_TASK_RUNNING) {
+			dc_rec_zero(ctx, ep, 0x92, NULL, true);
+			CHECK(a->state == FMD_TASK_RUNNING && a->dc->own_record,
+			      "a second record of no Tag, two adds followed: the "
+			      "first add state %d, own_record %d", a->state,
+			      a->dc->own_record);
+			rc = dc_rec_delete(ctx, a);
+			CHECK(rc == 204 && dc_rec_owed(dev) == 0,
+			      "its DELETE, the first record read no other add's: %d, "
+			      "owed %d", rc, dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* of two adds owed a record, a record of no Tag is the older one's */
+static void dc_owed_oldest(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc244, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add) &&
+	    dc_rec_owe(ctx, ep, id, dc_earlier_cc_add)) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, true);
+		CHECK(dc_rec_owed(dev) == 1 &&
+		      !memcmp(fmd_memdev_dcd(dev)->dc_owed[0].tag, dc_earlier_tag_cc, 16),
+		      "a record of no Tag, adds of Tag bb then of Tag cc owed one: "
+		      "the add of Tag cc is owed its own still, owed %d, the Tag left "
+		      "ends %02x", dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->dc_owed[0].tag[15]);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/* of two adds of one Tag owed a record, a record of that Tag is the older one's */
+static void dc_owed_oldest_of_tag(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_dcd_info *dcd;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc253, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add) &&
+	    dc_rec_owe(ctx, ep, id, dc_earlier_cc_add) &&
+	    dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		dcd = fmd_memdev_dcd(dev);
+		dc_rec_zero(ctx, ep, 0x92, r6_tag_bb, true);
+		CHECK(dc_rec_owed(dev) == 2 &&
+		      !memcmp(dcd->dc_owed[0].tag, dc_earlier_tag_cc, 16) &&
+		      !memcmp(dcd->dc_owed[1].tag, r6_tag_bb, 16),
+		      "a record of Tag bb, adds of Tag bb, of Tag cc then of Tag bb "
+		      "owed one: the add of Tag cc then the later add of Tag bb are "
+		      "owed their own still, owed %d, the Tags left end %02x then %02x",
+		      dc_rec_owed(dev), dcd->dc_owed[0].tag[15], dcd->dc_owed[1].tag[15]);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record of no Tag does not use up the record owed an add of a Tag
+ * where an add of no Tag may own it instead: while one is followed (it is
+ * then the followed add's, or one owed an add of no Tag, and ambiguous
+ * while any add of the host is owed one), or when one is owed a record
+ * itself. The record of that Tag, read later, is then not taken as the
+ * answer of another add of the Tag.
+ */
+static void dc_owed_cross_tag(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *z0, *c;
+	struct fmd_ctx *ctx;
+	int rc;
+
+	/* an add of no Tag followed, an add of Tag bb owed a record */
+	dev = dc_rec_dev(&ctx, &ep, 0xc245, id);
+	z0 = dev ? dc_rec_add(ctx, ep, id, r6_zero_add) : NULL;
+	if (z0 && dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		CHECK(dc_rec_owed(dev) == 1, "an add of Tag bb, DELETEd, is owed a "
+		      "record: owed %d", dc_rec_owed(dev));
+		dc_rec_zero(ctx, ep, 0x91, NULL, true);
+		CHECK(z0->state == FMD_TASK_RUNNING && z0->dc->ambiguous_record &&
+		      !z0->dc->none_record && !z0->dc->own_record && dc_rec_owed(dev) == 1,
+		      "a record of no Tag, an add of no Tag followed and an add of "
+		      "Tag bb owed one: the followed add state %d, ambiguous %d, "
+		      "none_record %d, own_record %d; the add of Tag bb is owed its "
+		      "own still, owed %d", z0->state, z0->dc->ambiguous_record,
+		      z0->dc->none_record, z0->dc->own_record, dc_rec_owed(dev));
+		c = dc_rec_add(ctx, ep, id, r6_tag_add);
+		if (c) {
+			dc_rec_zero(ctx, ep, 0x92, r6_tag_bb, true);
+			CHECK(c->state == FMD_TASK_RUNNING && !c->dc->none_record &&
+			      c->dc->ambiguous_record && dc_rec_owed(dev) == 0,
+			      "a record of Tag bb, a second add of Tag bb followed and "
+			      "the first owed one: state %d, none_record %d, ambiguous "
+			      "%d, owed %d (%s)", c->state, c->dc->none_record,
+			      c->dc->ambiguous_record, dc_rec_owed(dev), c->message);
+			CHECK(z0->state == FMD_TASK_RUNNING && !z0->dc->none_record,
+			      "the add of no Tag after a record of Tag bb: state %d, "
+			      "none_record %d", z0->state, z0->dc->none_record);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/* adds of Tag bb then of no Tag owed a record, none of no Tag followed */
+	dev = dc_rec_dev(&ctx, &ep, 0xc246, id);
+	z0 = dev ? dc_rec_lost(ctx, ep, id, r6_zero_add) : NULL;
+	if (z0 && dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		rc = dc_rec_delete(ctx, z0);
+		CHECK(rc == 204 && dc_rec_owed(dev) == 2 &&
+		      !memcmp(fmd_memdev_dcd(dev)->dc_owed[0].tag, r6_tag_bb, 16),
+		      "the add of no Tag, DELETEd after the add of Tag bb: %d, owed "
+		      "%d", rc, dc_rec_owed(dev));
+		dc_rec_zero(ctx, ep, 0x91, NULL, true);
+		CHECK(dc_rec_owed(dev) == 1 &&
+		      !memcmp(fmd_memdev_dcd(dev)->dc_owed[0].tag, r6_tag_bb, 16),
+		      "a record of no Tag, adds of Tag bb then of no Tag owed one: "
+		      "it is the answer of the add of no Tag, owed %d, the Tag left "
+		      "ends %02x", dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->dc_owed[0].tag[15]);
+		c = dc_rec_add(ctx, ep, id, r6_tag_add);
+		if (c) {
+			dc_rec_zero(ctx, ep, 0x92, r6_tag_bb, true);
+			CHECK(c->state == FMD_TASK_RUNNING && !c->dc->none_record &&
+			      c->dc->ambiguous_record && dc_rec_owed(dev) == 0,
+			      "a record of Tag bb, a second add of Tag bb followed and "
+			      "the first owed one after a record of no Tag: state %d, "
+			      "none_record %d, ambiguous %d, owed %d (%s)", c->state,
+			      c->dc->none_record, c->dc->ambiguous_record,
+			      dc_rec_owed(dev), c->message);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * The same of a record read before the followed add of no Tag, when
+	 * the device's list of records not cleared has lost it: read again,
+	 * it takes nothing, as one that list has
+	 */
+	dev = dc_rec_dev(&ctx, &ep, 0xc251, id);
+	if (dev) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, false);
+		z0 = dc_rec_owe(ctx, ep, id, r6_tag_add) ?
+			dc_rec_add(ctx, ep, id, r6_zero_add) : NULL;
+		if (z0) {
+			CHECK(z0->dc->n_pre_handles == 1 && dc_rec_owed(dev) == 1,
+			      "an add of no Tag keeps the handle of the record not "
+			      "cleared before it: %d kept, owed %d",
+			      z0->dc->n_pre_handles, dc_rec_owed(dev));
+			fmd_memdev_dcd(dev)->n_dc_uncleared = 0;
+			dc_rec_zero(ctx, ep, 0x91, NULL, true);
+			CHECK(z0->state == FMD_TASK_RUNNING && !z0->dc->none_record &&
+			      !z0->dc->ambiguous_record && dc_rec_owed(dev) == 1,
+			      "the record of no Tag read again, the add of no Tag sent "
+			      "after its first read: state %d, none_record %d, "
+			      "ambiguous %d; the add of Tag bb is owed its own still, "
+			      "owed %d", z0->state, z0->dc->none_record,
+			      z0->dc->ambiguous_record, dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * An add of no Tag followed and one owed a record: a record of no
+	 * Tag is the answer of the add owed one, and the next, no add owed
+	 * one, the followed add's
+	 */
+	dev = dc_rec_dev(&ctx, &ep, 0xc247, id);
+	z0 = dev && dc_rec_owe(ctx, ep, id, r6_zero_add) ?
+		dc_rec_add(ctx, ep, id, r6_zero_add) : NULL;
+	if (z0) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, true);
+		CHECK(z0->state == FMD_TASK_RUNNING && z0->dc->ambiguous_record &&
+		      !z0->dc->none_record && !z0->dc->own_record && dc_rec_owed(dev) == 0,
+		      "a record of no Tag, an add of no Tag followed and one owed a "
+		      "record: state %d, ambiguous %d, none_record %d, own_record %d, "
+		      "owed %d", z0->state, z0->dc->ambiguous_record,
+		      z0->dc->none_record, z0->dc->own_record, dc_rec_owed(dev));
+		dc_rec_zero(ctx, ep, 0x92, NULL, true);
+		CHECK(z0->state == FMD_TASK_EXCEPTION && z0->dc->none_record,
+		      "a second record of no Tag, no add owed one: state %d, "
+		      "none_record %d (%s)", z0->state, z0->dc->none_record,
+		      z0->message);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record with a Tag is the answer of the add of that Tag whatever else
+ * is followed or owed: adds of no Tag and of Tag bb followed, an add of
+ * Tag cc owed a record, a zero-length record of Tag bb refuses the add of
+ * Tag bb, and the add of Tag cc is owed its own still
+ */
+static void dc_owed_other_tag(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *z0, *c;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc254, id);
+	z0 = dev ? dc_rec_add(ctx, ep, id, r6_zero_add) : NULL;
+	c = z0 && dc_rec_owe(ctx, ep, id, dc_earlier_cc_add) ?
+		dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+	if (c) {
+		dc_rec_zero(ctx, ep, 0x92, r6_tag_bb, true);
+		CHECK(c->state == FMD_TASK_EXCEPTION && c->dc->none_record &&
+		      !c->dc->ambiguous_record,
+		      "an add of Tag bb refused by a record of Tag bb, an add of no "
+		      "Tag followed and an add of Tag cc owed a record: state %d, "
+		      "none_record %d, ambiguous %d (%s)", c->state, c->dc->none_record,
+		      c->dc->ambiguous_record, c->message);
+		CHECK(dc_rec_owed(dev) == 1 &&
+		      !memcmp(fmd_memdev_dcd(dev)->dc_owed[0].tag, dc_earlier_tag_cc, 16),
+		      "a record of Tag bb left the add of Tag cc owed its own: owed %d",
+		      dc_rec_owed(dev));
+		CHECK(z0->state == FMD_TASK_RUNNING && !z0->dc->none_record &&
+		      !z0->dc->ambiguous_record,
+		      "the add of no Tag after a record of Tag bb: state %d, "
+		      "none_record %d, ambiguous %d", z0->state, z0->dc->none_record,
+		      z0->dc->ambiguous_record);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A zero-length record read, and not cleared, before an add is not that
+ * add's answer when the device's list of records not cleared has lost it:
+ * the add is not counted among those it could answer, so it is the answer
+ * of the one other add followed, unless the first follows a command whose
+ * response was lost (@lost), which the host may have answered
+ */
+static void dc_owed_record_before(bool lost)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, lost ? 0xc249 : 0xc248, id);
+	if (dev) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, false);
+		a = lost ? dc_rec_lost(ctx, ep, id, dc_earlier_cc_add) :
+			   dc_rec_add(ctx, ep, id, dc_earlier_cc_add);
+		CHECK(a && a->dc->n_pre_handles == 1,
+		      "lost %d: the add of Tag cc keeps the handle of the record not "
+		      "cleared before it: %d kept", lost, a ? a->dc->n_pre_handles : -1);
+		fmd_memdev_dcd(dev)->n_dc_uncleared = 0;
+		b = a ? dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+		if (b) {
+			CHECK(b->dc->n_pre_handles == 0, "lost %d: the add of Tag bb, "
+			      "the device's list of records not cleared lost: %d "
+			      "handle(s) kept", lost, b->dc->n_pre_handles);
+			dc_rec_zero(ctx, ep, 0x91, NULL, true);
+			CHECK(b->dc->none_record == !lost &&
+			      b->dc->ambiguous_record == lost &&
+			      b->state == (lost ? FMD_TASK_RUNNING : FMD_TASK_EXCEPTION),
+			      "lost %d: the add of Tag bb after the record of no Tag: "
+			      "state %d, none_record %d, ambiguous %d", lost, b->state,
+			      b->dc->none_record, b->dc->ambiguous_record);
+			CHECK(a->state == FMD_TASK_RUNNING && !a->dc->ambiguous_record &&
+			      !a->dc->none_record,
+			      "lost %d: the add of Tag cc, the record read before it: "
+			      "state %d, none_record %d, ambiguous %d", lost, a->state,
+			      a->dc->none_record, a->dc->ambiguous_record);
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A release is owed no Add Capacity Response record when its monitor is
+ * DELETEd, and one followed does not stand for an add of its Tag: a
+ * record with capacity of that Tag is the answer of the add owed one
+ */
+static void dc_owed_release(void)
+{
+	static const char *const add01 =
+		"{\"Policy\": \"Free\", \"RegionNumber\": 0, \"Length\": 256, "
+		"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	/* a release whose response is lost, DELETEd */
+	dev = dc_rec_dev(&ctx, &ep, 0xc24a, id);
+	if (dev) {
+		answer(ep, 0x5605, (void *)r6_lost, sizeof(r6_lost));
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", r6_rel,
+						   strlen(r6_rel), &msg, &task);
+		json_decref(task);
+		task = NULL;
+		b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		CHECK(b && b->kind == FMD_TASK_DC_RELEASE && b->dc->unknown_send,
+		      "a release whose response is lost: %d (%s)", rc, msg ? msg : "");
+		if (b) {
+			rc = dc_rec_delete(ctx, b);
+			CHECK(rc == 204 && dc_rec_owed(dev) == 0,
+			      "the DELETE of a release whose response is lost: %d, "
+			      "owed %d", rc, dc_rec_owed(dev));
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/* an add of the release's Tag owed a record, the release followed */
+	dev = dc_rec_dev(&ctx, &ep, 0xc24b, id);
+	if (dev && dc_rec_owe(ctx, ep, id, add01)) {
+		cxlmi_mock_clear_responses(ep);
+		answer_dc_refresh(ep, 0x08);
+		answer(ep, 0x5605, (void *)r6_lost, sizeof(r6_lost));
+		rc = fmd_redfish_action_dc_release(ctx, id, id, "0", r6_rel,
+						   strlen(r6_rel), &msg, &task);
+		json_decref(task);
+		b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		CHECK(b && b->dc->unknown_send && b->kind == FMD_TASK_DC_RELEASE &&
+		      !memcmp(b->dc->tag, fmd_memdev_dcd(dev)->dc_owed[0].tag, 16),
+		      "a release of the Tag of the add owed a record, its response "
+		      "lost: %d (%s)", rc, msg ? msg : "");
+		if (b) {
+			const struct r6_rec cap = { 0xa1, 0, b->dc->tag, 1ULL << 28, false };
+
+			dc_rec_drain(ctx, ep, &cap, 1, true);
+			CHECK(dc_rec_owed(dev) == 0 && !b->dc->cap_record,
+			      "a record with capacity of the Tag, a release of it "
+			      "followed: it is the answer of the add, owed %d; the "
+			      "release cap_record %d", dc_rec_owed(dev),
+			      b->dc->cap_record);
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * An add left ambiguous by a record is owed one still when it ends with
+ * nothing seen of it, after FMD_DC_QUIET_READS reads of its host
+ */
+static void dc_owed_ambiguous_quiet(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+	struct fmd_task *a;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc24c, id);
+	a = dev && dc_rec_owe(ctx, ep, id, r6_tag_add) ?
+		dc_rec_lost(ctx, ep, id, r6_zero_add) : NULL;
+	if (a) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, true);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ambiguous_record &&
+		      !a->dc->own_record && dc_rec_owed(dev) == 1,
+		      "an add of no Tag, its response lost, after a record of no Tag "
+		      "an add of Tag bb may own: state %d, ambiguous %d, own_record "
+		      "%d, owed %d", a->state, a->dc->ambiguous_record,
+		      a->dc->own_record, dc_rec_owed(dev));
+		for (int i = 0; i < 6 && a->state == FMD_TASK_RUNNING; i++) {
+			dc_quiet_wait(ctx, a);
+			cxlmi_mock_clear_responses(ep);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(a->state == FMD_TASK_EXCEPTION && a->outcome == FMD_TASK_UNKNOWN &&
+		      dc_rec_owed(dev) == 2,
+		      "the ambiguous add after 3 quiet reads is owed a record with "
+		      "the add of Tag bb: state %d, outcome %d, owed %d", a->state,
+		      a->outcome, dc_rec_owed(dev));
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * So is one that ends refused on the tag's Pending Reference Bitmap: the
+ * record that left it ambiguous was taken as an earlier add's, and its
+ * own may not have been read. hw_dcd(.., 00h), both bitmaps valid.
+ */
+static void dc_owed_ambiguous_refused(void)
+{
+	const struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_tag_row r0[1] = { { dc_tag, false, { 0 }, 1, { 0 }, 0 } };
+	const struct dc_tag_row rb[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_earlier_tag_cc, false, { 0 }, 0, { 0 }, 1 },
+	};
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_dcd_info *dcd;
+	struct fmd_ctx *ctx;
+	struct fmd_task *t;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), 0xc24d);
+	dev = hw_dcd(ctx, ep, 0xc24d, 0x00);
+	if (!dev)
+		goto out;
+	dcd = fmd_memdev_dcd(dev);
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, r0, 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "the tag list before the adds: %d", rc);
+	/* an add of Tag bb, its response lost, DELETEd with nothing seen of it */
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add, strlen(r6_tag_add),
+				       &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t, "an add of Tag bb, its response lost: %d "
+	      "(%s)", rc, msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && dcd->n_dc_owed == 1,
+	      "the add of Tag bb, DELETEd, is owed a record: %d, owed %d", rc,
+	      dcd->n_dc_owed);
+	/* an add of Tag cc, its host pending in the tag list read after it */
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, r0, 1);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dcd_host(ep, 2, &seed, 1, rb, 2);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", dc_earlier_cc_add,
+				       strlen(dc_earlier_cc_add), &msg, &task);
+	json_decref(task);
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t, "an add of Tag cc: %d (%s)", rc,
+	      msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	if (!t->dc->pend_seen) {
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host(ep, 2, &seed, 1, rb, 2);
+		fmd_dcd_retry_stale(ctx);
+	}
+	CHECK(t->dc->pend_seen && t->state == FMD_TASK_RUNNING,
+	      "the add of Tag cc, its host seen pending: pend_seen %d, state %d (%s)",
+	      t->dc->pend_seen, t->state, t->message);
+	/*
+	 * A zero-length record of no Tag, which the add of Tag bb may own;
+	 * in the read after it the host has left the bitmap of Tag cc
+	 */
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_record(ep, 0x92, NULL);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dcd_host(ep, 2, &seed, 1, r0, 1);
+	answer_dc_extents(ep, 2, 0, 1, &seed, 1);
+	fmd_dcd_poll_events(ctx);
+	CHECK(t->state == FMD_TASK_EXCEPTION && t->outcome == FMD_TASK_DC_REFUSED &&
+	      t->dc->ambiguous_record && !t->dc->none_record && !t->dc->own_record,
+	      "the add of Tag cc, ambiguous, refused on the bitmap: state %d, outcome "
+	      "%d, ambiguous %d, none_record %d, own_record %d (%s)", t->state,
+	      t->outcome, t->dc->ambiguous_record, t->dc->none_record,
+	      t->dc->own_record, t->message);
+	CHECK(dcd->n_dc_owed == 1 && !memcmp(dcd->dc_owed[0].tag, dc_earlier_tag_cc, 16),
+	      "the add of Tag cc is owed a record, the add of Tag bb none: owed %d",
+	      dcd->n_dc_owed);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/* a record with capacity read again after its clear failed is one answer */
+static void dc_owed_capacity_again(void)
+{
+	const struct r6_rec cap = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc20e, id);
+	if (dev && dc_rec_owe(ctx, ep, id, r6_tag_add) &&
+	    dc_rec_owe(ctx, ep, id, r6_tag_add)) {
+		dc_rec_drain(ctx, ep, &cap, 1, false);
+		CHECK(dc_rec_owed(dev) == 1 && fmd_memdev_dcd(dev)->n_dc_uncleared == 1,
+		      "a record with capacity of Tag bb, not cleared, two adds of "
+		      "Tag bb owed a record: owed %d, %d uncleared", dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->n_dc_uncleared);
+		dc_rec_drain(ctx, ep, &cap, 1, true);
+		CHECK(dc_rec_owed(dev) == 1 && !fmd_memdev_dcd(dev)->n_dc_uncleared,
+		      "that record read again and cleared is the answer of no other "
+		      "add: owed %d, %d uncleared", dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->n_dc_uncleared);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * hw_dcd(.., 00h) for an add held on the tag's Reference Bitmap: its one
+ * extent, the tag list before the add of Tag cc and with host 0 in that
+ * tag's Reference Bitmap, and the extent list once it has the add
+ */
+static const struct dc_ext dc_held_seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+static const struct dc_ext dc_held_with_cc[2] = {
+	{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+	{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_earlier_tag_cc, 0 },
+};
+static const struct dc_tag_row dc_held_before[1] = {
+	{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+};
+static const struct dc_tag_row dc_held_took[2] = {
+	{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+	{ dc_earlier_tag_cc, false, { 0 }, 1, { 0 }, 0 },
+};
+
+/*
+ * hw_dcd(@serial, 00h) in a new context, and an add of Tag cc its host
+ * accepted: the Reference Bitmap has it, the extent list lags. The add,
+ * held, or NULL.
+ */
+static struct fmd_task *dc_owed_held(struct fmd_ctx **ctx, struct cxlmi_endpoint **ep,
+				     struct fmd_component **dev, uint64_t serial, char *id)
+{
+	const char *msg = NULL;
+	json_t *task = NULL;
+	struct fmd_task *t;
+	int rc;
+
+	*ctx = new_ctx();
+	*ep = new_device(*ctx);
+	device_id(id, FMD_MAX_ID_LEN, serial);
+	*dev = hw_dcd(*ctx, *ep, serial, 0x00);
+	if (!*dev)
+		return NULL;
+	cxlmi_mock_clear_responses(*ep);
+	dc_owed_host(*ep, 2, &dc_held_seed, 1, dc_held_before, 1);
+	rc = fmd_dcd_refresh(*ctx, *dev, 0);
+	CHECK(!rc, "the tag list before the add: %d", rc);
+	cxlmi_mock_clear_responses(*ep);
+	answer_rc(*ep, 0x5604, CXLMI_RET_SUCCESS);
+	dc_owed_host(*ep, 2, &dc_held_seed, 1, dc_held_before, 1);
+	rc = fmd_redfish_action_dc_add(*ctx, id, id, "0", dc_earlier_cc_add,
+				       strlen(dc_earlier_cc_add), &msg, &task);
+	json_decref(task);
+	t = rc == FMD_OP_STARTED ? (*ctx)->tasks : NULL;
+	CHECK(t, "the add of Tag cc: %d (%s)", rc, msg ? msg : "");
+	if (!t)
+		return NULL;
+	cxlmi_mock_clear_responses(*ep);
+	dc_owed_host(*ep, 2, &dc_held_seed, 1, dc_held_took, 2);
+	fmd_dcd_retry_stale(*ctx);
+	CHECK(t->state == FMD_TASK_RUNNING && t->dc->ref_held && !t->dc->cap_record,
+	      "the add of Tag cc held on the Reference Bitmap: state %d, ref_held %d, "
+	      "cap_record %d (%s)", t->state, t->dc->ref_held, t->dc->cap_record,
+	      t->message);
+	return t->state == FMD_TASK_RUNNING && t->dc->ref_held ? t : NULL;
+}
+
+/* a drain of one record with capacity of Tag cc, cleared, then host 0 read */
+static void dc_owed_held_record(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
+				uint16_t handle, const struct dc_ext *e, int n)
+{
+	const struct r6_rec cap = { handle, 0, dc_earlier_tag_cc, 1ULL << 28, false };
+
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_records(ep, &cap, 1);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	dc_owed_host(ep, 3, e, n, dc_held_took, 2);
+	fmd_dcd_poll_events(ctx);
+}
+
+/*
+ * An add held on the tag's Reference Bitmap and DELETEd before a record
+ * with capacity of its host and Tag was read is due that record: read
+ * later, it is not the answer of another add of the Tag that ended
+ * unanswered. A zero-length record of no Tag, which that add may own, read
+ * while a third add, of no Tag, is followed, is then not taken as the
+ * third add's answer, and the second add is owed its own still.
+ */
+static void dc_owed_held_deleted(void)
+{
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct fmd_component *dev = NULL;
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *held, *t;
+	struct fmd_dcd_info *dcd;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	held = dc_owed_held(&ctx, &ep, &dev, 0xc215, id);
+	if (!held)
+		goto out;
+	dcd = fmd_memdev_dcd(dev);
+	rc = dc_rec_delete(ctx, held);
+	CHECK(rc == 204 && dcd->n_dc_owed == 0 && dcd->n_dc_cap_due == 1,
+	      "the held add, DELETEd, is due a record with capacity and owed no "
+	      "other: %d, owed %d, %d due a record with capacity", rc, dcd->n_dc_owed,
+	      dcd->n_dc_cap_due);
+
+	/* a second add of Tag cc, its response lost, DELETEd: owed a record */
+	held = ctx->tasks;
+	cxlmi_mock_clear_responses(ep);
+	dc_owed_host(ep, 2, &dc_held_seed, 1, dc_held_took, 2);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", dc_earlier_cc_add,
+				       strlen(dc_earlier_cc_add), &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = rc == FMD_OP_STARTED && ctx->tasks != held ? ctx->tasks : NULL;
+	CHECK(t && t->dc->unknown_send, "a second add of Tag cc, its response lost: "
+	      "%d (%s)", rc, msg ? msg : "");
+	if (!t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && dcd->n_dc_owed == 1,
+	      "the second add of Tag cc, DELETEd, is owed a record: %d, owed %d", rc,
+	      dcd->n_dc_owed);
+
+	/* the held add's record with capacity is read now */
+	dc_owed_held_record(ctx, ep, 0x91, dc_held_with_cc, 2);
+	CHECK(dcd->n_dc_owed == 1 && dcd->n_dc_cap_due == 0,
+	      "a record with capacity of Tag cc is the held add's, and the second "
+	      "add is owed its own still: owed %d, %d due a record with capacity",
+	      dcd->n_dc_owed, dcd->n_dc_cap_due);
+
+	/* a third add, of no Tag; a refusal the second add may own is read */
+	held = ctx->tasks;
+	cxlmi_mock_clear_responses(ep);
+	dc_owed_host(ep, 3, dc_held_with_cc, 2, dc_held_took, 2);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	dc_owed_host(ep, 3, dc_held_with_cc, 2, dc_held_took, 2);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_zero_add, strlen(r6_zero_add),
+				       &msg, &task);
+	json_decref(task);
+	t = rc == FMD_OP_STARTED && ctx->tasks != held ? ctx->tasks : NULL;
+	CHECK(t, "a third add, of no Tag: %d (%s)", rc, msg ? msg : "");
+	if (!t)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_record(ep, 0x92, NULL);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	dc_owed_host(ep, 3, dc_held_with_cc, 2, dc_held_took, 2);
+	fmd_dcd_poll_events(ctx);
+	CHECK(t->state == FMD_TASK_RUNNING && !t->dc->none_record &&
+	      t->dc->ambiguous_record && dcd->n_dc_owed == 1,
+	      "the third add after a zero-length record of no Tag, the second add "
+	      "owed a record: state %d, none_record %d, ambiguous %d, owed %d (%s)",
+	      t->state, t->dc->none_record, t->dc->ambiguous_record, dcd->n_dc_owed,
+	      t->message);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A held add whose record with capacity was read while it ran is due no
+ * other when it is DELETEd: the next such record is the answer of an add
+ * of the Tag that ended unanswered
+ */
+static void dc_owed_held_answered(void)
+{
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct fmd_component *dev = NULL;
+	struct cxlmi_endpoint *ep;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *held, *t;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	held = dc_owed_held(&ctx, &ep, &dev, 0xc216, id);
+	if (!held)
+		goto out;
+	dcd = fmd_memdev_dcd(dev);
+	dc_owed_held_record(ctx, ep, 0x91, &dc_held_seed, 1);
+	CHECK(held->state == FMD_TASK_RUNNING && held->dc->ref_held &&
+	      held->dc->cap_record,
+	      "the held add, its record with capacity read, the extent list lagging "
+	      "still: state %d, ref_held %d, cap_record %d (%s)", held->state,
+	      held->dc->ref_held, held->dc->cap_record, held->message);
+	rc = dc_rec_delete(ctx, held);
+	CHECK(rc == 204 && dcd->n_dc_owed == 0 && dcd->n_dc_cap_due == 0,
+	      "the held add, its record with capacity read, DELETEd, is due none: "
+	      "%d, owed %d, %d due a record with capacity", rc, dcd->n_dc_owed,
+	      dcd->n_dc_cap_due);
+
+	/* a second add of Tag cc, its response lost, DELETEd: owed a record */
+	held = ctx->tasks;
+	cxlmi_mock_clear_responses(ep);
+	dc_owed_host(ep, 2, &dc_held_seed, 1, dc_held_took, 2);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", dc_earlier_cc_add,
+				       strlen(dc_earlier_cc_add), &msg, &task);
+	json_decref(task);
+	t = rc == FMD_OP_STARTED && ctx->tasks != held ? ctx->tasks : NULL;
+	CHECK(t && t->dc->unknown_send, "a second add of Tag cc, its response lost: "
+	      "%d (%s)", rc, msg ? msg : "");
+	if (!t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && dcd->n_dc_owed == 1,
+	      "the second add of Tag cc, DELETEd, is owed a record: %d, owed %d", rc,
+	      dcd->n_dc_owed);
+	dc_owed_held_record(ctx, ep, 0x92, dc_held_with_cc, 2);
+	CHECK(dcd->n_dc_owed == 0 && dcd->n_dc_cap_due == 0,
+	      "the next record with capacity of Tag cc, no add due one: it is the "
+	      "answer of the second add, owed %d, %d due a record with capacity",
+	      dcd->n_dc_owed, dcd->n_dc_cap_due);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A held add stays held across a read of its host that learned nothing,
+ * its tag list not read: a DELETE of its monitor ends it still, due a
+ * record with capacity and owed no zero-length one
+ */
+static void dc_owed_held_unread(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_component *dev = NULL;
+	struct cxlmi_endpoint *ep;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *held;
+	struct fmd_ctx *ctx;
+	int rc;
+
+	held = dc_owed_held(&ctx, &ep, &dev, 0xc24e, id);
+	if (held) {
+		dcd = fmd_memdev_dcd(dev);
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_regions(ep);
+		answer_dc_extents(ep, 2, 0, 1, &dc_held_seed, 1);
+		answer_rc(ep, 0x5608, CXLMI_RET_INTERNAL);
+		answer_dc_extents(ep, 2, 0, 1, &dc_held_seed, 1);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(fmd_dc_tags_failed(&dcd->tags) &&
+		      !strncmp(held->message, "The tag list could not be read", 30),
+		      "a read of the held add's host, its 5608h failing: tag list "
+		      "failed %d (%s)", fmd_dc_tags_failed(&dcd->tags), held->message);
+		CHECK(held->state == FMD_TASK_RUNNING && held->dc->ref_held &&
+		      fmd_task_cancellable(held),
+		      "the held add after a read whose tag list failed: state %d, "
+		      "ref_held %d, cancellable %d", held->state, held->dc->ref_held,
+		      fmd_task_cancellable(held));
+		rc = dc_rec_delete(ctx, held);
+		CHECK(rc == 204 && dcd->n_dc_owed == 0 && dcd->n_dc_cap_due == 1,
+		      "the held add, DELETEd after a read whose tag list failed, is "
+		      "due a record with capacity and owed no other: %d, owed %d, %d "
+		      "due a record with capacity", rc, dcd->n_dc_owed,
+		      dcd->n_dc_cap_due);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record with capacity read while its add ran stays read (cap_record)
+ * across a read that has the add's LD in the Pending Reference Bitmap,
+ * which holds the add no more: ended on capacity after it, the add is due
+ * no record
+ */
+static void dc_cap_due_pending_read(void)
+{
+	static const struct dc_tag_row pending[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_earlier_tag_cc, false, { 0 }, 0, { 0 }, 1 },
+	};
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_component *dev = NULL;
+	struct cxlmi_endpoint *ep;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *held;
+	struct fmd_ctx *ctx;
+
+	held = dc_owed_held(&ctx, &ep, &dev, 0xc255, id);
+	if (held) {
+		dcd = fmd_memdev_dcd(dev);
+		dc_owed_held_record(ctx, ep, 0x91, &dc_held_seed, 1);
+		CHECK(held->state == FMD_TASK_RUNNING && held->dc->ref_held &&
+		      held->dc->cap_record,
+		      "the held add, its record with capacity read: state %d, "
+		      "ref_held %d, cap_record %d (%s)", held->state, held->dc->ref_held,
+		      held->dc->cap_record, held->message);
+		/* a tag list with a Pending Reference Bitmap, the add's LD in it */
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_regions(ep);
+		answer_dc_extents(ep, 4, 0, 1, &dc_held_seed, 1);
+		answer_dc_tags(ep, 104, 2, 0x03, pending, 2);
+		answer_dc_extents(ep, 4, 0, 1, &dc_held_seed, 1);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(held->state == FMD_TASK_RUNNING && held->dc->pend_seen &&
+		      !held->dc->ref_held && held->dc->cap_record,
+		      "the add after a read with its LD pending: state %d, pend_seen "
+		      "%d, ref_held %d, cap_record %d (%s)", held->state,
+		      held->dc->pend_seen, held->dc->ref_held, held->dc->cap_record,
+		      held->message);
+		cxlmi_mock_clear_responses(ep);
+		dc_owed_host(ep, 5, dc_held_with_cc, 2, dc_held_took, 2);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(held->state == FMD_TASK_COMPLETED && dcd->n_dc_cap_due == 0 &&
+		      dcd->n_dc_owed == 0,
+		      "the add, its record with capacity read, ended on capacity: "
+		      "state %d, owed %d, %d due a record with capacity (%s)",
+		      held->state, dcd->n_dc_owed, dcd->n_dc_cap_due, held->message);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record with capacity is that of an add that ended on capacity before
+ * its record was read only when it has that add's Tag: an add of Tag cc
+ * due one, a record of Tag bb is the answer of the add of Tag bb that
+ * ended unanswered
+ */
+static void dc_owed_due_tag(void)
+{
+	const struct dc_ext with_cc[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_earlier_tag_cc, 0 },
+	};
+	const struct r6_rec cap = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a1;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc217, id);
+	a1 = dev && dc_rec_owe(ctx, ep, id, r6_tag_add) ?
+		dc_rec_add(ctx, ep, id, dc_earlier_cc_add) : NULL;
+	if (a1) {
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host_nt(ep, 3, with_cc, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(a1->state == FMD_TASK_COMPLETED &&
+		      fmd_memdev_dcd(dev)->n_dc_cap_due == 1 && dc_rec_owed(dev) == 1,
+		      "the add of Tag cc, the capacity listed before its record is "
+		      "read: state %d, owed %d, %d due a record with capacity",
+		      a1->state, dc_rec_owed(dev), fmd_memdev_dcd(dev)->n_dc_cap_due);
+		dc_rec_drain(ctx, ep, &cap, 1, true);
+		CHECK(dc_rec_owed(dev) == 0 && fmd_memdev_dcd(dev)->n_dc_cap_due == 1,
+		      "a record with capacity of Tag bb, an add of Tag cc due one: it "
+		      "is the answer of the add of Tag bb, owed %d, %d due a record "
+		      "with capacity", dc_rec_owed(dev),
+		      fmd_memdev_dcd(dev)->n_dc_cap_due);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * And only when it is of that add's host. Two hosts of an MLD: an add of
+ * Tag bb to host 0 ends unanswered, one of Tag bb to host 1 ends on
+ * capacity before its record is read; a record with capacity of host 0
+ * and Tag bb is the answer of host 0's add
+ */
+static void dc_owed_due_host(void)
+{
+	static const char *const mld_add =
+		"{\"Policy\": \"Free\", \"RegionNumber\": 1, \"Length\": 256, "
+		"\"Tag\": \"" DC_REC_TAG_STR "bb\"}";
+	const struct dc_ext host1_bb = { 2ULL << 30, 1ULL << 28, r6_tag_bb, 0 };
+	const struct r6_rec cap = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	ctx = new_ctx();
+	dev = hw_dcd_mld(ctx, &ep, 0xc218, 2);
+	device_id(id, sizeof(id), 0xc218);
+	if (!dev)
+		goto out;
+	dcd = fmd_memdev_dcd(dev);
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, NULL, 0);
+	rc |= dc_refresh_host(ctx, ep, dev, 1, 2ULL << 30, 4, 0x08, NULL, 0);
+	CHECK(!rc, "the two hosts of the MLD read: %d", rc);
+	cxlmi_mock_clear_responses(ep);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", mld_add, strlen(mld_add), &msg,
+				       &task);
+	json_decref(task);
+	task = NULL;
+	a = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(a && a->dc->host_id == 0 && a->dc->unknown_send,
+	      "an add to host 0 of the MLD, its response lost: %d (%s)", rc,
+	      msg ? msg : "");
+	if (!a)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", a->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && dcd->n_dc_owed == 1 && dcd->dc_owed[0].host_id == 0,
+	      "the add to host 0, DELETEd, is owed a record: %d, owed %d", rc,
+	      dcd->n_dc_owed);
+
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 1, 0, 0, NULL, 0);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "1", mld_add, strlen(mld_add), &msg,
+				       &task);
+	json_decref(task);
+	b = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(b && b->dc->host_id == 1 && !b->dc->unknown_send,
+	      "an add to host 1 of the MLD: %d (%s)", rc, msg ? msg : "");
+	if (!b)
+		goto out;
+	/* host 1's extent list has the capacity, and no record was read */
+	cxlmi_mock_clear_responses(ep);
+	answer_dc_regions(ep, 2ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 2, 0, 1, &host1_bb, 1);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(b->state == FMD_TASK_COMPLETED && dcd->n_dc_owed == 1 &&
+	      dcd->n_dc_cap_due == 1 && dcd->dc_cap_due[0].host_id == 1,
+	      "the add to host 1, the capacity listed before its record is read: "
+	      "state %d, owed %d, %d due a record with capacity (%s)", b->state,
+	      dcd->n_dc_owed, dcd->n_dc_cap_due, b->message);
+
+	/* a record with capacity of host 0 and Tag bb */
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_records(ep, &cap, 1);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
+	answer_dc_extents(ep, 2, 0, 0, NULL, 0);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_poll_events(ctx);
+	CHECK(dcd->n_dc_owed == 0 && dcd->n_dc_cap_due == 1 &&
+	      dcd->dc_cap_due[0].host_id == 1,
+	      "a record with capacity of host 0 and Tag bb, an add of Tag bb to "
+	      "host 1 due one: it is the answer of host 0's add, owed %d, %d due "
+	      "a record with capacity", dcd->n_dc_owed, dcd->n_dc_cap_due);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * Of two adds due a record with capacity, one is the answer of the add of
+ * its Tag and of no other. Adds of Tag bb and of Tag cc ended unanswered;
+ * an add of Tag cc, then one of Tag bb, end on capacity before their
+ * records are read: the record of Tag bb then that of Tag cc are theirs,
+ * and the adds that ended unanswered are owed their own still
+ */
+static void dc_cap_due_two(void)
+{
+	const struct dc_ext with_cc[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_earlier_tag_cc, 0 },
+	};
+	const struct dc_ext with_both[3] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+		{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_earlier_tag_cc, 0 },
+	};
+	const struct r6_rec cap_bb = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	const struct r6_rec cap_cc = { 0xa2, 0, dc_earlier_tag_cc, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *a1, *a2;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc256, id);
+	a1 = dev && dc_rec_owe(ctx, ep, id, r6_tag_add) &&
+	     dc_rec_owe(ctx, ep, id, dc_earlier_cc_add) ?
+		dc_rec_add(ctx, ep, id, dc_earlier_cc_add) : NULL;
+	if (!a1)
+		goto out;
+	dcd = fmd_memdev_dcd(dev);
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host_nt(ep, 3, with_cc, 2);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(a1->state == FMD_TASK_COMPLETED && dcd->n_dc_cap_due == 1 &&
+	      dcd->n_dc_owed == 2,
+	      "the add of Tag cc, the capacity listed before its record is read: "
+	      "state %d, owed %d, %d due a record with capacity", a1->state,
+	      dcd->n_dc_owed, dcd->n_dc_cap_due);
+	a2 = dc_rec_add(ctx, ep, id, r6_tag_add);
+	if (!a2)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host_nt(ep, 4, with_both, 3);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(a2->state == FMD_TASK_COMPLETED && dcd->n_dc_cap_due == 2 &&
+	      !memcmp(dcd->dc_cap_due[0].tag, dc_earlier_tag_cc, 16) &&
+	      !memcmp(dcd->dc_cap_due[1].tag, r6_tag_bb, 16) && dcd->n_dc_owed == 2,
+	      "the add of Tag bb, the capacity listed before its record is read: "
+	      "state %d, owed %d, %d due a record with capacity, of Tags ending "
+	      "%02x then %02x", a2->state, dcd->n_dc_owed, dcd->n_dc_cap_due,
+	      dcd->dc_cap_due[0].tag[15], dcd->dc_cap_due[1].tag[15]);
+	dc_rec_drain(ctx, ep, &cap_bb, 1, true);
+	CHECK(dcd->n_dc_cap_due == 1 &&
+	      !memcmp(dcd->dc_cap_due[0].tag, dc_earlier_tag_cc, 16) &&
+	      dcd->n_dc_owed == 2,
+	      "a record with capacity of Tag bb, adds of Tag cc then of Tag bb due "
+	      "one: the add of Tag cc is due its own still, %d due a record with "
+	      "capacity, the Tag left ends %02x, owed %d", dcd->n_dc_cap_due,
+	      dcd->dc_cap_due[0].tag[15], dcd->n_dc_owed);
+	dc_rec_drain(ctx, ep, &cap_cc, 1, true);
+	CHECK(dcd->n_dc_cap_due == 0 && dcd->n_dc_owed == 2,
+	      "a record with capacity of Tag cc is that of the add of Tag cc due "
+	      "one, and the adds that ended unanswered are owed their own still: "
+	      "%d due a record with capacity, owed %d", dcd->n_dc_cap_due,
+	      dcd->n_dc_owed);
+out:
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record with capacity an add kept as read before it (pre_handles) is
+ * not that add's answer when the device's list of records not cleared is
+ * lost, as after a restart: the add, ending on capacity in the extent
+ * list, is due its own
+ */
+static void dc_owed_before_add(void)
+{
+	const struct dc_ext with_bb[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+	};
+	const struct r6_rec cap = { 0xa1, 0, r6_tag_bb, 1ULL << 28, false };
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_dcd_info *dcd;
+	struct fmd_task *a = NULL;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc219, id);
+	if (dev) {
+		dcd = fmd_memdev_dcd(dev);
+		dc_rec_drain(ctx, ep, &cap, 1, false);
+		a = dc_rec_add(ctx, ep, id, r6_tag_add);
+	}
+	if (a) {
+		CHECK(dcd->n_dc_uncleared == 1 && a->dc->n_pre_handles == 1 &&
+		      a->dc->pre_handles[0] == 0xa1,
+		      "the add of Tag bb keeps the handle of the record with capacity "
+		      "not cleared before it: %d kept, %d uncleared",
+		      a->dc->n_pre_handles, dcd->n_dc_uncleared);
+		dcd->n_dc_uncleared = 0;
+		dc_rec_drain(ctx, ep, &cap, 1, false);
+		CHECK(a->state == FMD_TASK_RUNNING && !a->dc->cap_record &&
+		      a->dc->n_pre_handles == 1,
+		      "the record read again, the device's list of records not "
+		      "cleared lost: state %d, cap_record %d, %d handle(s) kept",
+		      a->state, a->dc->cap_record, a->dc->n_pre_handles);
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host_nt(ep, 3, with_bb, 2);
+		answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(a->state == FMD_TASK_COMPLETED && dcd->n_dc_cap_due == 1,
+		      "the add of Tag bb, the capacity in the extent list, no record "
+		      "of its own read: state %d, %d due a record with capacity (%s)",
+		      a->state, dcd->n_dc_cap_due, a->message);
+	}
+	fmd_ctx_free(ctx);
+}
+
+static void test_dc_owed_records(void)
+{
+	int before = failures;
+
+	dc_owed_match();
+	dc_owed_match_no_tag();
+	dc_owed_once();
+	dc_owed_overflow();
+	dc_owed_mock();
+	dc_owed_read_again();
+	dc_owed_read_again_later();
+	dc_owed_capacity();
+	dc_owed_capacity_again();
+	dc_owed_followed();
+	dc_owed_followed_host();
+	dc_owed_never_sent();
+	dc_owed_own();
+	dc_owed_own_kept();
+	dc_owed_oldest();
+	dc_owed_oldest_of_tag();
+	dc_owed_cross_tag();
+	dc_owed_other_tag();
+	dc_owed_record_before(false);
+	dc_owed_record_before(true);
+	dc_owed_release();
+	dc_owed_ambiguous_quiet();
+	dc_owed_ambiguous_refused();
+	dc_owed_held_deleted();
+	dc_owed_held_answered();
+	dc_owed_held_unread();
+	dc_cap_due_pending_read();
+	dc_owed_due_tag();
+	dc_owed_due_host();
+	dc_cap_due_two();
+	dc_owed_before_add();
+	report("the adds owed an Add Capacity Response record", before);
+}
+
+/*
+ * The handle of a record read and not cleared before an add is kept with
+ * the add (pre_handles) until that record is read again and cleared, on
+ * that device: no longer, and no less
+ */
+static void dc_handles_cleared(void)
+{
+	const struct r6_rec two[2] = {
+		{ 0x91, 0, NULL, 0, false },
+		{ 0x92, 0, NULL, 0, false },
+	};
+	const struct r6_rec one = { 0x91, 0, NULL, 0, false };
+	char id[FMD_MAX_ID_LEN], id2[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep, *ep2;
+	struct fmd_component *dev, *dev2;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+
+	/* the clear fails again after the add: the handle is kept */
+	dev = dc_rec_dev(&ctx, &ep, 0xc211, id);
+	if (dev) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, false);
+		a = dc_rec_add(ctx, ep, id, r6_zero_add);
+		if (a) {
+			CHECK(a->dc->n_pre_handles == 1 && a->dc->pre_handles[0] == 0x91,
+			      "the add keeps the handle of the record not cleared "
+			      "before it: %d kept", a->dc->n_pre_handles);
+			dc_rec_zero(ctx, ep, 0x91, NULL, false);
+			CHECK(a->dc->n_pre_handles == 1 && a->dc->pre_handles[0] == 0x91 &&
+			      a->state == FMD_TASK_RUNNING && !a->dc->none_record &&
+			      !a->dc->ambiguous_record,
+			      "the record read again, its clear failing again: %d "
+			      "handle(s) kept, state %d, none_record %d, ambiguous %d",
+			      a->dc->n_pre_handles, a->state, a->dc->none_record,
+			      a->dc->ambiguous_record);
+			dc_rec_zero(ctx, ep, 0x91, NULL, true);
+			CHECK(a->dc->n_pre_handles == 0 && a->state == FMD_TASK_RUNNING &&
+			      !a->dc->none_record && !a->dc->ambiguous_record,
+			      "the record read a third time, and cleared: %d handle(s) "
+			      "kept, state %d, none_record %d, ambiguous %d",
+			      a->dc->n_pre_handles, a->state, a->dc->none_record,
+			      a->dc->ambiguous_record);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/* two records not cleared before the add, one of them cleared after it */
+	dev = dc_rec_dev(&ctx, &ep, 0xc212, id);
+	if (dev) {
+		dc_rec_drain(ctx, ep, two, 2, false);
+		a = dc_rec_add(ctx, ep, id, r6_zero_add);
+		if (a) {
+			CHECK(a->dc->n_pre_handles == 2, "two records not cleared before "
+			      "the add: %d kept", a->dc->n_pre_handles);
+			dc_rec_drain(ctx, ep, &one, 1, true);
+			CHECK(a->dc->n_pre_handles == 1 && a->dc->pre_handles[0] == 0x92,
+			      "one of two records cleared: %d handle(s) kept, the first "
+			      "%02xh", a->dc->n_pre_handles, a->dc->pre_handles[0]);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/* two records not cleared before the add, both cleared after it */
+	dev = dc_rec_dev(&ctx, &ep, 0xc24f, id);
+	if (dev) {
+		dc_rec_drain(ctx, ep, two, 2, false);
+		a = dc_rec_add(ctx, ep, id, dc_earlier_cc_add);
+		if (a) {
+			CHECK(a->dc->n_pre_handles == 2, "two records not cleared before "
+			      "an add of Tag cc: %d kept", a->dc->n_pre_handles);
+			dc_rec_drain(ctx, ep, two, 2, true);
+			CHECK(a->dc->n_pre_handles == 0, "the two records of one page "
+			      "cleared: %d handle(s) kept", a->dc->n_pre_handles);
+		}
+	}
+	fmd_ctx_free(ctx);
+
+	/* two devices, each with a record of handle 91h not cleared before its add */
+	dev = dc_rec_dev(&ctx, &ep, 0xc213, id);
+	ep2 = new_device(ctx);
+	device_id(id2, sizeof(id2), 0xc214);
+	dev2 = dev ? hw_dcd(ctx, ep2, 0xc214, 0x08) : NULL;
+	CHECK(!dev || (dev2 && fmd_topology_find(&ctx->topology, id) == dev),
+	      "two DCDs in one context");
+	if (dev && dev2) {
+		cxlmi_mock_clear_responses(ep);
+		cxlmi_mock_clear_responses(ep2);
+		r6_answer_records(ep, &one, 1);
+		answer_rc(ep, 0x0101, CXLMI_RET_INTERNAL);
+		answer_dc_refresh(ep, 0x08);
+		r6_answer_records(ep2, &one, 1);
+		answer_rc(ep2, 0x0101, CXLMI_RET_INTERNAL);
+		answer_dc_refresh(ep2, 0x08);
+		fmd_dcd_poll_events(ctx);
+		a = dc_rec_add(ctx, ep, id, r6_zero_add);
+		b = a ? dc_rec_add(ctx, ep2, id2, r6_zero_add) : NULL;
+		CHECK(a && b && a->dc->n_pre_handles == 1 && b->dc->n_pre_handles == 1 &&
+		      strcmp(a->dc->dev_id, b->dc->dev_id),
+		      "an add on each device keeps its device's handle: %d and %d",
+		      a ? a->dc->n_pre_handles : -1, b ? b->dc->n_pre_handles : -1);
+		if (a && b) {
+			/* the first device's record is read again and cleared */
+			cxlmi_mock_clear_responses(ep);
+			cxlmi_mock_clear_responses(ep2);
+			r6_answer_records(ep, &one, 1);
+			answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+			answer_no_events(ep, false);
+			answer_dc_refresh(ep, 0x08);
+			answer_no_events(ep2, false);
+			fmd_dcd_poll_events(ctx);
+			CHECK(a->dc->n_pre_handles == 0 && b->dc->n_pre_handles == 1 &&
+			      b->dc->pre_handles[0] == 0x91,
+			      "a record cleared on one device: its add keeps %d "
+			      "handle(s), the add on the other %d", a->dc->n_pre_handles,
+			      b->dc->n_pre_handles);
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * Only the record of a handle kept as not cleared is one read again: a
+ * record of another handle on its page is new, and the add's answer
+ */
+static void dc_handles_other(void)
+{
+	const struct r6_rec two[2] = {
+		{ 0x91, 0, NULL, 0, false },
+		{ 0x92, 0, NULL, 0, false },
+	};
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_ctx *ctx;
+	struct fmd_task *a;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc250, id);
+	if (dev) {
+		dc_rec_zero(ctx, ep, 0x91, NULL, false);
+		a = dc_rec_add(ctx, ep, id, r6_tag_add);
+		if (a) {
+			dc_rec_drain(ctx, ep, two, 2, true);
+			CHECK(a->state == FMD_TASK_EXCEPTION && a->dc->none_record &&
+			      !a->dc->ambiguous_record,
+			      "the record read before the add read again with a new "
+			      "one of no Tag, the one add followed: state %d, "
+			      "none_record %d, ambiguous %d", a->state,
+			      a->dc->none_record, a->dc->ambiguous_record);
+		}
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * The same over a restart: the journal's record of the add has the handles
+ * as they are, so one dropped is not kept again by the add made from it.
+ * @how: 0 one record not cleared before the add, read again and cleared;
+ * 1 two of them, one read again and cleared; 2 one, not read again.
+ */
+static void dc_handles_journal(uint64_t serial, int how)
+{
+	const struct r6_rec two[2] = {
+		{ 0x91, 0, NULL, 0, false },
+		{ 0x92, 0, NULL, 0, false },
+	};
+	int before_add = how == 1 ? 2 : 1, after = how == 0 ? 0 : 1;
+	char dir[64], id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+	struct fmd_task *t;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x08);
+	if (!dev)
+		goto out;
+	dc_rec_drain(ctx, ep, two, before_add, false);
+	t = dc_rec_add(ctx, ep, id, r6_zero_add);
+	if (!t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	CHECK(t->dc->n_pre_handles == before_add && fmd_journal_open_ops(ctx) == 1,
+	      "how %d: the add keeps the records not cleared before it: %d kept",
+	      how, t->dc->n_pre_handles);
+	if (how != 2)
+		dc_rec_drain(ctx, ep, two, 1, true);
+	CHECK(t->dc->n_pre_handles == after && t->state == FMD_TASK_RUNNING,
+	      "how %d: before the restart: %d handle(s) kept, state %d", how,
+	      t->dc->n_pre_handles, t->state);
+
+	/* the restart */
+	fmd_ctx_free(ctx);
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, serial, 0x08);
+	if (!dev)
+		goto out;
+	fmd_journal_recover(ctx);
+	t = fmd_task_find(ctx, tid);
+	CHECK(t && t->state == FMD_TASK_RUNNING && t->dc->n_pre_handles == after &&
+	      (!after || t->dc->pre_handles[0] == (how == 1 ? 0x92 : 0x91)),
+	      "how %d: the add made again after a restart keeps %d handle(s), the "
+	      "first %02xh, not %d", how, t ? t->dc->n_pre_handles : -1,
+	      t && t->dc->n_pre_handles ? t->dc->pre_handles[0] : 0, after);
+out:
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
+static void test_dc_record_handles(void)
+{
+	int before = failures;
+
+	dc_handles_cleared();
+	dc_handles_other();
+	dc_handles_journal(0xc221, 0);
+	dc_handles_journal(0xc222, 1);
+	dc_handles_journal(0xc223, 2);
+	report("the handles of the records read before an add", before);
+}
+
+/*
+ * A read of hw_dcd()'s host whose tag list has the three rows @r, in two
+ * pages: two rows are what one 5608h response has room for here
+ */
+static void dc_marks_host3(struct cxlmi_endpoint *ep, const struct dc_ext *seed,
+			   const struct dc_tag_row *r)
+{
+	answer_dcd_regions(ep);
+	answer_dc_extents(ep, 2, 0, 1, seed, 1);
+	answer_dc_tags(ep, 102, 3, 0x03, r, 2);
+	answer_dc_tags(ep, 102, 3, 0x03, r + 2, 1);
+}
+
+/*
+ * A record taken as an add's answer, or as one it may own, is that no
+ * more once a tag list read after it has the add's host pending still:
+ * "no host response yet" (Table 7-78). hw_dcd(.., 00h), both bitmaps valid.
+ */
+static void dc_marks_pending(void)
+{
+	const struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_ext with_bb[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+	};
+	const struct dc_tag_row pend[3] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ r6_tag_bb, false, { 0 }, 0, { 0 }, 1 },
+		{ dc_earlier_tag_cc, false, { 0 }, 0, { 0 }, 1 },
+	};
+	const struct dc_tag_row took[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ r6_tag_bb, false, { 0 }, 1, { 0 }, 0 },
+	};
+
+	for (int leg = 0; leg < 2; leg++) {
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0xc231 + leg, 0x00);
+		struct fmd_task *a = NULL, *b = NULL;
+		char id[FMD_MAX_ID_LEN];
+		const char *msg = NULL;
+		json_t *task = NULL;
+		int rc;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0xc231 + leg);
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host(ep, 2, &seed, 1, pend, 1);
+		rc = fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(!rc, "leg %d: the tag list before the adds: %d", leg, rc);
+
+		/* an add of Tag bb, its host seen pending */
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, pend, 2);
+		rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add,
+					       strlen(r6_tag_add), &msg, &task);
+		json_decref(task);
+		task = NULL;
+		a = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+		CHECK(a && a->dc->pend_seen, "leg %d: the add of Tag bb, pending: %d (%s)",
+		      leg, rc, msg ? msg : "");
+		if (!a) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		if (leg) {
+			/* and one of Tag cc */
+			cxlmi_mock_clear_responses(ep);
+			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+			dc_marks_host3(ep, &seed, pend);
+			rc = fmd_redfish_action_dc_add(ctx, id, id, "0", dc_earlier_cc_add,
+						       strlen(dc_earlier_cc_add), &msg, &task);
+			json_decref(task);
+			b = rc == FMD_OP_STARTED && ctx->tasks != a ? ctx->tasks : NULL;
+			CHECK(b && b->dc->pend_seen, "leg 1: the add of Tag cc, pending: "
+			      "%d (%s)", rc, msg ? msg : "");
+			if (!b) {
+				fmd_ctx_free(ctx);
+				continue;
+			}
+		}
+
+		/*
+		 * A zero-length record, of Tag bb (the add's answer) or of no
+		 * Tag with two adds followed (either's), and the tag list
+		 * read in that pass has the host pending for each add still
+		 */
+		cxlmi_mock_clear_responses(ep);
+		r6_answer_record(ep, 0x92, leg ? NULL : r6_tag_bb);
+		answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+		answer_no_events(ep, false);
+		if (leg)
+			dc_marks_host3(ep, &seed, pend);
+		else
+			answer_dcd_host(ep, 2, &seed, 1, pend, 2);
+		fmd_dcd_poll_events(ctx);
+		CHECK(a->state == FMD_TASK_RUNNING && !a->dc->none_record &&
+		      !a->dc->ambiguous_record && !fmd_task_cancellable(a),
+		      "leg %d: the add of Tag bb, pending after a zero-length record: "
+		      "state %d, none_record %d, ambiguous %d, cancellable %d (%s)", leg,
+		      a->state, a->dc->none_record, a->dc->ambiguous_record,
+		      fmd_task_cancellable(a), a->message);
+		if (b)
+			CHECK(b->state == FMD_TASK_RUNNING && !b->dc->none_record &&
+			      !b->dc->ambiguous_record && !fmd_task_cancellable(b),
+			      "leg 1: the add of Tag cc, pending after a zero-length "
+			      "record: state %d, none_record %d, ambiguous %d, "
+			      "cancellable %d (%s)", b->state, b->dc->none_record,
+			      b->dc->ambiguous_record, fmd_task_cancellable(b),
+			      b->message);
+		if (leg) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+
+		/* the host accepts: in the Reference Bitmap, the extent list lagging */
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host(ep, 2, &seed, 1, took, 2);
+		answer_dc_extents(ep, 2, 0, 1, &seed, 1);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(a->state == FMD_TASK_RUNNING && a->dc->ref_held,
+		      "the add its host accepted after the record, the list lagging: "
+		      "state %d, ref_held %d (%s)", a->state, a->dc->ref_held, a->message);
+		/* and its capacity is listed */
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host(ep, 3, with_bb, 2, took, 2);
+		answer_dc_extents(ep, 3, 0, 2, with_bb, 2);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(a->state == FMD_TASK_COMPLETED,
+		      "the add its host accepted after the record, its capacity "
+		      "listed: state %d (%s)", a->state, a->message);
+		fmd_ctx_free(ctx);
+	}
+}
+
+/* a record with a Tag is the answer of the add of that Tag, and of no other */
+static void dc_marks_tag(void)
+{
+	char id[FMD_MAX_ID_LEN];
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev;
+	struct fmd_task *a, *b;
+	struct fmd_ctx *ctx;
+
+	dev = dc_rec_dev(&ctx, &ep, 0xc233, id);
+	a = dev ? dc_rec_add(ctx, ep, id, r6_tag_add) : NULL;
+	b = a ? dc_rec_add(ctx, ep, id, dc_earlier_cc_add) : NULL;
+	if (a && b) {
+		dc_rec_zero(ctx, ep, 0xa1, r6_tag_bb, true);
+		CHECK(a->state == FMD_TASK_EXCEPTION && a->dc->none_record,
+		      "the add of Tag bb after a zero-length record of Tag bb: state "
+		      "%d, none_record %d (%s)", a->state, a->dc->none_record, a->message);
+		CHECK(b->state == FMD_TASK_RUNNING && !b->dc->none_record &&
+		      !b->dc->ambiguous_record,
+		      "the add of Tag cc after a zero-length record of Tag bb: state "
+		      "%d, none_record %d, ambiguous %d (%s)", b->state,
+		      b->dc->none_record, b->dc->ambiguous_record, b->message);
+	}
+	fmd_ctx_free(ctx);
+}
+
+/*
+ * A record that could be no other add's (own_record) is not the add's once
+ * a tag list read after it has the add's host pending: the add, DELETEd,
+ * is owed a record. hw_dcd(.., 00h), both bitmaps valid.
+ */
+static void dc_marks_own(void)
+{
+	const struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_tag_row rows[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ r6_tag_bb, false, { 0 }, 0, { 0 }, 1 },
+	};
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN];
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_device(ctx);
+	struct fmd_component *dev = hw_dcd(ctx, ep, 0xc234, 0x00);
+	const char *msg = NULL;
+	json_t *task = NULL;
+	struct fmd_task *a;
+	int rc;
+
+	if (!dev)
+		goto out;
+	device_id(id, sizeof(id), 0xc234);
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, rows, 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "the tag list before the add: %d", rc);
+
+	/* an add of Tag bb, its response lost, alone on its host */
+	cxlmi_mock_clear_responses(ep);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add, strlen(r6_tag_add),
+				       &msg, &task);
+	json_decref(task);
+	a = rc == FMD_OP_STARTED ? ctx->tasks : NULL;
+	CHECK(a && a->dc->unknown_send && fmd_memdev_dcd(dev)->n_dc_owed == 0,
+	      "the add of Tag bb, its response lost: %d (%s)", rc, msg ? msg : "");
+	if (!a)
+		goto out;
+	/* a zero-length record of no Tag; the tag list has no row of Tag bb */
+	cxlmi_mock_clear_responses(ep);
+	r6_answer_record(ep, 0x92, NULL);
+	answer_rc(ep, 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(ep, false);
+	answer_dcd_host(ep, 2, &seed, 1, rows, 1);
+	fmd_dcd_poll_events(ctx);
+	CHECK(a->state == FMD_TASK_RUNNING && a->dc->own_record &&
+	      a->dc->ambiguous_record && !a->dc->pend_seen,
+	      "the one add of its host, its response lost, after a zero-length "
+	      "record: state %d, own_record %d, ambiguous %d, pend_seen %d (%s)",
+	      a->state, a->dc->own_record, a->dc->ambiguous_record, a->dc->pend_seen,
+	      a->message);
+	/* then the tag list has the host pending for Tag bb */
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, &seed, 1, rows, 2);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(a->state == FMD_TASK_RUNNING && a->dc->pend_seen && !a->dc->own_record &&
+	      !a->dc->ambiguous_record,
+	      "that add, its host pending in a tag list read after the record: "
+	      "state %d, pend_seen %d, own_record %d, ambiguous %d (%s)", a->state,
+	      a->dc->pend_seen, a->dc->own_record, a->dc->ambiguous_record, a->message);
+	if (a->state != FMD_TASK_RUNNING)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", a->id);
+	rc = fmd_redfish_task_monitor_delete(ctx, tid);
+	CHECK(rc == 204 && fmd_memdev_dcd(dev)->n_dc_owed == 1,
+	      "its DELETE, the record not its own: %d, owed %d", rc,
+	      fmd_memdev_dcd(dev)->n_dc_owed);
+out:
+	fmd_ctx_free(ctx);
+}
+
+static void test_dc_record_marks(void)
+{
+	int before = failures;
+
+	dc_marks_pending();
+	dc_marks_own();
+	dc_marks_tag();
+	report("what a zero-length record marks an add with", before);
 }
 
 /*
@@ -44684,6 +48139,13 @@ int main(int argc, char **argv)
 	test_task_ids_per_boot();
 	test_r6_dc_lost_reply();
 	test_r6_add_response_attribution();
+	test_dc_add_response_bookkeeping();
+	test_dc_earlier_add_record();
+	test_dc_owed_answered();
+	test_dc_owed_ref_held();
+	test_dc_owed_records();
+	test_dc_record_handles();
+	test_dc_record_marks();
 	test_d8_dc_device_ceiling();
 	test_journal_restart();
 	test_journal_file();

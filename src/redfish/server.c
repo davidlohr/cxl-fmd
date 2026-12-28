@@ -2529,8 +2529,8 @@ static enum MHD_Result handle_request_delete(struct fmd_ctx *ctx,
 				  RF_MSG(FMD_RF_INTERNAL_ERROR));
 
 	/*
-	 * DELETE of a task monitor: cancels a task whose command had no
-	 * response that could be read (fmd_redfish_task_monitor_delete())
+	 * DELETE of a task monitor: cancels a task fmd_task_cancellable()
+	 * takes (fmd_redfish_task_monitor_delete())
 	 */
 	if (match_route("/redfish/v1/TaskService/TaskMonitors/{task}", norm_url,
 			params, ROUTE_PARAMS)) {
@@ -2542,7 +2542,7 @@ static enum MHD_Result handle_request_delete(struct fmd_ctx *ctx,
 		if (rc == 404)
 			return send_not_found(conn, url, "Task not found");
 		return send_error_allow(conn, MHD_HTTP_METHOD_NOT_ALLOWED,
-					"Only the task of a Dynamic Capacity request whose response could not be read can be cancelled",
+					"This task cannot be cancelled: the Allow header of its task monitor has DELETE when it can",
 					"GET");
 	}
 

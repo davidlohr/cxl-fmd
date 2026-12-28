@@ -1939,6 +1939,8 @@ struct fmd_dc_mock_offer {
 
 /* DC event record handles kept read and not cleared: a page of them */
 #define FMD_DC_UNCLEARED_MAX 20
+/* adds that ended unanswered whose record may still come, a device */
+#define FMD_DC_OWED_MAX 8
 
 /*
  * Device-wide Dynamic Capacity capabilities
@@ -1979,6 +1981,28 @@ struct fmd_dcd_info {
 	 */
 	uint16_t dc_uncleared[FMD_DC_UNCLEARED_MAX];
 	int n_dc_uncleared;
+	/*
+	 * Hardware: the adds that ended, or were deleted, with no answer of
+	 * their host seen (fmd_dc_add_unanswered()). A zero-length Add
+	 * Capacity Response record read later may be one of theirs
+	 * (dc_owed_take()), and is then not taken as the answer of an add
+	 * that is followed, whichever of the two was sent first.
+	 * Kept in memory only.
+	 */
+	struct fmd_dc_owed {
+		int host_id;
+		uint8_t tag[FMD_DC_TAG_LEN];
+	} dc_owed[FMD_DC_OWED_MAX];
+	int n_dc_owed;
+	/*
+	 * Hardware: the adds that ended on capacity in the extent list, or
+	 * were deleted while held on the tag's Reference Bitmap, with no
+	 * record with capacity of their host and Tag read while they ran.
+	 * That record, read later, is theirs, and not the answer of an add
+	 * in dc_owed. Kept in memory only.
+	 */
+	struct fmd_dc_owed dc_cap_due[FMD_DC_OWED_MAX];
+	int n_dc_cap_due;
 
 	/* Mock only: FM-referenced capacity no host holds */
 	struct fmd_dc_mock_hold *mock_orphans;
@@ -3016,16 +3040,31 @@ struct fmd_dc_task {
 	 */
 	bool base_ref;
 	/*
-	 * An add held at the last read because the tag list has its host as
-	 * one that accepted and the extent list has none of it: a DELETE of
-	 * its monitor ends it too.
+	 * An add held at the last read of both of its host's lists because
+	 * the tag list has its host as one that accepted and the extent list
+	 * has none of it: a DELETE of its monitor ends it too. A read of its
+	 * host that failed, after which the host's tasks are not judged
+	 * (dc_tasks_judge() in src/dcd.c), or whose tag list could not be
+	 * read (dc_judge_add()), leaves it as it was.
 	 */
 	bool ref_held;
-	/* an add's: the DC event records read and not cleared before it */
+	/*
+	 * an add's: the DC event records read and not cleared before it,
+	 * and not cleared since
+	 */
 	uint16_t pre_handles[FMD_DC_UNCLEARED_MAX];
 	int n_pre_handles;
-	bool ambiguous_record;			/* a zero-length, zero-Tag record
-						   it or another add may own */
+	bool ambiguous_record;			/* a zero-length record it or
+						   another add may own: a DELETE
+						   of its monitor ends it too */
+	bool own_record;			/* such a record, of no Tag, was
+						   read while it was the one add of
+						   its host and none was owed: its
+						   answer, if the device had it, has
+						   been read */
+	bool cap_record;			/* a record with capacity of its
+						   host and Tag was read while it
+						   ran */
 	struct fmd_dc_range *done;		/* added, or released, as last observed */
 	int n_done;
 };
@@ -3314,8 +3353,10 @@ void fmd_dc_task_end(struct fmd_ctx *ctx, struct fmd_task *task, bool ok,
 struct fmd_task *fmd_task_find(struct fmd_ctx *ctx, const char *id);
 /*
  * Whether a DELETE of @task's monitor ends it: a DC task, Running, whose
- * command had no response that could be read (dc->unknown_send), or a
- * task made again from the journal that has not ended (task->recovered)
+ * command had no response that could be read (dc->unknown_send), an add
+ * held on the tag's Reference Bitmap (dc->ref_held) or left ambiguous by
+ * an Add Capacity Response record (dc->ambiguous_record), or a task made
+ * again from the journal that has not ended (task->recovered)
  */
 bool fmd_task_cancellable(const struct fmd_task *task);
 /* unlist @task and free it; fabric_lock held exclusively, and dcd_lock */
@@ -5696,6 +5737,19 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
  */
 void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
 			   struct fmd_task *task);
+/*
+ * The add @task is ending, or is deleted while Running. If no answer of
+ * its host was seen (no record that was or could only be its own, its
+ * host not in the tag's Reference Bitmap; an add that ends on capacity
+ * does not come here), its device, if it had
+ * the add, may log an Add Capacity Response for it later: it is kept as
+ * owed one. One held on the tag's Reference Bitmap (dc->ref_held), with no
+ * record with capacity of its host and Tag read while it ran, is kept as
+ * due that record (dc_cap_due) instead. ctx->dcd_lock held.
+ */
+void fmd_dc_add_unanswered(struct fmd_ctx *ctx, const struct fmd_task *task);
+/* the records of @task's pre_handles, as they are now, in its journal record */
+void fmd_journal_dc_pre_handles(struct fmd_ctx *ctx, const struct fmd_task *task);
 /* from fmd_tasks_poll(): DC tasks whose device is gone, and the mock's hosts */
 void fmd_dc_tasks_poll(struct fmd_ctx *ctx);
 /* Mock: one turn of the event loop for the hosts of @dev (dcd_lock held) */

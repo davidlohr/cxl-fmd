@@ -894,7 +894,9 @@ static int pid_task_monitor(const struct fmd_task *task, json_t **response)
  * may perform a DELETE request on the task monitor URI. The service
  * determines when to delete the associated Task resource" (DSP0266 1.25.0
  * Section 12.2). Only a DC task whose command had no response that could
- * be read takes it (cxl-fmd's choice): nothing is sent to the device, which
+ * be read, an add held on the Reference Bitmap or left ambiguous by a
+ * record, or a task taken up again from the journal, takes it (cxl-fmd's
+ * choice, fmd_task_cancellable()): nothing is sent to the device, which
  * has no command to cancel an add or a release; the task stops following
  * the host and is deleted at once, so its hold on the host and Tag ends,
  * and "When the task finally completes cancellation, operations on the

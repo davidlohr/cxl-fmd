@@ -65,7 +65,9 @@
  *    (fmd_journal_dc_pend_seen()).
  *    The record of an add is also written again when a read drops from
  *    its baseline what the host no longer has, or has its LD out of the
- *    Tag's Reference Bitmap (fmd_journal_dc_baseline()).
+ *    Tag's Reference Bitmap (fmd_journal_dc_baseline()), and when the
+ *    handle of an event record kept with it is dropped
+ *    (fmd_journal_dc_pre_handles()).
  *  - a Claim Ownership: the switch is asked who its primary FM is
  *    (Identify PBR Component, 0700h), and the record ends on the answer:
  *    this FM ("done"), another ("lost"), or none ("failed"). It holds
@@ -860,6 +862,33 @@ void fmd_journal_dc_pend_seen(struct fmd_ctx *ctx, const char *id)
 	    (j->broken || write_line(j, j->fd, &j->size, rec, false)))
 		fmd_warn(ctx, "journal: that the host of %s was seen pending could "
 			 "not be written: the next start does not know it", id);
+	pthread_mutex_unlock(&j->lock);
+}
+
+void fmd_journal_dc_pre_handles(struct fmd_ctx *ctx, const struct fmd_task *task)
+{
+	struct fmd_journal *j = ctx->journal;
+	json_t *rec, *base, *h = NULL;
+	bool failed = false;
+
+	if (!j)
+		return;
+	pthread_mutex_lock(&j->lock);
+	rec = json_object_get(j->live, task->id);
+	base = json_object_get(rec, "baseline");
+	if (base && task->dc->n_pre_handles) {
+		h = json_array();
+		for (int i = 0; h && i < task->dc->n_pre_handles; i++)
+			failed |= json_array_append_new(h,
+					json_integer(task->dc->pre_handles[i])) != 0;
+		failed |= !h || json_object_set_new(base, "handles", h);
+	} else if (base) {
+		json_object_del(base, "handles");
+	}
+	if (base && (failed || j->broken || write_line(j, j->fd, &j->size, rec, false)))
+		fmd_warn(ctx, "journal: the event records read before %s could not "
+			 "be written: the next start may pass over a record that "
+			 "answers it", task->id);
 	pthread_mutex_unlock(&j->lock);
 }
 

@@ -671,6 +671,9 @@ interval or more after the command, the restart, or the last read that
 counted (10 seconds with the timer off), so that the task ends between
 3 and 4 intervals after the command when nothing of it is seen and the
 timer alone reads the host.
+An add held because the tag's Reference Bitmap has its host while the
+host's extent list has none of the add, or left ambiguous by a zero-length
+Add Capacity Response record, also ends on a DELETE of its task monitor.
 .SH BINDING IN THE BACKGROUND
 A switch carries out a bind or an unbind as a background command.
 When it has started one and not finished it,

@@ -1671,6 +1671,8 @@ static bool dc_task_host_open(struct fmd_ctx *ctx, struct fmd_component *dev,
 			      int host_id);
 static void dc_tasks_add_response(struct fmd_ctx *ctx, struct fmd_component *dev,
 				  int host_id, uint16_t handle, const uint8_t *d);
+static void dc_tasks_handles_cleared(struct fmd_ctx *ctx, struct fmd_component *dev,
+				     const struct cxlmi_event_record *r, int n);
 
 /* Host IDs a device exposes: SLD 0, MLD and MHD each LD */
 static int dc_hosts(struct fmd_component *dev, int *hosts, int max)
@@ -2686,6 +2688,9 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 		rc = cxlmi_cmd_clear_event_records(ep, ti, clr);
 		dc_uncleared_note(fmd_memdev_dcd(dev), rsp->records,
 				  rsp->record_count, rc != 0);
+		if (!rc)
+			dc_tasks_handles_cleared(ctx, dev, rsp->records,
+						 rsp->record_count);
 		if (rc) {
 			err = rc;
 			rc = 0;
@@ -3602,11 +3607,125 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
 	dc->n_done = n;
 }
 
-/* an add a zero-length, zero-Tag Add Capacity Response may answer */
+/* an add a zero-length Add Capacity Response may answer, or another of its host */
 #define DC_AMBIGUOUS_MSG "An ambiguous Add Capacity Response, with no " \
-	"capacity and no Tag, was read: it may answer this add or another; " \
+	"capacity, was read: it may answer this add or another of this host; " \
 	"waiting for the host's extent list or the tag's Pending Reference " \
-	"Bitmap to decide"
+	"Bitmap to decide; a DELETE of the task monitor ends the task"
+
+/* @host_id and @tag at the end of @list of @n, the oldest making room */
+static void dc_owed_push(struct fmd_dc_owed *list, int *n, int host_id,
+			 const uint8_t *tag)
+{
+	if (*n == FMD_DC_OWED_MAX) {
+		memmove(list, list + 1, (FMD_DC_OWED_MAX - 1) * sizeof(list[0]));
+		(*n)--;
+	}
+	list[*n].host_id = host_id;
+	memcpy(list[*n].tag, tag, FMD_DC_TAG_LEN);
+	(*n)++;
+}
+
+/*
+ * The add of @dc ended on capacity in its host's extent list, or held on
+ * the tag's Reference Bitmap (dc->ref_held). Its host accepted, and the
+ * device may log that as a record with capacity; if none of its host and
+ * Tag was read while it ran, the next one is its own.
+ */
+static void dc_add_cap_due(struct fmd_component *dev, const struct fmd_dc_task *dc)
+{
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+
+	if (dcd && dev_is_hw(dev) && !dc->cap_record)
+		dc_owed_push(dcd->dc_cap_due, &dcd->n_dc_cap_due, dc->host_id,
+			     dc->tag);
+}
+
+void fmd_dc_add_unanswered(struct fmd_ctx *ctx, const struct fmd_task *task)
+{
+	struct fmd_component *dev = fmd_topology_find(&ctx->topology, task->dc->dev_id);
+	struct fmd_dcd_info *dcd = dev ? fmd_memdev_dcd(dev) : NULL;
+
+	if (!dcd || !dev_is_hw(dev))
+		return;
+	/*
+	 * The tag list says its host accepted: it is owed no zero-length
+	 * record, and is due the one with capacity if none was read
+	 */
+	if (task->dc->ref_held) {
+		dc_add_cap_due(dev, task->dc);
+		return;
+	}
+	/*
+	 * Not one whose answer was read: a record taken as its own, or one
+	 * that could be no other add's (dc->own_record)
+	 */
+	if (task->dc->none_record || task->dc->own_record)
+		return;
+	dc_owed_push(dcd->dc_owed, &dcd->n_dc_owed, task->dc->host_id,
+		     task->dc->tag);
+}
+
+/* A record with capacity of @host_id and @tag: whether one was due an ended add */
+static bool dc_cap_due_take(struct fmd_dcd_info *dcd, int host_id, const uint8_t *tag)
+{
+	for (int i = 0; i < dcd->n_dc_cap_due; i++) {
+		if (dcd->dc_cap_due[i].host_id != host_id ||
+		    memcmp(dcd->dc_cap_due[i].tag, tag, FMD_DC_TAG_LEN))
+			continue;
+		memmove(dcd->dc_cap_due + i, dcd->dc_cap_due + i + 1,
+			(dcd->n_dc_cap_due - i - 1) * sizeof(dcd->dc_cap_due[0]));
+		dcd->n_dc_cap_due--;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * An Add Capacity Response of @host_id with @tag was read: whether an add
+ * that ended unanswered may own it, which is then owed no more. A record
+ * with a Tag is that of an add of that Tag, the oldest first ("The Add
+ * Dynamic Capacity Response acknowledgment must be sent in the same order
+ * as the Add Capacity Event Records", CXL r4.0 Section 8.2.10.9.9.3). One
+ * with none is that of an add of no Tag, the oldest first; when none is
+ * owed a record it may be any add's of the host, the oldest first, unless
+ * @exact. @exact: the record is the answer of an add of that very Tag, all
+ * zeros included, and of no other: it has capacity, and so the Tag of
+ * what the host accepted, or it is zero-length, of no Tag, and an add of
+ * no Tag that is followed may own it (dc_tasks_add_response()).
+ */
+static bool dc_owed_take(struct fmd_dcd_info *dcd, int host_id, const uint8_t *tag,
+			 bool exact)
+{
+	int at = -1;
+
+	for (int i = 0; i < dcd->n_dc_owed; i++) {
+		if (dcd->dc_owed[i].host_id != host_id)
+			continue;
+		if (!memcmp(dcd->dc_owed[i].tag, tag, FMD_DC_TAG_LEN)) {
+			at = i;
+			break;
+		}
+		if (at < 0 && !exact && fmd_dc_tag_is_zero(tag))
+			at = i;
+	}
+	if (at < 0)
+		return false;
+	memmove(dcd->dc_owed + at, dcd->dc_owed + at + 1,
+		(dcd->n_dc_owed - at - 1) * sizeof(dcd->dc_owed[0]));
+	dcd->n_dc_owed--;
+	return true;
+}
+
+/* Whether an add of @host_id that ended unanswered is owed a record */
+static bool dc_owed_host_has(const struct fmd_dcd_info *dcd, int host_id)
+{
+	for (int i = 0; i < dcd->n_dc_owed; i++) {
+		if (dcd->dc_owed[i].host_id == host_id)
+			return true;
+	}
+	return false;
+}
 
 
 /*
@@ -3674,6 +3793,8 @@ static bool dc_quiet_read(struct fmd_ctx *ctx, struct fmd_task *task)
 		 "to the command could be read, and %d reads of the host after it "
 		 "showed nothing of it: the device may not have had it, or the "
 		 "host's answer was not seen", dc->quiet_reads);
+	if (task->kind == FMD_TASK_DC_ADD)
+		fmd_dc_add_unanswered(ctx, task);
 	fmd_dc_task_end(ctx, task, false, FMD_TASK_UNKNOWN, msg);
 	return true;
 }
@@ -3786,7 +3907,6 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	uint64_t bytes;
 	int n, m;
 
-	dc->ref_held = false;
 	dc_base_ref_seen(ctx, dev, task);
 	n = host_ranges(dev, dc->host_id, &cur);
 	if (n < 0)
@@ -3816,9 +3936,26 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 				 "the next --event-poll tick");
 		return;
 	}
+	/*
+	 * Both lists were read: whether the add is held on the tag's
+	 * Reference Bitmap is decided again from here. Not before: a tag
+	 * list that could not be read says nothing of it (a host whose
+	 * extent list could not be read is not judged at all,
+	 * dc_tasks_judge()), and an add held before it is held still, to be
+	 * ended by a DELETE of its monitor and filed as one its host
+	 * accepted (fmd_dc_add_unanswered())
+	 */
+	dc->ref_held = false;
 
 	if (pend == DC_PEND_YES) {
 		dc_add_pend_seen(ctx, task);
+		/*
+		 * "no host response yet" (Table 7-78), in a list read after
+		 * any record: one taken as this add's answer was not
+		 */
+		dc->none_record = false;
+		dc->ambiguous_record = false;
+		dc->own_record = false;
 		snprintf(task->message, sizeof(task->message), "The host has not "
 			 "answered the add: its LD is in the Pending Reference "
 			 "Bitmap of the tag");
@@ -3835,6 +3972,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 		else
 			snprintf(msg, sizeof(msg), "The host accepted the capacity "
 				 "added: %s, in %d extent(s)", got, m);
+		dc_add_cap_due(dev, dc);
 		fmd_dc_task_end(ctx, task, true, FMD_TASK_OBSERVED, msg);
 		return;
 	}
@@ -3869,6 +4007,8 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 			 "an Add Capacity Response record named it with no capacity" :
 			 "its LD left the Pending Reference Bitmap of the tag, and "
 			 "its extent list has none of it");
+		/* refused on the bitmap: its record may not have been read yet */
+		fmd_dc_add_unanswered(ctx, task);
 		fmd_dc_task_end(ctx, task, false, FMD_TASK_DC_REFUSED, msg);
 		return;
 	}
@@ -4077,6 +4217,50 @@ static bool dc_task_host_open(struct fmd_ctx *ctx, struct fmd_component *dev,
 	return false;
 }
 
+static bool dc_handle_uncleared(const struct fmd_dcd_info *dcd, uint16_t handle)
+{
+	for (int i = 0; i < dcd->n_dc_uncleared; i++) {
+		if (dcd->dc_uncleared[i] == handle)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The DC event records @r (@n of them) of @dev were read again and
+ * cleared: an add that kept one's handle as read before it
+ * (dc->pre_handles) keeps it no more. "Event records shall be cleared from
+ * the device for the device to recycle those entries for a future event"
+ * (CXL r4.0 Section 8.2.10.2.2), and the next record under that handle
+ * may be the add's answer.
+ */
+static void dc_tasks_handles_cleared(struct fmd_ctx *ctx, struct fmd_component *dev,
+				     const struct cxlmi_event_record *r, int n)
+{
+	struct fmd_task *task;
+
+	for (task = ctx->tasks; task; task = task->next) {
+		struct fmd_dc_task *dc = task->dc;
+		int k = 0;
+
+		if (task->state != FMD_TASK_RUNNING || !fmd_task_is_dc(task) ||
+		    task->kind != FMD_TASK_DC_ADD || strcmp(dc->dev_id, dev->id))
+			continue;
+		for (int i = 0; i < dc->n_pre_handles; i++) {
+			bool here = false;
+
+			for (int j = 0; j < n && !here; j++)
+				here = dc->pre_handles[i] == r[j].handle;
+			if (!here)
+				dc->pre_handles[k++] = dc->pre_handles[i];
+		}
+		if (k == dc->n_pre_handles)
+			continue;
+		dc->n_pre_handles = k;
+		fmd_journal_dc_pre_handles(ctx, task);
+	}
+}
+
 /* Whether the record of @handle was read, and not cleared, before @dc's add */
 static bool dc_record_before(const struct fmd_dc_task *dc, uint16_t handle)
 {
@@ -4100,43 +4284,99 @@ static bool dc_record_before(const struct fmd_dc_task *dc, uint16_t handle)
  *   answer (the handles fmd_dc_task_prepare() kept);
  * - one with a Tag is the answer to the add of that Tag;
  * - one whose Tag is all zeros, to the add if it alone is followed on that
- *   host and no task there follows a command whose response could not be
- *   read (dc->unknown_send), which may be what the host answered.
+ *   host and no add there follows a command whose response could not be
+ *   read (dc->unknown_send), which may be what the host answered;
+ * - neither, when an add of the host ended with no answer seen and the
+ *   record may be its own (dc_owed_take()). A record of no Tag read while
+ *   an add of no Tag is followed is that add's or that of an add of no
+ *   Tag owed one, which alone it takes: it does not use up the record owed
+ *   an add of a Tag, whose own record, read later, would then end another
+ *   add of that Tag. A device may give no zero-length record a Tag, so
+ *   while any add of that host is owed a record such a record may be
+ *   that add's too, and takes none.
  *   Otherwise the adds it could be are left Running, with a message that
- *   says so, and are judged on the host's lists as before.
- * One with capacity changes nothing: the extent list says what the host has.
+ *   says so, and are judged on the host's lists as before; a DELETE of
+ *   the monitor ends one too (fmd_task_cancellable()).
+ * One with capacity ends no task (the extent list says what the host has);
+ * the last of its event, not one read again, is the answer of an add of
+ * that host and Tag that ended unanswered, when no add of them is followed
+ * and none ended on capacity, or held on the tag's Reference Bitmap,
+ * before its record was read (dc_add_cap_due()).
  */
 static void dc_tasks_add_response(struct fmd_ctx *ctx, struct fmd_component *dev,
 				  int host_id, uint16_t handle, const uint8_t *d)
 {
 	const uint8_t *ext = d + 0x08, *tag = ext + 0x10;
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	struct fmd_task *task;
-	bool unknown = false;
+	bool unknown = false, zero = false, owed;
 	uint64_t len = 0;
 	int adds = 0;
 
 	for (int i = 7; i >= 0; i--)
 		len = len << 8 | ext[8 + i];
-	if (len)
+	if (len) {
+		/*
+		 * The host accepted capacity: if an add of this Tag ended
+		 * unanswered, this is its answer, and it is owed no record
+		 * more. Once for an answer of several records: "0 = This is
+		 * the last (or the only) record associated with this event"
+		 * (Flags Bit[0], More, Table 8-229), and not for one read
+		 * again.
+		 */
+		if ((d[0x05] & 0x01) || dc_handle_uncleared(dcd, handle))
+			return;
+		/*
+		 * Not when an add of that host and Tag is followed, or ended
+		 * on capacity, or held on the tag's Reference Bitmap, with
+		 * no such record read: its host accepted the same capacity,
+		 * so of the two adds one answer was read, and one is still
+		 * owed
+		 */
+		for (task = ctx->tasks; task; task = task->next) {
+			if (dc_task_of(task, dev, host_id) &&
+			    task->kind == FMD_TASK_DC_ADD &&
+			    !dc_record_before(task->dc, handle) &&
+			    !memcmp(tag, task->dc->tag, FMD_DC_TAG_LEN)) {
+				task->dc->cap_record = true;
+				return;
+			}
+		}
+		if (!dc_cap_due_take(dcd, host_id, tag))
+			dc_owed_take(dcd, host_id, tag, true);
 		return;
+	}
 	for (task = ctx->tasks; task; task = task->next) {
-		if (!dc_task_of(task, dev, host_id))
+		if (!dc_task_of(task, dev, host_id) || task->kind != FMD_TASK_DC_ADD)
 			continue;
 		unknown |= task->dc->unknown_send;
-		adds += task->kind == FMD_TASK_DC_ADD &&
-			!dc_record_before(task->dc, handle);
+		adds += !dc_record_before(task->dc, handle);
+		zero |= fmd_dc_tag_is_zero(task->dc->tag);
 	}
+	/*
+	 * One read before and not cleared then is read again: what it was
+	 * taken for then stands, and it is no other add's answer now. While
+	 * an add of no Tag is followed, a record of no Tag takes only an add
+	 * of no Tag that is owed one; with none, it is ambiguous while any
+	 * add of the host is owed a record, which stays owed
+	 */
+	owed = dc_handle_uncleared(dcd, handle) ||
+	       dc_owed_take(dcd, host_id, tag, zero);
+	if (!owed && zero && fmd_dc_tag_is_zero(tag))
+		owed = dc_owed_host_has(dcd, host_id);
 	for (task = ctx->tasks; task; task = task->next) {
 		if (!dc_task_of(task, dev, host_id) || task->kind != FMD_TASK_DC_ADD ||
 		    dc_record_before(task->dc, handle))
 			continue;
-		if (!fmd_dc_tag_is_zero(tag)) {
-			if (!memcmp(tag, task->dc->tag, FMD_DC_TAG_LEN))
-				task->dc->none_record = true;
-		} else if (adds == 1 && !unknown) {
+		if (!fmd_dc_tag_is_zero(tag) &&
+		    memcmp(tag, task->dc->tag, FMD_DC_TAG_LEN))
+			continue;
+		if (!owed && (!fmd_dc_tag_is_zero(tag) || (adds == 1 && !unknown))) {
 			task->dc->none_record = true;
 		} else {
 			task->dc->ambiguous_record = true;
+			/* the one add there, none owed: no other's, if any's */
+			task->dc->own_record |= !owed && adds == 1;
 			snprintf(task->message, sizeof(task->message), "%s",
 				 DC_AMBIGUOUS_MSG);
 		}

@@ -1003,15 +1003,60 @@ only where it can be no other's (cxl-fmd's choices): not when it was read
 before the add was sent and could not be cleared then (its handle is kept
 with the add, and the record, read again, is passed over); by its Tag
 when it has one; and, with no Tag, only when one add is followed on the
-host and no task there follows a command whose response could not be
-read. Otherwise the adds it could answer stay `Running`, their message
+host and no add there follows a command whose response could not be
+read (a release is not what an Add Capacity Response answers). Nor is it
+taken as the answer of an add when another add of that host ended, or
+was deleted, with no answer of its host seen: one that ended "Outcome
+unknown: nothing observed", one a `DELETE` of its monitor ended, or one
+refused on the Pending Reference Bitmap before its record was read. Not
+one whose answer was read: an add held on the tag's Reference Bitmap,
+whose host accepted, or one of which a zero-length record was read that
+could be no other add's: one of its Tag when no add of that Tag was owed
+a record, or one of no Tag when it was the only add of its host and none
+was owed. The
+device may yet log that add's answer, and "The Add Dynamic Capacity
+Response acknowledgment must be sent in the same order as the Add
+Capacity Event Records" (Section 8.2.10.9.9.3), so the next zero-length
+record of that host (of that add's Tag, if the record has one) is taken
+to be its own, once, and not that of an add that is followed. A record
+of no Tag is taken to be that of an owed add of no Tag before any
+other's; while an add of no Tag is followed, a record of no Tag takes
+only an owed add of no Tag, and is ambiguous while any add of that host
+is owed one. A record with capacity and
+that add's Tag, the last of its event (Flags Bit[0], More, clear, Table
+8-229), is its answer too, and it is owed none after it, unless an add of
+that host and Tag is followed, or ended before such a record was read, on
+capacity in the extent list or, held on the tag's Reference Bitmap, by a
+`DELETE` of its monitor: the record is that add's, whose host accepted
+the same capacity, and one answer is still owed. Otherwise the adds it could
+answer stay `Running`, their message
 saying an ambiguous Add Capacity Response was read, and end on the
-host's extent list or the tag's Pending Reference Bitmap as before. The
+host's extent list or the tag's Pending Reference Bitmap as before; a
+`DELETE` of the monitor ends such an add too (`204`, nothing sent), as
+on a device with no Pending Reference Bitmap, or for an add of no Tag,
+nothing else shows a refusal. A record taken as an add's answer is so no more once a
+tag list read after it has the host's LD in the tag's Pending Reference
+Bitmap: "no host response yet" (Table 7-78). A handle kept with an add
+is dropped once its record is read again and cleared: "Event records
+shall be cleared from the device for the device to recycle those entries
+for a future event" (Section 8.2.10.2.2), and the next record under it
+may be the add's answer. The
 log is not read and cleared before each 5604h (that would be one more
 command per add, and race another reader of the log), so a record the
 device logged before the add and cxl-fmd has not read yet is not told
-apart; nor is a late one of an add of the same Tag that has already
-ended. Whether a device sends a zero-length record at all when a host
+apart; nor is a late one of an add that ended before cxl-fmd started, or
+of another FM's (the adds that ended unanswered are kept in memory only,
+the last 8 of a device). An add that ended unanswered and that the
+device never had leaves each later refusal of that host (of its Tag, for
+a record with a Tag) ambiguous where it would have ended the add: the
+add so left ends by the Pending Reference Bitmap where its LD was seen
+there after the add was sent and is there no longer (an add of a Tag, on
+a device that has the bitmap), else by a `DELETE` of its monitor or, for
+one whose response could not be read and whose LD was never seen
+pending, after 3 reads of the host that show nothing of it, and is kept
+as unanswered in its turn. That lasts until a record with capacity and that Tag is read that is no
+followed or ended add's of that host and Tag, 8 later adds of the device ended
+unanswered, or cxl-fmd restarts. Whether a device sends a zero-length record at all when a host
 accepts nothing is cxl-fmd's reading, to be checked on hardware.
 
 **A response that could not be read.** 5604h "shall complete when the
@@ -1086,7 +1131,9 @@ monitor and `Task` are `404`, as "When the task finally completes
 cancellation, operations on the task monitor URI and Task resources shall
 return the HTTP 404 Not Found status code" (DSP0266 1.25.0 Section 12.2).
 So is a `DELETE` of the monitor of an add held on the tag's Reference
-Bitmap (below). A `DELETE` of any other monitor is `405`.
+Bitmap (below), of one left ambiguous by an Add Capacity Response record
+(above), and of a task taken up again after a restart. A `DELETE` of any
+other monitor is `405`.
 
 **How a task ends** (cxl-fmd's rules; the specification gives none). A
 task is judged on a read of its host that completed, 5603h and then
@@ -1132,7 +1179,7 @@ answered cannot be told (cxl-fmd's choice).
 
 | Task | `Running` while | `Completed` when | `Exception` when |
 |------|-----------------|------------------|------------------|
-| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command (in this run of cxl-fmd or, with the journal, one before it) and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
+| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command (in this run of cxl-fmd or, with the journal, one before it) and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no add there follows a command whose response could not be read; not when another add of that host ended with no answer seen and the record may be its own; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
 | Release | any of what it named is still in the host's 5603h; the message says how much has gone | all of it is gone: the extents of a Prescriptive list, or for a Tag-based one `Length` bytes of the Tag, or what `BaselineExtents` has of the Tag when that is less and not none (a `DELETE` is one of these) | never on what the host does: nothing says a host refuses a release |
 | Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host, each an `--event-poll` interval (10 s with `--event-poll 0`) or more after the command, the restart or the last that counted, show nothing of it (`500` "Outcome unknown: nothing observed") |
 
@@ -1156,6 +1203,24 @@ nothing of an add whose response could not be read: it does not count
 towards the 3 that end such a task. The bit read before the add is in
 the task's journal record, so the task is held the same after a
 restart, and a `DELETE` ends it likewise.
+
+The extent list names no add: capacity of the Tag, in the add's region,
+that the host's list gains after an add was sent is taken as that add's
+(cxl-fmd's choice).
+That is wrong on a device whose extent list has what a host accepted
+later than its tag list has the host as one that accepted, or has it in
+parts over several reads, when another add of that host and Tag is
+followed by then. After an add so held was ended by a `DELETE` of its
+monitor, or an add ended `Completed` on a part of what its host
+accepted, the capacity of it that is listed later ends the next add of
+that host and Tag `Completed` once its LD is not pending, though its
+host may have refused it or, with no Pending Reference Bitmap, not
+answered it yet; and that host's Add Capacity Response record with no
+capacity, read after that add ended, with no add owed one, may end
+another add of the host as refused (see "Which add a record answers").
+Nothing the device
+reports tells whose such capacity is, and cxl-fmd keeps no account of
+capacity an ended add may still be listed with.
 
 The add is `Exception` as above when the bitmap says nothing of it: the
 host's LD was in it before the add (as that of a host with capacity of
@@ -1223,8 +1288,9 @@ and whose `message` says what the host accepted or released, a `DELETE`
 gone `500` "Outcome unknown". The statuses are cxl-fmd's choices. Only
 the task of a command whose response could not be read can be cancelled
 (DSP0266: "If a service supports cancellation of a task, the Allow header
-shall contain DELETE for the task monitor"), as above, and one taken up
-again after a restart. Of the tasks that are over the newest 64 are kept.
+shall contain DELETE for the task monitor"), as above, an add held on
+the tag's Reference Bitmap or left ambiguous by an Add Capacity Response
+record, and one taken up again after a restart. Of the tasks that are over the newest 64 are kept.
 
 **Across a restart.** With the operation journal (`--state-dir`, see
 "Operations under way across a restart" in

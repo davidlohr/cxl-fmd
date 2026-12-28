@@ -282,10 +282,12 @@ def test_task_ids_after_restart(cxl_fmd_executable):
 
 @pytest.mark.mock_topology("mock/dcd-device.json")
 def test_monitor_delete_refused(api_client):
-    """Only the task of a Dynamic Capacity request whose response could not
-    be read is cancelled by a DELETE of its monitor (follow-up review item
-    6): the mock's device always answers, so its tasks are not; and a
-    monitor of no task is 404."""
+    """A DELETE of its monitor cancels a Dynamic Capacity task whose
+    response could not be read, an add held on its tag's Reference Bitmap,
+    or one left ambiguous by a zero-length Add Capacity Response record
+    (follow-up review item 6): the mock's device always answers, and its
+    add is neither held nor ambiguous, so its task is not; and a monitor
+    of no task is 404."""
     base = api_client.base_url
     response = requests.post(f"{base}{DCD_LD0}/Actions/CXLLogicalDevice.DynamicCapacityAdd",
                              json={"Policy": "Free", "RegionNumber": 0, "Length": 1024,
