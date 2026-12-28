@@ -9025,6 +9025,7 @@ static void test_dc_tasks_hw(void)
 		char id[FMD_MAX_ID_LEN];
 		json_t *task = NULL, *t, *acc;
 		char tid[FMD_TASK_ID_LEN] = "";
+		unsigned int sent;
 		int rc, monitor;
 
 		if (!dev) {
@@ -9045,19 +9046,36 @@ static void test_dc_tasks_hw(void)
 		/* the next tick: the host is read though it is current */
 		switch (c) {
 		case 0:
-		case 1:
+		case 1:	/*
+			 * pending no more: the extent list is read once more,
+			 * after the tag list that says so
+			 */
 			answer_dcd_host(ep, 3, with_b, 2, took_b, 2);
+			answer_dc_extents(ep, 3, 0, 2, with_b, 2);
 			break;
-		case 2:	/* pending no more, and nothing listed: refused */
+		case 2:	/*
+			 * pending no more, and nothing listed, nor when the
+			 * extent list is read again after that: refused
+			 */
 			answer_dcd_host(ep, 3, &seed, 1, took_b, 1);
+			answer_dc_extents(ep, 3, 0, 1, &seed, 1);
 			break;
 		default:
 			answer_dcd_host(ep, 0, NULL, 0, took_b, 2);
 			break;
 		}
+		sent = commands_sent(ep);
 		rc = fmd_dcd_retry_stale(ctx);
 		CHECK(rc == (c == 3 ? -1 : 1), "%s: the host is not read on the tick: %d",
 		      what[c], rc);
+		/*
+		 * 5601h, 5603h and 5608h, and 5603h again for a host seen
+		 * pending that is so no more; not for one whose read failed
+		 */
+		CHECK(commands_sent(ep) - sent == (c == 3 ? 3 : 4) &&
+		      last_opcode(ep) == (c == 3 ? 0x5608 : 0x5603),
+		      "%s: %u commands on the tick, the last %04xh", what[c],
+		      commands_sent(ep) - sent, last_opcode(ep));
 		t = dc_task_now(ctx, tid, &monitor);
 		acc = dc_task_oem(t, "AcceptedExtents");
 		switch (c) {
@@ -9097,6 +9115,81 @@ static void test_dc_tasks_hw(void)
 			      "the device is gone: %s, monitor %d", dc_task_state(t), monitor);
 			break;
 		}
+		json_decref(t);
+		fmd_ctx_free(ctx);
+	}
+
+	/*
+	 * The extent list (5603h) and the tag list (5608h) are two reads: a
+	 * host that accepts between them is not in the first and not pending
+	 * in the second. That is not a refusal: the extent list is read again
+	 * once the pending bit is seen cleared, and the task is judged on
+	 * that read. A read again that fails says nothing, and the task runs
+	 * on. Nor is an add accepted in part whose host was read while it
+	 * answered, an extent at a time (More, Table 8-350): the first read
+	 * has one of the two extents, the read again both.
+	 */
+	for (int c = 0; c < 3; c++) {
+		struct dc_ext both_b[3] = {
+			with_b[0], with_b[1],
+			{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_tag_b, 0 },
+		};
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1a8 + c, 0x00);
+		char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+		json_t *task = NULL, *t;
+		unsigned int sent;
+		int rc, monitor;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0x1a8 + c);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, pend_b, 2);
+		rc = dc_task_add(ctx, id, TAG_B, c == 2 ? 512 : 256, &task);
+		dc_task_id(task, tid);
+		json_decref(task);
+		CHECK(rc == FMD_OP_STARTED, "an add to be accepted between two reads: %d", rc);
+		/* 5603h before the host accepts, or all of it; 5608h after it has */
+		if (c == 2)
+			answer_dcd_host(ep, 3, with_b, 2, took_b, 2);
+		else
+			answer_dcd_host(ep, 2, &seed, 1, took_b, 2);
+		if (c == 0)
+			answer_dc_extents(ep, 3, 0, 2, with_b, 2);
+		else if (c == 2)
+			answer_dc_extents(ep, 4, 0, 3, both_b, 3);
+		else
+			answer_rc(ep, 0x5603, CXLMI_RET_INTERNAL);
+		sent = commands_sent(ep);
+		rc = fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		if (c == 0)
+			CHECK(rc == 1 && commands_sent(ep) - sent == 4 &&
+			      last_opcode(ep) == 0x5603 &&
+			      !strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
+			      json_array_size(dc_task_oem(t, "AcceptedExtents")) == 1 &&
+			      fmd_dc_find_extent(dev, 0, (1ULL << 30) + (1ULL << 28)),
+			      "accepted between the reads: %d, %u sent, %s, monitor %d",
+			      rc, commands_sent(ep) - sent, dc_task_state(t), monitor);
+		else if (c == 2)
+			CHECK(rc == 1 && commands_sent(ep) - sent == 4 &&
+			      !strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
+			      !strcmp(json_string_value(json_object_get(t, "TaskStatus")), "OK") &&
+			      json_array_size(dc_task_oem(t, "AcceptedExtents")) == 2,
+			      "read while the host answered: %d, %u sent, %s, %s, %zu accepted",
+			      rc, commands_sent(ep) - sent, dc_task_state(t),
+			      json_string_value(json_object_get(t, "TaskStatus")),
+			      json_array_size(dc_task_oem(t, "AcceptedExtents")));
+		else
+			CHECK(rc == -1 && commands_sent(ep) - sent == 4 &&
+			      !strcmp(dc_task_state(t), "Running") && monitor == 202 &&
+			      fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_STALE,
+			      "the extent list read again fails: %d, %u sent, %s, monitor %d",
+			      rc, commands_sent(ep) - sent, dc_task_state(t), monitor);
 		json_decref(t);
 		fmd_ctx_free(ctx);
 	}
@@ -9298,9 +9391,13 @@ static void test_dc_pending_unread(void)
 		json_decref(t);
 
 		if (c < 2) {
-			/* the tag list read: host 0 answered */
+			/*
+			 * the tag list read: host 0 answered, and its extent
+			 * list is read once more after it
+			 */
 			answer_dcd_host_nt(ep, 3, with_b, 2);
 			answer_dc_tags(ep, 104, 2, 0x03, answered_b, 2);
+			answer_dc_extents(ep, 3, 0, 2, with_b, 2);
 			fmd_dcd_retry_stale(ctx);
 			fmd_dc_tasks_poll(ctx);
 			t = dc_task_now(ctx, tid, &monitor);
@@ -19624,6 +19721,8 @@ static void test_r6_dc_lost_reply(void)
 			      t->state, t->message);
 			answer_dcd_host_nt(ep, 2, &seed, 1);
 			answer_dc_tags(ep, 140, 1, 0x03, none, 1);
+			/* the extent list, read again after the bit is seen cleared */
+			answer_dc_extents(ep, 2, 0, 1, &seed, 1);
 			fmd_dcd_retry_stale(ctx);
 			CHECK(t->state == FMD_TASK_EXCEPTION &&
 			      t->outcome == FMD_TASK_DC_REFUSED && t->dc->quiet_reads == 0,

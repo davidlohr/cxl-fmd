@@ -1030,7 +1030,16 @@ A `DELETE` of any other monitor is `405`.
 
 **How a task ends** (cxl-fmd's rules; the specification gives none). A
 task is judged on a read of its host that completed, 5603h and then
-5608h; a read that fails changes nothing. A 5608h that fails is such a
+5608h; a read that fails changes nothing. The two are separate reads,
+and a host that answers an add between them is pending no more in the
+second with what it accepted not yet in the first, or not all of it
+(its answer "may consist of multiple back-to-back Add Dynamic Capacity
+Response messages that are linked using the More flag", Section
+8.2.10.9.9.3). So when an add's host was seen pending and is pending no
+more, its 5603h is read once more before the task is judged: what the
+host accepted is in that read, and only an add with none of it there is
+taken to be refused. That is one more 5603h for such an add, once. If
+that read fails, the host is stale and the task runs on. A 5608h that fails is such a
 read for an add with a tag, on hardware: whether the host is in the
 tag's Pending Reference Bitmap is not known, and capacity of the tag in
 its 5603h may be another add's, so the task stays `Running`, its message
@@ -1048,7 +1057,7 @@ answered cannot be told (cxl-fmd's choice).
 
 | Task | `Running` while | `Completed` when | `Exception` when |
 |------|-----------------|------------------|------------------|
-| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command and is no longer, with none of the add listed; or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
+| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command and is no longer, with none of the add listed in a 5603h read after that 5608h; or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
 | Release | any of what it named is still in the host's 5603h; the message says how much has gone | all of it is gone: the extents of a Prescriptive list, or for a Tag-based one `Length` bytes of the Tag, or what `BaselineExtents` has of the Tag when that is less and not none (a `DELETE` is one of these) | never on what the host does: nothing says a host refuses a release |
 | Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host, each an `--event-poll` interval (10 s with `--event-poll 0`) or more after the command, the restart or the last that counted, show nothing of it (`500` "Outcome unknown: nothing observed") |
 

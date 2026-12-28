@@ -1662,6 +1662,8 @@ static int dc_refresh_after(struct fmd_ctx *ctx, struct fmd_component *dev, int 
 			    const char *what);
 static void dc_hosts_dirty(struct fmd_component *dev, int host_id);
 static void dc_tasks_judge(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id);
+static bool dc_add_answer_unseen(struct fmd_ctx *ctx, struct fmd_component *dev,
+				 int host_id);
 static bool dc_task_host_open(struct fmd_ctx *ctx, struct fmd_component *dev,
 			      int host_id);
 static void dc_tasks_add_response(struct fmd_ctx *ctx, struct fmd_component *dev,
@@ -2298,6 +2300,23 @@ static int dcd_refresh_hosts_locked(struct fmd_ctx *ctx, struct fmd_component *d
 	r = hw_refresh_tags(ctx, dev, ep, ti);
 	if (r && !rc)
 		rc = r;
+	/*
+	 * The extents were read before the tags, and nothing makes the two
+	 * one view of the device: a host that answered an add between them is
+	 * pending no more in the tag list, with what it accepted not yet in
+	 * the extents read, or not all of it. Its extents are read again,
+	 * after the tag list that has its answer, so that the add is judged
+	 * on what the host did, and not taken to be refused or accepted in
+	 * part. A read that fails leaves the host stale, and its tasks as
+	 * they were.
+	 */
+	for (int i = 0; i < n; i++) {
+		if (!dc_add_answer_unseen(ctx, dev, hosts[i]))
+			continue;
+		r = hw_refresh_extents(ctx, dev, ep, ti, hosts[i]);
+		if (r && !rc)
+			rc = r;
+	}
 	/* what the tasks following these hosts wait for */
 	for (int i = 0; i < n; i++)
 		dc_tasks_judge(ctx, dev, hosts[i]);
@@ -3328,7 +3347,8 @@ void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
  *   has been added with no host response yet" (Table 7-78). Less than was
  *   asked is reported as such. It is an Exception when the host is seen to
  *   accept none: its LD was seen in the Pending Reference Bitmap after the
- *   command and is no longer, with no capacity of the add listed; or an
+ *   command and is no longer, with no capacity of the add listed in
+ *   extents read after that tag list (dcd_refresh_hosts_locked()); or an
  *   Add Capacity Response record, of which "the Dynamic Capacity Extent
  *   field in this structure specifies the capacity accepted by the host"
  *   (Table 8-229), names the host with no capacity. Otherwise it runs.
@@ -3751,6 +3771,32 @@ static bool dc_task_of(const struct fmd_task *task, const struct fmd_component *
 {
 	return task->state == FMD_TASK_RUNNING && fmd_task_is_dc(task) &&
 	       task->dc->host_id == host_id && !strcmp(task->dc->dev_id, dev->id);
+}
+
+/*
+ * Whether an add that follows @host_id of @dev was seen pending and is
+ * pending no more in the tag list just read: the host has answered, and
+ * the extents may have been read before it did, or while it was doing so
+ * ("The acknowledgment operation may consist of multiple back-to-back Add
+ * Dynamic Capacity Response messages that are linked using the More flag",
+ * CXL r4.0 Section 8.2.10.9.9.3), so that none or only a part of what it
+ * accepted is in them (dcd_refresh_hosts_locked()). Once for an add: it
+ * ends on the read that follows.
+ */
+static bool dc_add_answer_unseen(struct fmd_ctx *ctx, struct fmd_component *dev,
+				 int host_id)
+{
+	struct fmd_task *task;
+
+	if (fmd_dc_host_sync(dev, host_id) != FMD_DC_SYNC_OK)
+		return false;
+	for (task = ctx->tasks; task; task = task->next) {
+		if (dc_task_of(task, dev, host_id) && task->kind == FMD_TASK_DC_ADD &&
+		    task->dc->pend_seen &&
+		    dc_pend(dev, host_id, task->dc->tag) == DC_PEND_NO)
+			return true;
+	}
+	return false;
 }
 
 /*
