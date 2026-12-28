@@ -1665,6 +1665,8 @@ static void dc_hosts_dirty(struct fmd_component *dev, int host_id);
 static void dc_tasks_judge(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id);
 static bool dc_add_answer_unseen(struct fmd_ctx *ctx, struct fmd_component *dev,
 				 int host_id);
+static void dc_tasks_base_trim(struct fmd_ctx *ctx, struct fmd_component *dev,
+			       int host_id);
 static bool dc_task_host_open(struct fmd_ctx *ctx, struct fmd_component *dev,
 			      int host_id);
 static void dc_tasks_add_response(struct fmd_ctx *ctx, struct fmd_component *dev,
@@ -2081,6 +2083,8 @@ static int hw_refresh_extents(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 out:
 	dc_host_synced(dev, host_id, rc, generation);
+	if (!rc)
+		dc_tasks_base_trim(ctx, dev, host_id);
 	free(list);
 	free(rsp);
 	return rc;
@@ -3374,10 +3378,17 @@ void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
  * what is seen of a host cannot be told apart between two of them.
  */
 
+/*
+ * An extent in no region as its host was read (FMD_DC_REGION_NONE) is at
+ * its DPA all the same: it is of any region asked for, so that a 5601h
+ * without the region for one read neither takes capacity away nor adds
+ * any.
+ */
 static bool range_matches(const struct fmd_dc_range *r, const uint8_t *tag, int region)
 {
 	return (!tag || !memcmp(r->tag, tag, FMD_DC_TAG_LEN)) &&
-	       (region < 0 || r->region_id == region);
+	       (region < 0 || r->region_id == region ||
+		r->region_id == FMD_DC_REGION_NONE);
 }
 
 /*
@@ -3552,9 +3563,10 @@ static int dc_ref(struct fmd_component *dev, int host_id, const uint8_t *tag)
 
 /*
  * Whether the tag list says the host of @dc accepted capacity of its add:
- * its LD is in the Reference Bitmap of the tag now, and was known not to
- * be before the add (dc->base_ref), so that the bit is not for capacity
- * the host already had.
+ * its LD is in the Reference Bitmap of the tag now, and was not, or is
+ * taken not to have been (dc_base_ref_seen()), before the add
+ * (dc->base_ref), so that the bit is not for capacity the host already
+ * had.
  */
 static bool dc_add_ref_accepted(struct fmd_component *dev, const struct fmd_dc_task *dc)
 {
@@ -3640,6 +3652,92 @@ static bool dc_quiet_read(struct fmd_ctx *ctx, struct fmd_task *task)
 	return true;
 }
 
+/*
+ * The baseline of the add @task is the host as it was last read before
+ * the command, and "The host may release Dynamic Capacity back to the
+ * device, at any time, without receiving a Release Capacity Event
+ * Record" (Section 9.13.3): what the host has given back is the device's
+ * to add again, at the same DPA. So capacity of the add's Tag, in its
+ * region, that the baseline has and the host's extent list, just read,
+ * has not is dropped from the baseline: listed again, it is capacity the
+ * add brought (cxl-fmd's rule). The baseline in the task's record is
+ * written again, so that a restart does not bring back what was dropped.
+ * What 5603h lists at a DPA is there, even with no region for it in the
+ * 5601h of that read (range_matches()).
+ *
+ * A release and an add at the same DPA that both fall between two reads
+ * leave the list as it was, and are not seen.
+ */
+static void dc_base_trim(struct fmd_ctx *ctx, struct fmd_component *dev,
+			 struct fmd_task *task)
+{
+	struct fmd_dc_task *dc = task->dc;
+	struct fmd_dc_range *cur, *gone, *kept, *base;
+	uint64_t bytes;
+	int n, m, k, nb = 0;
+
+	if (task->kind != FMD_TASK_DC_ADD || task->state != FMD_TASK_RUNNING)
+		return;
+	n = host_ranges(dev, dc->host_id, &cur);
+	if (n < 0)
+		return;
+	m = ranges_minus(dc->base, dc->n_base, cur, n, dc->tag, dc->region_id,
+			 &gone, &bytes);
+	free(cur);
+	if (m <= 0)
+		return;
+	k = ranges_minus(dc->base, dc->n_base, gone, m, dc->tag, dc->region_id,
+			 &kept, &bytes);
+	free(gone);
+	base = k < 0 ? NULL : malloc((dc->n_base + k) * sizeof(*base));
+	if (!base) {
+		if (k >= 0)
+			free(kept);
+		return;
+	}
+	/* the ranges of another tag or region are not the add's to judge */
+	for (int i = 0; i < dc->n_base; i++) {
+		if (!range_matches(&dc->base[i], dc->tag, dc->region_id))
+			base[nb++] = dc->base[i];
+	}
+	if (k)
+		memcpy(base + nb, kept, k * sizeof(*base));
+	free(kept);
+	free(dc->base);
+	dc->base = base;
+	dc->n_base = nb + k;
+	fmd_journal_dc_baseline(ctx, task);
+}
+
+/*
+ * A tag list read after the command of the add @task has its host's LD
+ * out of the Tag's Reference Bitmap: a bit there later is for capacity
+ * the host accepted since, so it was not there before the add, whatever
+ * the tag list of before the command had (as old as the baseline, and
+ * wrong with it when the host released what it had of the Tag). Not from
+ * hw_refresh_extents(): the tag list is read after the extents.
+ */
+static void dc_base_ref_seen(struct fmd_ctx *ctx, struct fmd_component *dev,
+			     struct fmd_task *task)
+{
+	struct fmd_dc_task *dc = task->dc;
+
+	if (task->kind != FMD_TASK_DC_ADD || task->state != FMD_TASK_RUNNING ||
+	    !dc->base_ref || dc_ref(dev, dc->host_id, dc->tag) != 0)
+		return;
+	dc->base_ref = false;
+	fmd_journal_dc_baseline(ctx, task);
+}
+
+void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
+			   struct fmd_task *task)
+{
+	if (!dev_is_hw(dev) || fmd_dc_host_sync(dev, task->dc->host_id) != FMD_DC_SYNC_OK)
+		return;
+	dc_base_trim(ctx, dev, task);
+	dc_base_ref_seen(ctx, dev, task);
+}
+
 static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 			 struct fmd_task *task)
 {
@@ -3651,6 +3749,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	int n, m;
 
 	dc->ref_held = false;
+	dc_base_ref_seen(ctx, dev, task);
 	n = host_ranges(dev, dc->host_id, &cur);
 	if (n < 0)
 		return;
@@ -3849,6 +3948,18 @@ static bool dc_add_answer_unseen(struct fmd_ctx *ctx, struct fmd_component *dev,
 			return true;
 	}
 	return false;
+}
+
+/* @host_id of @dev was just read: its extents against each add's baseline */
+static void dc_tasks_base_trim(struct fmd_ctx *ctx, struct fmd_component *dev,
+			       int host_id)
+{
+	struct fmd_task *task;
+
+	for (task = ctx->tasks; task; task = task->next) {
+		if (dc_task_of(task, dev, host_id))
+			dc_base_trim(ctx, dev, task);
+	}
 }
 
 /*
@@ -4061,6 +4172,11 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 	struct fmd_dc_task *dc = task->dc;
 
 	fmd_dc_task_list(ctx, task);
+	/* the read after the command, if there was one, was before the task */
+	if (dev_is_hw(dev) && fmd_dc_host_sync(dev, dc->host_id) == FMD_DC_SYNC_OK) {
+		dc_base_trim(ctx, dev, task);
+		dc_base_ref_seen(ctx, dev, task);
+	}
 	if (dc->unknown_send) {
 		dc->quiet_ms = fmd_mono_ms();
 		snprintf(task->message, sizeof(task->message), "Outcome unknown: no "

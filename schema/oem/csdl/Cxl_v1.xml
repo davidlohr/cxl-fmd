@@ -418,12 +418,12 @@
         <Property Name="BaselineGeneration" Type="Edm.Int64" Nullable="false">
           <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
           <Annotation Term="OData.Description" String="The Extent List Generation Number of the host's extents before the request."/>
-          <Annotation Term="OData.LongDescription" String="This property shall contain the Extent List Generation Number of the read of the host's extents that BaselineExtents is."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the Extent List Generation Number of the read of the host's extents made before the request was sent."/>
         </Property>
         <Property Name="BaselineExtents" Type="Collection(Cxl.v1_0_0.DynamicCapacityRange)" Nullable="false">
           <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>
-          <Annotation Term="OData.Description" String="The host's extents before the request was sent."/>
-          <Annotation Term="OData.LongDescription" String="This property shall contain the host's extents as read before the request was sent."/>
+          <Annotation Term="OData.Description" String="The host's extents before the request was sent, less, for an add, what the host has since given back of its tag."/>
+          <Annotation Term="OData.LongDescription" String="This property shall contain the host's extents as read before the request was sent.  For an add, capacity of the tag of the add, in its region, that a later read of the host did not list shall be absent."/>
         </Property>
         <Property Name="AcceptedExtents" Type="Collection(Cxl.v1_0_0.DynamicCapacityRange)" Nullable="false">
           <Annotation Term="OData.Permissions" EnumMember="OData.Permission/Read"/>

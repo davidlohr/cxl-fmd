@@ -969,8 +969,9 @@ schema) has what was sent: `HostId`, `Policy`, `RegionNumber` and `Tag`
 of an add, `LengthBytes` of a Free or Contiguous add or of a Tag-based
 release, `ForcedRemoval` and `SanitizeOnRelease` of a release, and the
 extents of a Prescriptive release (`RequestedExtents`), with the host's
-extents before it (`BaselineExtents`) and their Extent List Generation
-Number (`BaselineGeneration`). On hardware a host whose last read failed,
+extents before it (`BaselineExtents`; for an add, less what the host is
+later read to have given back, see below) and the Extent List Generation
+Number of that read (`BaselineGeneration`). On hardware a host whose last read failed,
 or is owed, or a tag list that could not be read, is read first; if the
 host still cannot be read, nothing is sent and the answer is `503`. An
 extent a Prescriptive release or a `DELETE` names that the read no
@@ -1135,6 +1136,31 @@ Bitmaps are not
 valid, when the field "is reserved" (Validity Bitmap Bit[0], Tables 7-77
 and 7-78); or an Add Capacity Response record named the add with no
 capacity.
+
+`BaselineExtents` of an add is the host as last read before the command,
+and "The host may release Dynamic Capacity back to the device, at any
+time, without receiving a Release Capacity Event Record" (Section
+9.13.3): the device may then add at the same DPA what the host gave
+back. So, on hardware, capacity of the add's Tag, in its region, that
+`BaselineExtents` has and a complete 5603h read after the command does
+not list is dropped from `BaselineExtents` (cxl-fmd's rule): listed
+again, it is capacity of the add. What 5603h lists at a DPA counts as
+listed, and as in the add's region, even when the 5601h of that read has
+no region for it. Likewise, when a tag list read after the command has
+the host's LD out of the tag's Reference Bitmap, the LD is taken not to
+have been in it before the add, whatever the tag list read before the
+command had. With
+`--state-dir` the task's record is written again with both (not synced),
+and a task made again after a restart has its baseline compared with the
+read of the host that discovery made, so a restart judges the add
+against the same baseline. `BaselineGeneration` stays the Extent List
+Generation Number of the read before the command.
+
+A release and an accept at the same DPA that both fall between two reads
+of the host leave its extent list as it was, and such an add is not seen
+as accepted: it is judged as any add of which nothing is listed (the
+table above). An add that covers more than what was released is seen
+only for the part the baseline did not have.
 
 The capacity seen is in the task as `AcceptedExtents` or
 `ReleasedExtents` (DPA, length and Tag of each part), and an add's

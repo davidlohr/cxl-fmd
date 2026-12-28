@@ -3433,6 +3433,13 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task);
  */
 void fmd_journal_dc_accepted(struct fmd_ctx *ctx, const char *id);
 /*
+ * The baseline of the DC add @task changed (dc_base_trim(), or its
+ * base_ref): its record is written again with it. Not synced, and a failure is only warned of:
+ * without it the next start judges the add against the baseline of before
+ * the command.
+ */
+void fmd_journal_dc_baseline(struct fmd_ctx *ctx, const struct fmd_task *task);
+/*
  * Claim Ownership (0701h) of @sw, Operation 00h, with this FM's PID and
  * UUID (config.fm_pid, pbr.fm_uuid) and @assigned_pid for the switch,
  * about to be sent along the switch's path. It ends (fmd_journal_end())
@@ -5671,6 +5678,14 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
  */
 void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 		       struct fmd_task *task, bool stale);
+/*
+ * The DC task @task was made again from the journal, and @dev is its
+ * device as discovery read it: an add's baseline is brought in line with
+ * that read, as a read with the task listed would have (dc_base_trim(),
+ * dc_base_ref_seen()).
+ */
+void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
+			   struct fmd_task *task);
 /* from fmd_tasks_poll(): DC tasks whose device is gone, and the mock's hosts */
 void fmd_dc_tasks_poll(struct fmd_ctx *ctx);
 /* Mock: one turn of the event loop for the hosts of @dev (dcd_lock held) */

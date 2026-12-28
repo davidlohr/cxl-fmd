@@ -9213,6 +9213,170 @@ static void dc_tasks_hw_ref_bitmap(struct dc_ext seed, const struct dc_tag_row *
 	}
 }
 
+/* a 5601h with no region: "Number of Available Regions" 0 (Table 7-67) */
+static void answer_dcd_no_regions(struct cxlmi_endpoint *ep)
+{
+	uint8_t regions[0x04 + 0x10] = { 0 };
+
+	put16(regions + 0x04, 64);
+	put16(regions + 0x08, 63);
+	put16(regions + 0x0c, 16);
+	put16(regions + 0x10, 15);
+	answer(ep, 0x5601, regions, sizeof(regions));
+}
+
+/*
+ * The baseline of an add is the host as it was last read, and a host
+ * "may release Dynamic Capacity back to the device, at any time"
+ * (Section 9.13.3): capacity of the add's tag that a read after the
+ * command no longer lists is not in the baseline any more, so the same
+ * address listed again is what the add brought. An extent of another tag
+ * stays in the baseline, and so does what is still listed of the tag.
+ * The host has seed and more, of the add's tag, and other, of another.
+ * 0: with a tag list, the add seen pending, seed gone on the read after
+ *    5604h and back on the tick;
+ * 1: the same, 5608h Unsupported;
+ * 2: all of the baseline is listed all along: nothing was added;
+ * 3: seed gone on the first 5603h of a tick and back on the one read
+ *    after its tag list (dcd_refresh_hosts_locked());
+ * 4: seed gone and not back: more, still listed, is not the add's;
+ * 5: a tick whose 5601h has no region lists all of it: nothing is gone,
+ *    and nothing was added;
+ * 6: seed and more gone, the host's LD out of the Reference Bitmap on the
+ *    read after 5604h, though it was in it before: back in it with no
+ *    capacity listed, the add is held, not refused;
+ * 7: as 6, but the 5608h of the read after 5604h fails: it is a tick
+ *    that has the LD out of the Reference Bitmap;
+ * 8: as 0, but the tick's 5601h has no region: seed, listed again, is the
+ *    add's all the same;
+ * 9: seed's DPA is listed with another tag on the read after 5604h: seed
+ *    is gone from the baseline, and nothing of the add's tag was added.
+ * With 5608h Unsupported (1) no add is seen pending, so the extents are
+ * not read again after the tag list.
+ */
+static void dc_tasks_hw_stale_baseline(struct dc_ext seed)
+{
+	const struct dc_ext more = { (1ULL << 30) + (2ULL << 28), 1ULL << 28, dc_tag, 0 };
+	const struct dc_ext other = { (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 };
+	const struct dc_ext all[3] = { other, more, seed };
+	const struct dc_ext retagged[3] = {
+		other, more, { 1ULL << 30, 1ULL << 28, dc_tag_b, 0 },
+	};
+	const struct dc_tag_row has[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	const struct dc_tag_row pend[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 1 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	const struct dc_tag_row pend_noref[2] = {
+		{ dc_tag, false, { 0 }, 0, { 0 }, 1 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	/* how many of all[] the read after 5604h, the tick, and its read again list */
+	static const int after[] = { 2, 2, 3, 3, 2, 3, 1, 1, 2, 3 };
+	static const int tick[] = { 3, 3, 3, 2, 2, 3, 1, 1, 3, 3 };
+	static const int again[] = { 3, 3, 3, 3, 2, 3, 1, 1, 3, 3 };
+
+	for (int how = 0; how < 10; how++) {
+		const struct dc_ext *lists = how == 9 ? retagged : all;
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1c0 + how, 0x00);
+		char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+		json_t *task = NULL, *t;
+		int rc, monitor, nr = how == 1 ? -1 : 2;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0x1c0 + how);
+		answer_dcd_host(ep, 2, all, 3, has, nr);
+		rc = fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(!rc, "the host read before the add: %d", rc);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		if (how == 7) {
+			answer_dcd_regions(ep);
+			answer_dc_extents(ep, 3, 0, 1, all, 1);
+			answer_rc(ep, 0x5608, CXLMI_RET_INTERNAL);
+		} else {
+			answer_dcd_host(ep, 3, lists, after[how],
+					how == 6 ? pend_noref : pend, nr);
+		}
+		rc = dc_task_add(ctx, id, TAG_SEED, 256, &task);
+		dc_task_id(task, tid);
+		CHECK(rc == FMD_OP_STARTED && ctx->tasks &&
+		      ctx->tasks->dc->n_base == (how == 9 ? 2 : after[how]) &&
+		      (int)json_array_size(dc_task_oem(task, "BaselineExtents")) ==
+		      ctx->tasks->dc->n_base &&
+		      ctx->tasks->dc->base_ref == (how != 6),
+		      "the baseline after the read after the add, how %d: %d, %d",
+		      how, rc, ctx->tasks ? ctx->tasks->dc->n_base : -1);
+		json_decref(task);
+		if (!ctx->tasks) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		if (how == 7) {
+			answer_dcd_host(ep, 3, all, 1, pend_noref, 2);
+			rc = fmd_dcd_retry_stale(ctx);
+			CHECK(!ctx->tasks->dc->base_ref && ctx->tasks->dc->pend_seen &&
+			      ctx->tasks->state == FMD_TASK_RUNNING,
+			      "out of the Reference Bitmap on a tick: %d", rc);
+		}
+		if (how == 5) {
+			answer_dcd_no_regions(ep);
+			answer_dc_extents(ep, 3, 0, 3, all, 3);
+			answer_dc_tags(ep, 103, 2, 0x03, pend, 2);
+			rc = fmd_dcd_retry_stale(ctx);
+			CHECK(ctx->tasks->dc->n_base == 3 &&
+			      ctx->tasks->state == FMD_TASK_RUNNING,
+			      "a read with no region drops nothing: %d, %d left",
+			      rc, ctx->tasks->dc->n_base);
+		}
+		if (how == 8) {
+			answer_dcd_no_regions(ep);
+			answer_dc_extents(ep, 4, 0, 3, all, 3);
+			answer_dc_tags(ep, 104, 2, 0x03, has, 2);
+		} else {
+			answer_dcd_host(ep, 4, lists, tick[how], has, nr);
+		}
+		if (how != 1)
+			answer_dc_extents(ep, 5, 0, again[how], lists, again[how]);
+		rc = fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		switch (how) {
+		case 2:
+		case 4:
+		case 5:
+		case 9:
+			CHECK(!strcmp(dc_task_state(t), "Exception") && monitor == 409,
+			      "what is listed all along is not added, how %d: %s, "
+			      "monitor %d (%s)", how, dc_task_state(t), monitor,
+			      dc_task_msg(t));
+			break;
+		case 6:
+		case 7:
+			CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202 &&
+			      strstr(dc_task_msg(t), "is in the Reference Bitmap"),
+			      "held on a Reference Bitmap bit seen clear after the "
+			      "add, how %d: %s, monitor %d (%s)", how, dc_task_state(t), monitor,
+			      dc_task_msg(t));
+			break;
+		default:
+			CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
+			      strstr(dc_task_msg(t), "accepted the capacity added: 256"),
+			      "an add where a released extent was, how %d: %s, "
+			      "monitor %d (%s)", how, dc_task_state(t), monitor,
+			      dc_task_msg(t));
+		}
+		json_decref(t);
+		fmd_ctx_free(ctx);
+	}
+}
+
 static void test_dc_tasks_hw(void)
 {
 	struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
@@ -9478,6 +9642,7 @@ static void test_dc_tasks_hw(void)
 	dc_tasks_hw_no_tag_list(seed);
 	dc_tasks_hw_one_per_tag(seed);
 	dc_tasks_hw_ref_bitmap(seed, pend_b, took_b);
+	dc_tasks_hw_stale_baseline(seed);
 	dc_tasks_hw_baseline_unread(with_b);
 	dc_tasks_hw_release_in_parts();
 	dc_tasks_hw_release_short_page();
@@ -21700,6 +21865,111 @@ out:
 	journal_rmdir(dir);
 }
 
+/*
+ * What an add's baseline lost on a read is not there after a restart
+ * either, compaction or not: the record has the baseline as it is. The
+ * extent of the baseline is gone
+ * 0: on the read after 5604h;
+ * 1: on a tick;
+ * 2: on a tick, of an add whose 5604h response was lost;
+ * 3: on the read the restart's discovery makes, before the task is made
+ *    again;
+ * 4: as 0, with a tag list that had the host's LD in the Reference Bitmap
+ *    of the tag before the add and has not on the read after it: that it
+ *    was not there before the add is in the record too;
+ * 5: as 4, of an add whose 5604h response was lost: it is the read the
+ *    restart's discovery makes that has no extent and the LD out of the
+ *    Reference Bitmap.
+ */
+static void journal_dc_stale_baseline(uint64_t serial, int when, bool compact)
+{
+	struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	const struct dc_tag_row has = { dc_tag, false, { 0 }, 1, { 0 }, 0 };
+	const struct dc_tag_row pend = { dc_tag, false, { 0 }, 0, { 0 }, 1 };
+	char dir[64], id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+	json_t *task = NULL;
+	int rc;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	if (when >= 4) {
+		answer_dcd_host(ep, 2, &seed, 1, &has, 1);
+		rc = fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(!rc, "a tag list read before the add: %d", rc);
+	}
+	if (when == 2 || when == 5) {
+		answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	} else if (when == 4) {
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 3, NULL, 0, &pend, 1);
+	} else {
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 3, &seed, when != 0, NULL, -1);
+	}
+	rc = dc_task_add(ctx, id, TAG_SEED, 256, &task);
+	json_decref(task);
+	CHECK(rc == FMD_OP_STARTED && ctx->tasks &&
+	      ctx->tasks->dc->n_base == (when != 0 && when != 4) &&
+	      ctx->tasks->dc->base_ref == (when != 4) &&
+	      ctx->tasks->dc->accepted == (when != 2 && when != 5),
+	      "the add, when %d: %d", when, rc);
+	if (!ctx->tasks)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", ctx->tasks->id);
+	if (when == 1 || when == 2) {
+		answer_dcd_host(ep, 4, NULL, 0, NULL, -1);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(!ctx->tasks->dc->n_base && ctx->tasks->state == FMD_TASK_RUNNING,
+		      "the baseline extent gone on a tick, when %d: %d left", when,
+		      ctx->tasks->dc->n_base);
+	}
+	if (compact)
+		fmd_journal_compact(ctx);
+	fmd_ctx_free(ctx);
+
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	if (when == 3 || when == 5) {
+		answer_dcd_host(ep, 4, NULL, 0, &pend, when == 5 ? 1 : -1);
+		rc = fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(!rc, "the host with no extent before the task is made again: %d", rc);
+	}
+	fmd_journal_recover(ctx);
+	t = fmd_task_find(ctx, tid);
+	task = fmd_redfish_task(ctx, tid);
+	CHECK(t && !t->dc->n_base && t->dc->accepted == (when != 2 && when != 5) &&
+	      t->dc->base_ref == (when < 4) &&
+	      json_is_array(dc_task_oem(task, "BaselineExtents")) &&
+	      !json_array_size(dc_task_oem(task, "BaselineExtents")),
+	      "the baseline after a restart, when %d: %d extent(s)", when,
+	      t ? t->dc->n_base : -1);
+	json_decref(task);
+	if (!t)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 5, &seed, 1, NULL, -1);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(t->state == FMD_TASK_COMPLETED && !fmd_journal_open_ops(ctx),
+	      "an add where a released extent was, after a restart, when %d: "
+	      "task %d (%s)", when, (int)t->state, t->message);
+out:
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
 /* a MemoryExtent DELETE (a release) whose 5605h response is lost, and a restart */
 static void journal_dc_release(uint64_t serial)
 {
@@ -21779,6 +22049,10 @@ static void test_journal_restart(void)
 	journal_dc_accepted(0xfac, true);
 	journal_dc_accepted(0xfad, false);
 	journal_dc_pre_handles(0xfae);
+	for (int when = 0; when < 6; when++) {
+		journal_dc_stale_baseline(0x1fb0 + 2 * when, when, false);
+		journal_dc_stale_baseline(0x1fb1 + 2 * when, when, true);
+	}
 	journal_dc_release(0xfac);
 	report("an operation under way is made again after a restart", before);
 }

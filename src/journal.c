@@ -60,6 +60,9 @@
  *    monitor (5603h and 5608h cannot tell an add not sent from one not yet
  *    answered). With it the device had the command, and the task is held
  *    as in the run that sent it: the host's lists end it, or that DELETE.
+ *    The record of an add is also written again when a read drops from
+ *    its baseline what the host no longer has, or has its LD out of the
+ *    Tag's Reference Bitmap (fmd_journal_dc_baseline()).
  *  - a Claim Ownership: the switch is asked who its primary FM is
  *    (Identify PBR Component, 0700h), and the record ends on the answer:
  *    this FM ("done"), another ("lost"), or none ("failed"). It holds
@@ -841,6 +844,26 @@ void fmd_journal_dc_accepted(struct fmd_ctx *ctx, const char *id)
 	pthread_mutex_unlock(&j->lock);
 }
 
+void fmd_journal_dc_baseline(struct fmd_ctx *ctx, const struct fmd_task *task)
+{
+	struct fmd_journal *j = ctx->journal;
+	json_t *rec, *base;
+
+	if (!j)
+		return;
+	pthread_mutex_lock(&j->lock);
+	rec = json_object_get(j->live, task->id);
+	base = json_object_get(rec, "baseline");
+	if (base && (json_object_set_new(base, "extents",
+					 ranges_json(task->dc->base, task->dc->n_base)) ||
+		     json_object_set_new(base, "ref", json_boolean(task->dc->base_ref)) ||
+		     j->broken || write_line(j, j->fd, &j->size, rec, false)))
+		fmd_warn(ctx, "journal: the baseline of %s could not be written: "
+			 "the next start may judge it against the one of before the "
+			 "command", task->id);
+	pthread_mutex_unlock(&j->lock);
+}
+
 /*
  * Who claims and what it gives the switch are the request of Table 8-304
  * (FM PID, UUID, Assigned PID); the baseline is the PID the switch had,
@@ -1170,6 +1193,7 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	struct fmd_component *dev = find_dev(ctx, rec);
 	struct fmd_dc_task *dc = calloc(1, sizeof(*dc));
 	const char *body = json_string_value(json_object_get(rec, "body"));
+	struct fmd_task *task;
 	int n;
 
 	if (!dc)
@@ -1207,11 +1231,15 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	dc->n_base = n;
 
 	pthread_mutex_lock(&ctx->dcd_lock);
-	if (!fmd_task_recover_dc(ctx, id, add ? FMD_TASK_DC_ADD : FMD_TASK_DC_RELEASE,
-				 dc, !dev || !fmd_memdev_dcd(dev))) {
+	task = fmd_task_recover_dc(ctx, id, add ? FMD_TASK_DC_ADD : FMD_TASK_DC_RELEASE,
+				   dc, !dev || !fmd_memdev_dcd(dev));
+	if (!task) {
 		pthread_mutex_unlock(&ctx->dcd_lock);
 		goto nomem;
 	}
+	/* the host as discovery just read it, which was before the task */
+	if (dev && fmd_memdev_dcd(dev))
+		fmd_dc_task_recovered(ctx, dev, task);
 	pthread_mutex_unlock(&ctx->dcd_lock);
 	return;
 nomem:
