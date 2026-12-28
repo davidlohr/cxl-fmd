@@ -393,7 +393,8 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
-    # PATCH of a Memory while a binding exposes the device or LD
+    # PATCH of a Memory, and the actions that reach a host, while a
+    # binding exposes the device or LD
     test(
         'partition-bound',
         python,
@@ -402,6 +403,7 @@ if pytest_available and requests_available
             '-v',
             '--tb=short',
             files('test_partition_bound.py'),
+            files('test_bound_actions.py'),
         ],
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
