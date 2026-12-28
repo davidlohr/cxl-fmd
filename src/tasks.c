@@ -424,17 +424,24 @@ struct fmd_task *fmd_task_recover_dc(struct fmd_ctx *ctx, const char *id,
 	/* followed as one whose response could not be read (dcd.c) */
 	task->state = FMD_TASK_RUNNING;
 	task->dc = dc;
-	dc->unknown_send = true;
+	/* but for one the journal says the device accepted: held as it was */
+	dc->unknown_send = !dc->accepted;
 	dc->quiet_reads = 0;
 	dc->quiet_ms = fmd_mono_ms();
-	snprintf(task->message, sizeof(task->message), "Outcome unknown: cxl-fmd "
-		 "restarted after the command was sent, and %s; the task ends on "
-		 "what the host shows, after %d reads %u s apart that show nothing "
-		 "of it, or on a DELETE of its monitor", unseen ?
-		 "the device has not been seen since" :
-		 "whether the device carried it out is not known",
-		 FMD_DC_QUIET_READS,
-		 (unsigned int)(fmd_dc_quiet_floor_ms(ctx) / 1000) % 100000);
+	if (dc->accepted)
+		snprintf(task->message, sizeof(task->message), "cxl-fmd restarted "
+			 "after the device accepted the command%s; the task ends on "
+			 "what the host shows, or on a DELETE of its monitor",
+			 unseen ? ", and the device has not been seen since" : "");
+	else
+		snprintf(task->message, sizeof(task->message), "Outcome unknown: "
+			 "cxl-fmd restarted after the command was sent, and %s; the "
+			 "task ends on what the host shows, after %d reads %u s apart "
+			 "that show nothing of it, or on a DELETE of its monitor",
+			 unseen ? "the device has not been seen since" :
+			 "whether the device carried it out is not known",
+			 FMD_DC_QUIET_READS,
+			 (unsigned int)(fmd_dc_quiet_floor_ms(ctx) / 1000) % 100000);
 	task_list_recovered(ctx, task, id, unseen);
 	fmd_warn(ctx, "Task %s: made again from the journal: %s", task->id,
 		 task->message);

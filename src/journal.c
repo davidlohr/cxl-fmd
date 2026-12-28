@@ -51,11 +51,15 @@
  *    until it is (partition_unknown); a chunk POSTed is made again, staged,
  *    under its Id, if the device has the Next Volatile Capacity it asked
  *    for, and a chunk DELETEd is deleted if the device has the decrease;
- *  - a DC add or release: its task, under its Id, in the shape of one whose
- *    response could not be read (dc->unknown_send), with its hold on the
- *    host and Tag: what the host's lists show ends it, or FMD_DC_QUIET_READS
- *    reads that show nothing, or a DELETE of its monitor (5603h and 5608h
- *    cannot tell an add not sent from one not yet answered).
+ *  - a DC add or release: its task, under its Id, with its hold on the
+ *    host and Tag. Its record is written again, with "accepted", once the
+ *    device answers the command with Success (fmd_journal_dc_accepted()).
+ *    Without that the task is in the shape of one whose response could
+ *    not be read (dc->unknown_send): what the host's lists show ends it,
+ *    or FMD_DC_QUIET_READS reads that show nothing, or a DELETE of its
+ *    monitor (5603h and 5608h cannot tell an add not sent from one not yet
+ *    answered). With it the device had the command, and the task is held
+ *    as in the run that sent it: the host's lists end it, or that DELETE.
  *  - a Claim Ownership: the switch is asked who its primary FM is
  *    (Identify PBR Component, 0700h), and the record ends on the answer:
  *    this FM ("done"), another ("lost"), or none ("failed"). It holds
@@ -804,12 +808,37 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task)
 			    "extents", ranges_json(dc->base, dc->n_base),
 			    "ref", dc->base_ref,
 		"hold", "host_id", dc->host_id, "tag", tag);
+	/* an add's: the event records read and not cleared before it */
+	if (rec && dc->n_pre_handles) {
+		json_t *h = json_array();
+
+		for (int i = 0; i < dc->n_pre_handles; i++)
+			json_array_append_new(h, json_integer(dc->pre_handles[i]));
+		json_object_set_new(json_object_get(rec, "baseline"), "handles", h);
+	}
 	/* the body as it came, if it is not long: the Task's Payload */
 	if (rec && dc->body && strlen(dc->body) <= FMD_JOURNAL_BODY_MAX)
 		json_object_set_new(rec, "body", json_string(dc->body));
 	else if (rec && dc->body)
 		json_object_set_new(rec, "body_omitted", json_true());
 	return journal_intent(ctx, task->id, rec);
+}
+
+void fmd_journal_dc_accepted(struct fmd_ctx *ctx, const char *id)
+{
+	struct fmd_journal *j = ctx->journal;
+	json_t *rec;
+
+	if (!j)
+		return;
+	pthread_mutex_lock(&j->lock);
+	rec = json_object_get(j->live, id);
+	/* the last record of an Id is what is under way (journal_replay()) */
+	if (rec && !json_object_set_new(rec, "accepted", json_true()) &&
+	    (j->broken || write_line(j, j->fd, &j->size, rec, false)))
+		fmd_warn(ctx, "journal: that the device accepted %s could not be "
+			 "written: the next start takes its response as not read", id);
+	pthread_mutex_unlock(&j->lock);
 }
 
 /*
@@ -1161,6 +1190,11 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	dc->base_gen = (uint32_t)json_integer_value(json_object_get(base, "gen"));
 	/* a record with no "ref" is of an add not held on the Reference Bitmap */
 	dc->base_ref = !json_is_false(json_object_get(base, "ref"));
+	dc->accepted = json_is_true(json_object_get(rec, "accepted"));
+	for (size_t i = 0; i < json_array_size(json_object_get(base, "handles")) &&
+	     dc->n_pre_handles < FMD_DC_UNCLEARED_MAX; i++)
+		dc->pre_handles[dc->n_pre_handles++] = (uint16_t)json_integer_value(
+			json_array_get(json_object_get(base, "handles"), i));
 	if (body && !(dc->body = strdup(body)))
 		goto nomem;
 	n = ranges_from(json_object_get(scope, "extents"), &dc->req);

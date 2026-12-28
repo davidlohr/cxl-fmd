@@ -871,6 +871,10 @@ static bool dc_task_started(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return false;
 	}
 	task->dc->unknown_send = rc == -EREMOTEIO;
+	if (!task->dc->unknown_send) {
+		task->dc->accepted = true;
+		fmd_journal_dc_accepted(ctx, task->id);
+	}
 	fmd_dc_task_start(ctx, dev, task, rc != 0);
 	snprintf(task_id, FMD_TASK_ID_LEN, "%s", task->id);
 	return true;

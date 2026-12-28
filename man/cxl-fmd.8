@@ -660,8 +660,11 @@ No time limit ends a task.
 One whose command had no response that could be read, or that was taken
 up again after a restart (see
 .B OPERATION JOURNAL
-below), ends after 3 reads of the host that show nothing of it, or on a
+below) from a record that does not say the device answered Success, ends
+after 3 reads of the host that show nothing of it, or on a
 DELETE of its task monitor.
+One taken up again from a record that says so is held until the host's
+lists end it, or its task monitor is DELETEd.
 Such a read counts only when it comes an
 .B \-\-event\-poll
 interval or more after the command, the restart, or the last read that

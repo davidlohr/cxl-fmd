@@ -3003,6 +3003,12 @@ struct fmd_dc_task {
 	int quiet_reads;
 	int64_t quiet_ms;
 	/*
+	 * The device answered the command with Success: in the journal too
+	 * (fmd_journal_dc_accepted()), so that the task made again after a
+	 * restart is not one whose response could not be read.
+	 */
+	bool accepted;
+	/*
 	 * An add's: before it, the host's LD was in the Reference Bitmap of
 	 * the tag, or whether it was is not known (no tag list read, or
 	 * Reference Bitmaps not valid). Such an add is not held on that bit
@@ -3419,6 +3425,13 @@ int fmd_journal_partition(struct fmd_ctx *ctx, const char *id,
 			  const struct cxlmi_cmd_memdev_get_partition_info_rsp *before);
 /* a DC add or release of @task: its request, baseline and hold */
 int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task);
+/*
+ * The device answered the command of the DC task @id with Success: its
+ * record is written again saying so. Not synced, and a failure is only
+ * warned of: without it the next start takes the task as one whose
+ * response could not be read, as it did every task before.
+ */
+void fmd_journal_dc_accepted(struct fmd_ctx *ctx, const char *id);
 /*
  * Claim Ownership (0701h) of @sw, Operation 00h, with this FM's PID and
  * UUID (config.fm_pid, pbr.fm_uuid) and @assigned_pid for the switch,

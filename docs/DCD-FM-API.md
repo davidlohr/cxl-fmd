@@ -1178,11 +1178,28 @@ again after a restart. Of the tasks that are over the newest 64 are kept.
 the 5604h or 5605h of each task is recorded, with its request, its
 baseline and its hold, and synced to the disk before it is sent; a task
 that has not ended when cxl-fmd stops is made again when it starts, under
-its Id, as one whose response could not be read (`unknown_send`): it
-holds its host and Tag, ends on what the host's lists show or after 3
-reads that show nothing of it, counted from the restart, and a `DELETE`
-of its monitor ends it. It
-is served `Interrupted`, with `Oem.Cxl.OperatorDecision` `Required`,
+its Id, holding its host and Tag. Once the device answers the command
+with Success, the record is written again saying so (not synced: a
+record without it is read as below, never the other way):
+
+- With that mark, the device had the command, and the task is held as
+  it was in the run that sent it: it ends on what the host's lists show,
+  however many reads show nothing, or on a `DELETE` of its monitor. Its
+  message says cxl-fmd restarted after the device accepted the command.
+- Without it (the response was not read, cxl-fmd stopped before it was,
+  the mark did not reach the disk, or the record is of a cxl-fmd before
+  the mark), the task is one whose response could not be read
+  (`unknown_send`): it ends on what the host's lists show or after 3
+  reads that show nothing of it, counted from the restart, and a
+  `DELETE` of its monitor ends it.
+
+Whether an add's host was seen in the Pending Reference Bitmap is not in
+the record. So an add whose host left that bitmap before the first read
+after the restart is not refused on that, and waits for its extent list;
+a bit seen after the restart ends the add as refused when it goes, as in
+the run that sent it. The event records read and not cleared before an
+add are in its record, so that one of them read again after the restart
+is not taken for the add's answer. Either is served `Interrupted`, with `Oem.Cxl.OperatorDecision` `Required`,
 while it runs. Without the journal (the default with `--mock`), tasks are
 not kept across a restart. These are cxl-fmd's choices.
 

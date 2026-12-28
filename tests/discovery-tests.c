@@ -21543,6 +21543,163 @@ out:
 	journal_rmdir(dir);
 }
 
+/*
+ * An add or a release the device answered Success to, and a restart: the
+ * journal says the device had the command, so the task made again is not
+ * one whose response could not be read. It is not counted out by reads
+ * that show nothing, as it is not in the run that sent it: it is held
+ * until the host's lists end it, or a DELETE of its monitor. That is so
+ * after the journal is compacted too.
+ */
+static void journal_dc_accepted(uint64_t serial, bool add)
+{
+	struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
+	struct dc_ext with_bb[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+	};
+	static const char *const rel =
+		"{\"Policy\": \"TagBased\", \"ForcedRemoval\": false, "
+		"\"SanitizeOnRelease\": false, \"Length\": 256, "
+		"\"Tag\": \"6f1a2c3e-0000-4000-8000-000000000001\"}";
+	char dir[64], id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	if (!hw_dcd(ctx, ep, serial, 0x08))
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_rc(ep, add ? 0x5604 : 0x5605, CXLMI_RET_SUCCESS);
+	answer_dcd_host_nt(ep, 2, &seed, 1);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	rc = add ? fmd_redfish_action_dc_add(ctx, id, id, "0", r6_tag_add,
+					     strlen(r6_tag_add), &msg, &task) :
+		   fmd_redfish_action_dc_release(ctx, id, id, "0", rel, strlen(rel),
+						 &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t && !t->dc->unknown_send &&
+	      fmd_journal_open_ops(ctx) == 1, "accepted by the device: %d, %d open",
+	      rc, fmd_journal_open_ops(ctx));
+	if (!t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	/*
+	 * the second restart follows a compaction in the run that sent the
+	 * command, the third one of a journal read back
+	 */
+	for (int run = 0; run < 3; run++) {
+		if (run)
+			CHECK(!fmd_journal_compact(ctx), "the journal compacted");
+		fmd_ctx_free(ctx);
+		ctx = journal_ctx(dir);
+		ep = new_device(ctx);
+		if (!hw_dcd(ctx, ep, serial, 0x08))
+			goto out;
+		fmd_journal_recover(ctx);
+		t = fmd_task_find(ctx, tid);
+		CHECK(t && t->recovered && t->state == FMD_TASK_RUNNING &&
+		      !t->dc->unknown_send && fmd_journal_open_ops(ctx) == 1 &&
+		      !strstr(t->message, "Outcome unknown") &&
+		      strstr(t->message, "the device accepted the command"),
+		      "run %d, made again as accepted: \"%s\"", run,
+		      t ? t->message : "");
+		if (!t)
+			goto out;
+		/* reads that show nothing, each past the floor: still held */
+		cxlmi_mock_clear_responses(ep);
+		for (int i = 0; i < 2 * FMD_DC_QUIET_READS; i++) {
+			dc_quiet_wait(ctx, t);
+			answer_dcd_host_nt(ep, 2, &seed, 1);
+			answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0 &&
+		      fmd_journal_open_ops(ctx) == 1 && fmd_task_cancellable(t),
+		      "run %d, not counted out: task %d, %d quiet, %d open", run,
+		      (int)t->state, t->dc->quiet_reads, fmd_journal_open_ops(ctx));
+	}
+	/* what the host did ends it */
+	if (add) {
+		answer_dcd_host_nt(ep, 3, with_bb, 2);
+	} else {
+		answer_dc_regions(ep, 1ULL << 30, 4, 1ULL << 30, 0x08);
+		answer_dc_extents(ep, 3, 0, 0, NULL, 0);
+	}
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_retry_stale(ctx);
+	CHECK(t->state == FMD_TASK_COMPLETED && !fmd_journal_open_ops(ctx),
+	      "ended by the host's lists: task %d (%s)", (int)t->state, t->message);
+out:
+	json_decref(task);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
+/*
+ * The event records read and not cleared before an add are in its record:
+ * after a restart, one of them read again is still not the add's answer,
+ * and one read after it is.
+ */
+static void journal_dc_pre_handles(uint64_t serial)
+{
+	char dir[64], id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	if (!hw_dcd(ctx, ep, serial, 0x08))
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_drain(ctx, ep, 0x91, NULL, false);
+	t = r6_add(ctx, ep, id, r6_zero_add);
+	CHECK(t && t->dc->accepted && t->dc->n_pre_handles == 1,
+	      "an accepted add with a record read before it");
+	if (!t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	fmd_ctx_free(ctx);
+
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	if (!hw_dcd(ctx, ep, serial, 0x08))
+		goto out;
+	fmd_journal_recover(ctx);
+	t = fmd_task_find(ctx, tid);
+	CHECK(t && t->dc->n_pre_handles == 1 && t->dc->pre_handles[0] == 0x91,
+	      "the handles read before the add, after a restart: %d",
+	      t ? t->dc->n_pre_handles : -1);
+	if (!t)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	r6_drain(ctx, ep, 0x91, NULL, true);
+	CHECK(t->state == FMD_TASK_RUNNING && !t->dc->none_record &&
+	      fmd_journal_open_ops(ctx) == 1,
+	      "the record from before the add, after a restart: task %d (%s)",
+	      (int)t->state, t->message);
+	r6_drain(ctx, ep, 0x92, NULL, true);
+	CHECK(t->state == FMD_TASK_EXCEPTION && t->dc->none_record &&
+	      !fmd_journal_open_ops(ctx),
+	      "a record after the add, after a restart: task %d (%s)",
+	      (int)t->state, t->message);
+out:
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
 /* a MemoryExtent DELETE (a release) whose 5605h response is lost, and a restart */
 static void journal_dc_release(uint64_t serial)
 {
@@ -21619,6 +21776,9 @@ static void test_journal_restart(void)
 	journal_dc_add(0xfa9, 0);
 	journal_dc_add(0xfaa, 1);
 	journal_dc_add(0xfab, 2);
+	journal_dc_accepted(0xfac, true);
+	journal_dc_accepted(0xfad, false);
+	journal_dc_pre_handles(0xfae);
 	journal_dc_release(0xfac);
 	report("an operation under way is made again after a restart", before);
 }
