@@ -845,9 +845,9 @@ no-store`: Cache-Control "Shall be supported and indicates whether a
 response can or cannot be cached" (DSP0266 1.25.0 Table 13, both
 required). `no-store` is cxl-fmd's choice: a response is the fabric as it
 was read, which hosts, switches and other requests change, and cxl-fmd
-gives no `Last-Modified`, and an `ETag` only of a `Connection` (see "The
-entity tag of a Connection"), that a cache could check a stored one
-against.
+gives no `Last-Modified`, and an `ETag` only of a `Connection` and of a
+`MemoryExtent` (see "The entity tag of a Connection"), that a cache
+could check a stored one against.
 
 A `200` to a `GET` has an `Allow` header, which "Shall be returned with the
 HTTP 200 (OK) status code with any GET or HEAD operation to indicate the
@@ -1067,7 +1067,7 @@ All error responses follow the Redfish error format: an `error` object with a `c
 | 404 Not Found | Resource not found | Invalid resource ID or path; the initiator, target or chunk a Connection `POST` names; a Connection whose vPPB no longer holds what its ID names (a stale ID), on GET, DELETE and `#Cxl.ForceUnbind`, at the request's read or at the read just before Unbind vPPB (nothing sent); on hardware, an extent a Prescriptive release or `MemoryExtent` `DELETE` names that the read of its host for the task's baseline no longer lists, or, for the whole-tag `DELETE` of a tagged extent in a Sharable region, lists with another Tag, length or region (nothing sent) |
 | 405 Method Not Allowed | Method not supported, with an `Allow` header | A method a resource does not take (`PUT` of any, `PATCH` of a Chassis, `POST` to a collection that takes none, `DELETE` of a Chassis, `HEAD`, `OPTIONS`), "If the resource exists but does not support the requested operation" (DSP0266 Section 7.5.3); `Allow` lists the methods it takes: `GET`, and `POST` for the `MemoryChunks` of a Chassis and the Connections, `PATCH` for a `PCIeDevice`, a `Memory` and a DCD `MemoryRegion`, `DELETE` for a Chassis chunk, a DCD `MemoryExtent`, a switch-attached Connection, and the monitor of a Dynamic Capacity task whose response could not be read. `PATCH` of a Connection (`Allow: GET, DELETE`, `GET` for a direct-attached one); `DELETE` of a direct-attached Connection (`Allow: GET`); `DELETE` of a task monitor but that of a Dynamic Capacity task whose response could not be read, while it runs (`Allow: GET`). A URI that is not a resource is `404` whatever the method |
 | 409 Conflict | Resource conflict | Capacity exceeded, invalid state transition; a chunk `DELETE` or `POST` on a pool LD whose head has a Connection; a chunk `DELETE` of a chunk larger than its LD's allocation; a Connection to a port or LD bound, or being bound or unbound, for another vPPB (another host's VCS, or the whole port while an LD of it is, or the reverse); for a host whose VCS has no unbound vPPB, or is not read whole (more than 32 vPPBs, or past the 8 VCSs read; nothing sent); a `POST` of a Connection the host has that is being unbound (`Updating`); a Connection `POST` of a device on a Downstream ES that is not this FM's PBR switch, is not read whole as one, or has two Downstream ES VCSs bound to the host's VCS (nothing sent); a chunk `DELETE`, or a chunk `POST` or a `PATCH` of a `Memory` that would change a bound LD or SLD, while a switch-attached Connection exposes it, or a vPPB the switch reads just before binds it or is Busy, or the switch is not read whole, or which head of a Multi-Headed device a binding there reaches cannot be told (see "Deleting Memory Chunks"; nothing sent); a Connection `POST` naming a staged chunk, or a pool LD of a head whose presentation is not known (see "MHD Memory Model"; nothing sent); without `--allow-mctp-restricted`, a request that would send a command Table 8-308 marks O4 for MCTP as an MCTP message (see "Commands restricted on MCTP"); a security action the device answered Invalid Security State; a Dynamic Capacity add, release or `MemoryExtent` `DELETE` for a host and Tag a `Task` already follows, or an add of a Tag whose `PendingLDs` has the host (`ResourceInUse`, nothing sent); the task monitor of an add the host was seen to accept none of |
-| 412 Precondition Failed | A precondition that is false | A `POST`, `PATCH` or `DELETE`, that would otherwise be carried out, with an `If-Match` that is neither `*` nor a list with the entity tag the `Connection` it is evaluated against has now, `If-Match: *` on an action that is not a Connection's, `If-None-Match: *` on a resource or collection that is there, or an `If-None-Match` list with that entity tag: nothing is done (see "Conditional Requests"); a request of any method, to any URI, with an `OData-Version` other than `4.0`: nothing is done (see "Headers") |
+| 412 Precondition Failed | A precondition that is false | A `POST`, `PATCH` or `DELETE`, that would otherwise be carried out, with an `If-Match` that is neither `*` nor a list with the entity tag the `Connection` or `MemoryExtent` it is evaluated against has now, `If-Match: *` on an action that is not a Connection's, `If-None-Match: *` on a resource or collection that is there, or an `If-None-Match` list with that entity tag: nothing is done (see "Conditional Requests"); a request of any method, to any URI, with an `OData-Version` other than `4.0`: nothing is done (see "Headers") |
 | 413 Payload Too Large | Request body too large | Body exceeds 64KB limit |
 | 500 Internal Server Error | The operation failed | A bind or unbind the switch failed (Internal Error, or another code), or another failure; the task monitor of a task that ended in `Exception` with a return code other than Invalid Input, Unsupported, Busy or Retry Required, with none, or whose switch is gone ("Outcome unknown"), or of a Dynamic Capacity task whose device is gone, or that ended with nothing of its command observed ("Outcome unknown"); "Outcome unknown" when a command's response could not be read, so whether the device carried it out is not known (check before sending it again), but for Bind vPPB, Unbind vPPB, 5604h and 5605h, whose requests are answered `202` with a task |
 | 501 Not Implemented | Feature not implemented | A query parameter that starts with `$` (`$filter`, `$top`, `$skip`, `$select`, `$expand`, ...), on any method, with an `@Message.ExtendedInfo` entry `Base.1.24.QueryParameterUnsupported` naming each (DSP0266 Section 7.3.1; cxl-fmd supports none, and the service root has no `ProtocolFeaturesSupported`; other query parameters, such as `only` and `excerpt`, are ignored); a chunk `DELETE` whose allocation cxl-fmd cannot give back; a chunk `POST` on a Multi-Headed device whose LD Pool CCI is not known; a bind or unbind the switch answered Unsupported, at once or as the return code of the background operation (the task monitor) (Bind vPPB and Unbind vPPB are optional, "O" in CXL r4.0 Table 7-31); a security action whose command the LD's Command Effects Log does not list, that the device answered Unsupported, or on a pool LD of a Multi-Headed device (see "Security actions") |
@@ -1078,15 +1078,20 @@ specification sets it.
 
 ### Conditional Requests
 
-Only a `Connection` has an entity tag (see "The entity tag of a
-Connection"): of any other resource cxl-fmd returns no `ETag` header and
-no `@odata.etag`, so no entity tag a client sends matches one of its. A
+Only a `Connection` and a `MemoryExtent` have an entity tag (see "The
+entity tag of a Connection" and
+[The entity tag of a MemoryExtent](DCD-FM-API.md#the-entity-tag-of-a-memoryextent)):
+of any other resource cxl-fmd returns no `ETag` header and no
+`@odata.etag`, so no entity tag a client sends matches one of its. A
 `POST`, `PATCH` or `DELETE` with `If-Match` or `If-None-Match` has the
 condition evaluated before it is carried out, and while nothing else can
 change what it is evaluated against (for the `DELETE` of a Connection
 and its `#Cxl.ForceUnbind`, on the read of the switch's VCSs in which the
 request finds its Connection: the one the switch has now, and not the one
-last read; if the VCS cannot be read nothing is evaluated, `503`), as RFC
+last read; if the VCS cannot be read nothing is evaluated, `503`; for the
+`DELETE` of a `MemoryExtent`, on what cxl-fmd last read of its host, see
+[The entity tag of a MemoryExtent](DCD-FM-API.md#the-entity-tag-of-a-memoryextent)),
+as RFC
 9110 has it ("the origin server MUST
 evaluate the If-Match condition per Section 13.2 prior to performing the
 method", Section 13.1.1, and the same of If-None-Match, Section 13.1.2),
@@ -1101,7 +1106,7 @@ If-Match first, then If-None-Match (Section 13.2.2):
   there, whose `GET` answers `200`, and the request is carried out; it is
   false on an action, which has no representation (a `GET` of it is
   `404`). A list of entity tags is true if one of them is the entity tag
-  the Connection has now, compared as the strong comparison has it ("An
+  the Connection or the `MemoryExtent` has now, compared as the strong comparison has it ("An
   origin server MUST use the strong comparison function when comparing
   entity tags for If-Match", Section 13.1.1; a weak tag, `W/"..."`,
   matches nothing), and false of any other resource; any other value
@@ -1113,7 +1118,8 @@ If-Match first, then If-None-Match (Section 13.2.2):
   selected representation. 3. Otherwise, the condition is true." (Section
   13.1.2). So `If-None-Match: *` is false on a resource or collection that
   is there, and true on an action; a list of entity tags is false if one
-  of them is the entity tag the Connection has now, weak or not ("A
+  of them is the entity tag the Connection or the `MemoryExtent` has now,
+  weak or not ("A
   recipient MUST use the weak comparison function when comparing entity
   tags for If-None-Match"), and true of any other resource; any other
   value is true.
@@ -2296,7 +2302,8 @@ The ID is computed from the binding, so a binding that is undone and made
 again, of the same target on the same vPPB, has the ID and the URI of the
 one before it: a `DELETE` or a `#Cxl.ForceUnbind` a client sends late, for
 a Connection it read earlier, finds the later one, and would undo it. A
-`Connection` therefore has an entity tag, the only resource that does: the
+`Connection` therefore has an entity tag, as a `MemoryExtent` has for the
+same reason and no other resource does: the
 `ETag` header wherever the Connection is the body, which `@odata.etag` in
 it repeats ("An identifier for a specific version of a resource, often a
 message digest", DSP0266 1.25.0 Table 13). That is a `GET` of it, the
@@ -3619,6 +3626,14 @@ Changes from the fixes of the follow-up design review (branch
 | A `POST` with `If-Match` to an action a Connection does not have, or to `#Cxl.ForceUnbind` of a direct-attached Connection | `412` | `404`, or `400`, as without the header |
 | `GET` of the monitor of a bind carried out in the background, once it has succeeded | `201` with the Connection of that ID as it is now, also one a later bind made | `201` with the Connection the bind made, and its `ETag`; `404` once that binding is undone |
 | `Oem.Cxl.Origin` of a Connection cxl-fmd made, while cxl-fmd unbinds it in the background and after that unbind failed | `"Discovered"` from the first read of the switch during the unbind | `"Service"` |
+
+### The entity tag of a MemoryExtent
+
+| Request | Was | Now |
+|---------|-----|-----|
+| `GET` of a `MemoryExtent` | no `ETag` header, no `@odata.etag` | both, the same strong entity tag (see [The entity tag of a MemoryExtent](DCD-FM-API.md#the-entity-tag-of-a-memoryextent)) |
+| `DELETE` of a `MemoryExtent` with `If-Match` and a list of entity tags | `412` whatever the tags | carried out if one of them is the tag the extent has now, `412` if none is: capacity released and added again at the Id since the client read it is not released |
+| `DELETE` of a `MemoryExtent` with `If-None-Match` and a list of entity tags | carried out | `412` if one of them is the tag the extent has now |
 
 ---
 

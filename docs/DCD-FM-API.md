@@ -403,6 +403,54 @@ Multi-Headed device `<ld>` is the pool LD-ID, as the Host ID is (see
 [Host ID Resolution](#host-id-resolution)). Region Ids are the region
 index (`0`..`7`).
 
+#### The entity tag of a MemoryExtent
+
+The Id is the host and the Starting DPA, so capacity that is released and
+added again at that DPA, to that host, has the Id and the URI of the
+extent before it: a `DELETE` a client sends late, or again after an answer
+it did not get, for an extent it read earlier, finds the later one, and
+would release it. A `MemoryExtent` therefore has an entity tag, as a
+`Connection` has (see "The entity tag of a Connection" in
+[Redfish-API.md](Redfish-API.md#the-entity-tag-of-a-connection)): the
+`ETag` header of its `GET`, which `@odata.etag` in it repeats. The
+`MemoryExtents` collection has none.
+
+It is a strong one (RFC 9110 Section 8.8.1), made of the `MemoryExtent`
+as it is served, of a number each extent is given when cxl-fmd first
+reads the host with an extent at that DPA, and of this run of cxl-fmd.
+It is another whenever anything in the `MemoryExtent` is, `Status` and
+`Oem/Cxl/LastRefreshed` (which is in seconds) included, so a read of the
+host's extent list that completes in another second gives the extent
+another, as every `--event-poll` tick does while a task follows the host;
+and for capacity added
+again at the DPA though its Tag and length are those of the extent
+before. A client that means the extent it read sends the tag:
+
+```bash
+curl -X DELETE -H 'If-Match: "8c1f0a3be2d94c57"' \
+  http://localhost:8080/redfish/v1/Chassis/cxl_dcd0/PCIeDevices/cxl_dcd0/MemoryExtents/ext_0_500000000
+```
+
+which is `412 Precondition Failed`, nothing sent, if the extent is no
+longer the one the tag was read of, or its host has been read since: the
+client reads it again, and decides. Without `If-Match` the `DELETE` is
+carried out on the extent there is, as before: sending it is the client's
+choice.
+
+- The condition is evaluated on what cxl-fmd last read. The `DELETE` then
+  reads the host for the task's baseline where that is owed, and is `404`
+  with nothing sent if the extent at the DPA is no longer of that length
+  and Tag (see "DELETE of a MemoryExtent").
+- Capacity released and added again, with the Tag and length it had,
+  between two reads of the host is not told apart: cxl-fmd never read the
+  host without it.
+- A Prescriptive `DynamicCapacityRelease` names extents by URI in its
+  body, and has no entity tag to send for them: it is carried out on the
+  extents there are.
+- The `DELETE` of an extent with a Tag in a Sharable region releases
+  every extent the host has of the Tag (see "DELETE of a MemoryExtent"):
+  the entity tag speaks for the extent named, not for the others.
+
 ---
 
 ## Command Details

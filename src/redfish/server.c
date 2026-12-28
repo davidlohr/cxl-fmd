@@ -1522,7 +1522,8 @@ static bool connection_read(struct fmd_ctx *ctx, const char *method,
  * #Cxl.ForceUnbind undoes it as a DELETE of it does, and a client that
  * means the binding it read can say so of either. Returns whether there
  * is a current representation; the entity tag of it, if it has one, is
- * put into @etag, which is left empty if not. Only a Connection has one.
+ * put into @etag, which is left empty if not. A Connection has one, and a
+ * MemoryExtent.
  */
 static bool precondition_target(struct fmd_ctx *ctx, const char *url,
 				char *etag, size_t len)
@@ -1540,6 +1541,13 @@ static bool precondition_target(struct fmd_ctx *ctx, const char *url,
 	if (match_route("/redfish/v1/Fabrics/{id}/Connections/{conn}", norm_url,
 			params, ROUTE_PARAMS)) {
 		conn = fmd_redfish_connection(ctx, params[0], params[1]);
+		free_params(params, ROUTE_PARAMS);
+	} else if (!action &&
+		   match_route("/redfish/v1/Chassis/{id}/PCIeDevices/{dev}/MemoryExtents/{ext}",
+			       norm_url, params, ROUTE_PARAMS)) {
+		/* a MemoryExtent, as its GET has it now */
+		conn = fmd_redfish_dc_memory_extent(ctx, params[0], params[1], params[2]);
+		exists = conn != NULL;
 		free_params(params, ROUTE_PARAMS);
 	}
 	if (conn) {
@@ -1561,9 +1569,10 @@ static bool precondition_target(struct fmd_ctx *ctx, const char *url,
  * 13.2 prior to performing the method", Section 13.1.1, and the same of
  * If-None-Match, Section 13.1.2), in the order of Section 13.2.2: If-Match
  * first, then If-None-Match; If-Unmodified-Since and the others are not
- * evaluated (cxl-fmd keeps no modification dates). Only a Connection has
- * an entity tag (fmd_conn_etag()): of any other resource no entity tag a
- * client sends can match the one of a representation. What a condition is
+ * evaluated (cxl-fmd keeps no modification dates). Only a Connection
+ * (fmd_conn_etag()) and a MemoryExtent (fmd_dc_extent_etag()) have an
+ * entity tag: of any other resource no entity tag a client sends can
+ * match the one of a representation. What a condition is
  * evaluated against is precondition_target()'s: under fabric_lock held
  * for writing, as the request is carried out, so that the binding a tag
  * is compared with is the one the request then undoes.
@@ -1576,9 +1585,10 @@ static bool precondition_target(struct fmd_ctx *ctx, const char *url,
  *   on a resource or collection there is (a GET of it answers 200), and
  *   false on an action, which has no representation (a GET of it is 404),
  *   but on one of a Connection; a list of entity tags is true if one of
- *   them is the Connection's ("An origin server MUST use the strong
- *   comparison function when comparing entity tags for If-Match"), and
- *   false of anything else; and so is any other value.
+ *   them is the Connection's or the MemoryExtent's ("An origin server
+ *   MUST use the strong comparison function when comparing entity tags
+ *   for If-Match"), and false of anything else; and so is any other
+ *   value.
  * - If-None-Match: "1. If the field value is "*", the condition is false
  *   if the origin server has a current representation for the target
  *   resource. 2. If the field value is a list of entity tags, the
@@ -1586,9 +1596,9 @@ static bool precondition_target(struct fmd_ctx *ctx, const char *url,
  *   of the selected representation. 3. Otherwise, the condition is true."
  *   So "*" is false on a resource or collection there is, and true on an
  *   action but one of a Connection; a list is false if one of its tags is
- *   the Connection's ("A recipient MUST use the weak comparison function
- *   when comparing entity tags for If-None-Match"); anything else is
- *   true.
+ *   the Connection's or the MemoryExtent's ("A recipient MUST use the
+ *   weak comparison function when comparing entity tags for
+ *   If-None-Match"); anything else is true.
  *
  * A condition that is false: "An origin server that evaluates an If-Match
  * condition MUST NOT perform the requested method if the condition
@@ -1657,7 +1667,7 @@ static bool send_precondition_failed(struct fmd_ctx *ctx,
 			"nor a list of entity tags. Nothing was done" :
 		      etag[0] ?
 			"The If-Match condition is false: none of its entity tags "
-			"is the one the Connection has now. Nothing was done" :
+			"is the one the resource has now. Nothing was done" :
 			"The If-Match condition is false: the resource has no "
 			"entity tag, so none matches. Nothing was done";
 	else if (none.lines && (precondition_star(&none) ? exists :
@@ -1666,15 +1676,16 @@ static bool send_precondition_failed(struct fmd_ctx *ctx,
 			"The If-None-Match condition is false: the resource has a "
 			"current representation. Nothing was done" :
 			"The If-None-Match condition is false: one of its entity "
-			"tags is the one the Connection has now. Nothing was done";
+			"tags is the one the resource has now. Nothing was done";
 	else
 		return false;
 	*result = send_error(conn, MHD_HTTP_PRECONDITION_FAILED, msg,
 			     RF_GENERAL("Resubmit the request without the If-Match or "
 					"If-None-Match condition that is false, or with "
-					"the entity tag a GET of the Connection gives: "
-					"only a Connection has one, and If-Match: * "
-					"holds only for a resource that is there."));
+					"the entity tag a GET of the resource gives: "
+					"only a Connection and a MemoryExtent have one, "
+					"and If-Match: * holds only for a resource that "
+					"is there."));
 	return true;
 }
 

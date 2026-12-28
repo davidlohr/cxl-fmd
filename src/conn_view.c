@@ -406,6 +406,20 @@ static uint64_t fnv1a(uint64_t h, const void *data, size_t len)
 	return h;
 }
 
+void fmd_dc_extent_etag(const struct fmd_ctx *ctx, const struct fmd_dc_extent *ext,
+			const json_t *json, char *buf, size_t len)
+{
+	uint64_t h = 0xcbf29ce484222325ULL, seq = ext->seq;
+	char *body = json_dumps(json, JSON_COMPACT | JSON_SORT_KEYS);
+
+	h = fnv1a(h, ctx->topology.boot_id, strlen(ctx->topology.boot_id));
+	h = fnv1a(h, &seq, sizeof(seq));
+	if (body)
+		h = fnv1a(h, body, strlen(body));
+	free(body);
+	snprintf(buf, len, "\"%016" PRIx64 "\"", h);
+}
+
 void fmd_conn_etag(const struct fmd_ctx *ctx, const struct fmd_conn_view *v,
 		   const json_t *json, char *buf, size_t len)
 {

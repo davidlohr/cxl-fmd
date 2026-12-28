@@ -1790,3 +1790,89 @@ class TestDCMiBRange:
         assert status == 400, data
         status, data = api_client.get(SLD_LD0 + "/MemoryRegions/0")
         assert data["BlockSizeMiB"] == 256
+
+
+@pytest.mark.mock_topology("mock/dcd-device.json")
+class TestMemoryExtentETag:
+    """An extent's Id is its host and Starting DPA, so capacity released and
+    added again there has the Id and the URI of the extent before it. A
+    MemoryExtent has an entity tag, another for each such extent, that a
+    DELETE with If-Match is evaluated against: a late DELETE of the first
+    does not release the second."""
+
+    EXT = SLD + "/MemoryExtents/ext_0_500000000"
+
+    @staticmethod
+    def add(api_client, tag):
+        status, _, _ = dc_post(api_client, SLD_ADD, {
+            "Policy": "Free", "RegionNumber": 0, "Length": 1024, "Tag": tag})
+        assert status == 200
+
+    def etag(self, api_client):
+        r = requests.get(api_client.base_url + self.EXT, timeout=30)
+        assert r.status_code == 200
+        assert r.headers["ETag"] == r.json()["@odata.etag"]
+        return r.headers["ETag"]
+
+    def delete(self, api_client, tag):
+        return requests.delete(api_client.base_url + self.EXT, timeout=30,
+                               headers={"If-Match": tag})
+
+    def test_get_gives_a_strong_entity_tag(self, api_client):
+        self.add(api_client, TAG_NEW)
+        tag = self.etag(api_client)
+        assert re.fullmatch(r'"[0-9a-f]{16}"', tag), tag
+        assert self.etag(api_client) == tag
+        r = requests.get(api_client.base_url + SLD + "/MemoryExtents/ext_0_400000000",
+                         timeout=30)
+        assert r.headers["ETag"] != tag
+        # the collection has none
+        r = requests.get(api_client.base_url + SLD + "/MemoryExtents", timeout=30)
+        assert "ETag" not in r.headers and "@odata.etag" not in r.json()
+
+    @pytest.mark.parametrize("second", [TAG_SHARED, TAG_NEW])
+    def test_a_late_delete_does_not_release_the_extent_added_since(self, api_client, second):
+        """Whether or not the second add has the Tag of the first. (With
+        the same Tag the two differ here in LastRefreshed as well; that the
+        extent's own number is in the tag is test_dc_extent_seq's, in
+        discovery-tests.c.)"""
+        self.add(api_client, TAG_NEW)
+        first = self.etag(api_client)
+        assert dc_delete(api_client, self.EXT) == 204
+        assert "ext_0_500000000" not in extent_ids(api_client)
+        self.add(api_client, second)
+        now = self.etag(api_client)
+        assert now != first
+        late = self.delete(api_client, first)
+        assert late.status_code == 412, late.text
+        assert self.etag(api_client) == now
+        assert "ext_0_500000000" in extent_ids(api_client)
+        # with the tag it has, it is released
+        r = self.delete(api_client, now)
+        assert r.status_code == 202, r.text
+        assert task_over(api_client, r.json())[0] == 204
+        assert "ext_0_500000000" not in extent_ids(api_client)
+
+    def test_conditions(self, api_client):
+        self.add(api_client, TAG_NEW)
+        tag = self.etag(api_client)
+        # one that is not there: 404 as without the header, nothing evaluated
+        gone = SLD + "/MemoryExtents/ext_0_7f0000000"
+        for header, value in (("If-Match", "*"), ("If-Match", tag),
+                              ("If-None-Match", "*")):
+            r = requests.delete(api_client.base_url + gone, timeout=30,
+                                headers={header: value})
+            assert r.status_code == 404, r.text
+        r = requests.delete(api_client.base_url + self.EXT, timeout=30,
+                            headers={"If-None-Match": tag})
+        assert r.status_code == 412
+        assert "the one the resource has now" in r.json()["error"]["message"]
+        assert "ext_0_500000000" in extent_ids(api_client)
+        r = requests.delete(api_client.base_url + self.EXT, timeout=30,
+                            headers={"If-Match": f'"0000000000000000", {tag}'})
+        assert r.status_code == 202, r.text
+        assert task_over(api_client, r.json())[0] == 204
+
+    def test_without_a_condition_as_before(self, api_client):
+        self.add(api_client, TAG_NEW)
+        assert dc_delete(api_client, self.EXT) == 204

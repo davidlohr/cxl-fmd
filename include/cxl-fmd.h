@@ -2044,6 +2044,16 @@ struct fmd_dc_extent {
 	uint16_t shared_seq;
 	uint8_t  region_id;                 /* this host's region, or FMD_DC_REGION_NONE */
 	/*
+	 * Which extent of this run it is: given when the host is first seen
+	 * with an extent at this DPA (fmd_dc_extent_add()), and kept while
+	 * each read of the host lists one there. Capacity released and added
+	 * again at the DPA, with a read between that did not list it, is
+	 * another extent with the Id of the first: this tells them apart in
+	 * the entity tag (fmd_dc_extent_etag()). One released and added again
+	 * between two reads is not told apart by it.
+	 */
+	uint64_t seq;
+	/*
 	 * Mock only: the topology file has the host not answered the add. The
 	 * mock's 5608h list and its Prescriptive release take it; Redfish
 	 * does not show it, and nothing read from a device sets it.
@@ -2366,6 +2376,7 @@ struct fmd_ctx {
 	struct fmd_binding_mark *binding_marks;
 	struct fmd_binding_inst *binding_insts;
 	uint64_t binding_seq;		/* the last one given */
+	uint64_t dc_extent_seq;		/* the same of extents, under dcd_lock */
 	/*
 	 * The Connection whose switch the request under way has read for
 	 * its If-Match or If-None-Match (fmd_redfish_connection_read()):
@@ -2872,6 +2883,12 @@ uint64_t fmd_conn_seq(const struct fmd_ctx *ctx, const struct fmd_conn_view *v);
 #define FMD_ETAG_LEN 19
 void fmd_conn_etag(const struct fmd_ctx *ctx, const struct fmd_conn_view *v,
 		   const json_t *json, char *buf, size_t len);
+/*
+ * The same of a MemoryExtent, made of the boot id, of the extent's
+ * sequence number (struct fmd_dc_extent) and of @json.
+ */
+void fmd_dc_extent_etag(const struct fmd_ctx *ctx, const struct fmd_dc_extent *ext,
+			const json_t *json, char *buf, size_t len);
 
 /* Free the operations, the marks and the sequence numbers */
 void fmd_binding_state_free(struct fmd_ctx *ctx);

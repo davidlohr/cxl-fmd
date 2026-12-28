@@ -492,6 +492,7 @@ struct fmd_dc_extent *fmd_dc_extent_add(struct fmd_ctx *ctx, struct fmd_componen
 	ext->host_id = (uint16_t)host_id;
 	ext->start_dpa = dpa;
 	ext->len = len;
+	ext->seq = ++ctx->dc_extent_seq;
 	if (tag)
 		memcpy(ext->tag, tag, FMD_DC_TAG_LEN);
 	ext->shared_seq = shared_seq;

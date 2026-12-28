@@ -244,10 +244,10 @@ curl http://localhost:8080/redfish/v1/Fabrics/CXL/Switches/cxl_switch_0/VCSs/0/V
 These are multi-step workflows, each run against the mock topology it names.
 Every ID is read from the service, not typed in. Task IDs and the IDs of new
 memory chunks have a random part that changes each time cxl-fmd starts, so
-yours will differ from the ones shown. Only a `Connection` has an `ETag`:
-send it as `If-Match` with the `DELETE` or `#Cxl.ForceUnbind` that undoes it,
-and a binding made again since you read it is not undone (`412`). On any
-other resource the only `If-Match` that can hold is `*` ("only if it is
+yours will differ from the ones shown. Only a `Connection` and a
+`MemoryExtent` have an `ETag`: send it as `If-Match` with the `DELETE` (or
+the `#Cxl.ForceUnbind`) that undoes it, and a binding, or an extent, made
+again since you read it is not undone (`412`). On any other resource the only `If-Match` that can hold is `*` ("only if it is
 still there"), and any entity tag is `412`
 ([Conditional Requests](docs/Redfish-API.md#conditional-requests)).
 Query options that start with `$` (`$expand`, `$select`, `$top`, `$skip`,

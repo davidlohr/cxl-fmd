@@ -719,7 +719,7 @@ static json_t *dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chassis_
 	struct fmd_dcd_info *dcd;
 	const struct fmd_dc_tag *t;
 	char uri[512];
-	char tag_str[40];
+	char tag_str[40], etag[FMD_ETAG_LEN];
 	json_t *result, *regions, *oem;
 	time_t regions_read, extents_read;
 	int ld_idx;
@@ -806,6 +806,13 @@ static json_t *dc_memory_extent_locked(struct fmd_ctx *ctx, const char *chassis_
 		json_array_append_new(regions, rf_link("%s", ruri));
 	}
 	json_object_set_new(result, "Links", json_pack("{s:o}", "MemoryRegions", regions));
+
+	/*
+	 * The entity tag (see "The entity tag of a MemoryExtent" in
+	 * docs/DCD-FM-API.md), of everything above
+	 */
+	fmd_dc_extent_etag(ctx, ext, result, etag, sizeof(etag));
+	json_object_set_new(result, "@odata.etag", json_string(etag));
 
 	fmd_topology_rdunlock(&ctx->topology);
 	return result;

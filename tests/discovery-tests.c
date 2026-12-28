@@ -4894,6 +4894,80 @@ out:
 	report("a host whose extent list cannot be read", before);
 }
 
+/*
+ * An extent's Id is its host and Starting DPA: capacity released and added
+ * again there is another extent with the Id of the first. Each is given a
+ * number when its host is first read with it, kept while every read lists
+ * one at the DPA, and the entity tag is made of it: the tag of the second
+ * is not that of the first, though nothing else tells them apart.
+ */
+static void test_dc_extent_seq(void)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep;
+	struct fmd_component *dev = hw_dcd_mld(ctx, &ep, 0xdf, 2);
+	struct dc_ext e[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 },
+	};
+	char first[FMD_ETAG_LEN], kept[FMD_ETAG_LEN], again[FMD_ETAG_LEN], id[FMD_MAX_ID_LEN];
+	json_t *same = json_pack("{s:s}", "Id", "ext_0_40000000"), *j;
+	struct fmd_dc_extent *ext, *other;
+	int before = failures, rc;
+	uint64_t seq = 0;
+
+	if (!dev)
+		goto out;
+	device_id(id, sizeof(id), 0xdf);
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, e, 2);
+	ext = fmd_dc_find_extent(dev, 0, e[0].dpa);
+	other = fmd_dc_find_extent(dev, 0, e[1].dpa);
+	CHECK(rc == 0 && ext && other && ext->seq && other->seq && ext->seq != other->seq,
+	      "two extents first read: %d, numbers %" PRIu64 " and %" PRIu64, rc,
+	      ext ? ext->seq : 0, other ? other->seq : 0);
+	if (!ext || !other)
+		goto out;
+	seq = ext->seq;
+	fmd_dc_extent_etag(ctx, ext, same, first, sizeof(first));
+	fmd_dc_extent_etag(ctx, other, same, again, sizeof(again));
+	CHECK(strcmp(first, again), "two extents have the entity tag %s", first);
+
+	j = fmd_redfish_dc_memory_extent(ctx, id, id, "ext_0_40000000");
+	CHECK(j && json_string_value(json_object_get(j, "@odata.etag")) &&
+	      strlen(json_string_value(json_object_get(j, "@odata.etag"))) == FMD_ETAG_LEN - 1,
+	      "a MemoryExtent read from a device has no entity tag");
+	json_decref(j);
+
+	/* read again, still listed: the extent it was, though its length is another */
+	e[0].len = 1ULL << 27;
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, e, 2);
+	ext = fmd_dc_find_extent(dev, 0, e[0].dpa);
+	CHECK(rc == 0 && ext && ext->seq == seq, "listed again: %d, number %" PRIu64
+	      " was %" PRIu64, rc, ext ? ext->seq : 0, seq);
+	if (ext)
+		fmd_dc_extent_etag(ctx, ext, same, kept, sizeof(kept));
+	CHECK(ext && !strcmp(first, kept), "listed again, the tag of the same body is another");
+
+	/* a read without it, then one with it as it was at first */
+	e[0].len = 1ULL << 28;
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, &e[1], 1);
+	CHECK(rc == 0 && !fmd_dc_find_extent(dev, 0, e[0].dpa), "released: %d", rc);
+	rc = dc_refresh_host(ctx, ep, dev, 0, 1ULL << 30, 4, 0x08, e, 2);
+	ext = fmd_dc_find_extent(dev, 0, e[0].dpa);
+	other = fmd_dc_find_extent(dev, 0, e[1].dpa);
+	CHECK(rc == 0 && ext && ext->seq > seq && other && ext->seq != other->seq,
+	      "added again: %d, number %" PRIu64 " was %" PRIu64, rc,
+	      ext ? ext->seq : 0, seq);
+	if (ext)
+		fmd_dc_extent_etag(ctx, ext, same, again, sizeof(again));
+	CHECK(ext && strcmp(first, again),
+	      "capacity added again at the DPA has the entity tag of the extent before it");
+out:
+	json_decref(same);
+	fmd_ctx_free(ctx);
+	report("an extent added again at its DPA is another", before);
+}
+
 static struct fmd_bind_key bind_key(const char *sw, uint8_t vcs, uint8_t vppb,
 				    uint8_t port, uint16_t ld);
 
@@ -43388,6 +43462,7 @@ int main(int argc, char **argv)
 	test_dc_tags_orphan();
 	test_dc_pending_unlisted();
 	test_dc_list_stale_keeps_old();
+	test_dc_extent_seq();
 	test_paging_ports();
 	test_ports_short_reply(false);
 	test_ports_short_reply(true);

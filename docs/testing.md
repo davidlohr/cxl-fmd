@@ -810,7 +810,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_error_handling.py` | Error responses (404, 400, 409) | 31 |
 | `test_fuzzing.py` | Input fuzzing and boundary tests | 28 |
 | `test_adversarial.py` | Security and adversarial tests | 59 |
-| `test_dcd.py` | Dynamic capacity, the tasks of an add or a release, and when each DC read was made | 111 |
+| `test_dcd.py` | Dynamic capacity, the tasks of an add or a release, and when each DC read was made | 116 |
 | `test_mock_topologies.py` | The mock topologies, and the checker refusing invalid ones | 219 |
 | `test_manpage.py` | The man page against `--help`, the settings of the configuration file in its CONFIGURATION FILE section, and the README's table of options against `--help` | 7 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
@@ -832,7 +832,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_partition_bound.py` | `PATCH` of a `Memory` refused while a binding exposes the device or LD | 9 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1452** |
+| **Total** | | **1457** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails
