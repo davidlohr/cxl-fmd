@@ -3534,6 +3534,15 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
  * could end would last for good. A read whose tag list failed does not
  * count, nor reset the count: it says nothing either way.
  *
+ * Nor does a read that comes less than fmd_dc_quiet_floor_ms() after the
+ * command, or after the last read that counted: the host is read for any
+ * request that names it and for each record of it, so three reads may
+ * follow a command at once, and say no more than one of a device that
+ * has not yet acted on it. No rule gives a time (the host answers an
+ * offer when it will); the floor makes the count last 3 of those
+ * intervals at the least, and 4 ticks on the timer alone: the tick that
+ * follows the command is short of the floor.
+ *
  * The count runs only while nothing says the device had the command. A
  * host seen in the tag's Pending Reference Bitmap is the device's word
  * that it had the add, and that task is held, uncounted, until the host
@@ -3544,18 +3553,32 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
  * one the host has not acted on read alike. Nor of an add with no bitmap
  * to read. There the count is all there is.
  */
+int64_t fmd_dc_quiet_floor_ms(const struct fmd_ctx *ctx)
+{
+	unsigned int sec = ctx->config.event_poll_sec;
+
+	return (int64_t)(sec ? sec : FMD_DEFAULT_EVENT_POLL_SEC) * 1000;
+}
+
 static bool dc_quiet_read(struct fmd_ctx *ctx, struct fmd_task *task)
 {
 	struct fmd_dc_task *dc = task->dc;
 	char msg[sizeof(task->message)];
+	int64_t floor = fmd_dc_quiet_floor_ms(ctx), now = fmd_mono_ms();
+	bool counted = now - dc->quiet_ms >= floor;
 
 	if (!dc->unknown_send)
 		return false;
+	/* too soon to count: the message keeps the count it has */
+	if (!counted)
+		return true;
+	dc->quiet_ms = now;
 	if (++dc->quiet_reads < FMD_DC_QUIET_READS) {
 		snprintf(task->message, sizeof(task->message), "Outcome unknown: "
 			 "no response to the command could be read, and %d read(s) "
 			 "of the host show nothing of it so far; the task ends after "
-			 "%d", dc->quiet_reads, FMD_DC_QUIET_READS);
+			 "%d, at least %u s apart", dc->quiet_reads,
+			 FMD_DC_QUIET_READS, (unsigned int)(floor / 1000));
 		return true;
 	}
 	snprintf(msg, sizeof(msg), "Outcome unknown: nothing observed. No response "
@@ -3592,9 +3615,16 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 */
 	pend = dc_pend(dev, dc->host_id, dc->tag);
 	if (pend == DC_PEND_UNKNOWN && dev_is_hw(dev)) {
-		snprintf(task->message, sizeof(task->message), "The tag list could "
-			 "not be read: whether the host has answered the add is not "
-			 "known; it is read again on the next --event-poll tick");
+		/*
+		 * A task dc_quiet_read() counts keeps its "Outcome unknown"
+		 * message, as a release does: a read that does not count
+		 * would leave this one standing after the list is read
+		 */
+		if (!dc->unknown_send || dc->pend_seen)
+			snprintf(task->message, sizeof(task->message), "The tag "
+				 "list could not be read: whether the host has "
+				 "answered the add is not known; it is read again on "
+				 "the next --event-poll tick");
 		return;
 	}
 
@@ -3931,11 +3961,13 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 	fmd_dc_task_list(ctx, task);
 	if (dc->unknown_send) {
+		dc->quiet_ms = fmd_mono_ms();
 		snprintf(task->message, sizeof(task->message), "Outcome unknown: no "
 			 "response to the command could be read, and the device may "
-			 "or may not have carried it out; the host is read on each "
-			 "--event-poll tick, and the task ends on what it shows, or "
-			 "after %d reads that show nothing of it", FMD_DC_QUIET_READS);
+			 "or may not have carried it out; the task ends on what the "
+			 "host shows, or after %d reads that show nothing of it, at "
+			 "least %u s apart and after the command", FMD_DC_QUIET_READS,
+			 (unsigned int)(fmd_dc_quiet_floor_ms(ctx) / 1000));
 		return;
 	}
 	if (stale) {

@@ -662,6 +662,12 @@ up again after a restart (see
 .B OPERATION JOURNAL
 below), ends after 3 reads of the host that show nothing of it, or on a
 DELETE of its task monitor.
+Such a read counts only when it comes an
+.B \-\-event\-poll
+interval or more after the command, the restart, or the last read that
+counted (10 seconds with the timer off), so that the task ends between
+3 and 4 intervals after the command when nothing of it is seen and the
+timer alone reads the host.
 .SH BINDING IN THE BACKGROUND
 A switch carries out a bind or an unbind as a background command.
 When it has started one and not finished it,

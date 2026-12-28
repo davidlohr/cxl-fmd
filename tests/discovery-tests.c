@@ -19226,6 +19226,15 @@ out:
  * nothing sent, and the task ends on what the host shows, after
  * FMD_DC_QUIET_READS reads that show nothing, or on a DELETE of its monitor.
  */
+/*
+ * The floor between two reads that count (fmd_dc_quiet_floor_ms()) has
+ * passed for @t: its clock is put back by that much.
+ */
+static void dc_quiet_wait(struct fmd_ctx *ctx, struct fmd_task *t)
+{
+	t->dc->quiet_ms -= fmd_dc_quiet_floor_ms(ctx);
+}
+
 static const char *const r6_tag_add =
 	"{\"Policy\": \"Free\", \"RegionNumber\": 0, \"Length\": 256, "
 	"\"Tag\": \"6f1a2c3e-0000-4000-8000-0000000000bb\"}";
@@ -19333,6 +19342,7 @@ static void test_r6_dc_lost_reply(void)
 
 		snprintf(tid, sizeof(tid), "%s", t->id);
 		for (int i = 1; i <= 3; i++) {
+			dc_quiet_wait(ctx, t);
 			answer_dc_refresh(ep, 0x08);
 			CHECK(fmd_dcd_retry_stale(ctx) == 1, "tick %d read nothing", i);
 			if (i < 3)
@@ -19496,7 +19506,20 @@ static void test_r6_dc_lost_reply(void)
 			CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0,
 			      "a read with the tag list failing: %d, %d", t->state,
 			      t->dc->quiet_reads);
+			CHECK(!strncmp(t->message, "Outcome unknown: ", 17),
+			      "a read with the tag list failing, the message: %s",
+			      t->message);
+			/* the list read at once: not counted, the message kept */
+			answer_dcd_host_nt(ep, 2, &seed, 1);
+			answer_dc_tags(ep, 109, 1, 0x03, none, 1);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0 &&
+			      !fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags) &&
+			      !strncmp(t->message, "Outcome unknown: ", 17),
+			      "the tag list read short of the floor: %d, %d, %s",
+			      t->state, t->dc->quiet_reads, t->message);
 			for (int i = 0; i < 3; i++) {
+				dc_quiet_wait(ctx, t);
 				answer_dcd_host_nt(ep, 2, &seed, 1);
 				answer_dc_tags(ep, 110 + i, 1, 0x03, none, 1);
 				fmd_dcd_retry_stale(ctx);
@@ -19532,7 +19555,17 @@ static void test_r6_dc_lost_reply(void)
 			CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0,
 			      "a release, a read with the tag list failing: %d, %d",
 			      t->state, t->dc->quiet_reads);
+			/* at once after a lost release: none counts, as for an add */
+			for (int i = 0; i < 2 * FMD_DC_QUIET_READS; i++) {
+				answer_dcd_host_nt(ep, 2, &seed, 1);
+				answer_dc_tags(ep, 150 + i, 1, 0x03, held, 1);
+				fmd_dcd_retry_stale(ctx);
+			}
+			CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0,
+			      "a release, reads at once after the command: %d, %d",
+			      t->state, t->dc->quiet_reads);
 			for (int i = 0; i < 3; i++) {
+				dc_quiet_wait(ctx, t);
 				answer_dcd_host_nt(ep, 2, &seed, 1);
 				answer_dc_tags(ep, 120 + i, 1, 0x03, held, 1);
 				fmd_dcd_retry_stale(ctx);
@@ -19581,6 +19614,14 @@ static void test_r6_dc_lost_reply(void)
 			      "a lost add seen pending, %d reads: %d, %d, \"%s\"",
 			      2 * FMD_DC_QUIET_READS, t->state, t->dc->quiet_reads,
 			      t->message);
+			/* its tag list failing: the bit is not known, and it says so */
+			answer_dcd_host_nt(ep, 2, &seed, 1);
+			answer_rc(ep, 0x5608, CXLMI_RET_INTERNAL);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0 &&
+			      strstr(t->message, "tag list could not be read"),
+			      "a lost add seen pending, the tag list failing: %d, \"%s\"",
+			      t->state, t->message);
 			answer_dcd_host_nt(ep, 2, &seed, 1);
 			answer_dc_tags(ep, 140, 1, 0x03, none, 1);
 			fmd_dcd_retry_stale(ctx);
@@ -19589,6 +19630,127 @@ static void test_r6_dc_lost_reply(void)
 			      "a lost add seen pending, then not: %d, %d, %d", t->state,
 			      t->outcome, t->dc->quiet_reads);
 		}
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * The count is of reads a floor of time apart: reads that follow the
+	 * command, or one another, sooner say nothing more, and do not count.
+	 * The floor is the --event-poll interval, or the default one with the
+	 * timer off.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0xfe, 0x08);
+	device_id(id, sizeof(id), 0xfe);
+	ctx->config.event_poll_sec = 0;
+	CHECK(fmd_dc_quiet_floor_ms(ctx) == FMD_DEFAULT_EVENT_POLL_SEC * 1000LL,
+	      "the floor with the timer off: %lld",
+	      (long long)fmd_dc_quiet_floor_ms(ctx));
+	ctx->config.event_poll_sec = 60;
+	CHECK(fmd_dc_quiet_floor_ms(ctx) == 60000, "the floor of --event-poll 60: %lld",
+	      (long long)fmd_dc_quiet_floor_ms(ctx));
+	t = dev ? r6_lost_add(ctx, ep, id) : NULL;
+	if (t) {
+		int64_t at;
+		char first[sizeof(t->message)];
+
+		snprintf(first, sizeof(first), "%s", t->message);
+		CHECK(strstr(first, "at least 60 s apart and after the command"),
+		      "the floor in a lost add's first message: \"%s\"", first);
+		CHECK(t->dc->quiet_ms > 0 && fmd_mono_ms() - t->dc->quiet_ms < 1000,
+		      "a lost add's clock starts at the command: %lld ms ago",
+		      (long long)(fmd_mono_ms() - t->dc->quiet_ms));
+		/* at once after the command: none counts */
+		for (int i = 0; i < 2 * FMD_DC_QUIET_READS; i++) {
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0 &&
+		      !strcmp(t->message, first),
+		      "reads at once after a lost add: %d, %d, \"%s\"", t->state,
+		      t->dc->quiet_reads, t->message);
+		/* a second short of the floor, then the floor */
+		t->dc->quiet_ms -= fmd_dc_quiet_floor_ms(ctx) - 1000;
+		answer_dc_refresh(ep, 0x08);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(t->dc->quiet_reads == 0, "a read short of the floor: %d",
+		      t->dc->quiet_reads);
+		t->dc->quiet_ms -= 1000;
+		answer_dc_refresh(ep, 0x08);
+		fmd_dcd_retry_stale(ctx);
+		at = t->dc->quiet_ms;
+		CHECK(t->dc->quiet_reads == 1 && fmd_mono_ms() - at < 1000 &&
+		      strstr(t->message, "1 read(s)") &&
+		      strstr(t->message, "at least 60 s apart"),
+		      "a read at the floor: %d, counted %lld ms ago, \"%s\"",
+		      t->dc->quiet_reads, (long long)(fmd_mono_ms() - at), t->message);
+		/* the floor runs from the read that counted, not from each read */
+		for (int i = 0; i < 2 * FMD_DC_QUIET_READS; i++) {
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 1 &&
+		      t->dc->quiet_ms == at,
+		      "reads at once after one that counted: %d, %d", t->state,
+		      t->dc->quiet_reads);
+		for (int i = 2; i <= FMD_DC_QUIET_READS; i++) {
+			dc_quiet_wait(ctx, t);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_EXCEPTION && t->outcome == FMD_TASK_UNKNOWN &&
+		      t->dc->quiet_reads == FMD_DC_QUIET_READS,
+		      "the reads that count, a floor apart: %d, %d", t->state,
+		      t->dc->quiet_reads);
+	}
+	fmd_ctx_free(ctx);
+
+	/*
+	 * The host is read for a request that names it: two adds of other
+	 * tags, at once after the lost one, read it three times, and none of
+	 * those reads counts. On the timer alone, a command 3 s after a tick
+	 * of 10 s ends at the fourth tick.
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0xf9, 0x08);
+	device_id(id, sizeof(id), 0xf9);
+	ctx->config.event_poll_sec = 10;
+	t = dev ? r6_lost_add(ctx, ep, id) : NULL;
+	if (t) {
+		static const char *const other[2] = { TAG_B, TAG_C };
+		static const int gap[4] = { 7000, 10000, 10000, 10000 };
+		struct fmd_task *lost;
+		int tick = 0;
+
+		snprintf(tid, sizeof(tid), "%s", t->id);
+		for (int i = 0; i < 2; i++) {
+			cxlmi_mock_clear_responses(ep);
+			answer_dc_refresh(ep, 0x08);
+			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+			answer_dc_refresh(ep, 0x08);
+			answer_dc_refresh(ep, 0x08);
+			rc = dc_task_add(ctx, id, other[i], 256, &task);
+			json_decref(task);
+			task = NULL;
+			CHECK(rc == FMD_OP_STARTED, "an add of another tag, %d: %d", i, rc);
+		}
+		lost = fmd_task_find(ctx, tid);
+		CHECK(lost && lost->state == FMD_TASK_RUNNING && lost->dc->quiet_reads == 0,
+		      "a lost add after two adds of other tags at once: %d, %d",
+		      lost ? (int)lost->state : -1, lost ? lost->dc->quiet_reads : -1);
+		while (lost && tick < 4 && lost->state == FMD_TASK_RUNNING) {
+			lost->dc->quiet_ms -= gap[tick++];
+			cxlmi_mock_clear_responses(ep);
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(lost->dc->quiet_reads == tick - 1, "tick %d: %d counted",
+			      tick, lost->dc->quiet_reads);
+		}
+		CHECK(lost && lost->state == FMD_TASK_EXCEPTION && tick == 4,
+		      "the timer alone: ended at tick %d, state %d", tick,
+		      lost ? (int)lost->state : -1);
 	}
 	fmd_ctx_free(ctx);
 	report("a DC request whose response is lost keeps its task and hold", before);
@@ -20873,6 +21035,11 @@ static void journal_dc_add(uint64_t serial, int how)
 	      "the add at the restart: task %d", t ? (int)t->state : -1);
 	if (!t)
 		goto out;
+	CHECK(strstr(t->message, "3 reads 10 s apart"),
+	      "the floor in the message of a task made again: \"%s\"", t->message);
+	CHECK(t->dc->quiet_ms > 0 && fmd_mono_ms() - t->dc->quiet_ms < 1000,
+	      "a task made again, its clock starts at the restart: %lld ms ago",
+	      (long long)(fmd_mono_ms() - t->dc->quiet_ms));
 	/* the same add again: refused, nothing sent */
 	answer_dc_refresh(ep, 0x08);
 	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
@@ -20893,7 +21060,16 @@ static void journal_dc_add(uint64_t serial, int how)
 		      journal_served(ctx, tid, "Completed", false),
 		      "the capacity listed: task %d (%s)", t->state, t->message);
 	} else {
+		/* a task made again counts from the restart, as from a command */
+		for (int i = 0; i < 2 * FMD_DC_QUIET_READS; i++) {
+			answer_dc_refresh(ep, 0x08);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0,
+		      "quiet reads at once after a restart: task %d, %d", t->state,
+		      t->dc->quiet_reads);
 		for (int i = 0; i < 3; i++) {
+			dc_quiet_wait(ctx, t);
 			answer_dc_refresh(ep, 0x08);
 			fmd_dcd_retry_stale(ctx);
 		}

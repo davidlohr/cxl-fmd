@@ -2978,10 +2978,13 @@ struct fmd_dc_task {
 	 * not have carried it out. The task follows the host as for one it
 	 * accepted, and ends in Exception, "Outcome unknown", after
 	 * FMD_DC_QUIET_READS complete reads of the host that show nothing
-	 * of it (quiet_reads), or on a DELETE of its monitor.
+	 * of it (quiet_reads), or on a DELETE of its monitor. A read counts
+	 * only fmd_dc_quiet_floor_ms() after the command or the last read
+	 * that counted (quiet_ms, CLOCK_MONOTONIC).
 	 */
 	bool unknown_send;
 	int quiet_reads;
+	int64_t quiet_ms;
 	/* an add's: the DC event records read and not cleared before it */
 	uint16_t pre_handles[FMD_DC_UNCLEARED_MAX];
 	int n_pre_handles;
@@ -2995,9 +2998,19 @@ struct fmd_dc_task {
  * Complete reads of its host, showing nothing of it, after which a task
  * whose command had no response that could be read ends (cxl-fmd's
  * choice, decision 11 of the follow-up review; to be revisited once how
- * long hosts take to answer an offer is known)
+ * long hosts take to answer an offer is known). Only reads a floor of
+ * time apart count.
  */
 #define FMD_DC_QUIET_READS 3
+
+/*
+ * The least time between two of those reads, and between the command and
+ * the first: the --event-poll interval, or the default one when the timer
+ * is off (cxl-fmd's choice). The host is read on other occasions too (a
+ * request for it, a record that names it), and the count is not to pass
+ * in less than FMD_DC_QUIET_READS of those intervals. See dc_quiet_read().
+ */
+int64_t fmd_dc_quiet_floor_ms(const struct fmd_ctx *ctx);
 
 /*
  * The latency and bandwidth of the path between a host and a Downstream ES

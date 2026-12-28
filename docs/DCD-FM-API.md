@@ -1006,9 +1006,20 @@ The count runs only while nothing says the device had the command:
   not have and one its host has not answered read alike, after 3 reads
   or any number.
 
-The count is of reads, not of time: the event poll reads a host a task
-follows on each tick, and a request for the same host reads it as well,
-so 3 reads may pass in less than a poll interval. The operator can
+A read counts only when it comes an `--event-poll` interval or more
+after the command (for a task made again from the journal, after the
+restart) or after the last read that counted; with `--event-poll 0`, the
+default interval, 10 s. The host is read on each tick while a task
+follows it, and also for a request that names it and for each record of
+it, so 3 reads could otherwise follow a command at once, and say no more
+than one of a device that has not yet acted on it. With the floor the
+count lasts 3 intervals at the least from the command; on the timer
+alone, 4 ticks, between 3 and 4 intervals, as the tick that follows the
+command comes less than an interval after it and does not count (every
+read counted before, and it was between 2 and 3). The
+time is cxl-fmd's choice, as the number is: nothing says how long a host
+may take to answer an offer, and the MCTP timing rules (DSP0236,
+DSP0234) were not consulted for it. The operator can
 also end it: a `DELETE` of its monitor (whose `GET` then has `Allow: GET,
 DELETE`) is `204`, sends nothing (no command cancels an add or a
 release), and deletes the task, so that the host and Tag are free and the
@@ -1023,8 +1034,9 @@ task is judged on a read of its host that completed, 5603h and then
 read for an add with a tag, on hardware: whether the host is in the
 tag's Pending Reference Bitmap is not known, and capacity of the tag in
 its 5603h may be another add's, so the task stays `Running`, its message
-saying the tag list could not be read, until a read of the list
-completes. A release, and an add of no tag (all zeros) or on a device
+saying the tag list could not be read (that of an add whose response
+could not be read, its host not yet seen pending, stays "Outcome
+unknown: ..."), until a read of the list completes. A release, and an add of no tag (all zeros) or on a device
 with no Pending Reference Bitmap (5608h Unsupported, or Validity Bit[1]
 clear), are judged on the 5603h alone, as the list has nothing to add.
 
@@ -1038,7 +1050,7 @@ answered cannot be told (cxl-fmd's choice).
 |------|-----------------|------------------|------------------|
 | Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command and is no longer, with none of the add listed; or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
 | Release | any of what it named is still in the host's 5603h; the message says how much has gone | all of it is gone: the extents of a Prescriptive list, or for a Tag-based one `Length` bytes of the Tag, or what `BaselineExtents` has of the Tag when that is less and not none (a `DELETE` is one of these) | never on what the host does: nothing says a host refuses a release |
-| Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host show nothing of it (`500` "Outcome unknown: nothing observed") |
+| Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host, each an `--event-poll` interval (10 s with `--event-poll 0`) or more after the command, the restart or the last that counted, show nothing of it (`500` "Outcome unknown: nothing observed") |
 
 The capacity seen is in the task as `AcceptedExtents` or
 `ReleasedExtents` (DPA, length and Tag of each part), and an add's
@@ -1084,7 +1096,8 @@ baseline and its hold, and synced to the disk before it is sent; a task
 that has not ended when cxl-fmd stops is made again when it starts, under
 its Id, as one whose response could not be read (`unknown_send`): it
 holds its host and Tag, ends on what the host's lists show or after 3
-reads that show nothing of it, and a `DELETE` of its monitor ends it. It
+reads that show nothing of it, counted from the restart, and a `DELETE`
+of its monitor ends it. It
 is served `Interrupted`, with `Oem.Cxl.OperatorDecision` `Required`,
 while it runs. Without the journal (the default with `--mock`), tasks are
 not kept across a restart. These are cxl-fmd's choices.
