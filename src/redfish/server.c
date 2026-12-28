@@ -406,13 +406,19 @@ static enum MHD_Result send_unbind_pbr_refused(struct MHD_Connection *conn,
 	}
 }
 
+static enum MHD_Result send_ld_bound(struct MHD_Connection *conn);
+static enum MHD_Result send_chunk_unread(struct MHD_Connection *conn);
+static enum MHD_Result send_chunk_incomplete(struct MHD_Connection *conn);
+
 /*
  * The answer to a security action (fmd_redfish_ld_security_action() and
  * the Memory aliases), @action at @url: 200 with no body when it was
  * carried out; 404 if there is no such resource or action; 400 for a
  * request that is not right, or that the device answered Invalid Input,
  * Incorrect Passphrase or Invalid Payload Length; 409 for Invalid Security
- * State, or a command that may not be sent (send_mctp_restricted()); 501
+ * State, a command that may not be sent (send_mctp_restricted()), or an
+ * LD a binding exposes (send_ld_bound(); 503 or 409 if that cannot be
+ * told, as for a chunk POST); 501
  * if the device's CEL does not list the command, the device answered
  * Unsupported, or cxl-fmd has no route to the LD; 503 for Retry Required
  * or Busy; else 500. cxl-fmd's choices.
@@ -432,6 +438,12 @@ static enum MHD_Result send_security_result(struct MHD_Connection *conn, int rc,
 		return send_json_response(conn, MHD_HTTP_OK, NULL);
 	case FMD_MCTP_RESTRICTED:
 		return send_mctp_restricted(conn);
+	case FMD_BOUND:
+		return send_ld_bound(conn);
+	case FMD_BOUND_UNREAD:
+		return send_chunk_unread(conn);
+	case FMD_BOUND_INCOMPLETE:
+		return send_chunk_incomplete(conn);
 	case -ENOENT:
 		return send_not_found(conn, url, "Resource or action not found");
 	case -EINVAL:
@@ -541,6 +553,18 @@ static enum MHD_Result send_chunk_unread(struct MHD_Connection *conn)
 			  "A Virtual CXL Switch that could bind the logical device could not be read: nothing was sent; try again",
 			  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE, FMD_RES_UNREAD,
 					      NULL, 0));
+}
+
+/* A request refused for a binding of the device or LD it names (FMD_BOUND) */
+static enum MHD_Result send_ld_bound(struct MHD_Connection *conn)
+{
+	return send_error(conn, MHD_HTTP_CONFLICT,
+			  "A binding exposes the logical device: a Connection, or a vPPB the switch reads bound to it, or Busy; nothing was sent",
+			  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+				"Delete the Connection that binds the logical "
+				"device, or wait for the switch's vPPB to be "
+				"unbound or no longer Busy, and resubmit the "
+				"request.", NULL, 0));
 }
 
 static enum MHD_Result send_chunk_incomplete(struct MHD_Connection *conn)
@@ -1746,6 +1770,12 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 			return send_json_response(conn, MHD_HTTP_OK, NULL);
 		if (rc == FMD_MCTP_RESTRICTED)
 			return send_mctp_restricted(conn);
+		if (rc == FMD_BOUND)
+			return send_ld_bound(conn);
+		if (rc == FMD_BOUND_UNREAD)
+			return send_chunk_unread(conn);
+		if (rc == FMD_BOUND_INCOMPLETE)
+			return send_chunk_incomplete(conn);
 		return send_bad_body(conn, body, body_size, "Action failed",
 				     RF_GENERAL(FMD_RES_CORRECT));
 	}
@@ -1797,6 +1827,25 @@ static enum MHD_Result handle_request_post(struct fmd_ctx *ctx,
 
 		if (rc == 0)
 			return send_json_response(conn, MHD_HTTP_OK, NULL);
+		if (rc == FMD_BOUND)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "A vPPB is bound to the port, or is Busy, and the port is not an MLD port: Physical Port Control is for unbound ports and MLD ports (CXL r4.0 Section 7.6.7.1.3); nothing was sent",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+						"Delete the Connection that binds the port, "
+						"or wait for the switch's vPPB to be unbound "
+						"or no longer Busy, and resubmit the request.",
+						NULL, 0));
+		if (rc == FMD_BOUND_UNREAD)
+			return send_error(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
+					  "A Virtual CXL Switch that could bind the port could not be read: nothing was sent; try again",
+					  fmd_redfish_message(FMD_RF_RESOURCE_IN_USE,
+							      FMD_RES_UNREAD, NULL, 0));
+		if (rc == FMD_BOUND_INCOMPLETE)
+			return send_error(conn, MHD_HTTP_CONFLICT,
+					  "Whether a vPPB is bound to the port cannot be seen: the switch is not read whole (more than 8 Virtual CXL Switches, or more than 32 vPPBs in one); nothing was sent",
+					  RF_GENERAL("This service does not reset a port a "
+						     "binding it cannot see may hold: manage "
+						     "this port otherwise."));
 		if (rc == -2)
 			return send_error(conn, MHD_HTTP_BAD_REQUEST,
 					  "Reset PPB is offered only on a downstream port",

@@ -6038,6 +6038,18 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx, const char *chassis_id,
  */
 #define FMD_MCTP_RESTRICTED 3
 
+/*
+ * A request refused because it would send a command to a device, an LD or
+ * a port that a binding exposes to a host, or may: answered with nothing
+ * sent or changed. FMD_BOUND: a Connection has it, or a vPPB the switch
+ * reads now is bound to it or Busy (409). FMD_BOUND_UNREAD: a VCS that
+ * could bind it could not be read (503). FMD_BOUND_INCOMPLETE: not all
+ * that could expose it is seen (409).
+ */
+#define FMD_BOUND 4
+#define FMD_BOUND_UNREAD 5
+#define FMD_BOUND_INCOMPLETE 6
+
 /* POST action handlers */
 int fmd_redfish_action_scan_media(struct fmd_ctx *ctx, const char *chassis_id,
 				  const char *mem_id, const char *body, size_t body_size);

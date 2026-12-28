@@ -5806,14 +5806,17 @@ static int cover_ports(struct fmd_ctx *ctx, const struct fmd_component *dev,
  * read, is not looked at) COVER_UNREAD. Logged as refusing @what. Called
  * with fabric_lock held exclusively and the topology lock not held.
  */
+static enum chunk_cover ports_coverage(struct fmd_ctx *ctx,
+				       const struct cover_port *p, int n,
+				       const char *what);
+
 static enum chunk_cover binding_coverage(struct fmd_ctx *ctx,
 					 const struct fmd_component *dev,
 					 const struct fmd_ld *ld,
 					 const char *what)
 {
 	struct cover_port p[COVER_MAX_PORTS];
-	enum chunk_cover cover = COVER_NONE;
-	bool incomplete, partial = false;
+	bool incomplete;
 	int n;
 
 	fmd_topology_rdlock(&ctx->topology);
@@ -5825,6 +5828,19 @@ static enum chunk_cover binding_coverage(struct fmd_ctx *ctx,
 			 what, dev->id);
 		return COVER_INCOMPLETE;
 	}
+	return ports_coverage(ctx, p, n, what);
+}
+
+/*
+ * binding_coverage() of the @n switch ports @p: each switch is read, and
+ * its vPPBs looked at, as said there. Called as it is.
+ */
+static enum chunk_cover ports_coverage(struct fmd_ctx *ctx,
+				       const struct cover_port *p, int n,
+				       const char *what)
+{
+	enum chunk_cover cover = COVER_NONE;
+	bool partial = false;
 
 	/* each switch once, outside the topology lock, which it takes */
 	for (int i = 0; i < n; i++) {
@@ -5900,6 +5916,32 @@ static enum chunk_cover binding_coverage(struct fmd_ctx *ctx,
 			 "(more than %d VCSs, or a VCS of more than %d vPPBs): "
 			 "refused, nothing sent", what, FMD_MAX_VCS, FMD_MAX_VPPB);
 	return cover;
+}
+
+/*
+ * Whether a command a host would feel may be sent to @dev, or to LD @ld
+ * of it (NULL: the device): 0, or why not, FMD_BOUND if a binding exposes
+ * it, as the switches read now have it (binding_coverage()) or as a
+ * Connection does (ld_connected()), FMD_BOUND_UNREAD or
+ * FMD_BOUND_INCOMPLETE if that cannot be told. The rule of a chunk POST
+ * and of a PATCH of a Memory, cxl-fmd's choice: the specification does
+ * not say which Memory Device commands an FM may send what is bound. In a
+ * mock too. Called as binding_coverage() is.
+ */
+static int bound_refused(struct fmd_ctx *ctx, const struct fmd_component *dev,
+			 const struct fmd_ld *ld, const char *what)
+{
+	switch (binding_coverage(ctx, dev, ld, what)) {
+	case COVER_BOUND:
+		return FMD_BOUND;
+	case COVER_UNREAD:
+		return FMD_BOUND_UNREAD;
+	case COVER_INCOMPLETE:
+		return FMD_BOUND_INCOMPLETE;
+	case COVER_NONE:
+		break;
+	}
+	return ld_connected(ctx, dev, ld, what) ? FMD_BOUND : 0;
 }
 
 /* Whether a Connection exposes @chunk: see ld_connected() */
@@ -7369,7 +7411,9 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx,
  *   NoEventLog - If true, don't log events (optional, default false)
  *
  * Returns: 0 on success, FMD_MCTP_RESTRICTED if Scan Media may not be sent
- * to the device (mctp_refused()), -1 on another error
+ * to the device (mctp_refused()), FMD_BOUND, FMD_BOUND_UNREAD or
+ * FMD_BOUND_INCOMPLETE if a binding exposes the device or LD or may
+ * (bound_refused()), nothing sent, -1 on another error
  */
 int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 				  const char *chassis_id,
@@ -7379,6 +7423,11 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 {
 	json_t *root, *phys_addr_j, *length_j, *no_event_log_j;
 	json_error_t error;
+	struct cxlmi_tunnel_info ti_buf, *ti = CXLMI_NO_TUNNEL;
+	struct cxlmi_endpoint *ep = NULL;
+	char what[FMD_MAX_ID_LEN + 32];
+	const struct fmd_ld *ld = NULL;
+	struct fmd_component *dev;
 	uint64_t phys_addr;
 	uint64_t length;
 	uint8_t flags = 0;
@@ -7435,21 +7484,41 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 
 	json_decref(root);
 
+	/*
+	 * Not of a device or LD a binding exposes, as for a PATCH of the
+	 * Memory (bound_refused()): the scan is of memory the host has, and
+	 * it can end in event records the host is not expecting.
+	 */
+	dev = memory_device(ctx, chassis_id, mem_id);
+	if (!dev)
+		return -1;
+	/* one cxl-fmd has no route to is answered so, bound or not */
+	if (likely(!fmd_is_mock(ctx)) &&
+	    memory_endpoint_setup(ctx, chassis_id, mem_id, &ep, &ti_buf, &ti))
+		return -1;
+	if (dev->type == FMD_COMPONENT_MLD) {
+		int ld_id = memory_ld_id(chassis_id, mem_id);
+
+		if (ld_id >= 0)
+			ld = fmd_topology_find_ld(&ctx->topology, dev->id, (uint8_t)ld_id);
+		/* an LD the MLD does not have is no Memory of it */
+		if (!ld)
+			return -1;
+	}
+	snprintf(what, sizeof(what), "Scan Media of %s", mem_id);
+	rc = bound_refused(ctx, dev, ld, what);
+	if (rc)
+		return rc;
+
 	if (unlikely(fmd_is_mock(ctx)))
 		return 0;
 
 	/* For real hardware, issue the CXL Scan Media command (4304h) */
-	struct cxlmi_endpoint *ep;
-	struct cxlmi_tunnel_info ti_buf, *ti;
-
 	struct cxlmi_cmd_memdev_scan_media_req req = {
 		.scan_media_physaddr = phys_addr,
 		.scan_media_physaddr_length = length,
 		.scan_media_flags = flags,
 	};
-
-	if (memory_endpoint_setup(ctx, chassis_id, mem_id, &ep, &ti_buf, &ti))
-		return -1;
 
 	/* Scan Media runs in the background: "started" is success */
 	rc = cxlmi_cmd_memdev_scan_media(ep, ti, &req);
@@ -7694,6 +7763,23 @@ out:
 }
 
 /*
+ * Whether cxl-fmd has a route to LD @ld_idx of @dev for a Memory Device
+ * command: not to an SLD on a switch port, nor to an LD the MLD has no
+ * tunnel to, which is put into *@ti. A mock's devices are all reached.
+ */
+static bool sec_reachable(struct fmd_ctx *ctx, struct fmd_component *dev,
+			  int ld_idx, struct cxlmi_tunnel_info *ti_buf,
+			  struct cxlmi_tunnel_info **ti)
+{
+	if (unlikely(fmd_is_mock(ctx)))
+		return true;
+	if (!dev->ep || fmd_sld_behind_switch(dev))
+		return false;
+	return dev->type != FMD_COMPONENT_MLD ||
+	       fmd_mld_ld_tunnel(fmd_to_mld(dev), ld_idx, ti_buf, ti);
+}
+
+/*
  * Send @req to LD @ld_idx of @dev. What a device answers is mapped by
  * cxl-fmd's choice: Invalid Input, Incorrect Passphrase and Invalid
  * Payload Length -EINVAL (400), Invalid Security State -EBUSY (409),
@@ -7711,12 +7797,7 @@ static int sec_send(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx,
 
 	if (unlikely(fmd_is_mock(ctx)))
 		return 0;
-	if (!ep || fmd_sld_behind_switch(dev)) {
-		*msg = "The device cannot be reached";
-		return -EOPNOTSUPP;
-	}
-	if (dev->type == FMD_COMPONENT_MLD &&
-	    !fmd_mld_ld_tunnel(fmd_to_mld(dev), ld_idx, &ti_buf, &ti)) {
+	if (!sec_reachable(ctx, dev, ld_idx, &ti_buf, &ti)) {
 		*msg = "The device cannot be reached";
 		return -EOPNOTSUPP;
 	}
@@ -7793,13 +7874,16 @@ static int sec_send(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx,
  * The checks and the command of action @a on LD @ld_idx of @dev, in this
  * order: the LD is there (-ENOENT, -EOPNOTSUPP: sec_target()), its CEL
  * lists the command (-EOPNOTSUPP) and it may be sent (FMD_MCTP_RESTRICTED:
- * sec_allowed()), the parameters (-EINVAL: sec_parse()), then what the
- * device answers (sec_send()). Nothing is sent unless all of them pass.
+ * sec_allowed()), the parameters (-EINVAL: sec_parse()), no binding
+ * exposes the LD (FMD_BOUND and the like: bound_refused()), then what
+ * the device answers (sec_send()). Nothing is sent unless all of them
+ * pass.
  */
 static int sec_action(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx,
 		      const struct sec_action *a, int type, const char *body,
 		      size_t body_size, const char **msg)
 {
+	struct cxlmi_tunnel_info ti_buf, *ti = CXLMI_NO_TUNNEL;
 	struct sec_req req = { 0 };
 	uint64_t cmds = 0;
 	int rc;
@@ -7809,6 +7893,22 @@ static int sec_action(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx
 		rc = sec_allowed(ctx, dev, cmds, a, msg);
 	if (!rc)
 		rc = sec_parse(a, type, body, body_size, &req, msg);
+	/* one cxl-fmd has no route to is answered so, bound or not */
+	if (!rc && !sec_reachable(ctx, dev, ld_idx, &ti_buf, &ti)) {
+		*msg = "The device cannot be reached";
+		rc = -EOPNOTSUPP;
+	}
+	if (!rc) {
+		const struct fmd_ld *ld = NULL;
+		char what[FMD_MAX_ID_LEN + 48];
+
+		if (dev->type == FMD_COMPONENT_MLD)
+			ld = fmd_topology_find_ld(&ctx->topology, dev->id,
+						  (uint8_t)ld_idx);
+		snprintf(what, sizeof(what), "%s of LD %d of %s", a->name, ld_idx,
+			 dev->id);
+		rc = bound_refused(ctx, dev, ld, what);
+	}
 	if (!rc)
 		rc = sec_send(ctx, dev, ld_idx, &req, msg);
 	return rc;
@@ -7979,7 +8079,17 @@ static void sec_memory_actions(struct fmd_ctx *ctx, const char *chassis_id,
  *
  * This action resets the PCI-to-PCI bridge (PPB) for the specified port.
  *
- * Returns: 0 on success, -2 if the port is not a DSP, -1 on another error
+ * "This command is used by the FM to control unbound ports and MLD ports"
+ * (CXL r4.0 Section 7.6.7.1.3): the port of anything else that a vPPB is
+ * bound to is not reset. The switch's VCSs are read for it now, and a
+ * vPPB that is Busy, or bound to a PBR ID, names no port and is taken to
+ * be bound to this one (ports_coverage(), as for a chunk POST). A port the
+ * switch last reported an MLD on (Connected Device Type 05h) is reset
+ * whatever is bound of it. In a mock too.
+ *
+ * Returns: 0 on success, -2 if the port is not a DSP, FMD_BOUND,
+ * FMD_BOUND_UNREAD or FMD_BOUND_INCOMPLETE if the port is bound or may
+ * be, nothing sent, -1 on another error
  */
 int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
 				 const char *switch_id,
@@ -7995,6 +8105,24 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
 	/* offered only on a DSP (see fmd_redfish_port()), in mock mode too */
 	if (port->state != FMD_PORT_DSP)
 		return -2;
+
+	if (port->conn_dev_type != FMD_CONN_MLD) {
+		struct cover_port p = { .sw = sw, .port = port->port_number,
+					.ld_id = FMD_LD_NONE };
+		char what[FMD_MAX_ID_LEN + 32];
+
+		snprintf(what, sizeof(what), "Reset PPB of %s", port_id);
+		switch (ports_coverage(ctx, &p, 1, what)) {
+		case COVER_BOUND:
+			return FMD_BOUND;
+		case COVER_UNREAD:
+			return FMD_BOUND_UNREAD;
+		case COVER_INCOMPLETE:
+			return FMD_BOUND_INCOMPLETE;
+		case COVER_NONE:
+			break;
+		}
+	}
 
 	if (unlikely(fmd_is_mock(ctx)))
 		return 0;

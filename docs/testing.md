@@ -824,6 +824,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch, of a port and of a VCS of one, and `Links.Oem.Cxl` of a vPPB, from the mock topologies and as the discovery harness has it served | 13 |
 | `test_protocol_validator.py` | The DMTF Redfish-Protocol-Validator over every mock topology, and what fails a run of it | 27 |
 | `test_protocol.py` | Query parameters, methods a resource does not take (`405`, `Allow`), conditional requests, and the request and response headers the Protocol Validator checks | 95 |
+| `test_bound_actions.py` | Security actions, Scan Media and Reset PPB of what a binding exposes | 11 |
 | `test_ld_security.py` | The security actions of a `CXLLogicalDevice` | 15 |
 | `test_health.py` | Status from Get Health Info, the same in every view of a device | 14 |
 | `test_errors.py` | Error responses and their `@Message.ExtendedInfo` | 11 |
@@ -832,7 +833,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_partition_bound.py` | `PATCH` of a `Memory` refused while a binding exposes the device or LD | 9 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1457** |
+| **Total** | | **1468** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

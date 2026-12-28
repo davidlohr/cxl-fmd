@@ -831,11 +831,51 @@ static void test_port_resource(void)
 				      "#Port.ResetPPB"), "a DSP offers no Reset PPB");
 		json_decref(port);
 	}
-	/* Physical Port Control (5102h), Port Opcode 02h: Reset PPB */
+	/*
+	 * Physical Port Control (5102h), Port Opcode 02h: Reset PPB. The
+	 * command "is used by the FM to control unbound ports and MLD ports"
+	 * (Section 7.6.7.1.3), and port 2 is bound to vPPB 1 of VCS 0, as
+	 * the VCSs read for it now say: nothing is sent it.
+	 */
+	sent = commands_sent(ep);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
+	rc = fmd_redfish_action_reset_ppb(ctx, sw_id, port_id);
+	CHECK(rc == FMD_BOUND && commands_sent(ep) == sent + 2 && last_opcode(ep) == 0x5200,
+	      "Reset PPB of a bound DSP: %d, %u commands, the last %04xh", rc,
+	      commands_sent(ep) - sent, last_opcode(ep));
+	/* unbound since: reset */
+	sent = commands_sent(ep);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_vcs(ep, 2, 1, unbound, unbound);
 	answer_rc(ep, 0x5102, CXLMI_RET_SUCCESS);
 	rc = fmd_redfish_action_reset_ppb(ctx, sw_id, port_id);
-	CHECK(rc == 0 && last_opcode(ep) == 0x5102,
-	      "Reset PPB of a DSP: %d, last command %04xh", rc, last_opcode(ep));
+	CHECK(rc == 0 && commands_sent(ep) == sent + 3 && last_opcode(ep) == 0x5102,
+	      "Reset PPB of a DSP: %d, %u commands, the last %04xh", rc,
+	      commands_sent(ep) - sent, last_opcode(ep));
+	/* a vPPB that is Busy names no port: it may be binding this one */
+	sent = commands_sent(ep);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_vcs(ep, 2, 1, (uint8_t[3]){ 0x01, 0, 0xff }, unbound);
+	rc = fmd_redfish_action_reset_ppb(ctx, sw_id, port_id);
+	CHECK(rc == FMD_BOUND && commands_sent(ep) == sent + 2,
+	      "Reset PPB with a Busy vPPB: %d, %u commands", rc,
+	      commands_sent(ep) - sent);
+	/* a VCS that cannot be read: not known, nothing sent */
+	sent = commands_sent(ep);
+	answer_vcs(ep, 0, 0, unbound, unbound);
+	answer_rc(ep, 0x5200, CXLMI_RET_INTERNAL);
+	rc = fmd_redfish_action_reset_ppb(ctx, sw_id, port_id);
+	CHECK(rc == FMD_BOUND_UNREAD && last_opcode(ep) == 0x5200,
+	      "Reset PPB with a VCS unread: %d, the last %04xh", rc, last_opcode(ep));
+	/* port 5 has an MLD: reset whatever is bound, and no VCS is read for it */
+	snprintf(port_id, sizeof(port_id), "%s_dsp5", sw_id);
+	sent = commands_sent(ep);
+	answer_rc(ep, 0x5102, CXLMI_RET_SUCCESS);
+	rc = fmd_redfish_action_reset_ppb(ctx, sw_id, port_id);
+	CHECK(rc == 0 && commands_sent(ep) == sent + 1 && last_opcode(ep) == 0x5102,
+	      "Reset PPB of an MLD port: %d, %u commands, the last %04xh", rc,
+	      commands_sent(ep) - sent, last_opcode(ep));
 
 	/*
 	 * 128 GT/s, Max and Current Link Speed encoding 7 as in PCIe 7.0
@@ -3218,6 +3258,7 @@ static void test_switch_sld_placeholder(void)
 	const char *scan = "{\"PhysicalAddress\": \"0x0\", \"Length\": 64}";
 	const char *ts = "{\"CXLDevice\": {\"Timestamp\": \"2025-11-13T02:13:20Z\"}}";
 	const char *part = "{\"CXL\": {\"StagedVolatileSizeMiB\": 0}}";
+	const char *msg = NULL;
 
 	/* port 4 has an SLD: Type 3 SLD (04h), LTSSM L0 (04h) */
 	answer_identify(ep, 0x5013, 0x00);
@@ -3244,6 +3285,19 @@ static void test_switch_sld_placeholder(void)
 	CHECK(rc != 0, "Set Partition Info of the SLD: %d", rc);
 	rc = fmd_sld_set_partition(ctx, fmd_to_sld(sld), 0, false);
 	CHECK(rc != 0, "fmd_sld_set_partition of the SLD: %d", rc);
+	/*
+	 * With the commands allowed and in its CEL: it is that cxl-fmd has
+	 * no route to the SLD that is answered, before the switch is read
+	 * for a binding of it (bound_refused())
+	 */
+	ctx->config.allow_mctp_restricted = true;
+	fmd_to_sld(sld)->supported_cmds |= security_cmds();
+	rc = fmd_redfish_ld_security_action(ctx, id, id, "0", "FreezeSecurityState",
+					    NULL, 0, &msg);
+	CHECK(rc == -EOPNOTSUPP, "Freeze Security State of the SLD, allowed: %d", rc);
+	rc = fmd_redfish_action_scan_media(ctx, id, id, scan, strlen(scan));
+	CHECK(rc == -1, "Scan Media of the SLD, allowed: %d", rc);
+	ctx->config.allow_mctp_restricted = false;
 	CHECK(commands_sent(ep) == sent,
 	      "%u commands for the SLD went to the switch",
 	      commands_sent(ep) - sent);
@@ -12575,6 +12629,8 @@ static void test_switch_path(void)
 
 	/* Physical Port Control (5102h), the Reset PPB of a DSP */
 	cxlmi_mock_clear_responses(ep);
+	/* the VCS is read first: the port is not reset while it is bound */
+	answer_vcs(ep, 0, 0, unbound, unbound);
 	answer_rc(ep, 0x5102, CXLMI_RET_SUCCESS);
 	rc = port ? fmd_redfish_action_reset_ppb(ctx, "sw_remote",
 						 port->base.id) : -1;
@@ -18577,6 +18633,84 @@ static void test_patch_memory_guard(int how)
 	else
 		CHECK(rc != -7 && rc != -17 && rc != -18 && op == 0x4101,
 		      "PATCH: %d, last %04xh", rc, op);
+out:
+	fmd_ctx_free(ctx);
+	report(what[how], before);
+}
+
+/*
+ * The same of a security action and of Scan Media of that LD: neither is
+ * sent to an LD a vPPB is bound to as the switch reads now, nor while that
+ * cannot be told, and Get Virtual CXL Switch Info (5200h) is the last
+ * command then. Unbound, each goes to the LD.
+ */
+static void test_bound_action_guard(int how)
+{
+	static const char *const what[] = {
+		"a security action and Scan Media read the switch: an LD bound since",
+		"a security action and Scan Media with the switch unread",
+		"a security action and Scan Media with the switch not read whole",
+		"a security action and Scan Media read the switch: unbound, they go on",
+	};
+	static const char scan[] = "{\"PhysicalAddress\": \"0x0\", \"Length\": 64}";
+	static const int want[] = { FMD_BOUND, FMD_BOUND_UNREAD, FMD_BOUND_INCOMPLETE, 0 };
+	uint64_t serial = 0x5238 + how;
+	struct fmd_ctx *ctx = new_ctx();
+	struct cxlmi_endpoint *ep = new_switch(ctx, serial);
+	char sw_id[FMD_MAX_ID_LEN], dev[FMD_MAX_ID_LEN + 16], dom[FMD_MAX_ID_LEN + 32];
+	char chunk[FMD_MAX_ID_LEN + 32], cid[FMD_CONN_ID_LEN], mem[FMD_MAX_ID_LEN + 32];
+	struct fmd_mld *mld;
+	struct fmd_ld *ld;
+	int before = failures, rc;
+	const char *msg = NULL;
+	unsigned int sent;
+
+	ctx->config.allow_mctp_restricted = true;
+	answer_ld_info(ep, (2ULL << 30) + (256ULL << 20), 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	fmd_discover(ctx);
+	w2_ids(serial, sw_id, dev, dom, chunk, cid);
+	snprintf(mem, sizeof(mem), "%s_ld0", dev);
+	mld = fmd_topology_find_mld(&ctx->topology, dev);
+	ld = mld ? fmd_device_find_ld(&mld->base, 0) : NULL;
+	CHECK(ld, "setup: no LD 0 of %s", dev);
+	if (!ld)
+		goto out;
+	ld->supported_cmds |= security_cmds();
+
+	for (int scanning = 0; scanning < 2; scanning++) {
+		uint16_t cmd = scanning ? 0x4304 : 0x4504;
+
+		answer_vcs(ep, 0, 0, port2, unbound);
+		if (how == 0)
+			answer_vcs(ep, 2, 1, w2_ld0, unbound);
+		else if (how == 1)
+			answer_rc(ep, 0x5200, CXLMI_RET_INTERNAL);
+		else if (how == 2)
+			w2_answer_vcs_wide(ep, 2, 1, 33);
+		else
+			answer_vcs(ep, 2, 1, unbound, unbound);
+		if (how == 3)
+			answer(ep, cmd, NULL, 0);
+		sent = commands_sent(ep);
+		if (scanning)
+			rc = fmd_redfish_action_scan_media(ctx, dev, mem, scan, strlen(scan));
+		else
+			rc = fmd_redfish_ld_security_action(ctx, dev, dev, "0",
+							    "FreezeSecurityState", NULL, 0,
+							    &msg);
+		CHECK(rc == want[how] && commands_sent(ep) - sent == (how == 3 ? 3 : 2) &&
+		      last_opcode(ep) == (how == 3 ? cmd : 0x5200),
+		      "%04xh: %d (not %d), %u commands, the last %04xh", cmd, rc,
+		      want[how], commands_sent(ep) - sent, last_opcode(ep));
+	}
+	/* an LD the MLD does not have: no Memory of it, bound or not */
+	snprintf(mem, sizeof(mem), "%s_ld9", dev);
+	sent = commands_sent(ep);
+	rc = fmd_redfish_action_scan_media(ctx, dev, mem, scan, strlen(scan));
+	CHECK(rc == -1 && commands_sent(ep) == sent,
+	      "Scan Media of an LD that is not there: %d, %u commands", rc,
+	      commands_sent(ep) - sent);
 out:
 	fmd_ctx_free(ctx);
 	report(what[how], before);
@@ -43532,8 +43666,10 @@ int main(int argc, char **argv)
 		test_w2_stale(true, how);
 	}
 	test_w2_hostless_vcs();
-	for (int how = 0; how < 4; how++)
+	for (int how = 0; how < 4; how++) {
 		test_patch_memory_guard(how);
+		test_bound_action_guard(how);
+	}
 	for (int mode = 0; mode < 3; mode++)
 		test_w2_mhd(mode);
 	test_vcs_check_unread_gone();
