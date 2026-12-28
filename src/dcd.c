@@ -3367,7 +3367,10 @@ void fmd_dcd_retry_pending(struct fmd_ctx *ctx)
  *   delta may be another add's of the tag, and whether the host answered
  *   is not known (dc_pend()). A device with no Pending Reference Bitmap
  *   (5608h Unsupported, Validity Bitmap Bit[1] clear) and an add of no tag
- *   give no such evidence, and are judged on the extent list alone.
+ *   give no such evidence, and are judged on the extent list alone; but
+ *   for an add whose host is newly in the tag's Reference Bitmap, where
+ *   the list has one (Bit[0]): it is held until the extent list has the
+ *   capacity (dc_judge_add()).
  * - A task whose device is gone is an Exception whose outcome is unknown.
  *   No time limit ends one, and no read that fails moves one; nothing here
  *   sends a command or frees capacity.
@@ -3573,6 +3576,25 @@ static bool dc_add_ref_accepted(struct fmd_component *dev, const struct fmd_dc_t
 	return !dc->base_ref && dc_ref(dev, dc->host_id, dc->tag) == 1;
 }
 
+/*
+ * The host of the add @task is in the Pending Reference Bitmap of its tag
+ * in a tag list read after the command: the device had the add. Kept in
+ * the task's journal record, so that a restart does not forget it.
+ */
+static void dc_add_pend_seen(struct fmd_ctx *ctx, struct fmd_task *task)
+{
+	if (task->dc->pend_seen)
+		return;
+	task->dc->pend_seen = true;
+	fmd_journal_dc_pend_seen(ctx, task->id);
+}
+
+/* an add that asks for a length: less than it is an add accepted in part */
+static bool dc_add_sized(const struct fmd_dc_task *dc)
+{
+	return dc->policy == FMD_DC_POLICY_FREE || dc->policy == FMD_DC_POLICY_CONTIGUOUS;
+}
+
 static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
 {
 	free(dc->done);
@@ -3590,8 +3612,9 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
 /*
  * @task, whose command had no response that could be read
  * (dc->unknown_send), and of which a complete read of its host has just
- * shown nothing: no capacity added or gone, no pending bit, with a tag
- * list that was read (or gives no evidence). After FMD_DC_QUIET_READS such
+ * shown nothing: no capacity added or gone, no pending bit, for an add
+ * no bit in the tag's Reference Bitmap that was not there before it, with
+ * a tag list that was read (or gives no evidence). After FMD_DC_QUIET_READS such
  * reads it ends in Exception: the device may never have had the command,
  * or the host's answer was not seen, and a hold that only an observation
  * could end would last for good. A read whose tag list failed does not
@@ -3609,12 +3632,15 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
  * The count runs only while nothing says the device had the command. A
  * host seen in the tag's Pending Reference Bitmap is the device's word
  * that it had the add, and that task is held, uncounted, until the host
- * answers (dc_judge_add()). No read says as much of a release: "the
+ * answers (dc_judge_add()). So is a host in the tag's Reference Bitmap
+ * where it was not before the add (dc_add_ref_accepted()): held,
+ * uncounted, until its extent list has the capacity. No read says as
+ * much of a release: "the
  * Extent List does contain extents that are still pending release
  * acceptance from the host" (CXL r4.0 Section 9.13.3), and both bitmaps
  * of Table 7-78 are of capacity added, so one the device never had and
- * one the host has not acted on read alike. Nor of an add with no bitmap
- * to read. There the count is all there is.
+ * one the host has not acted on read alike. Nor of an add with neither
+ * bitmap to read. There the count is all there is.
  */
 int64_t fmd_dc_quiet_floor_ms(const struct fmd_ctx *ctx)
 {
@@ -3732,10 +3758,22 @@ static void dc_base_ref_seen(struct fmd_ctx *ctx, struct fmd_component *dev,
 void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
 			   struct fmd_task *task)
 {
-	if (!dev_is_hw(dev) || fmd_dc_host_sync(dev, task->dc->host_id) != FMD_DC_SYNC_OK)
+	/*
+	 * A mock is loaded again from its file, with no add offered: its
+	 * host, seen pending in the run before, has not answered anything
+	 */
+	if (!dev_is_hw(dev)) {
+		task->dc->pend_seen = false;
+		return;
+	}
+	if (fmd_dc_host_sync(dev, task->dc->host_id) != FMD_DC_SYNC_OK)
 		return;
 	dc_base_trim(ctx, dev, task);
 	dc_base_ref_seen(ctx, dev, task);
+	/* pending in the tag list discovery read: the device has the add */
+	if (task->kind == FMD_TASK_DC_ADD &&
+	    dc_pend(dev, task->dc->host_id, task->dc->tag) == DC_PEND_YES)
+		dc_add_pend_seen(ctx, task);
 }
 
 static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
@@ -3780,7 +3818,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	}
 
 	if (pend == DC_PEND_YES) {
-		dc->pend_seen = true;
+		dc_add_pend_seen(ctx, task);
 		snprintf(task->message, sizeof(task->message), "The host has not "
 			 "answered the add: its LD is in the Pending Reference "
 			 "Bitmap of the tag");
@@ -3790,10 +3828,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	size_str(bytes, got, sizeof(got));
 	size_str(dc->length, asked, sizeof(asked));
 	if (bytes) {
-		bool sized = dc->policy == FMD_DC_POLICY_FREE ||
-			     dc->policy == FMD_DC_POLICY_CONTIGUOUS;
-
-		dc->partial = sized && bytes < dc->length;
+		dc->partial = dc_add_sized(dc) && bytes < dc->length;
 		if (dc->partial)
 			snprintf(msg, sizeof(msg), "The host accepted %s of the %s "
 				 "added, in %d extent(s)", got, asked, m);
@@ -3808,11 +3843,17 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 * The device's two lists disagree: the tag list has the host as one
 	 * that accepted, and its extent list, read after it, has none of the
 	 * add. Nothing orders the two, so this is no refusal: the task runs
-	 * on, and its host is read again on each tick. A device that never
+	 * on, and its host is read again on each tick. Nor is it a read
+	 * that shows nothing of an add whose response was not read
+	 * (dc_quiet_read()), seen pending or not: the bit, which was not
+	 * there before the add, is the device's word that it had it, and
+	 * that the host accepted; so it is of a tag list with a Reference
+	 * Bitmap and no Pending Reference Bitmap (Validity Bit[1] clear,
+	 * DC_PEND_NO_EVIDENCE). A device that never
 	 * lists the capacity would hold it for good: a DELETE of its monitor
 	 * ends it (fmd_task_cancellable())
 	 */
-	if (!dc->none_record && pend == DC_PEND_NO && dc->pend_seen &&
+	if (!dc->none_record && (pend == DC_PEND_NO || pend == DC_PEND_NO_EVIDENCE) &&
 	    dc_add_ref_accepted(dev, dc)) {
 		dc->ref_held = true;
 		snprintf(task->message, sizeof(task->message), "The host answered "
@@ -3923,28 +3964,65 @@ static bool dc_task_of(const struct fmd_task *task, const struct fmd_component *
 }
 
 /*
- * Whether an add that follows @host_id of @dev was seen pending and is
- * pending no more in the tag list just read: the host has answered, and
- * the extents may have been read before it did, or while it was doing so
- * ("The acknowledgment operation may consist of multiple back-to-back Add
+ * Whether the extents of @host_id of @dev, read before the tag list, may
+ * lack what the host accepted of an add that follows it. The host is
+ * pending no more in the tag list just read, and the extents may have
+ * been read before it answered, or while it was doing so ("The
+ * acknowledgment operation may consist of multiple back-to-back Add
  * Dynamic Capacity Response messages that are linked using the More flag",
  * CXL r4.0 Section 8.2.10.9.9.3), so that none or only a part of what it
- * accepted is in them (dcd_refresh_hosts_locked()). Once for an add that
- * ends on the read that follows; one held because the tag's Reference
- * Bitmap has its host (dc_add_ref_accepted()) has its host's extents read
- * again on every read, until they have the capacity.
+ * accepted is in them (dcd_refresh_hosts_locked()). That is so of an add
+ * that would be ended on them, or held for them:
+ * - one seen pending, which they would end as refused or accepted;
+ * - one the tag's Reference Bitmap has (dc_add_ref_accepted()) and of
+ *   which they have nothing, held until they have the capacity, so read
+ *   again on every read;
+ * - one of a length (dc_add_sized()) of which they have a part: seen
+ *   pending or not (a restart, a response that was not read, or a host
+ *   that answered before the first read), it would be ended as accepted
+ *   in part on a read the host was still answering.
+ * Once for an add that ends on the read that follows.
  */
+static bool dc_add_read_again(struct fmd_component *dev, const struct fmd_dc_task *dc)
+{
+	struct fmd_dc_range *cur, *added;
+	uint64_t bytes = 0;
+	int n, m;
+
+	if (dc->pend_seen)
+		return true;
+	n = host_ranges(dev, dc->host_id, &cur);
+	if (n < 0)
+		return false;
+	m = ranges_minus(cur, n, dc->base, dc->n_base, dc->tag, dc->region_id,
+			 &added, &bytes);
+	free(cur);
+	if (m < 0)
+		return false;
+	free(added);
+	if (!bytes)
+		return dc_add_ref_accepted(dev, dc);
+	return dc_add_sized(dc) && bytes < dc->length;
+}
+
 static bool dc_add_answer_unseen(struct fmd_ctx *ctx, struct fmd_component *dev,
 				 int host_id)
 {
 	struct fmd_task *task;
+	enum fmd_dc_pend pend;
 
 	if (fmd_dc_host_sync(dev, host_id) != FMD_DC_SYNC_OK)
 		return false;
 	for (task = ctx->tasks; task; task = task->next) {
-		if (dc_task_of(task, dev, host_id) && task->kind == FMD_TASK_DC_ADD &&
-		    task->dc->pend_seen &&
-		    dc_pend(dev, host_id, task->dc->tag) == DC_PEND_NO)
+		if (!dc_task_of(task, dev, host_id) || task->kind != FMD_TASK_DC_ADD)
+			continue;
+		pend = dc_pend(dev, host_id, task->dc->tag);
+		/* no Pending Reference Bitmap: the Reference Bitmap alone says it answered */
+		if (pend == DC_PEND_NO_EVIDENCE && !dc_add_ref_accepted(dev, task->dc))
+			continue;
+		if (pend != DC_PEND_NO && pend != DC_PEND_NO_EVIDENCE)
+			continue;
+		if (dc_add_read_again(dev, task->dc))
 			return true;
 	}
 	return false;
@@ -4196,7 +4274,7 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 	/* what the read after the command saw; the task is judged from the next */
 	if (task->kind == FMD_TASK_DC_ADD &&
 	    dc_pend(dev, dc->host_id, dc->tag) == DC_PEND_YES)
-		dc->pend_seen = true;
+		dc_add_pend_seen(ctx, task);
 	snprintf(task->message, sizeof(task->message), "The device accepted the "
 		 "request: waiting for the host");
 }

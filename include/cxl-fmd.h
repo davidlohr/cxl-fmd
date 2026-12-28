@@ -3433,6 +3433,14 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task);
  */
 void fmd_journal_dc_accepted(struct fmd_ctx *ctx, const char *id);
 /*
+ * The host of the add @id was seen in the Pending Reference Bitmap of its
+ * tag after the command: its record is written again saying so
+ * ("pend_seen"), as for fmd_journal_dc_accepted(). Without it the next
+ * start does not refuse the add on a bit that has gone, nor read its
+ * host's extents again for one.
+ */
+void fmd_journal_dc_pend_seen(struct fmd_ctx *ctx, const char *id);
+/*
  * The baseline of the DC add @task changed (dc_base_trim(), or its
  * base_ref): its record is written again with it. Not synced, and a failure is only warned of:
  * without it the next start judges the add against the baseline of before
@@ -5682,7 +5690,9 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
  * The DC task @task was made again from the journal, and @dev is its
  * device as discovery read it: an add's baseline is brought in line with
  * that read, as a read with the task listed would have (dc_base_trim(),
- * dc_base_ref_seen()).
+ * dc_base_ref_seen()), and an add whose host is pending in that read is
+ * marked as seen pending, in the journal too. The mark of a record is
+ * dropped for a mock device, which is loaded again with no add offered.
  */
 void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
 			   struct fmd_task *task);

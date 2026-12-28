@@ -306,6 +306,9 @@ shown only in the tag view, as `PendingLDs` (Comment 4). Why:
   DCDs, not GFDs, and treats such a DCD as one that answers 5608h
   Unsupported for what is pending (cxl-fmd's choice): an add is judged
   on its extent list alone, not held for a bitmap it will never have.
+  Its Reference Bitmap, if valid (Bit[0]), is still read: an add whose
+  host is newly in it is held as on any other device (see [Tasks of
+  an add or a release](#tasks-of-an-add-or-a-release)).
 - 5604h and 5605h complete when the device initiates the procedure; the
   host answers after, which the FM may learn from a DC event record, an
   Add Capacity Response (04h) or a Capacity Released (05h). The
@@ -1028,7 +1031,9 @@ below says, on capacity of it in the host's list, or on the pending bit
 seen and then cleared; and, as none of these may ever come for a command
 the device did not have, in `Exception` "Outcome unknown: nothing
 observed" (its monitor `500`) after 3 reads of the host that complete
-and show nothing of it: no capacity added or gone, no pending bit, with
+and show nothing of it: no capacity added or gone, no pending bit, for
+an add no bit in the tag's Reference Bitmap that was not there before
+it, with
 the tag list read or giving no evidence (5608h Unsupported, Validity
 Bit[1] clear, or no tag). A read whose tag list fails does not count, nor
 start the count again. The number is cxl-fmd's choice, to be revisited
@@ -1045,7 +1050,12 @@ The count runs only while nothing says the device had the command:
   7-77). So an add of a tag is counted out with no bitmap read only on a
   device that clears the bit or answers 5608h Unsupported; an add of no
   tag has no row to read.
-- With the bitmap read and the host never in it, the count runs: the
+- An add whose host's LD is in the tag's Reference Bitmap, where it was
+  not in the tag list read before the add, is not counted out either,
+  seen pending or not: the device says the host accepted, and the task
+  is held until its extent list has the capacity (see "The device's two
+  lists may disagree" below).
+- With the bitmaps read and the host in neither, the count runs: the
   reads show nothing pending, which a command the device did not have
   and a host that accepted none both read as.
 - A release is always counted: nothing an FM reads shows one the host
@@ -1088,9 +1098,17 @@ Response messages that are linked using the More flag", Section
 8.2.10.9.9.3). So when an add's host was seen pending and is pending no
 more, its 5603h is read once more before the task is judged: what the
 host accepted is in that read, and only an add with none of it there is
-taken to be refused. That is one more 5603h for such an add: once for
+taken to be refused. So is that of an add not seen pending (its host
+answered before the first read, the response to its command could not
+be read, or cxl-fmd restarted) whose host is not pending in a tag list
+that says so, when the 5603h has a part of a Free or Contiguous
+`Length` and not all of it: the add is not ended as accepted in part on
+a read its host may still have been answering. That is one more 5603h
+for such an add: once for
 one that ends on that read, and on each read of the host while an add is
-held on the tag's Reference Bitmap (below). If
+held on the tag's Reference Bitmap (below). The second read narrows the
+gap between the two lists and does not close it: nothing makes them one
+view of the device. If
 that read fails, the host is stale and the task runs on. A 5608h that fails is such a
 read for an add with a tag, on hardware: whether the host is in the
 tag's Pending Reference Bitmap is not known, and capacity of the tag in
@@ -1099,7 +1117,9 @@ saying the tag list could not be read (that of an add whose response
 could not be read, its host not yet seen pending, stays "Outcome
 unknown: ..."), until a read of the list completes. A release, and an add of no tag (all zeros) or on a device
 with no Pending Reference Bitmap (5608h Unsupported, or Validity Bit[1]
-clear), are judged on the 5603h alone, as the list has nothing to add.
+clear), are judged on the 5603h alone, as the list has nothing to add;
+but for an add held on the Reference Bitmap of a list that has one and
+no Pending Reference Bitmap (below).
 
 An add of a tag on hardware is not sent while the tag list cannot be
 read: the list is read again first (with the host, as for a host whose
@@ -1109,12 +1129,14 @@ answered cannot be told (cxl-fmd's choice).
 
 | Task | `Running` while | `Completed` when | `Exception` when |
 |------|-----------------|------------------|------------------|
-| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
+| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command (in this run of cxl-fmd or, with the journal, one before it) and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
 | Release | any of what it named is still in the host's 5603h; the message says how much has gone | all of it is gone: the extents of a Prescriptive list, or for a Tag-based one `Length` bytes of the Tag, or what `BaselineExtents` has of the Tag when that is less and not none (a `DELETE` is one of these) | never on what the host does: nothing says a host refuses a release |
 | Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host, each an `--event-poll` interval (10 s with `--event-poll 0`) or more after the command, the restart or the last that counted, show nothing of it (`500` "Outcome unknown: nothing observed") |
 
-The device's two lists may disagree about an add: the host's LD has left
-the Pending Reference Bitmap, the extent list read after that has none
+The device's two lists may disagree about an add: the host's LD is not
+in the Pending Reference Bitmap (seen there before or not; or the list
+has no Pending Reference Bitmap, Validity Bit[1] clear), the extent
+list read after that has none
 of the add, and the same tag list has the LD in the tag's Reference
 Bitmap, "Each 1 indicates an LD that has accepted the capacity
 associated with this tag" (Table 7-78). Nothing in the specification
@@ -1126,8 +1148,11 @@ the host is read again on each `--event-poll` tick until its extent list
 has the capacity. A device that never lists it would hold the task, and
 with it the host and Tag, for good: a `DELETE` of its monitor ends it as
 it does a task whose response could not be read (`204`, nothing sent;
-see above). After a restart the task is a recovered one: it waits for
-the host's extent list as any other, and a `DELETE` ends it likewise.
+see above). A read with the LD in that bitmap is not one that shows
+nothing of an add whose response could not be read: it does not count
+towards the 3 that end such a task. The bit read before the add is in
+the task's journal record, so the task is held the same after a
+restart, and a `DELETE` ends it likewise.
 
 The add is `Exception` as above when the bitmap says nothing of it: the
 host's LD was in it before the add (as that of a host with capacity of
@@ -1219,11 +1244,16 @@ record without it is read as below, never the other way):
   reads that show nothing of it, counted from the restart, and a
   `DELETE` of its monitor ends it.
 
-Whether an add's host was seen in the Pending Reference Bitmap is not in
-the record. So an add whose host left that bitmap before the first read
-after the restart is not refused on that, and waits for its extent list;
-a bit seen after the restart ends the add as refused when it goes, as in
-the run that sent it. The event records read and not cleared before an
+That an add's host was seen in the Pending Reference Bitmap after the
+command is written to the record too (not synced), and the read of the
+host that discovery makes before the task is made again counts as one
+after the command. So an add whose host left that bitmap while cxl-fmd
+was down is judged as in the run that sent it: refused with none of it
+listed, on a 5603h read after the 5608h. A record without the mark (it
+did not reach the disk, or is of a cxl-fmd before it) is of an add not
+seen pending: it is not refused on a bit that has gone, and waits for
+its extent list. A mock topology is loaded again from its file, with
+no add offered, so the mark is not kept for a mock device. The event records read and not cleared before an
 add are in its record, so that one of them read again after the restart
 is not taken for the add's answer. Either is served `Interrupted`, with `Oem.Cxl.OperatorDecision` `Required`,
 while it runs. Without the journal (the default with `--mock`), tasks are

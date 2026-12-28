@@ -21970,6 +21970,393 @@ out:
 	journal_rmdir(dir);
 }
 
+/*
+ * What an add's task has seen of its host is all it is judged on, and a
+ * restart, or a command whose response was not read, must not lose it.
+ * The host has seed; the add is of dc_tag_b, 512 MiB (b1 and b2) in 0-2
+ * and 8, 256 MiB (b1) in the others.
+ * 0: 5604h's response lost, no pending bit seen. The first tick's 5603h
+ *    has b1, its 5608h has the host pending no more: the host was read
+ *    while it answered (More, Table 8-350), so its extents are read
+ *    again, and have b2 too: the add is not ended on b1 alone;
+ * 1: as 0, and the read again has b1 alone: accepted in part;
+ * 2: 5604h Success, the host seen pending, then a restart whose
+ *    discovery has no tag list: that the host was seen pending is in the
+ *    journal, and the tick is as in 0;
+ * 3: 5604h lost, a restart at once, and the read before the task is made
+ *    again has the host pending: a tick with the host pending no more,
+ *    out of the Reference Bitmap and none of it listed is a refusal;
+ * 4: 5604h Success, the host seen pending, a restart with no tag list,
+ *    then the tick of 3: a refusal;
+ * 5: 5604h lost, no pending bit seen; the host's LD is in the Reference
+ *    Bitmap of the tag, where it was not before, and none of it is
+ *    listed: the device says the host accepted, so the reads do not
+ *    count as showing nothing, and the task is held until b1 is listed;
+ * 6: as 5 with the host seen pending first and a restart while held;
+ * 7: as 5, but the host's LD was in the Reference Bitmap before the add:
+ *    the bit says nothing of the add, and 3 reads end the task;
+ * 8: as 0, and the read again fails: the host is stale and the task runs
+ *    on, to end on the next read;
+ * 9: as 5, and the read again of the first tick has b1: the add ends on
+ *    that tick.
+ * The host of 5, 6 and 9 is read again after the tag list on each tick,
+ * and that of 7 is not. In 3 a second restart, whose discovery has no tag
+ * list, still has the host as seen pending: the first wrote it down.
+ */
+static void journal_dc_evidence(uint64_t serial, int how, bool compact)
+{
+	const struct dc_ext all[3] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 },
+		{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_tag_b, 0 },
+	};
+	const struct dc_tag_row pend[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 0, { 0 }, 1 },
+	};
+	const struct dc_tag_row took[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	bool lost = how == 0 || how == 1 || how == 3 || how >= 5;
+	int held_reads = how == 9 ? 0 : FMD_DC_QUIET_READS;
+	bool restart = how == 2 || how == 3 || how == 4 || how == 6;
+	bool split = how <= 2 || how == 8;
+	char dir[64], id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+	json_t *task = NULL;
+	unsigned int sent;
+	int rc, monitor;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	/* a tag list before the add: no row of the tag or, in 7, the host in it */
+	answer_dcd_host(ep, 2, all, 1, how == 7 ? took : pend, how == 7 ? 2 : 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "a tag list read before the add: %d", rc);
+	if (lost) {
+		answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	} else {
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, all, 1, pend, 2);
+	}
+	rc = dc_task_add(ctx, id, TAG_B, split ? 512 : 256, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t && t->dc->pend_seen == !lost &&
+	      t->dc->unknown_send == lost && t->dc->base_ref == (how == 7),
+	      "the add, how %d: %d", how, rc);
+	if (!t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	if (how == 6) {
+		answer_dcd_host(ep, 2, all, 1, pend, 2);
+		fmd_dcd_retry_stale(ctx);
+		answer_dcd_host(ep, 2, all, 1, took, 2);
+		answer_dc_extents(ep, 2, 0, 1, all, 1);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(t->dc->pend_seen && t->dc->ref_held && t->state == FMD_TASK_RUNNING,
+		      "held on the Reference Bitmap before the restart: %s", t->message);
+	}
+	if (restart) {
+		if (compact)
+			fmd_journal_compact(ctx);
+		fmd_ctx_free(ctx);
+		ctx = journal_ctx(dir);
+		ep = new_device(ctx);
+		dev = hw_dcd(ctx, ep, serial, 0x00);
+		if (!dev)
+			goto out;
+		if (how == 3) {
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host(ep, 2, all, 1, pend, 2);
+			rc = fmd_dcd_refresh(ctx, dev, 0);
+			CHECK(!rc, "the host pending before the task is made again: %d", rc);
+		}
+		fmd_journal_recover(ctx);
+		t = fmd_task_find(ctx, tid);
+		CHECK(t && t->dc->pend_seen && t->dc->unknown_send == lost,
+		      "the host seen pending, after a restart, how %d", how);
+		if (!t)
+			goto out;
+		if (how == 3) {
+			if (compact)
+				fmd_journal_compact(ctx);
+			fmd_ctx_free(ctx);
+			ctx = journal_ctx(dir);
+			ep = new_device(ctx);
+			dev = hw_dcd(ctx, ep, serial, 0x00);
+			if (!dev)
+				goto out;
+			fmd_journal_recover(ctx);
+			t = fmd_task_find(ctx, tid);
+			CHECK(t && t->dc->pend_seen && t->dc->unknown_send,
+			      "the host seen pending at a restart, after another");
+			if (!t)
+				goto out;
+		}
+	}
+	cxlmi_mock_clear_responses(ep);
+
+	if (split) {
+		answer_dcd_host(ep, 3, all, 2, took, 2);
+		if (how == 8)
+			answer_rc(ep, 0x5603, CXLMI_RET_INTERNAL);
+		else
+			answer_dc_extents(ep, 4, 0, how == 1 ? 2 : 3, all, how == 1 ? 2 : 3);
+		sent = commands_sent(ep);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(commands_sent(ep) - sent == 4 && last_opcode(ep) == 0x5603,
+		      "the extents read again after the tag list, how %d: %u sent, "
+		      "last %04x", how, commands_sent(ep) - sent, last_opcode(ep));
+		if (how == 8) {
+			CHECK(t->state == FMD_TASK_RUNNING &&
+			      fmd_dc_host_sync(dev, 0) != FMD_DC_SYNC_OK &&
+			      fmd_journal_open_ops(ctx) == 1,
+			      "a read again that fails ends nothing: task %d (%s)",
+			      (int)t->state, t->message);
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host(ep, 4, all, 3, took, 2);
+			fmd_dcd_retry_stale(ctx);
+		}
+		task = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+		      json_array_size(dc_task_oem(task, "AcceptedExtents")) ==
+		      (how == 1 ? 1u : 2u) &&
+		      !strcmp(json_string_value(json_object_get(task, "TaskStatus")),
+			      how == 1 ? "Warning" : "OK") &&
+		      !fmd_journal_open_ops(ctx),
+		      "an add read while its host answered, how %d: %s, %zu extent(s) (%s)",
+		      how, dc_task_state(task),
+		      json_array_size(dc_task_oem(task, "AcceptedExtents")),
+		      dc_task_msg(task));
+	} else if (how == 3 || how == 4) {
+		answer_dcd_host(ep, 3, all, 1, pend, 1);
+		answer_dc_extents(ep, 3, 0, 1, all, 1);
+		fmd_dcd_retry_stale(ctx);
+		task = dc_task_now(ctx, tid, &monitor);
+		CHECK(!strcmp(dc_task_state(task), "Exception") && monitor == 409 &&
+		      !fmd_journal_open_ops(ctx),
+		      "an add refused after a restart, how %d: %s, monitor %d (%s)",
+		      how, dc_task_state(task), monitor, dc_task_msg(task));
+	} else {
+		for (int i = 0; i < held_reads && t->state == FMD_TASK_RUNNING; i++) {
+			dc_quiet_wait(ctx, t);
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host(ep, 3, all, 1, took, 2);
+			answer_dc_extents(ep, 3, 0, 1, all, 1);
+			sent = commands_sent(ep);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(commands_sent(ep) - sent == (how == 7 ? 3u : 4u) &&
+			      last_opcode(ep) == (how == 7 ? 0x5608 : 0x5603),
+			      "the extents of a host the Reference Bitmap has, how %d: "
+			      "%u sent, last %04x", how, commands_sent(ep) - sent,
+			      last_opcode(ep));
+		}
+		task = dc_task_now(ctx, tid, &monitor);
+		if (how == 7) {
+			CHECK(!strcmp(dc_task_state(task), "Exception") && monitor == 500 &&
+			      !fmd_journal_open_ops(ctx),
+			      "a Reference Bitmap bit of before the add holds nothing: "
+			      "%s, monitor %d", dc_task_state(task), monitor);
+			goto out;
+		}
+		CHECK(how == 9 ||
+		      (t->state == FMD_TASK_RUNNING && monitor == 202 && t->dc->ref_held &&
+		      !t->dc->quiet_reads && fmd_journal_open_ops(ctx) == 1 &&
+		      strstr(t->message, "Reference Bitmap") &&
+		      fmd_task_cancellable(t)),
+		      "an add the Reference Bitmap has is not one of which nothing "
+		      "is seen, how %d: task %d, %d quiet read(s) (%s)", how,
+		      (int)t->state, t->dc->quiet_reads, t->message);
+		json_decref(task);
+		task = NULL;
+		if (t->state != FMD_TASK_RUNNING)
+			goto out;
+		cxlmi_mock_clear_responses(ep);
+		/* 9: b1 is in the read again alone; 6, seen pending, is read again */
+		answer_dcd_host(ep, 4, all, how == 9 ? 1 : 2, took, 2);
+		if (how != 5)
+			answer_dc_extents(ep, 5, 0, 2, all, 2);
+		sent = commands_sent(ep);
+		fmd_dcd_retry_stale(ctx);
+		task = dc_task_now(ctx, tid, &monitor);
+		CHECK(commands_sent(ep) - sent == (how == 5 ? 3u : 4u),
+		      "the tick that lists the add, how %d: %u sent", how,
+		      commands_sent(ep) - sent);
+		CHECK(!strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+		      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 1 &&
+		      !fmd_journal_open_ops(ctx),
+		      "the held add ends once its extent is listed, how %d: %s (%s)",
+		      how, dc_task_state(task), dc_task_msg(task));
+	}
+out:
+	json_decref(task);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
+/* the size of the journal of @dir, -1 if it cannot be read */
+static long long journal_bytes(const char *dir)
+{
+	char path[128];
+	struct stat st;
+
+	snprintf(path, sizeof(path), "%s/journal.jsonl", dir);
+	return stat(path, &st) ? -1 : (long long)st.st_size;
+}
+
+/*
+ * More of what is seen of an add (see journal_dc_evidence()), by @how:
+ * 0: a device whose tag list has no Pending Reference Bitmap (Validity
+ *    Bit[1] clear) and has a Reference Bitmap: 5604h lost, the host's LD
+ *    in the Reference Bitmap of the tag, where it was not before, and
+ *    none of it listed. The task is held as in 5 there, and its host
+ *    read again, not counted out;
+ * 1: a Contiguous add of 512 MiB, 5604h lost, whose first read has b1
+ *    and the host pending no more: read again, and ended on b1 and b2;
+ * 2: 5604h Success and the host pending on two reads more: that it was
+ *    seen pending is written to the journal once.
+ */
+static void journal_dc_evidence_more(uint64_t serial, int how)
+{
+	const struct dc_ext all[3] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 },
+		{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_tag_b, 0 },
+	};
+	const struct dc_tag_row pend[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 0, { 0 }, 1 },
+	};
+	const struct dc_tag_row took[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	uint8_t validity = how ? 0x03 : 0x01;
+	char dir[64], id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "", body[256];
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	const char *msg = NULL;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+	json_t *task = NULL;
+	long long size;
+	unsigned int sent;
+	int rc, monitor;
+
+	journal_tmpdir(dir, sizeof(dir));
+	ctx = journal_ctx(dir);
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_regions(ep);
+	answer_dc_extents(ep, 2, 0, 1, all, 1);
+	answer_dc_tags(ep, 102, 1, validity, pend, 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "a tag list read before the add, more %d: %d", how, rc);
+	if (how == 2) {
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, all, 1, pend, 2);
+	} else {
+		answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	}
+	snprintf(body, sizeof(body), "{\"Policy\": \"%s\", \"RegionNumber\": 0, "
+		 "\"Length\": %d, \"Tag\": \"" TAG_B "\"}",
+		 how == 1 ? "Contiguous" : "Free", how == 1 ? 512 : 256);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t && t->dc->unknown_send == (how != 2) &&
+	      t->dc->pend_seen == (how == 2), "the add, more %d: %d (%s)", how, rc,
+	      msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+
+	if (how == 2) {
+		size = journal_bytes(dir);
+		for (int i = 0; i < 2; i++) {
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host(ep, 2, all, 1, pend, 2);
+			fmd_dcd_retry_stale(ctx);
+		}
+		CHECK(t->state == FMD_TASK_RUNNING && t->dc->pend_seen && size > 0 &&
+		      journal_bytes(dir) == size,
+		      "a host seen pending is written down once: %lld bytes, then %lld",
+		      size, journal_bytes(dir));
+		goto out;
+	}
+	if (how == 1) {
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host(ep, 3, all, 2, took, 2);
+		answer_dc_extents(ep, 4, 0, 3, all, 3);
+		sent = commands_sent(ep);
+		fmd_dcd_retry_stale(ctx);
+		task = dc_task_now(ctx, tid, &monitor);
+		CHECK(commands_sent(ep) - sent == 4 && last_opcode(ep) == 0x5603 &&
+		      !strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+		      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 2 &&
+		      !strcmp(json_string_value(json_object_get(task, "TaskStatus")), "OK"),
+		      "a Contiguous add read while its host answered: %u sent, %s, "
+		      "%zu extent(s) (%s)", commands_sent(ep) - sent, dc_task_state(task),
+		      json_array_size(dc_task_oem(task, "AcceptedExtents")),
+		      dc_task_msg(task));
+		goto out;
+	}
+	for (int i = 0; i < FMD_DC_QUIET_READS && t->state == FMD_TASK_RUNNING; i++) {
+		dc_quiet_wait(ctx, t);
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_regions(ep);
+		answer_dc_extents(ep, 3, 0, 1, all, 1);
+		answer_dc_tags(ep, 103, 2, validity, took, 2);
+		answer_dc_extents(ep, 3, 0, 1, all, 1);
+		sent = commands_sent(ep);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(commands_sent(ep) - sent == 4 && last_opcode(ep) == 0x5603,
+		      "the extents of a host the Reference Bitmap alone has: %u sent, "
+		      "last %04x", commands_sent(ep) - sent, last_opcode(ep));
+	}
+	task = dc_task_now(ctx, tid, &monitor);
+	CHECK(t->state == FMD_TASK_RUNNING && monitor == 202 && t->dc->ref_held &&
+	      !t->dc->quiet_reads && fmd_task_cancellable(t),
+	      "an add the Reference Bitmap has, with no Pending Reference Bitmap: "
+	      "task %d, %d quiet read(s) (%s)", (int)t->state, t->dc->quiet_reads,
+	      t->message);
+	json_decref(task);
+	task = NULL;
+	if (t->state != FMD_TASK_RUNNING)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_regions(ep);
+	answer_dc_extents(ep, 4, 0, 2, all, 2);
+	answer_dc_tags(ep, 104, 2, validity, took, 2);
+	fmd_dcd_retry_stale(ctx);
+	task = dc_task_now(ctx, tid, &monitor);
+	CHECK(!strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 1,
+	      "that add ends once its extent is listed: %s (%s)",
+	      dc_task_state(task), dc_task_msg(task));
+out:
+	json_decref(task);
+	fmd_ctx_free(ctx);
+	journal_rmdir(dir);
+}
+
 /* a MemoryExtent DELETE (a release) whose 5605h response is lost, and a restart */
 static void journal_dc_release(uint64_t serial)
 {
@@ -22053,6 +22440,12 @@ static void test_journal_restart(void)
 		journal_dc_stale_baseline(0x1fb0 + 2 * when, when, false);
 		journal_dc_stale_baseline(0x1fb1 + 2 * when, when, true);
 	}
+	for (int how = 0; how < 10; how++) {
+		journal_dc_evidence(0x2fc0 + 2 * how, how, false);
+		journal_dc_evidence(0x2fc1 + 2 * how, how, true);
+	}
+	for (int how = 0; how < 3; how++)
+		journal_dc_evidence_more(0x2fe0 + how, how);
 	journal_dc_release(0xfac);
 	report("an operation under way is made again after a restart", before);
 }

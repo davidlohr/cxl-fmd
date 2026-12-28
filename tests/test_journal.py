@@ -14,6 +14,7 @@ import json
 import signal
 import subprocess
 import tempfile
+import time
 
 import pytest
 import requests
@@ -129,6 +130,47 @@ def test_a_bind_under_way_survives_a_restart(cxl_fmd_executable, slow_bind,
     proc, base = start(cxl_fmd_executable, slow_bind, "--state-dir", str(state))
     try:
         assert requests.get(base + task["@odata.id"], timeout=30).status_code == 404
+    finally:
+        stop(proc)
+
+
+def test_a_mock_add_not_answered_is_not_refused_by_a_restart(cxl_fmd_executable,
+                                                             tmp_path):
+    """
+    A Dynamic Capacity add the mock host does not answer is seen pending,
+    and that is in its journal record. The mock reloads from its file, so
+    after a restart the host is pending no more with nothing listed: that
+    is not a host that refused, and the task is not ended on it.
+    """
+    topo = json.loads((PROJECT_ROOT / "mock" / "dcd-device.json").read_text())
+    for dev in topo["devices"]:
+        if dev["id"] == "cxl_dcd0":
+            dev["dcd"]["host_response"] = {"add": "never"}
+    path = tmp_path / "dcd-never.json"
+    path.write_text(json.dumps(topo))
+    state = tmp_path / "state"
+    add = ("/redfish/v1/Chassis/cxl_dcd0/PCIeDevices/cxl_dcd0/CXLLogicalDevices/0"
+           "/Actions/CXLLogicalDevice.DynamicCapacityAdd")
+
+    proc, base = start(cxl_fmd_executable, path, "--state-dir", str(state))
+    try:
+        response = requests.post(base + add, timeout=30, json={
+            "Policy": "Free", "RegionNumber": 0, "Length": 1024,
+            "Tag": "6f1a2c3e-0000-4000-8000-0000000000aa"})
+        assert response.status_code == 202, response.text
+        task = response.json()
+        now = requests.get(base + task["@odata.id"], timeout=30).json()
+        assert now["TaskState"] == "Running"
+    finally:
+        stop(proc)
+    assert '"pend_seen"' in (state / "journal.jsonl").read_text()
+
+    proc, base = start(cxl_fmd_executable, path, "--state-dir", str(state))
+    try:
+        time.sleep(1.5)         # the loop judges the task on its next turn
+        again = requests.get(base + task["@odata.id"], timeout=30).json()
+        assert again["TaskState"] == "Interrupted", again["Messages"]
+        assert requests.get(base + task["TaskMonitor"], timeout=30).status_code == 202
     finally:
         stop(proc)
 

@@ -54,12 +54,15 @@
  *  - a DC add or release: its task, under its Id, with its hold on the
  *    host and Tag. Its record is written again, with "accepted", once the
  *    device answers the command with Success (fmd_journal_dc_accepted()).
- *    Without that the task is in the shape of one whose response could
- *    not be read (dc->unknown_send): what the host's lists show ends it,
- *    or FMD_DC_QUIET_READS reads that show nothing, or a DELETE of its
+ *    Without "accepted" the task is in the shape of one whose response
+ *    could not be read (dc->unknown_send): what the host's lists show ends
+ *    it, or FMD_DC_QUIET_READS reads that show nothing, or a DELETE of its
  *    monitor (5603h and 5608h cannot tell an add not sent from one not yet
- *    answered). With it the device had the command, and the task is held
- *    as in the run that sent it: the host's lists end it, or that DELETE.
+ *    answered). With "accepted" the device had the command, and the task
+ *    is held as in the run that sent it: the host's lists end it, or that
+ *    DELETE. The record is written once more, with "pend_seen", when an
+ *    add's host is first seen in the Pending Reference Bitmap of its tag
+ *    (fmd_journal_dc_pend_seen()).
  *    The record of an add is also written again when a read drops from
  *    its baseline what the host no longer has, or has its LD out of the
  *    Tag's Reference Bitmap (fmd_journal_dc_baseline()).
@@ -844,6 +847,22 @@ void fmd_journal_dc_accepted(struct fmd_ctx *ctx, const char *id)
 	pthread_mutex_unlock(&j->lock);
 }
 
+void fmd_journal_dc_pend_seen(struct fmd_ctx *ctx, const char *id)
+{
+	struct fmd_journal *j = ctx->journal;
+	json_t *rec;
+
+	if (!j)
+		return;
+	pthread_mutex_lock(&j->lock);
+	rec = json_object_get(j->live, id);
+	if (rec && !json_object_set_new(rec, "pend_seen", json_true()) &&
+	    (j->broken || write_line(j, j->fd, &j->size, rec, false)))
+		fmd_warn(ctx, "journal: that the host of %s was seen pending could "
+			 "not be written: the next start does not know it", id);
+	pthread_mutex_unlock(&j->lock);
+}
+
 void fmd_journal_dc_baseline(struct fmd_ctx *ctx, const struct fmd_task *task)
 {
 	struct fmd_journal *j = ctx->journal;
@@ -1215,6 +1234,7 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	/* a record with no "ref" is of an add not held on the Reference Bitmap */
 	dc->base_ref = !json_is_false(json_object_get(base, "ref"));
 	dc->accepted = json_is_true(json_object_get(rec, "accepted"));
+	dc->pend_seen = json_is_true(json_object_get(rec, "pend_seen"));
 	for (size_t i = 0; i < json_array_size(json_object_get(base, "handles")) &&
 	     dc->n_pre_handles < FMD_DC_UNCLEARED_MAX; i++)
 		dc->pre_handles[dc->n_pre_handles++] = (uint16_t)json_integer_value(
