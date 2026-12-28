@@ -8446,6 +8446,7 @@ static int dc_task_add(struct fmd_ctx *ctx, const char *id, const char *tag, int
 	return fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, task);
 }
 
+#define TAG_SEED "6f1a2c3e-0000-4000-8000-000000000001"
 #define TAG_B "6f1a2c3e-0000-4000-8000-00000000000b"
 #define TAG_C "6f1a2c3e-0000-4000-8000-00000000000c"
 
@@ -9125,6 +9126,93 @@ static void dc_tasks_hw_release_short_page(void)
 	}
 }
 
+static const char *dc_task_msg(json_t *t);
+
+/*
+ * An add whose host left the Pending Reference Bitmap with none of it
+ * listed is held on the tag's Reference Bitmap only when that bitmap says
+ * something of the add. It does not, and the add is refused, when:
+ * 0: the Reference Bitmaps are not valid (Validity Bitmap Bit[0] clear,
+ *    Table 7-77), whatever the field has;
+ * 1: the host's LD was in the bitmap before the add, with no extent of
+ *    the tag listed;
+ * 2: an Add Capacity Response record named the add with no capacity.
+ * 3: held, a DELETE of its monitor ends the task, and the host and Tag
+ *    are free.
+ */
+static void dc_tasks_hw_ref_bitmap(struct dc_ext seed, const struct dc_tag_row *pend_b,
+				   const struct dc_tag_row *took_b)
+{
+	for (int how = 0; how < 4; how++) {
+		struct dc_tag_row ref_pend_b[2] = { pend_b[0], pend_b[1] };
+		struct fmd_ctx *ctx = new_ctx();
+		struct cxlmi_endpoint *ep = new_device(ctx);
+		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1b0 + how, 0x00);
+		char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+		json_t *task = NULL, *t;
+		int rc, monitor;
+
+		if (!dev) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		device_id(id, sizeof(id), 0x1b0 + how);
+		ref_pend_b[1].n_ref = 1;	/* LD 0 referenced and pending */
+		/* a tag list before the add: with the bit there, or no row of the tag */
+		answer_dcd_host(ep, 2, &seed, 1, how == 1 ? took_b : pend_b, how == 1 ? 2 : 1);
+		rc = fmd_dcd_refresh(ctx, dev, 0);
+		CHECK(!rc, "a tag list read before the add: %d", rc);
+		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+		answer_dcd_host(ep, 2, &seed, 1, how == 1 ? ref_pend_b : pend_b, 2);
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		dc_task_id(task, tid);
+		json_decref(task);
+		CHECK(rc == FMD_OP_STARTED && ctx->tasks && ctx->tasks->dc->pend_seen &&
+		      ctx->tasks->dc->base_ref == (how == 1),
+		      "an add seen pending, how %d: %d", how, rc);
+		if (!ctx->tasks) {
+			fmd_ctx_free(ctx);
+			continue;
+		}
+		if (how == 2)	/* as dc_tasks_add_response() leaves it */
+			ctx->tasks->dc->none_record = true;
+
+		/* pending no more, referenced, and none of it listed, twice */
+		answer_dcd_regions(ep);
+		answer_dc_extents(ep, 2, 0, 1, &seed, 1);
+		answer_dc_tags(ep, 102, 2, how == 0 ? 0x02 : 0x03, took_b, 2);
+		answer_dc_extents(ep, 2, 0, 1, &seed, 1);
+		rc = fmd_dcd_retry_stale(ctx);
+		t = dc_task_now(ctx, tid, &monitor);
+		if (how == 3) {
+			unsigned int sent = commands_sent(ep);
+
+			CHECK(!strcmp(dc_task_state(t), "Running") && monitor == 202 &&
+			      fmd_redfish_task_monitor_delete(ctx, tid) == 204 &&
+			      !ctx->tasks && commands_sent(ep) == sent,
+			      "a held add is ended by a DELETE: %s, monitor %d",
+			      dc_task_state(t), monitor);
+			json_decref(t);
+			task = NULL;
+			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+			answer_dcd_host(ep, 2, &seed, 1, ref_pend_b, 2);
+			rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+			json_decref(task);
+			CHECK(rc == FMD_OP_STARTED && ctx->tasks && ctx->tasks->dc->base_ref,
+			      "the host and Tag are free after it: %d", rc);
+		} else {
+			CHECK(rc == 1 && !strcmp(dc_task_state(t), "Exception") &&
+			      monitor == 409 &&
+			      (how != 2 || strstr(dc_task_msg(t),
+						  "an Add Capacity Response record named it")),
+			      "not held on the Reference Bitmap, how %d: %s, monitor %d",
+			      how, dc_task_state(t), monitor);
+			json_decref(t);
+		}
+		fmd_ctx_free(ctx);
+	}
+}
+
 static void test_dc_tasks_hw(void)
 {
 	struct dc_ext seed = { 1ULL << 30, 1ULL << 28, dc_tag, 0 };
@@ -9255,13 +9343,21 @@ static void test_dc_tasks_hw(void)
 	 * that read. A read again that fails says nothing, and the task runs
 	 * on. Nor is an add accepted in part whose host was read while it
 	 * answered, an extent at a time (More, Table 8-350): the first read
-	 * has one of the two extents, the read again both.
+	 * has one of the two extents, the read again both. And when the read
+	 * again has none of it either, while the tag's Reference Bitmap has
+	 * the host's LD, "an LD that has accepted the capacity associated
+	 * with this tag" (Table 7-78), with none of the tag held before: the
+	 * device says the host accepted, so the add is not refused, and the
+	 * task runs on until the extent list has it. A host that had the tag
+	 * already is in that bitmap for what it had: its add is refused as
+	 * before (dc_tasks_hw_ref_bitmap() has the other cases).
 	 */
-	for (int c = 0; c < 3; c++) {
+	for (int c = 0; c < 5; c++) {
 		struct dc_ext both_b[3] = {
 			with_b[0], with_b[1],
 			{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_tag_b, 0 },
 		};
+		struct dc_tag_row pend_seed = { dc_tag, false, { 0 }, 1, { 0 }, 1 };
 		struct fmd_ctx *ctx = new_ctx();
 		struct cxlmi_endpoint *ep = new_device(ctx);
 		struct fmd_component *dev = hw_dcd(ctx, ep, 0x1a8 + c, 0x00);
@@ -9277,7 +9373,29 @@ static void test_dc_tasks_hw(void)
 		device_id(id, sizeof(id), 0x1a8 + c);
 		answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
 		answer_dcd_host(ep, 2, &seed, 1, pend_b, 2);
-		rc = dc_task_add(ctx, id, TAG_B, c == 2 ? 512 : 256, &task);
+		if (c == 3) {
+			/* a tag list read before the add, with no row of the tag */
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host(ep, 2, &seed, 1, pend_b, 1);
+			fmd_dcd_refresh(ctx, dev, 0);
+			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+			answer_dcd_host(ep, 2, &seed, 1, pend_b, 2);
+		}
+		if (c == 4) {
+			/*
+			 * an add of the seed's tag, which the tag list read
+			 * before it has the host referencing; pend_seed has it
+			 * pending too
+			 */
+			cxlmi_mock_clear_responses(ep);
+			answer_dcd_host(ep, 2, &seed, 1, pend_b, 1);
+			fmd_dcd_refresh(ctx, dev, 0);
+			answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+			answer_dcd_host(ep, 2, &seed, 1, &pend_seed, 1);
+			rc = dc_task_add(ctx, id, TAG_SEED, 256, &task);
+		} else {
+			rc = dc_task_add(ctx, id, TAG_B, c == 2 ? 512 : 256, &task);
+		}
 		dc_task_id(task, tid);
 		json_decref(task);
 		CHECK(rc == FMD_OP_STARTED, "an add to be accepted between two reads: %d", rc);
@@ -9290,12 +9408,47 @@ static void test_dc_tasks_hw(void)
 			answer_dc_extents(ep, 3, 0, 2, with_b, 2);
 		else if (c == 2)
 			answer_dc_extents(ep, 4, 0, 3, both_b, 3);
+		else if (c >= 3)
+			answer_dc_extents(ep, 2, 0, 1, &seed, 1);
 		else
 			answer_rc(ep, 0x5603, CXLMI_RET_INTERNAL);
 		sent = commands_sent(ep);
 		rc = fmd_dcd_retry_stale(ctx);
 		t = dc_task_now(ctx, tid, &monitor);
-		if (c == 0)
+		if (c == 3) {
+			CHECK(rc == 1 && commands_sent(ep) - sent == 4 &&
+			      !strcmp(dc_task_state(t), "Running") && monitor == 202 &&
+			      strstr(json_string_value(json_object_get(json_array_get(
+				     json_object_get(t, "Messages"), 0), "Message")) ?: "",
+				     "The host answered the add") &&
+			      fmd_task_cancellable(ctx->tasks),
+			      "accepted by the tag list, not listed yet: %d, %u sent, %s, "
+			      "monitor %d", rc, commands_sent(ep) - sent, dc_task_state(t),
+			      monitor);
+			json_decref(t);
+			/* a tick with no tag list: not held on a bitmap, no DELETE */
+			answer_dcd_host(ep, 2, &seed, 1, NULL, -1);
+			fmd_dcd_retry_stale(ctx);
+			t = dc_task_now(ctx, tid, &monitor);
+			CHECK(!strcmp(dc_task_state(t), "Running") &&
+			      !fmd_task_cancellable(ctx->tasks),
+			      "no longer held on the Reference Bitmap: %s, cancellable %d",
+			      dc_task_state(t), fmd_task_cancellable(ctx->tasks));
+			json_decref(t);
+			/* the next tick has the extent */
+			answer_dcd_host(ep, 3, with_b, 2, took_b, 2);
+			answer_dc_extents(ep, 3, 0, 2, with_b, 2);
+			fmd_dcd_retry_stale(ctx);
+			t = dc_task_now(ctx, tid, &monitor);
+			CHECK(!strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
+			      !fmd_task_cancellable(ctx->tasks) &&
+			      json_array_size(dc_task_oem(t, "AcceptedExtents")) == 1,
+			      "listed a tick later: %s, monitor %d", dc_task_state(t), monitor);
+		} else if (c == 4) {
+			CHECK(rc == 1 && !strcmp(dc_task_state(t), "Exception") && monitor == 409,
+			      "a host that had the tag, and none of the add: %s, monitor %d",
+			      dc_task_state(t), monitor);
+		} else if (c == 0)
 			CHECK(rc == 1 && commands_sent(ep) - sent == 4 &&
 			      last_opcode(ep) == 0x5603 &&
 			      !strcmp(dc_task_state(t), "Completed") && monitor == 200 &&
@@ -9324,6 +9477,7 @@ static void test_dc_tasks_hw(void)
 
 	dc_tasks_hw_no_tag_list(seed);
 	dc_tasks_hw_one_per_tag(seed);
+	dc_tasks_hw_ref_bitmap(seed, pend_b, took_b);
 	dc_tasks_hw_baseline_unread(with_b);
 	dc_tasks_hw_release_in_parts();
 	dc_tasks_hw_release_short_page();

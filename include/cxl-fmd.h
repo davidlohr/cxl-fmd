@@ -3002,6 +3002,19 @@ struct fmd_dc_task {
 	bool unknown_send;
 	int quiet_reads;
 	int64_t quiet_ms;
+	/*
+	 * An add's: before it, the host's LD was in the Reference Bitmap of
+	 * the tag, or whether it was is not known (no tag list read, or
+	 * Reference Bitmaps not valid). Such an add is not held on that bit
+	 * (dc_add_ref_accepted() in src/dcd.c).
+	 */
+	bool base_ref;
+	/*
+	 * An add held at the last read because the tag list has its host as
+	 * one that accepted and the extent list has none of it: a DELETE of
+	 * its monitor ends it too.
+	 */
+	bool ref_held;
 	/* an add's: the DC event records read and not cleared before it */
 	uint16_t pre_handles[FMD_DC_UNCLEARED_MAX];
 	int n_pre_handles;

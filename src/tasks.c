@@ -340,7 +340,7 @@ bool fmd_task_cancellable(const struct fmd_task *task)
 		return task->state == FMD_TASK_RUNNING ||
 		       task->state == FMD_TASK_INTERRUPTED;
 	return task && fmd_task_is_dc(task) && task->state == FMD_TASK_RUNNING &&
-	       task->dc->unknown_send;
+	       (task->dc->unknown_send || task->dc->ref_held);
 }
 
 void fmd_task_remove(struct fmd_ctx *ctx, struct fmd_task *task)

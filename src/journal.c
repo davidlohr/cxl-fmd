@@ -791,7 +791,7 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task)
 	fmd_dc_tag_to_str(dc->tag, tag, sizeof(tag));
 	rec = json_pack(
 		"{s:s, s:o, s:{s:i, s:s, s:s, s:s, s:i, s:s, s:i, s:o, s:b, s:b, s:o},"
-		" s:{s:I, s:o}, s:{s:i, s:s}}",
+		" s:{s:I, s:o, s:b}, s:{s:i, s:s}}",
 		"kind", task->kind == FMD_TASK_DC_ADD ? "dc_add" : "dc_release",
 		"dev", dev_json(dev),
 		"scope", "host_id", dc->host_id, "chassis_id", dc->chassis_id,
@@ -802,6 +802,7 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task)
 			 "extents", ranges_json(dc->req, dc->n_req),
 		"baseline", "gen", (json_int_t)dc->base_gen,
 			    "extents", ranges_json(dc->base, dc->n_base),
+			    "ref", dc->base_ref,
 		"hold", "host_id", dc->host_id, "tag", tag);
 	/* the body as it came, if it is not long: the Task's Payload */
 	if (rec && dc->body && strlen(dc->body) <= FMD_JOURNAL_BODY_MAX)
@@ -1158,6 +1159,8 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	dc->forced = json_is_true(json_object_get(scope, "forced"));
 	dc->sanitize = json_is_true(json_object_get(scope, "sanitize"));
 	dc->base_gen = (uint32_t)json_integer_value(json_object_get(base, "gen"));
+	/* a record with no "ref" is of an add not held on the Reference Bitmap */
+	dc->base_ref = !json_is_false(json_object_get(base, "ref"));
 	if (body && !(dc->body = strdup(body)))
 		goto nomem;
 	n = ranges_from(json_object_get(scope, "extents"), &dc->req);

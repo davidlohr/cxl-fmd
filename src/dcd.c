@@ -3531,6 +3531,36 @@ static enum fmd_dc_pend dc_pend(struct fmd_component *dev, int host_id,
 	return t && fmd_dc_bm_test(t->pend, host_id) ? DC_PEND_YES : DC_PEND_NO;
 }
 
+/*
+ * Whether @host_id is in the Reference Bitmap of @tag in the tag list last
+ * read, "Each 1 indicates an LD that has accepted the capacity associated
+ * with this tag" (CXL r4.0 Table 7-78): 1 or 0, or -1 when that is not
+ * known: no tag, no tag list read, or one without the Reference Bitmaps
+ * Valid bit, when "This field is reserved" (Tables 7-77 and 7-78).
+ */
+static int dc_ref(struct fmd_component *dev, int host_id, const uint8_t *tag)
+{
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+	const struct fmd_dc_tag *t;
+
+	if (fmd_dc_tag_is_zero(tag) || fmd_dc_tags_failed(&dcd->tags) ||
+	    dcd->tags.unsupported || !(dcd->tags.validity & 0x01))
+		return -1;
+	t = fmd_dc_tag_find(dev, tag);
+	return t && fmd_dc_bm_test(t->ref, host_id);
+}
+
+/*
+ * Whether the tag list says the host of @dc accepted capacity of its add:
+ * its LD is in the Reference Bitmap of the tag now, and was known not to
+ * be before the add (dc->base_ref), so that the bit is not for capacity
+ * the host already had.
+ */
+static bool dc_add_ref_accepted(struct fmd_component *dev, const struct fmd_dc_task *dc)
+{
+	return !dc->base_ref && dc_ref(dev, dc->host_id, dc->tag) == 1;
+}
+
 static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
 {
 	free(dc->done);
@@ -3620,6 +3650,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	uint64_t bytes;
 	int n, m;
 
+	dc->ref_held = false;
 	n = host_ranges(dev, dc->host_id, &cur);
 	if (n < 0)
 		return;
@@ -3671,6 +3702,24 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 			snprintf(msg, sizeof(msg), "The host accepted the capacity "
 				 "added: %s, in %d extent(s)", got, m);
 		fmd_dc_task_end(ctx, task, true, FMD_TASK_OBSERVED, msg);
+		return;
+	}
+
+	/*
+	 * The device's two lists disagree: the tag list has the host as one
+	 * that accepted, and its extent list, read after it, has none of the
+	 * add. Nothing orders the two, so this is no refusal: the task runs
+	 * on, and its host is read again on each tick. A device that never
+	 * lists the capacity would hold it for good: a DELETE of its monitor
+	 * ends it (fmd_task_cancellable())
+	 */
+	if (!dc->none_record && pend == DC_PEND_NO && dc->pend_seen &&
+	    dc_add_ref_accepted(dev, dc)) {
+		dc->ref_held = true;
+		snprintf(task->message, sizeof(task->message), "The host answered "
+			 "the add, and its LD is in the Reference Bitmap of the tag: "
+			 "waiting for its extent list to have the capacity; a DELETE "
+			 "of the task monitor ends the task");
 		return;
 	}
 
@@ -3781,8 +3830,10 @@ static bool dc_task_of(const struct fmd_task *task, const struct fmd_component *
  * ("The acknowledgment operation may consist of multiple back-to-back Add
  * Dynamic Capacity Response messages that are linked using the More flag",
  * CXL r4.0 Section 8.2.10.9.9.3), so that none or only a part of what it
- * accepted is in them (dcd_refresh_hosts_locked()). Once for an add: it
- * ends on the read that follows.
+ * accepted is in them (dcd_refresh_hosts_locked()). Once for an add that
+ * ends on the read that follows; one held because the tag's Reference
+ * Bitmap has its host (dc_add_ref_accepted()) has its host's extents read
+ * again on every read, until they have the capacity.
  */
 static bool dc_add_answer_unseen(struct fmd_ctx *ctx, struct fmd_component *dev,
 				 int host_id)
@@ -3996,6 +4047,9 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
 		       dcd->n_dc_uncleared * sizeof(dcd->dc_uncleared[0]));
 		dc->n_pre_handles = dcd->n_dc_uncleared;
 	}
+	/* in the tag's Reference Bitmap already, or not known not to be */
+	if (task->kind == FMD_TASK_DC_ADD)
+		dc->base_ref = dc_ref(dev, dc->host_id, dc->tag) != 0;
 	dc->n_base = n;
 	dc->base_gen = dc_host_state(dev, dc->host_id, &st) ? *st.ext_gen : 0;
 	return 0;

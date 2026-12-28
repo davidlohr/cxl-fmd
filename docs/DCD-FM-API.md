@@ -1074,7 +1074,8 @@ release), and deletes the task, so that the host and Tag are free and the
 monitor and `Task` are `404`, as "When the task finally completes
 cancellation, operations on the task monitor URI and Task resources shall
 return the HTTP 404 Not Found status code" (DSP0266 1.25.0 Section 12.2).
-A `DELETE` of any other monitor is `405`.
+So is a `DELETE` of the monitor of an add held on the tag's Reference
+Bitmap (below). A `DELETE` of any other monitor is `405`.
 
 **How a task ends** (cxl-fmd's rules; the specification gives none). A
 task is judged on a read of its host that completed, 5603h and then
@@ -1086,7 +1087,9 @@ Response messages that are linked using the More flag", Section
 8.2.10.9.9.3). So when an add's host was seen pending and is pending no
 more, its 5603h is read once more before the task is judged: what the
 host accepted is in that read, and only an add with none of it there is
-taken to be refused. That is one more 5603h for such an add, once. If
+taken to be refused. That is one more 5603h for such an add: once for
+one that ends on that read, and on each read of the host while an add is
+held on the tag's Reference Bitmap (below). If
 that read fails, the host is stale and the task runs on. A 5608h that fails is such a
 read for an add with a tag, on hardware: whether the host is in the
 tag's Pending Reference Bitmap is not known, and capacity of the tag in
@@ -1105,9 +1108,33 @@ answered cannot be told (cxl-fmd's choice).
 
 | Task | `Running` while | `Completed` when | `Exception` when |
 |------|-----------------|------------------|------------------|
-| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command and is no longer, with none of the add listed in a 5603h read after that 5608h; or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
+| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no task there follows a command whose response could not be read; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
 | Release | any of what it named is still in the host's 5603h; the message says how much has gone | all of it is gone: the extents of a Prescriptive list, or for a Tag-based one `Length` bytes of the Tag, or what `BaselineExtents` has of the Tag when that is less and not none (a `DELETE` is one of these) | never on what the host does: nothing says a host refuses a release |
 | Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host, each an `--event-poll` interval (10 s with `--event-poll 0`) or more after the command, the restart or the last that counted, show nothing of it (`500` "Outcome unknown: nothing observed") |
+
+The device's two lists may disagree about an add: the host's LD has left
+the Pending Reference Bitmap, the extent list read after that has none
+of the add, and the same tag list has the LD in the tag's Reference
+Bitmap, "Each 1 indicates an LD that has accepted the capacity
+associated with this tag" (Table 7-78). Nothing in the specification
+orders the two lists. When the host's LD was not in that bitmap in the
+tag list read before the add, the bit is taken to be for this add
+(cxl-fmd's choice), and the
+add is not refused: the task stays `Running`, its message says so, and
+the host is read again on each `--event-poll` tick until its extent list
+has the capacity. A device that never lists it would hold the task, and
+with it the host and Tag, for good: a `DELETE` of its monitor ends it as
+it does a task whose response could not be read (`204`, nothing sent;
+see above). After a restart the task is a recovered one: it waits for
+the host's extent list as any other, and a `DELETE` ends it likewise.
+
+The add is `Exception` as above when the bitmap says nothing of it: the
+host's LD was in it before the add (as that of a host with capacity of
+the tag already is), or whether it was is not known; the Reference
+Bitmaps are not
+valid, when the field "is reserved" (Validity Bitmap Bit[0], Tables 7-77
+and 7-78); or an Add Capacity Response record named the add with no
+capacity.
 
 The capacity seen is in the task as `AcceptedExtents` or
 `ReleasedExtents` (DPA, length and Tag of each part), and an add's
