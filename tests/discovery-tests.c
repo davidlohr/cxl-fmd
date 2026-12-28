@@ -19543,6 +19543,54 @@ static void test_r6_dc_lost_reply(void)
 		}
 	}
 	fmd_ctx_free(ctx);
+
+	/*
+	 * An add whose 5604h response is lost and whose host is then in the
+	 * tag's Pending Reference Bitmap: the device had it, so no number of
+	 * reads ends the task; the bit cleared with none of it listed is the
+	 * host's answer, as for an add whose response was read
+	 */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	dev = hw_dcd(ctx, ep, 0xfd, 0x00);
+	device_id(id, sizeof(id), 0xfd);
+	if (dev) {
+		struct dc_tag_row pend_b[2] = {
+			{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+			{ dc_tag_b, false, { 0 }, 0, { 0 }, 1 },
+		};
+		struct dc_tag_row none[1] = { { dc_tag, false, { 0 }, 1, { 0 }, 0 } };
+
+		cxlmi_mock_clear_responses(ep);
+		answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+		rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+		json_decref(task);
+		task = NULL;
+		t = ctx->tasks;
+		CHECK(rc == FMD_OP_STARTED && t && t->dc->unknown_send,
+		      "an add of tag B, 5604h lost, to be seen pending: %d", rc);
+		if (t) {
+			for (int i = 0; i < 2 * FMD_DC_QUIET_READS; i++) {
+				answer_dcd_host_nt(ep, 2, &seed, 1);
+				answer_dc_tags(ep, 130 + i, 2, 0x03, pend_b, 2);
+				fmd_dcd_retry_stale(ctx);
+			}
+			CHECK(t->state == FMD_TASK_RUNNING && t->dc->quiet_reads == 0 &&
+			      t->dc->pend_seen &&
+			      strstr(t->message, "Pending Reference Bitmap"),
+			      "a lost add seen pending, %d reads: %d, %d, \"%s\"",
+			      2 * FMD_DC_QUIET_READS, t->state, t->dc->quiet_reads,
+			      t->message);
+			answer_dcd_host_nt(ep, 2, &seed, 1);
+			answer_dc_tags(ep, 140, 1, 0x03, none, 1);
+			fmd_dcd_retry_stale(ctx);
+			CHECK(t->state == FMD_TASK_EXCEPTION &&
+			      t->outcome == FMD_TASK_DC_REFUSED && t->dc->quiet_reads == 0,
+			      "a lost add seen pending, then not: %d, %d, %d", t->state,
+			      t->outcome, t->dc->quiet_reads);
+		}
+	}
+	fmd_ctx_free(ctx);
 	report("a DC request whose response is lost keeps its task and hold", before);
 }
 

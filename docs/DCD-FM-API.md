@@ -983,7 +983,32 @@ and show nothing of it: no capacity added or gone, no pending bit, with
 the tag list read or giving no evidence (5608h Unsupported, Validity
 Bit[1] clear, or no tag). A read whose tag list fails does not count, nor
 start the count again. The number is cxl-fmd's choice, to be revisited
-once how long hosts take to answer an offer is known. The operator can
+once how long hosts take to answer an offer is known.
+
+The count runs only while nothing says the device had the command:
+
+- An add whose host is then seen in the tag's Pending Reference Bitmap
+  is not counted out, however many reads follow: the bit is the device's
+  word that it had the add, and the task is held until the host answers,
+  as one whose response was read is.
+- A DCD that is not a GFD has the bitmap: of Validity Bitmap Bit[1],
+  "This bit shall be 0 for GFDs and 1 for all other device types" (Table
+  7-77). So an add of a tag is counted out with no bitmap read only on a
+  device that clears the bit or answers 5608h Unsupported; an add of no
+  tag has no row to read.
+- With the bitmap read and the host never in it, the count runs: the
+  reads show nothing pending, which a command the device did not have
+  and a host that accepted none both read as.
+- A release is always counted: nothing an FM reads shows one the host
+  has not acted on. "the Extent List does contain extents that are still
+  pending release acceptance from the host" (Section 9.13.3), and both
+  bitmaps of Table 7-78 are of capacity added. A release the device did
+  not have and one its host has not answered read alike, after 3 reads
+  or any number.
+
+The count is of reads, not of time: the event poll reads a host a task
+follows on each tick, and a request for the same host reads it as well,
+so 3 reads may pass in less than a poll interval. The operator can
 also end it: a `DELETE` of its monitor (whose `GET` then has `Allow: GET,
 DELETE`) is `204`, sends nothing (no command cancels an add or a
 release), and deletes the task, so that the host and Tag are free and the

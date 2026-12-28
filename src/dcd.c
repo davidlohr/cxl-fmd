@@ -3533,6 +3533,16 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
  * or the host's answer was not seen, and a hold that only an observation
  * could end would last for good. A read whose tag list failed does not
  * count, nor reset the count: it says nothing either way.
+ *
+ * The count runs only while nothing says the device had the command. A
+ * host seen in the tag's Pending Reference Bitmap is the device's word
+ * that it had the add, and that task is held, uncounted, until the host
+ * answers (dc_judge_add()). No read says as much of a release: "the
+ * Extent List does contain extents that are still pending release
+ * acceptance from the host" (CXL r4.0 Section 9.13.3), and both bitmaps
+ * of Table 7-78 are of capacity added, so one the device never had and
+ * one the host has not acted on read alike. Nor of an add with no bitmap
+ * to read. There the count is all there is.
  */
 static bool dc_quiet_read(struct fmd_ctx *ctx, struct fmd_task *task)
 {
