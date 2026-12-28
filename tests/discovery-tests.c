@@ -22226,7 +22226,11 @@ static long long journal_bytes(const char *dir)
  * 1: a Contiguous add of 512 MiB, 5604h lost, whose first read has b1
  *    and the host pending no more: read again, and ended on b1 and b2;
  * 2: 5604h Success and the host pending on two reads more: that it was
- *    seen pending is written to the journal once.
+ *    seen pending is written to the journal once;
+ * 3: as 1 for an EnableSharedAccess add, which has no Length to be short
+ *    of: what its first read has of it is read again all the same;
+ * 4: as 3, and the read has none of it, its host neither pending nor in
+ *    the Reference Bitmap: nothing to read again, and the task runs on.
  */
 static void journal_dc_evidence_more(uint64_t serial, int how)
 {
@@ -22277,6 +22281,9 @@ static void journal_dc_evidence_more(uint64_t serial, int how)
 	snprintf(body, sizeof(body), "{\"Policy\": \"%s\", \"RegionNumber\": 0, "
 		 "\"Length\": %d, \"Tag\": \"" TAG_B "\"}",
 		 how == 1 ? "Contiguous" : "Free", how == 1 ? 512 : 256);
+	if (how >= 3)
+		snprintf(body, sizeof(body), "{\"Policy\": \"EnableSharedAccess\", "
+			 "\"RegionNumber\": 0, \"Tag\": \"" TAG_B "\"}");
 	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
 	json_decref(task);
 	task = NULL;
@@ -22301,7 +22308,20 @@ static void journal_dc_evidence_more(uint64_t serial, int how)
 		      size, journal_bytes(dir));
 		goto out;
 	}
-	if (how == 1) {
+	if (how == 4) {
+		cxlmi_mock_clear_responses(ep);
+		answer_dcd_host(ep, 3, all, 1, pend, 1);
+		answer_dc_extents(ep, 3, 0, 1, all, 1);
+		sent = commands_sent(ep);
+		fmd_dcd_retry_stale(ctx);
+		CHECK(commands_sent(ep) - sent == 3 && last_opcode(ep) == 0x5608 &&
+		      t->state == FMD_TASK_RUNNING,
+		      "an Enable Shared Access add with nothing listed is not read "
+		      "again: %u sent, last %04x, task %d", commands_sent(ep) - sent,
+		      last_opcode(ep), (int)t->state);
+		goto out;
+	}
+	if (how == 1 || how == 3) {
 		cxlmi_mock_clear_responses(ep);
 		answer_dcd_host(ep, 3, all, 2, took, 2);
 		answer_dc_extents(ep, 4, 0, 3, all, 3);
@@ -22312,8 +22332,8 @@ static void journal_dc_evidence_more(uint64_t serial, int how)
 		      !strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
 		      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 2 &&
 		      !strcmp(json_string_value(json_object_get(task, "TaskStatus")), "OK"),
-		      "a Contiguous add read while its host answered: %u sent, %s, "
-		      "%zu extent(s) (%s)", commands_sent(ep) - sent, dc_task_state(task),
+		      "an add read while its host answered, more %d: %u sent, %s, "
+		      "%zu extent(s) (%s)", how, commands_sent(ep) - sent, dc_task_state(task),
 		      json_array_size(dc_task_oem(task, "AcceptedExtents")),
 		      dc_task_msg(task));
 		goto out;
@@ -22444,7 +22464,7 @@ static void test_journal_restart(void)
 		journal_dc_evidence(0x2fc0 + 2 * how, how, false);
 		journal_dc_evidence(0x2fc1 + 2 * how, how, true);
 	}
-	for (int how = 0; how < 3; how++)
+	for (int how = 0; how < 5; how++)
 		journal_dc_evidence_more(0x2fe0 + how, how);
 	journal_dc_release(0xfac);
 	report("an operation under way is made again after a restart", before);

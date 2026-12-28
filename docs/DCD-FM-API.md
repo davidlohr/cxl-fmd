@@ -1103,7 +1103,10 @@ answered before the first read, the response to its command could not
 be read, or cxl-fmd restarted) whose host is not pending in a tag list
 that says so, when the 5603h has a part of a Free or Contiguous
 `Length` and not all of it: the add is not ended as accepted in part on
-a read its host may still have been answering. That is one more 5603h
+a read its host may still have been answering. So is that of an
+`EnableSharedAccess` add not seen pending, when the 5603h has anything of
+it: it has no `Length` to be short of, so what one read has is not known
+to be all of it. That is one more 5603h
 for such an add: once for
 one that ends on that read, and on each read of the host while an add is
 held on the tag's Reference Bitmap (below). The second read narrows the

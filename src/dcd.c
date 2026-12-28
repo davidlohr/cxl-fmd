@@ -3980,7 +3980,12 @@ static bool dc_task_of(const struct fmd_task *task, const struct fmd_component *
  * - one of a length (dc_add_sized()) of which they have a part: seen
  *   pending or not (a restart, a response that was not read, or a host
  *   that answered before the first read), it would be ended as accepted
- *   in part on a read the host was still answering.
+ *   in part on a read the host was still answering;
+ * - an Enable Shared Access one of which they have anything, not seen
+ *   pending: it has no Length to be short of (the field is "reserved when
+ *   the Selection Policy is set to Prescriptive or Enable Shared Access",
+ *   Table 7-72), and its host answers as any other may, in more than one
+ *   message, so what the first read has may not be all of it.
  * Once for an add that ends on the read that follows.
  */
 static bool dc_add_read_again(struct fmd_component *dev, const struct fmd_dc_task *dc)
@@ -4002,6 +4007,8 @@ static bool dc_add_read_again(struct fmd_component *dev, const struct fmd_dc_tas
 	free(added);
 	if (!bytes)
 		return dc_add_ref_accepted(dev, dc);
+	if (dc->policy == FMD_DC_POLICY_SHARED_ACCESS)
+		return true;
 	return dc_add_sized(dc) && bytes < dc->length;
 }
 
