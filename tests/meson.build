@@ -543,6 +543,23 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
+    # Sequences of allocations and frees, against a model of the test's own
+    test(
+        'allocation-model',
+        python,
+        args: [
+            '-m', 'pytest',
+            '-v',
+            '--tb=short',
+            files('test_allocation_model.py'),
+        ],
+        env: {
+            'MESON_BUILD_ROOT': meson.project_build_root(),
+        },
+        timeout: 180,
+        suite: 'api',
+    )
+
     # Memory lifecycle tests
     test(
         'memory-lifecycle',

@@ -99,7 +99,7 @@ meson test -C build --list
 | Suite | Tests | Description | Dependencies |
 |-------|-------|-------------|--------------|
 | `redfish` | redfish-endpoints | Basic endpoint accessibility | pytest |
-| `api` | topology-inventory, pbr-fabric, orchestration, tasks, hot-removal, event-logs, concurrency, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
+| `api` | topology-inventory, pbr-fabric, orchestration, tasks, hot-removal, event-logs, concurrency, allocation-model, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
 | `security` | fuzzing, adversarial | Input fuzzing and security tests | pytest, requests |
 | `unit` | discovery, pbr-sim, mock-topologies, manpage, lock-file, journal, pbr-options, config-file, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), its PBR fabric simulator (`discovery-tests pbr-sim`, skipped with a libcxlmi whose mock has no request handler), the checks of the mock topologies, the man page and the README's options against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), the configuration file (`test_config_file.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address, how MCTP Event Notifications are received before Linux 6.17), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
 | `validator` | redfish-validator-sld, redfish-validator-mld, redfish-validator-event-logs, redfish-validator-hot-removal, redfish-validator-dcd, redfish-validator-dcd-perhost, redfish-validator-degraded, redfish-validator-all, redfish-protocol-validator | The DMTF Redfish Service Validator over `single-sld.json`, `mld-device.json`, `event-logs.json` (a switch, its VCSs, connections, tasks and log services), `hot-removal.json` after a device with a connection has been pulled out, `dcd-device.json`, `dcd-shared-perhost.json`, `degraded-device.json` (`Status.Conditions` and the `CxlHealth` registry), and (`redfish-validator-all`) every other topology in `mock/` and `mock/unit/`. Oem extensions are checked (no `--nooemcheck`), against cxl-fmd's Oem schema `Cxl_v1.xml`, which the validator fetches from `/redfish/v1/Schemas` through `$metadata` (the copy it saves in `schema/dmtf/csdl` is removed after each run). A run fails on any `FAIL`, and on any `WARN` but the deprecated `TemporaryThroughputReductionSupported` cxl-fmd still serves: the validator reports a bad Oem extension only as a `WARN`. `redfish-protocol-validator` runs the DMTF Redfish-Protocol-Validator over every topology in `mock/` and `mock/unit/` (see "DMTF Redfish-Protocol-Validator") | pytest, `.venv-validator` |
@@ -813,6 +813,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_event_logs.py` | Event records as log entries | 8 |
 | `test_concurrency.py` | Requests served on several threads | 24 |
 | `test_memory_lifecycle.py` | Memory chunk CRUD operations | 68 |
+| `test_allocation_model.py` | Sequences of allocations and frees against a model of the test's own: the chunks of a memory domain against a bitmap, the adds and releases of a Dynamic Capacity region against a budget | 7 |
 | `test_connections.py` | Connection management | 80 |
 | `test_cxl_business_rules.py` | CXL-specific rules (VCS, LD limits, health) | 34 |
 | `test_error_handling.py` | Error responses (404, 400, 409) | 31 |
@@ -841,7 +842,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_partition_bound.py` | `PATCH` of a `Memory` refused while a binding exposes the device or LD | 9 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1469** |
+| **Total** | | **1476** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails
