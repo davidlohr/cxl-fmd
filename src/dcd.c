@@ -3400,9 +3400,13 @@ static bool range_matches(const struct fmd_dc_range *r, const uint8_t *tag, int 
 }
 
 /*
- * The parts of the ranges of @a that no range of @b covers, of those of
- * each with @tag (NULL: any) in @region (-1: any): into *@out, with their
- * sum in *@bytes. Returns how many, or -ENOMEM.
+ * The parts of the ranges of @a, of those with @tag (NULL: any) in
+ * @region (-1: any), that no range of @b with @tag covers: into *@out,
+ * with their sum in *@bytes. Returns how many, or -ENOMEM. A range of @b
+ * covers by its DPA, whatever region it was read in: a DPA is in one
+ * region, and a 5601h without it for one read gives the extents there no
+ * region (range_matches()), which would be of @region in the one list and
+ * of their own in the other.
  */
 static int ranges_minus(const struct fmd_dc_range *a, int na,
 			const struct fmd_dc_range *b, int nb,
@@ -3426,7 +3430,7 @@ static int ranges_minus(const struct fmd_dc_range *a, int na,
 			for (int j = 0; j < nb && !covered; j++) {
 				uint64_t bs = b[j].dpa, be = b[j].dpa + b[j].len;
 
-				if (!range_matches(&b[j], tag, region))
+				if (!range_matches(&b[j], tag, -1))
 					continue;
 				if (bs <= s && s < be) {
 					covered = true;

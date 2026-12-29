@@ -20439,6 +20439,111 @@ static void r6_answer_records(struct cxlmi_endpoint *ep, const struct r6_rec *r,
 	answer(ep, 0x0100, page, 0x20 + n * 0x80);
 }
 
+/* 5601h with region 0 at 1 GiB and region 1 at 2 GiB, or (@one) with no length */
+static void answer_two_regions(struct cxlmi_endpoint *ep, bool one)
+{
+	uint8_t pl[0x04 + 2 * 0x28 + 0x10] = { 0 };
+	uint8_t *tail = pl + 0x04 + 2 * 0x28;
+
+	pl[0x02] = 2;				/* Number of Available Regions */
+	pl[0x03] = 2;				/* Number of Regions Returned */
+	for (int i = 0; i < 2; i++) {
+		uint8_t *r = pl + 0x04 + i * 0x28;
+
+		put64(r + 0x00, (uint64_t)(i + 1) << 30);	/* Region Base */
+		put64(r + 0x08, 4);				/* Region Decode Length */
+		put64(r + 0x10, i && one ? 0 : 1ULL << 30);	/* Region Length */
+		put64(r + 0x18, 1ULL << 28);			/* Region Block Size */
+	}
+	put16(tail + 0x00, 64);
+	put16(tail + 0x04, 63);
+	put16(tail + 0x08, 16);
+	put16(tail + 0x0c, 15);
+	answer(ep, 0x5601, pl, sizeof(pl));
+}
+
+/*
+ * Capacity the host had before the add, of its Tag and in another region,
+ * is not the add's when a 5601h has that region with no length for one
+ * read: an extent is at its DPA whatever region it is read in. The host
+ * has X, 256 MiB of dc_tag_b in region 1; the add is of dc_tag_b in region
+ * 0, and its host, seen pending in the read after the command, is pending
+ * no more in the next, with nothing added: it refused, and X was never
+ * the add's. The region has no length in the read after the command or
+ * (@judged) in the one the add is judged on.
+ */
+static void dc_other_region(uint64_t serial, bool judged)
+{
+	const struct dc_ext all[2] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ 2ULL << 30, 1ULL << 28, dc_tag_b, 0 },
+	};
+	const struct dc_tag_row had[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	const struct dc_tag_row pend[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 1 },
+	};
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "";
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+	json_t *task = NULL;
+	int rc, monitor;
+
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_two_regions(ep, false);
+	answer_dc_extents(ep, 2, 0, 2, all, 2);
+	answer_dc_tags(ep, 102, 2, 0x03, had, 2);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "the host with capacity in two regions: %d", rc);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_two_regions(ep, !judged);
+	answer_dc_extents(ep, 2, 0, 2, all, 2);
+	answer_dc_tags(ep, 103, 2, 0x03, pend, 2);
+	rc = dc_task_add(ctx, id, TAG_B, 256, &task);
+	json_decref(task);
+	task = NULL;
+	t = ctx->tasks;
+	CHECK(rc == FMD_OP_STARTED && t && t->dc->pend_seen,
+	      "an add to a host with capacity of the Tag in another region: %d", rc);
+	if (rc != FMD_OP_STARTED || !t)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+	cxlmi_mock_clear_responses(ep);
+	answer_two_regions(ep, judged);
+	answer_dc_extents(ep, 2, 0, 2, all, 2);
+	answer_dc_tags(ep, 104, 2, 0x03, had, 2);
+	answer_dc_extents(ep, 2, 0, 2, all, 2);
+	fmd_dcd_retry_stale(ctx);
+	task = dc_task_now(ctx, tid, &monitor);
+	CHECK(!strcmp(dc_task_state(task), "Exception") && monitor == 409,
+	      "capacity of another region is not the add's, %s: %s, monitor %d (%s)",
+	      judged ? "the read it is judged on" : "the read after the command",
+	      dc_task_state(task), monitor, dc_task_msg(task));
+out:
+	json_decref(task);
+	fmd_ctx_free(ctx);
+}
+
+static void test_dc_other_region(void)
+{
+	int before = failures;
+
+	dc_other_region(0x3fd0, false);
+	dc_other_region(0x3fd1, true);
+	report("an extent is at its DPA, whatever region it is read in", before);
+}
+
 /* a drain of that record: cleared (@cleared) or not, then host 0 read */
 static void r6_drain(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep, uint16_t handle,
 		     const uint8_t *tag, bool cleared)
@@ -48150,6 +48255,7 @@ int main(int argc, char **argv)
 	test_dc_record_handles();
 	test_dc_record_marks();
 	test_d8_dc_device_ceiling();
+	test_dc_other_region();
 	test_journal_restart();
 	test_journal_file();
 	test_journal_fail_closed();
