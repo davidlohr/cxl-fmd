@@ -138,13 +138,23 @@ The responses are written byte by byte from the payload tables of the CXL
 specification, with the table number next to each, so the decoding is checked
 against the specification and not against libcxlmi's structures.
 
-The harness can make an allocation of cxl-fmd's own code fail: it is
-linked with the linker's `--wrap` for `calloc()` and `realloc()`
-(`tests/meson.build`), which leaves those of the libraries alone, and
-`test_dc_read_again_nomem` fails each one of a tick in turn, to check that
-none ends a Dynamic Capacity add on less than its host has. With a linker
-that has no `--wrap` the test is left out, with a warning from `meson
-setup`; the CI jobs check that it ran.
+The harness can make a fault where cxl-fmd's own code would meet it, one at
+a time: an allocation (`calloc()`, `realloc()`, `malloc()`, `strdup()`,
+which it is linked with the linker's `--wrap` for, in `tests/meson.build`,
+leaving those of the libraries alone, and jansson's, through its own
+allocator hook), or a device command, whose reply the mock endpoint's
+handler loses or answers Internal Error. `fault_sweep()` runs a flow with
+the first of a kind failing, then the second, and so on until a run has
+none left to fail, for each kind in turn; a flow is a state made anew for
+each case, the step the fault is made in, and what must hold whichever one
+failed, then what a retry with nothing failing must come to:
+
+| Test | The step | What must hold |
+|------|----------|----------------|
+| `test_dc_read_again_nomem` | the tick that judges a Dynamic Capacity add | no add ends on less than its host has, nor while its host is pending |
+
+With a linker that has no `--wrap` these tests are left out, with a warning
+from `meson setup`; the CI jobs check that they ran.
 
 The harness links `src/options.c` too: `test_opts_from_json` checks what a
 setting of the configuration file is turned into (an integer through the

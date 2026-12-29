@@ -32,7 +32,13 @@ endif
 # The tests make calloc() and realloc() fail as cxl-fmd's own code calls
 # them, and not as the libraries do: the linker's --wrap, where it has it.
 discovery_link_args = []
-alloc_wrap = ['-Wl,--wrap=calloc', '-Wl,--wrap=realloc']
+alloc_wrap = [
+    '-Wl,--wrap=calloc',
+    '-Wl,--wrap=realloc',
+    '-Wl,--wrap=malloc',
+    '-Wl,--wrap=strdup',
+    '-Wl,--wrap=strndup',
+]
 if cc.has_multi_link_arguments(alloc_wrap)
     discovery_link_args += alloc_wrap
     discovery_args += '-DFMD_HAVE_ALLOC_WRAP'
