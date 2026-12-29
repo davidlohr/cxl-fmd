@@ -152,6 +152,7 @@ failed, then what a retry with nothing failing must come to:
 | Test | The step | What must hold |
 |------|----------|----------------|
 | `test_dc_read_again_nomem` | the tick that judges a Dynamic Capacity add | no add ends on less than its host has, nor while its host is pending |
+| `test_fault_bind` | a bind and an unbind: the request, and what ends the task | no task ends on what was not read, and the Connections served are what the switch last said |
 
 With a linker that has no `--wrap` these tests are left out, with a warning
 from `meson setup`; the CI jobs check that they ran.

@@ -2489,6 +2489,14 @@ eighth is not read: a binding past those is not seen, so such a read is
 taken as incomplete, not as what the switch has, and a warning is
 logged.
 
+A read that cannot be made is a read in which no VCS could be read:
+when cxl-fmd has no memory for it, and when the switch has never answered
+Identify Switch Device (5100h), so that which of its VCSs are active is
+not known. No command is sent, what was read of each VCS before is kept
+and is not taken as what the switch has now, and whatever is said in this
+document of a VCS that could not be read holds of every VCS of the
+switch.
+
 ### Creating Connections (POST)
 
 ```http
@@ -2733,7 +2741,8 @@ The outcome is judged only on a read of the vPPB made after the switch
 said the operation was over (cxl-fmd's choice). A vPPB that still reads
 01h, "Bind or unbind in progress" (Table 7-34), is still being bound or
 unbound, and a VCS that cannot be read (Get Virtual CXL Switch Info, 5200h,
-fails) says nothing either way: the task stays `Running` and the switch is
+fails, or the read cannot be made: see "When the switch is read") says
+nothing either way: the task stays `Running` and the switch is
 asked again. Success is never taken without a read that shows it; a failure
 the switch reported is taken without one. After five such answers in a row
 the task is lost (see below).

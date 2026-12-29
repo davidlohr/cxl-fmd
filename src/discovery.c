@@ -1675,6 +1675,20 @@ static bool id_active(const uint8_t *bitmask, int id)
 }
 
 /*
+ * The read of @sw's VCSs could not be made at all: nothing was asked of the
+ * switch. What is kept of each VCS is from before, and is marked so: no
+ * caller takes it, or the absence of a VCS, as what the switch has now
+ * (fmd_vcs_check(), task_observe(), fmd_tasks_reconcile()). Returns @err.
+ */
+static int vcs_not_read(struct fmd_switch *sw, int err)
+{
+	for (int i = 0; i < sw->num_vcs; i++)
+		sw->vcs[i].stale = true;
+	sw->vcs_unread = true;
+	return err;
+}
+
+/*
  * Read the VCSs of a switch: every VCS set in the Active VCS Bitmask of
  * Identify Switch Device.
  *
@@ -1684,7 +1698,9 @@ static bool id_active(const uint8_t *bitmask, int id)
  * invalid goes. The table is in the order the VCSs were read, not indexed by
  * VCS ID: use fmd_switch_find_vcs(). Returns -EIO if a VCS could not be
  * read: what is kept of it, or its absence when nothing was, is not what the
- * switch has now.
+ * switch has now. So it is of every VCS when the read cannot be made: there
+ * is no memory for the table (-ENOMEM), or Identify Switch Device has never
+ * answered (-EIO).
  *
  * The table holds FMD_MAX_VCS VCSs of FMD_MAX_VPPB vPPBs (cxl-fmd's
  * limits; Number of VCSs and Number of vPPBs are 1-byte fields, Tables
@@ -1712,9 +1728,17 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (fmd_pbr_observe_only(sw))
 		return 0;
 
+	/*
+	 * Identify Switch Device has never answered: which VCSs are active
+	 * is not known, and a bitmask that was not read names none to ask
+	 * about. That is no read of them, not a switch with no VCS.
+	 */
+	if (!sw->sw_identified)
+		return vcs_not_read(sw, -EIO);
+
 	table = calloc(FMD_MAX_VCS, sizeof(*table));
 	if (!table)
-		return -ENOMEM;
+		return vcs_not_read(sw, -ENOMEM);
 	sw->vcs_incomplete = false;
 
 	/* every bit of the Active VCS Bitmask is a VCS ID */
@@ -2251,6 +2275,7 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	 */
 	if (sw->pbr.sw_identify_read) {
 		sw->pbr.sw_identify_read = false;
+		sw->sw_identified = true;
 	} else {
 		rc = cxlmi_cmd_fmapi_identify_sw_device(ep,
 							fmd_switch_tunnel(sw, &tbuf),
@@ -2261,6 +2286,7 @@ static int discover_switch(struct fmd_ctx *ctx, struct fmd_switch *sw)
 			/* libcxlmi's -EAGAIN is not discovery's "try again" */
 			return rc < 0 ? -EIO : rc;
 		}
+		sw->sw_identified = true;
 	}
 
 	sw->max_vcs = sw->sw_identify.num_vcs;

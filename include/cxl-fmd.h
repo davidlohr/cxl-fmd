@@ -859,6 +859,12 @@ struct fmd_switch {
 
 	/* FM-API Identify Switch Device (5100h) response */
 	struct cxlmi_cmd_fmapi_identify_sw_device_rsp sw_identify;
+	/*
+	 * 5100h has answered, at this discovery or one before: sw_identify
+	 * is what the switch said. Until then its Active VCS Bitmask names
+	 * no VCS, and fmd_vcs_refresh() has nothing it can call read.
+	 */
+	bool sw_identified;
 
 	/*
 	 * From base.ep to the switch's CCI: no hops for a switch on an
@@ -1082,9 +1088,10 @@ struct fmd_switch {
 	uint8_t max_vcs;
 	struct fmd_vcs vcs[FMD_MAX_VCS];
 	/*
-	 * Of the last fmd_vcs_refresh(): an active VCS could not be read
-	 * (vcs_unread), or was passed over because more than FMD_MAX_VCS
-	 * are active (vcs_incomplete).
+	 * Of the last fmd_vcs_refresh(): an active VCS could not be read,
+	 * or the read could not be made at all (vcs_unread; vcs_incomplete
+	 * is then of the read before), or one was passed over because more
+	 * than FMD_MAX_VCS are active (vcs_incomplete).
 	 */
 	bool vcs_unread;
 	bool vcs_incomplete;
@@ -5417,7 +5424,10 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
  *
  * Return: 0 when every active VCS was read whole, -EIO when one or more
  * could not be read, else -E2BIG when one was truncated or left out,
- * another negative errno on failure
+ * another negative errno on failure. When the read could not be made at
+ * all (-ENOMEM, or -EIO of a switch whose Identify Switch Device has never
+ * answered), every VCS kept has stale set and sw->vcs_unread is set, as
+ * for VCSs that could not be read.
  */
 int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw);
 

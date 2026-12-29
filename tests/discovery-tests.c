@@ -26489,6 +26489,631 @@ static void test_dc_read_again_nomem(void)
 }
 #endif
 
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * A fault in a bind or an unbind of vPPB 1 of VCS 2, LD 1 of port 5, on a
+ * switch that is played by a handler, not by queued responses: what a read
+ * shows is then what the switch has whichever command before it failed,
+ * and the handler knows what the switch was asked to do, what it did, and
+ * what cxl-fmd was shown of it. A command whose reply is lost did not
+ * reach the switch, or (BSW_LOST_ACTS) did, and was carried out: "the
+ * switch may have carried it out, and only a read of the vPPB tells"
+ * (docs/Redfish-API.md, "Binds and unbinds in the background"). One
+ * answered Internal Error was not carried out.
+ */
+enum {
+	BSW_UNBIND = 1,		/* the vPPB is bound, and is unbound */
+	BSW_AT_ONCE = 2,	/* Success, and done, not in the background */
+	BSW_LOST_ACTS = 4,	/* a command whose reply is lost was carried out */
+	BSW_QUIET = 8,		/* the vPPB reads as before, not 01h, meanwhile */
+	BSW_MOVED = 16,		/* the switch has changed the vPPB since it was
+				   read: bound, it has unbound it, or the reverse */
+	BSW_FLAGS = 31,
+};
+
+/* how the operation stands when the tick or the event comes */
+enum bsw_end {
+	BSW_DONE,		/* over, Success, the vPPB as asked */
+	BSW_FAILED,		/* over, Internal Error, the vPPB as before */
+	BSW_GOING,		/* in progress, 40% */
+	BSW_RECORD,		/* as BSW_DONE, and a Binding Change is logged */
+	BSW_ENDS,
+};
+
+struct bsw {
+	int flags;
+	enum bsw_end end;
+	uint8_t was[3], asked[3];	/* vPPB 1 before, and as asked for */
+	uint8_t vppb1[3];		/* what the switch has */
+	bool running;			/* a background operation */
+	uint8_t percent;
+	uint16_t bg_opcode, bg_rc;
+	bool record;			/* a Binding Change, not yet cleared */
+	int binds, unbinds;		/* carried out, or begun */
+	int others;			/* 5201h or 5202h of another vPPB */
+	/* the reads of VCS 2 answered since the step began that showed it done */
+	int saw_asked, reads;
+	uint8_t last[3];		/* vPPB 1 in the last one answered */
+	uint8_t pl[0x20 + 0x80];	/* the answer under way */
+	/* the request, and its answer */
+	char sw_id[FMD_MAX_ID_LEN], cid[FMD_CONN_ID_LEN], body[512];
+	char task_id[FMD_TASK_ID_LEN];
+	int rc;
+};
+
+static void bsw_reply(struct cxlmi_mock_rsp *rsp, uint16_t rc, const void *pl,
+		      size_t size)
+{
+	rsp->action = CXLMI_MOCK_REPLY;
+	rsp->rc = rc;
+	rsp->payload = pl;
+	rsp->payload_size = size;
+}
+
+static void bsw_cmd(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+		    struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	uint16_t opcode = req->command_set << 8 | req->command;
+	const uint8_t *in = req->payload;
+	struct bsw *m = priv;
+	bool failed, lost;
+
+	/* the fault of the case, if this is the command it is made on */
+	fault_cmd(ep, req, rsp, NULL);
+	failed = rsp->action != CXLMI_MOCK_PASS;
+	lost = rsp->action == CXLMI_MOCK_LOST;
+	if (req->ti)
+		return;
+
+	switch (opcode) {
+	case 0x5200: {
+		/* Tables 7-32 to 7-34: one VCS of three vPPBs */
+		const uint8_t *shown = !m->running ? m->vppb1 :
+				       m->flags & BSW_QUIET ? m->was : vppb_busy;
+		uint8_t *b = m->pl + 4, vcs, start, n;
+
+		if (failed || req->payload_size < 4 || in[2] != 1)
+			return;
+		vcs = in[3];
+		start = in[0];
+		memset(m->pl, 0, sizeof(m->pl));
+		m->pl[0] = 1;
+		b[0] = vcs;
+		b[1] = vcs == 0 || vcs == 2 ? 0x01 : 0xff;
+		b[2] = vcs == 2 ? 1 : 0;
+		b[3] = 3;
+		n = start < 3 ? 3 - start : 0;
+		if (n > in[1])
+			n = in[1];
+		for (int i = 0; i < n; i++) {
+			static const uint8_t usp0[3] = { 0x02, 0, 0xff };
+			static const uint8_t usp1[3] = { 0x02, 1, 0xff };
+			const uint8_t *v = unbound;
+
+			if (start + i == 0)
+				v = vcs == 2 ? usp1 : usp0;
+			else if (start + i == 1)
+				v = vcs == 2 ? shown : port2;
+			memcpy(b + 4 + 4 * i, v, 3);
+		}
+		if (vcs == 2 && start <= 1 && n >= 2 - start) {
+			m->saw_asked += !memcmp(shown, m->asked, 3);
+			m->reads++;
+			memcpy(m->last, shown, 3);
+		}
+		bsw_reply(rsp, CXLMI_RET_SUCCESS, m->pl, 8 + 4 * n);
+		return;
+	}
+	case 0x5201:
+	case 0x5202: {
+		bool bind = opcode == 0x5201;
+
+		/* not reached, or refused with nothing done */
+		if (failed && !(lost && m->flags & BSW_LOST_ACTS))
+			return;
+		/* Tables 7-35 and 7-36: the VCS and the vPPB; the port, the LD */
+		if (req->payload_size < 3 || in[0] != 2 || in[1] != 1 ||
+		    (bind && (req->payload_size < 6 || in[2] != 5 || in[4] != 1 ||
+			      in[5] != 0))) {
+			m->others++;
+			if (!failed)
+				bsw_reply(rsp, CXLMI_RET_INPUT, NULL, 0);
+			return;
+		}
+		if (m->running) {
+			if (!failed)
+				bsw_reply(rsp, CXLMI_RET_BUSY, NULL, 0);
+			return;
+		}
+		if (bind)
+			m->binds++;
+		else
+			m->unbinds++;
+		memcpy(m->asked, bind ? vppb_ld1 : unbound, 3);
+		m->bg_opcode = opcode;
+		m->bg_rc = CXLMI_RET_SUCCESS;
+		if (m->flags & BSW_AT_ONCE) {
+			memcpy(m->vppb1, m->asked, 3);
+		} else {
+			m->running = true;
+			m->percent = 0;
+		}
+		if (!failed)
+			bsw_reply(rsp, m->running ? CXLMI_RET_BACKGROUND :
+				  CXLMI_RET_SUCCESS, NULL, 0);
+		return;
+	}
+	case 0x0002:
+		/* Table 8-217 */
+		if (failed)
+			return;
+		memset(m->pl, 0, 8);
+		m->pl[0] = m->running ? m->percent << 1 | 1 : 100 << 1;
+		put16(m->pl + 2, m->bg_opcode);
+		put16(m->pl + 4, m->running ? 0 : m->bg_rc);
+		bsw_reply(rsp, CXLMI_RET_SUCCESS, m->pl, 8);
+		return;
+	case 0x0100: {
+		/* Tables 8-232 and 8-221; the record as answer_event() has it */
+		uint8_t *rec = m->pl + 0x20;
+		bool has = m->record && req->payload_size && in[0] == 0;
+
+		if (failed)
+			return;
+		memset(m->pl, 0, sizeof(m->pl));
+		if (has) {
+			put16(m->pl + 0x14, 1);
+			memcpy(rec, virtual_switch_event, 16);
+			rec[0x10] = 0x80;
+			put16(rec + 0x14, 0x31);
+			rec[0x30] = 2;
+			rec[0x31] = 1;
+			memcpy(rec + 0x33, m->vppb1, 3);
+		}
+		bsw_reply(rsp, CXLMI_RET_SUCCESS, m->pl, has ? sizeof(m->pl) : 0x20);
+		return;
+	}
+	case 0x0101:
+		/* a record is in the log until Clear Event Records has it */
+		if (failed)
+			return;
+		if (req->payload_size && in[0] == 0)
+			m->record = false;
+		bsw_reply(rsp, CXLMI_RET_SUCCESS, NULL, 0);
+		return;
+	default:
+		return;
+	}
+}
+
+/* the switch ends what it has under way: done, or (@ok false) failed */
+static void bsw_end_op(struct bsw *m, bool ok)
+{
+	if (!m->running)
+		return;
+	m->running = false;
+	m->bg_rc = ok ? CXLMI_RET_SUCCESS : CXLMI_RET_INTERNAL;
+	memcpy(m->vppb1, ok ? m->asked : m->was, 3);
+}
+
+static bool bsw_is_bound(int conn)
+{
+	return conn >= 0 && conn != FMD_CONN_STARTING && conn != FMD_CONN_UPDATING;
+}
+
+static bool bsw_open(const struct fmd_task *task)
+{
+	return task && (task->state == FMD_TASK_RUNNING ||
+			task->state == FMD_TASK_INTERRUPTED);
+}
+
+/* the POST or the DELETE of the case */
+static int bsw_request(struct fault_run *r)
+{
+	struct bsw *m = r->priv;
+	json_t *resp = NULL;
+	int rc;
+
+	if (m->flags & BSW_UNBIND)
+		rc = fmd_redfish_delete_connection(r->ctx, "CXL", m->cid, &resp);
+	else
+		rc = fmd_redfish_post_connection(r->ctx, "CXL", m->body,
+						 strlen(m->body), &resp);
+	json_decref(resp);
+	return rc;
+}
+
+/* a switch whose vPPB 1 of VCS 2 is unbound, or bound, and read so */
+static bool bsw_setup(struct fault_run *r)
+{
+	struct fmd_switch *sw;
+	struct fmd_host *host;
+	struct bsw *m;
+
+	m = calloc(1, sizeof(*m));
+	r->priv = m;
+	if (!m)
+		return false;
+	m->flags = r->variant & BSW_FLAGS;
+	m->end = r->variant / (BSW_FLAGS + 1);
+	memcpy(m->was, m->flags & BSW_UNBIND ? vppb_ld1 : unbound, 3);
+	memcpy(m->asked, m->flags & BSW_UNBIND ? unbound : vppb_ld1, 3);
+	/* as it is read here; BSW_MOVED: not as it is when the request comes */
+	memcpy(m->vppb1, m->flags & BSW_MOVED ? m->asked : m->was, 3);
+
+	r->ctx = new_ctx();
+	r->ep[0] = new_switch(r->ctx, r->serial);
+	r->n_ep = 1;
+	sw = w1_setup(r->ctx, r->ep[0], r->serial, m->sw_id, &host);
+	if (!sw || !host)
+		return false;
+	w1_post_body(m->body, sizeof(m->body), host, m->sw_id);
+	snprintf(m->cid, sizeof(m->cid), "%s_vcs2_vppb1_p5_ld1", m->sw_id);
+	cxlmi_mock_set_handler(r->ep[0], bsw_cmd, m);
+	if (fmd_vcs_refresh(r->ctx, sw))
+		return false;
+	cxlmi_mock_set_handler(r->ep[0], NULL, NULL);
+	memcpy(m->vppb1, m->was, 3);
+	m->saw_asked = 0;
+	m->reads = 0;
+	return bsw_is_bound(conn_state(r->ctx, m->cid)) ==
+	       (!(m->flags & BSW_UNBIND) != !(m->flags & BSW_MOVED));
+}
+
+static void bsw_request_step(struct fault_run *r)
+{
+	struct bsw *m = r->priv;
+
+	/* fault_arm()'s handler, if it set one, is called by this one */
+	cxlmi_mock_set_handler(r->ep[0], bsw_cmd, m);
+	m->rc = bsw_request(r);
+}
+
+/* the event loop and the --rescan timer, with nothing failing */
+static void bsw_turns(struct fault_run *r)
+{
+	struct bsw *m = r->priv;
+	struct fmd_switch *sw;
+
+	cxlmi_mock_set_handler(r->ep[0], bsw_cmd, m);
+	for (int i = 0; i < 3; i++) {
+		fmd_tasks_poll(r->ctx);
+		if (m->end == BSW_RECORD)
+			fmd_switch_events_poll(r->ctx);
+		sw = fmd_topology_find_switch(&r->ctx->topology, m->sw_id);
+		if (sw)
+			fmd_vcs_refresh(r->ctx, sw);
+	}
+}
+
+/*
+ * What holds of the Connection whatever failed: it is what the last read
+ * of its VCS that the switch answered showed, or, with an op, what the
+ * vPPB is becoming. A read that failed leaves what was read before, "so a
+ * failed command does not make its bindings look unbound"
+ * (fmd_vcs_refresh()); a vPPB last read at 01h has no Connection but the
+ * one its op gives it.
+ */
+static void bsw_check_view(struct fault_run *r, const char *what)
+{
+	struct bsw *m = r->priv;
+	int conn = conn_state(r->ctx, m->cid);
+	bool bound = !memcmp(m->last, vppb_ld1, 3);
+
+	if (conn == FMD_CONN_STARTING || conn == FMD_CONN_UPDATING)
+		CHECK(ops_count(r->ctx) == 1, "%s: Connection %d, and no op", what,
+		      conn);
+	else
+		CHECK((conn >= 0) == bound, "%s: Connection %d, and the vPPB last "
+		      "read %02xh", what, conn, m->last[0]);
+}
+
+/* the end, with nothing failing: bound or unbound, once, and nothing open */
+static void bsw_check_end(struct fault_run *r, const char *what, bool done)
+{
+	struct bsw *m = r->priv;
+	bool unbind = m->flags & BSW_UNBIND;
+	int conn = conn_state(r->ctx, m->cid), open = 0;
+
+	for (struct fmd_task *t = r->ctx->tasks; t; t = t->next)
+		open += bsw_open(t);
+	CHECK(!open && !ops_count(r->ctx),
+	      "%s, in the end: %d task(s) not over, %d op(s)", what, open,
+	      ops_count(r->ctx));
+	CHECK(bsw_is_bound(conn) == (done != unbind) &&
+	      !memcmp(m->vppb1, done ? m->asked : m->was, 3),
+	      "%s, in the end: Connection %d, the vPPB %02xh", what, conn,
+	      m->vppb1[0]);
+	/* and the command was carried out once, and no other */
+	CHECK(m->binds == !unbind && m->unbinds == unbind && !m->others,
+	      "%s, in the end: %d Bind vPPB and %d Unbind vPPB carried out, %d "
+	      "of another vPPB", what, m->binds, m->unbinds, m->others);
+}
+
+/*
+ * The request. Whichever allocation or command of it failed:
+ *
+ * - If the switch was given the command, a task follows it, with its op,
+ *   or it is over and a read showed so, or the answer is "Outcome
+ *   unknown": "The task of a bind or unbind is made before Bind vPPB or
+ *   Unbind vPPB is sent ... nothing is left that the switch carries out
+ *   with no task following it", and "If no task can be kept for it (no
+ *   memory), the request is `500` \"Outcome unknown\"" (docs/Redfish-API.md,
+ *   "Binds and unbinds in the background"). It did not fail: no Exception.
+ * - If the switch was not given it, the request is not answered 201 or
+ *   204, and no task is Completed.
+ * - 201, 204 and Completed are of a read that showed it ("Success is
+ *   never taken without a read that shows it").
+ * - No op is left with no task that is not over: its Connection would be
+ *   Starting or Updating, and a DELETE of it 503, with nothing to end it.
+ *
+ * Then, with nothing failing, the switch ends the operation, the event
+ * loop turns, and the request is made again if the Connection is not what
+ * was asked: it is in the end, and the switch carried out one command.
+ */
+static void bsw_request_check(struct fault_run *r, const char *what)
+{
+	struct bsw *m = r->priv;
+	bool unbind = m->flags & BSW_UNBIND;
+	int given = unbind ? m->unbinds : m->binds;
+	int unknown = unbind ? -8 : -29;
+	struct fmd_task *task = r->ctx->tasks;
+	bool over = !m->running && !memcmp(m->vppb1, m->asked, 3);
+	int conn, exceptions = 0, rc;
+
+	CHECK(m->binds + m->unbinds == given && given <= 1 && !m->others,
+	      "%s: %d Bind vPPB, %d Unbind vPPB, %d of another vPPB", what,
+	      m->binds, m->unbinds, m->others);
+	if (given) {
+		bool followed = bsw_open(task) && ops_count(r->ctx) == 1;
+		bool shown = over && m->saw_asked;
+
+		CHECK(followed || shown || m->rc == unknown,
+		      "%s: the switch was given the command, and the answer is "
+		      "%d, task %d, %d op(s), %d read(s) that showed it", what,
+		      m->rc, task ? (int)task->state : -1, ops_count(r->ctx),
+		      m->saw_asked);
+		/*
+		 * Holds of every variant there is: one whose command the
+		 * switch is given has the vPPB read before it as it was. Not
+		 * of one that would have the vPPB read what is asked before
+		 * the command, or not read before it, and the reply lost:
+		 * its Interrupted task ends in Exception on the read that
+		 * settles it, "whether the switch carried the command out is
+		 * not known" (docs/Redfish-API.md, "Binds and unbinds in the
+		 * background"). The BSW_MOVED variants do not send the
+		 * command; one added that does needs this check narrowed.
+		 */
+		CHECK(!task || task->state != FMD_TASK_EXCEPTION,
+		      "%s: Exception for a command the switch took (%s)", what,
+		      task ? task->message : "");
+		/*
+		 * Done, and read back, and answered as a failure all the
+		 * same: only the POST that has no memory for its 201 body
+		 * (-6), which is InternalError, "500 when cxl-fmd runs out of
+		 * memory", with the Resolution "Read the resource to see its
+		 * state before the request is resubmitted"
+		 * (docs/Redfish-API.md). Nothing asks for a 201 of it; what
+		 * is asked is that the Connection is then served as the vPPB
+		 * is (bsw_check_view()) and that the request again does not
+		 * bind twice (bsw_check_end()). No other failure is the
+		 * answer to a command that was carried out and seen to be.
+		 */
+		CHECK(followed || !shown || m->rc == 0 || m->rc == unknown ||
+		      m->rc == FMD_OP_STARTED ||
+		      (!unbind && (m->flags & BSW_AT_ONCE) && m->rc == -6),
+		      "%s: carried out, and read as done, and answered %d", what,
+		      m->rc);
+	} else {
+		CHECK(m->rc != 0 && (!task || task->state != FMD_TASK_COMPLETED),
+		      "%s: the switch was not given the command, and the answer "
+		      "is %d, task %d", what, m->rc, task ? (int)task->state : -1);
+	}
+	CHECK(m->rc != FMD_OP_STARTED || task, "%s: 202, and no task", what);
+	CHECK(m->rc != 0 || (given && over && m->saw_asked),
+	      "%s: answered as done, %d read(s) that showed it", what, m->saw_asked);
+	/*
+	 * Nor is it answered from what was read of the VCS before: "Nothing
+	 * is answered from what was read of it before, and nothing is sent"
+	 * of a POST whose host's VCS could not be read, and of a DELETE "the
+	 * ID is not looked up in what was read of the VCS before"
+	 * (docs/Redfish-API.md, "Creating Connections (POST)", "Deleting
+	 * Connections (DELETE)"): 200 with the Connection, and 404, are of a
+	 * read of this request.
+	 */
+	if (unbind)
+		CHECK(m->rc != -1 || (m->reads && memcmp(m->last, vppb_ld1, 3)),
+		      "%s: 404, %d read(s) of the VCS, the vPPB last read %02xh",
+		      what, m->reads, m->last[0]);
+	else
+		CHECK(m->rc != FMD_CONN_EXISTS ||
+		      (m->reads && !memcmp(m->last, vppb_ld1, 3)),
+		      "%s: 200 with the Connection, %d read(s) of the VCS, the "
+		      "vPPB last read %02xh", what, m->reads, m->last[0]);
+	CHECK(ops_count(r->ctx) == (bsw_open(task) ? 1 : 0),
+	      "%s: %d op(s), task %d", what, ops_count(r->ctx),
+	      task ? (int)task->state : -1);
+	bsw_check_view(r, what);
+
+	/* nothing fails from here on */
+	bsw_end_op(m, true);
+	bsw_turns(r);
+	conn = conn_state(r->ctx, m->cid);
+	if (bsw_is_bound(conn) == unbind) {
+		cxlmi_mock_set_handler(r->ep[0], bsw_cmd, m);
+		rc = bsw_request(r);
+		CHECK(rc == 0 || rc == FMD_OP_STARTED,
+		      "%s, the request again: %d", what, rc);
+		bsw_end_op(m, true);
+		bsw_turns(r);
+	}
+	for (struct fmd_task *t = r->ctx->tasks; t; t = t->next)
+		exceptions += t->state == FMD_TASK_EXCEPTION;
+	/* an Exception is of a command the switch did not take, and no other */
+	CHECK(!exceptions || !given, "%s, in the end: %d task(s) in Exception "
+	      "of a command the switch carried out", what, exceptions);
+	bsw_check_end(r, what, true);
+}
+
+/* the request answered 202, and the operation as m->end has it */
+static bool bsw_tick_setup(struct fault_run *r)
+{
+	struct bsw *m;
+
+	if (!bsw_setup(r))
+		return false;
+	m = r->priv;
+	cxlmi_mock_set_handler(r->ep[0], bsw_cmd, m);
+	m->rc = bsw_request(r);
+	cxlmi_mock_set_handler(r->ep[0], NULL, NULL);
+	if (m->rc != FMD_OP_STARTED || !r->ctx->tasks ||
+	    r->ctx->tasks->state != FMD_TASK_RUNNING || !m->running)
+		return false;
+	snprintf(m->task_id, sizeof(m->task_id), "%s", r->ctx->tasks->id);
+	switch (m->end) {
+	case BSW_RECORD:
+		m->record = true;
+		/* fall through */
+	case BSW_DONE:
+		bsw_end_op(m, true);
+		break;
+	case BSW_FAILED:
+		bsw_end_op(m, false);
+		break;
+	default:
+		m->percent = 40;
+		break;
+	}
+	m->saw_asked = 0;
+	m->reads = 0;
+	return true;
+}
+
+static void bsw_tick_step(struct fault_run *r)
+{
+	struct bsw *m = r->priv;
+
+	cxlmi_mock_set_handler(r->ep[0], bsw_cmd, m);
+	if (m->end == BSW_RECORD)
+		fmd_switch_events_poll(r->ctx);
+	else
+		fmd_tasks_poll(r->ctx);
+}
+
+/*
+ * The tick, or the Binding Change, that ends the task. Whichever
+ * allocation or command of it failed:
+ *
+ * - The task is Completed only if the switch did it and a read of this
+ *   tick showed so, and then its op is gone and the Connection is what the
+ *   vPPB is.
+ * - It is in Exception only if the switch said the operation failed: "a
+ *   VCS that cannot be read (Get Virtual CXL Switch Info, 5200h, fails)
+ *   says nothing either way: the task stays `Running` and the switch is
+ *   asked again", and it is lost only after five such answers in a row
+ *   (docs/Redfish-API.md, "Binds and unbinds in the background"). A read
+ *   that could not be made, for want of memory, is no read either.
+ * - While it is not over it has its op, and the Connection is Starting or
+ *   Updating.
+ *
+ * Then, with nothing failing, the switch ends the operation if it had not,
+ * and the event loop turns: the task ends as the switch ended it.
+ */
+static void bsw_tick_check(struct fault_run *r, const char *what)
+{
+	struct bsw *m = r->priv;
+	bool unbind = m->flags & BSW_UNBIND;
+	struct fmd_task *task = fmd_task_find(r->ctx, m->task_id);
+	int conn = conn_state(r->ctx, m->cid);
+	bool done = m->end != BSW_FAILED;
+
+	CHECK(task, "%s: the task is gone", what);
+	if (!task)
+		return;
+	CHECK(task->state != FMD_TASK_COMPLETED ||
+	      (m->end != BSW_FAILED && m->end != BSW_GOING && m->saw_asked),
+	      "%s: Completed, %d read(s) that showed it (%s)", what, m->saw_asked,
+	      task->message);
+	CHECK(task->state != FMD_TASK_EXCEPTION || m->end == BSW_FAILED,
+	      "%s: Exception for an operation the switch did not fail (%s)",
+	      what, task->message);
+	if (bsw_open(task))
+		CHECK(ops_count(r->ctx) == 1 &&
+		      conn == (unbind ? FMD_CONN_UPDATING : FMD_CONN_STARTING),
+		      "%s: task %d, %d op(s), Connection %d", what, task->state,
+		      ops_count(r->ctx), conn);
+	else
+		CHECK(!ops_count(r->ctx) &&
+		      (task->state != FMD_TASK_COMPLETED ||
+		       bsw_is_bound(conn) == !unbind),
+		      "%s: task %d, %d op(s), Connection %d", what, task->state,
+		      ops_count(r->ctx), conn);
+	bsw_check_view(r, what);
+
+	/* nothing fails from here on */
+	bsw_end_op(m, true);
+	bsw_turns(r);
+	task = fmd_task_find(r->ctx, m->task_id);
+	CHECK(task && task->state == (done ? FMD_TASK_COMPLETED : FMD_TASK_EXCEPTION),
+	      "%s, in the end: task %d (%s)", what, task ? (int)task->state : -1,
+	      task ? task->message : "");
+	bsw_check_end(r, what, done);
+}
+
+static void test_fault_bind(void)
+{
+	int before = failures, n = 0;
+	char name[96];
+
+	/* the request: a bind or an unbind, in the background or at once */
+	for (int i = 0; i < 10; i++) {
+		/* the last two: the switch is not as it was last read */
+		int v = i < 8 ? i : BSW_MOVED | (i & 1 ? BSW_UNBIND : 0);
+		const struct fault_flow f = {
+			.name = name,
+			.setup = bsw_setup, .step = bsw_request_step,
+			.check = bsw_request_check, .done = fault_done,
+			.serial = 0x60000 + 0x200 * n++, .variant = v,
+			.min_alloc = 8, .min_cmd = 4,
+		};
+
+		snprintf(name, sizeof(name), "%s%s%s%s",
+			 v & BSW_UNBIND ? "DELETE of a Connection" :
+					  "POST of a Connection",
+			 v & BSW_AT_ONCE ? ", done at once" : "",
+			 v & BSW_LOST_ACTS ? ", carried out if its reply is lost" : "",
+			 v & BSW_MOVED ? ", the vPPB changed since it was read" : "");
+		fault_sweep(&f);
+	}
+	/* the tick, or the record, its task ends on */
+	for (int end = 0; end < BSW_ENDS; end++) {
+		static const char *const ends[BSW_ENDS] = {
+			"done", "failed", "in progress", "done, a Binding Change",
+		};
+
+		for (int v = 0; v < 4; v++) {
+			int flags = (v & 1 ? BSW_UNBIND : 0) | (v & 2 ? BSW_QUIET : 0);
+			const struct fault_flow f = {
+				.name = name,
+				.setup = bsw_tick_setup, .step = bsw_tick_step,
+				.check = bsw_tick_check, .done = fault_done,
+				.serial = 0x60000 + 0x200 * n++,
+				.variant = end * (BSW_FLAGS + 1) | flags,
+				/* a tick with more to wait for allocates nothing */
+				.min_alloc = end != BSW_GOING, .min_cmd = 2,
+			};
+
+			snprintf(name, sizeof(name), "%s %s%s",
+				 flags & BSW_UNBIND ? "unbind" : "bind", ends[end],
+				 flags & BSW_QUIET ? ", the vPPB not at 01h meanwhile" : "");
+			fault_sweep(&f);
+		}
+	}
+	report("a fault in a bind or an unbind ends no task on what the switch "
+	       "did not show, and leaves none it has unfollowed", before);
+}
+#endif
+
 /* the size of the journal of @dir, -1 if it cannot be read */
 static long long journal_bytes(const char *dir)
 {
@@ -48987,6 +49612,7 @@ int main(int argc, char **argv)
 	test_dc_returned_live();
 #ifdef FMD_HAVE_ALLOC_WRAP
 	test_dc_read_again_nomem();
+	test_fault_bind();
 #endif
 	test_journal_file();
 	test_journal_fail_closed();
