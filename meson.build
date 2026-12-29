@@ -22,7 +22,7 @@ libcxlmi_proj = subproject('libcxlmi', default_options: ['libdbus=enabled'])
 libcxlmi_dep = libcxlmi_proj.get_variable('libcxlmi_dep')
 
 microhttpd_dep = dependency('libmicrohttpd', required: true)
-jansson_dep = dependency('jansson', required: true)
+jansson_dep = dependency('jansson', version: '>=2.10', required: true)
 threads_dep = dependency('threads', required: true)
 
 # Configuration

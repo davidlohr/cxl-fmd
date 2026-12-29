@@ -2994,7 +2994,12 @@ require a task to outlive a restart.
   start, and when it grows past 1 MiB. A last line a crash cut short is
   left out, with a warning; a journal of another version, or with a line
   before its last that cannot be read, stops cxl-fmd from starting (move
-  it away to start without it). The state directory is locked
+  it away to start without it). So does a lack of memory to read the
+  journal's records, or to take up again a bind, an unbind or a Dynamic
+  Capacity add or release: if one cannot be for lack of memory, start-up
+  fails (exit 1) and the journal is left as it is, for a later start,
+  rather than requests be taken with its vPPB, or its host and Tag, held
+  by nothing. The state directory is locked
   (`journal.lock`), so that two cxl-fmd with different `--lock-file` cannot
   share it.
 - Cost: each such command waits for one sync of the state directory's file
@@ -3650,7 +3655,7 @@ Changes from the fixes of the follow-up design review (branch
 | A zero-length Add Capacity Response record of no Tag while an add follows a command of the host whose response could not be read, or more than one add; or any zero-length one that may answer another add of that host that ended with no answer seen | the only add ended in `Exception` | the adds it may answer stay `Running`, the message saying an ambiguous Add Capacity Response was read; a `DELETE` of the task monitor ends such an add |
 | `DynamicCapacityAdd` of no Tag (all zeros) while another add is followed on the host | sent | `409`, nothing sent |
 | On hardware with more than 64 Dynamic Capacity devices: the `--event-poll` tick's read of DC hosts that are stale, owed a read or followed by a task, and the drain of the DC event logs | at most 64 devices a tick, the same ones each time: the others' hosts served as last read for good, their event logs not drained, and a task on one of their hosts not read on the tick | every device, each tick (more commands a tick on a large fabric) |
-| Starting cxl-fmd on hardware | no state kept | the operation journal in `$STATE_DIRECTORY` or `/var/lib/cxl-fmd` (`--state-dir DIR` names another; with `--mock`, none unless given; none with `--check`), made if it is not there; start-up fails (exit 1) if it cannot be made or locked, if another cxl-fmd uses it, or if its journal is of another version or has a line before its last that cannot be read (see "Operations under way across a restart") |
+| Starting cxl-fmd on hardware | no state kept | the operation journal in `$STATE_DIRECTORY` or `/var/lib/cxl-fmd` (`--state-dir DIR` names another; with `--mock`, none unless given; none with `--check`), made if it is not there; start-up fails (exit 1) if it cannot be made or locked, if another cxl-fmd uses it, or if its journal is of another version or has a line before its last that cannot be read, or if there is no memory to read its records or to take up again a task one of them stands for (see "Operations under way across a restart") |
 | A Connection `POST`, `DELETE` or `#Cxl.ForceUnbind`, a chunk `POST` or `DELETE` that changes an LD's allocation or an SLD's partition, a `PATCH` of `Memory`, `DynamicCapacityAdd`, `DynamicCapacityRelease` or a `MemoryExtent` `DELETE`, when the journal's record of its command cannot be written and synced | the command sent | `503`, nothing sent; and so every such request until cxl-fmd is restarted |
 | The URI of a `Task` (and its monitor) of a bind, unbind or DC request under way when cxl-fmd stopped, after the restart | `404`: the task, its hold on the vPPB or on the host and Tag, and its baseline lost; a retry sent the command again | with the journal, the same `Task` under its Id, `TaskState` `Interrupted` and `Oem.Cxl.OperatorDecision` `Required` until a read of the switch or host shows how it went (monitor `202`), its Connection `Starting` or `Updating` and its hold kept; a `DELETE` of its monitor ends it (`204`) (review F06.6a, declined then, reversed by the maintainer's decision 13 of the follow-up review) |
 | Chunk `POST` or `DELETE` (or `PATCH` of `Memory`) whose Set Partition Info or Set LD Allocations was under way when cxl-fmd stopped | the device read at discovery, the chunk `POST`ed lost though the device has it staged | with the journal, the SLD's partition or the LD's allocation read again at the start, nothing changed until it is; a staged chunk made again under its Id |

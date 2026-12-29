@@ -393,9 +393,14 @@ int main(int argc, char *argv[])
 
 	/*
 	 * What the journal holds of an earlier run is made again on what
-	 * discovery found, before any request is taken
+	 * discovery found, before any request is taken; if it cannot be,
+	 * none is: what an operation held would be held by nothing
 	 */
-	fmd_journal_recover(ctx);
+	if (fmd_journal_recover(ctx) < 0) {
+		fmd_err(ctx, "Cannot take up the operations of the journal in "
+			"%s: it is left as it is", state_dir);
+		goto out;
+	}
 
 	/*
 	 * Read the event logs once now, after discovery has asked for the

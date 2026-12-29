@@ -260,7 +260,8 @@ a reboot of the host keeps.
 .B cxl-fmd
 exits with status 1 if the directory cannot be made or opened, if another
 .B cxl-fmd
-uses it, or if its journal cannot be read.
+uses it, if its journal cannot be read, or if there is no memory to take up
+again a task the journal has.
 With
 .B \-M
 there is no journal unless this option is given; with
@@ -771,6 +772,9 @@ A last line that a crash cut short is left out; a journal of another
 version, or with a line before its last that cannot be read, stops
 .B cxl-fmd
 from starting: move it away to start without it.
+So does a lack of memory to read its records, or to take up again a bind, an
+unbind or a Dynamic Capacity add or release; the journal is then left as it
+is, for a later start.
 The state directory is locked
 .RI ( journal.lock )
 as the lock file is, so two
@@ -1314,7 +1318,8 @@ was given.
 An option is invalid, the configuration file could not be read or is
 invalid, the lock file is held by another process or could not
 be made, the state directory could not be made or locked or its journal
-or its FM UUID could not be read, the topology file could not be read or is not a valid fabric,
+or its FM UUID could not be read, a task of the journal could not be taken
+up again for lack of memory, the topology file could not be read or is not a valid fabric,
 discovery failed, or the HTTP port could not be opened.
 .SH FILES
 .TP

@@ -95,6 +95,14 @@
  * an append, nor can a record of another version be read as this one: the
  * start is refused, and the operator moves the file away.
  *
+ * What could not be allocated is not what the file says, nor what a record
+ * is to say. A start with no memory to read a record, to keep it, or to
+ * make again the task of a bind, an unbind or a DC add or release is
+ * refused, with the file as it is: one that went on would take requests
+ * with that operation held by nothing, and write the file again without
+ * what it did not read. A record that cannot be built whole is not
+ * written, and nothing is sent.
+ *
  * The journal has its own lock (DIR/journal.lock, never renamed), so that
  * two cxl-fmd with different --lock-file cannot share a state directory.
  * Records are written with fabric_lock held exclusively (or dcd_lock, for
@@ -268,24 +276,31 @@ static int ranges_from(const json_t *a, struct fmd_dc_range **out)
  * it was. @sync: synced before this returns 0, and on a sync that fails the
  * journal takes nothing more (what reached the disk is not known; a later
  * fdatasync can return 0 without it).
+ *
+ * The text is the record or nothing is written. json_dumps() is not used:
+ * it grows its buffer as it goes, and jansson 2.14 can return text with a
+ * key left out when one of those allocations fails, which the next start
+ * would refuse as a line that cannot be read. json_dumpb() writes into the
+ * buffer it is given, whose size it is asked for first, and returns 0 for
+ * a record it could not dump; the two lengths are the same or the text is
+ * not the record's.
  */
 static int write_line(struct fmd_journal *j, int fd, off_t *size,
 		      const json_t *rec, bool sync)
 {
-	char *line = json_dumps(rec, JSON_COMPACT);
-	char *nl;
-	size_t len, done = 0;
+	size_t len = json_dumpb(rec, NULL, 0, JSON_COMPACT), done = 0;
+	char *line;
 	int rc = 0;
 
+	if (!len)
+		return -ENOMEM;
+	line = malloc(len + 2);
 	if (!line)
 		return -ENOMEM;
-	len = strlen(line);
-	nl = realloc(line, len + 2);
-	if (!nl) {
+	if (json_dumpb(rec, line, len, JSON_COMPACT) != len) {
 		free(line);
 		return -ENOMEM;
 	}
-	line = nl;
 	line[len++] = '\n';
 	line[len] = '\0';
 	while (done < len) {
@@ -393,8 +408,32 @@ int fmd_journal_compact(struct fmd_ctx *ctx)
 }
 
 /*
+ * A line (@len bytes) as a record; NULL, and @nomem set or not, for one
+ * that is not read. An allocation that fails in json_loadb() need not fail
+ * it: jansson 2.14 can return a record with a string a byte short, the Id
+ * of another device. So the line is read twice, and is a record only if
+ * both read the same: what could not be allocated is not what the file
+ * says, and the start is refused, the file left as it is.
+ */
+static json_t *load_line(const char *line, size_t len, bool *nomem)
+{
+	json_t *rec = json_loadb(line, len, 0, NULL);
+	json_t *again = json_loadb(line, len, 0, NULL);
+
+	*nomem = (rec || again) && !json_equal(rec, again);
+	json_decref(again);
+	if (*nomem) {
+		json_decref(rec);
+		return NULL;
+	}
+	return rec;
+}
+
+/*
  * The lines of @buf (@len bytes): each a record, applied to j->live. A
  * last line with no newline is a crash's: its offset is set in @cut.
+ * -ENOMEM for a record that could not be kept: a journal opened with fewer
+ * records than it has would be written again without them.
  */
 static int journal_replay(struct fmd_ctx *ctx, struct fmd_journal *j,
 			  const char *buf, size_t len, size_t *cut,
@@ -407,7 +446,7 @@ static int journal_replay(struct fmd_ctx *ctx, struct fmd_journal *j,
 	while (start < len) {
 		const char *nl = memchr(buf + start, '\n', len - start);
 		const char *t, *id;
-		json_error_t err;
+		bool nomem;
 		json_t *rec;
 
 		lineno++;
@@ -419,7 +458,12 @@ static int journal_replay(struct fmd_ctx *ctx, struct fmd_journal *j,
 				 len - start);
 			return 0;
 		}
-		rec = json_loadb(buf + start, (size_t)(nl - buf) - start, 0, &err);
+		rec = load_line(buf + start, (size_t)(nl - buf) - start, &nomem);
+		if (nomem) {
+			fmd_err(ctx, "journal: no memory to read line %d of %s/%s: "
+				"not started", lineno, j->dir, FMD_JOURNAL_FILE);
+			return -ENOMEM;
+		}
 		t = json_string_value(json_object_get(rec, "t"));
 		id = json_string_value(json_object_get(rec, "id"));
 		if (!json_is_object(rec) || !t) {
@@ -432,8 +476,11 @@ static int journal_replay(struct fmd_ctx *ctx, struct fmd_journal *j,
 		if (!strcmp(t, "boot")) {
 			const char *b = json_string_value(json_object_get(rec, "boot"));
 
-			if (b)
-				json_object_set_new(boots, b, json_true());
+			/* a run not known of could have its boot id drawn again */
+			if (b && json_object_set_new(boots, b, json_true())) {
+				json_decref(rec);
+				return -ENOMEM;
+			}
 			if (get_int(rec, "v", -1) != FMD_JOURNAL_VERSION) {
 				fmd_err(ctx, "journal: %s/%s is of version %d, not %d: "
 					"not started (move the file away to start "
@@ -444,7 +491,13 @@ static int journal_replay(struct fmd_ctx *ctx, struct fmd_journal *j,
 			}
 		} else if (!strcmp(t, "op") && id) {
 			/* the last record of an Id is what is under way */
-			json_object_set(j->live, id, rec);
+			if (json_object_set(j->live, id, rec)) {
+				fmd_err(ctx, "journal: no memory for the record of "
+					"%s, line %d of %s/%s: not started", id,
+					lineno, j->dir, FMD_JOURNAL_FILE);
+				json_decref(rec);
+				return -ENOMEM;
+			}
 		} else if (!strcmp(t, "end") && id) {
 			json_object_del(j->live, id);
 		} else {
@@ -563,6 +616,11 @@ int fmd_journal_open(struct fmd_ctx *ctx, const char *dir)
 	j->dir_fd = j->lock_fd = j->fd = -1;
 	j->live = json_object();
 	snprintf(j->dir, sizeof(j->dir), "%s", dir);
+	/* with nowhere to keep its records, the journal is not read */
+	if (!j->live) {
+		rc = -ENOMEM;
+		goto fail;
+	}
 
 	if (mkdir(dir, 0700) < 0 && errno != EEXIST) {
 		rc = -errno;
@@ -628,7 +686,17 @@ int fmd_journal_open(struct fmd_ctx *ctx, const char *dir)
 		goto fail;
 	}
 	j->size = (off_t)cut;
+	/*
+	 * Each record read is one to take up: a copy that is short of one
+	 * (json_copy() does not say so) would leave its operation unheld
+	 */
 	j->replay = json_copy(j->live);
+	if (!j->replay || json_object_size(j->replay) != json_object_size(j->live)) {
+		rc = -ENOMEM;
+		fmd_err(ctx, "journal: no memory for the records of %s/%s: not "
+			"started", dir, FMD_JOURNAL_FILE);
+		goto fail;
+	}
 
 	boot = boot_record(ctx);
 	rc = write_line(j, j->fd, &j->size, boot, true);
@@ -669,6 +737,7 @@ int fmd_journal_open_ops(struct fmd_ctx *ctx)
 static int journal_intent(struct fmd_ctx *ctx, const char *id, json_t *rec)
 {
 	struct fmd_journal *j = ctx->journal;
+	json_t *prev;
 	int rc;
 
 	if (!j) {
@@ -677,9 +746,15 @@ static int journal_intent(struct fmd_ctx *ctx, const char *id, json_t *rec)
 	}
 	if (!rec)
 		return -EIO;
-	json_object_set_new(rec, "t", json_string("op"));
-	json_object_set_new(rec, "id", json_string(id));
-	json_object_set_new(rec, "ts", json_integer((json_int_t)time(NULL)));
+	/* a record short of one of these is one the next start refuses */
+	if (json_object_set_new(rec, "t", json_string("op")) ||
+	    json_object_set_new(rec, "id", json_string(id)) ||
+	    json_object_set_new(rec, "ts", json_integer((json_int_t)time(NULL)))) {
+		fmd_err(ctx, "journal: no memory for the record of %s: nothing is "
+			"sent", id);
+		json_decref(rec);
+		return -EIO;
+	}
 
 	pthread_mutex_lock(&j->lock);
 	if (j->broken) {
@@ -687,10 +762,26 @@ static int journal_intent(struct fmd_ctx *ctx, const char *id, json_t *rec)
 	} else {
 		if (j->size > FMD_JOURNAL_COMPACT_BYTES)
 			compact_locked(ctx, j);
-		rc = j->broken ? -EIO : write_line(j, j->fd, &j->size, rec, true);
+		/*
+		 * Among those under way before it is written: a record on
+		 * the disk that is not would have no "accepted" and no end
+		 * written, and be left out when the file is written again.
+		 * The record the Id had, if any, is back if the write fails.
+		 */
+		prev = json_incref(json_object_get(j->live, id));
+		if (j->broken) {
+			rc = -EIO;
+		} else if (json_object_set(j->live, id, rec)) {
+			rc = -ENOMEM;
+		} else {
+			rc = write_line(j, j->fd, &j->size, rec, true);
+			if (rc && prev)
+				json_object_set(j->live, id, prev);
+			else if (rc)
+				json_object_del(j->live, id);
+		}
+		json_decref(prev);
 	}
-	if (!rc)
-		json_object_set(j->live, id, rec);
 	pthread_mutex_unlock(&j->lock);
 	if (rc)
 		fmd_err(ctx, "journal: the record of %s could not be written to "
@@ -798,6 +889,7 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task)
 {
 	const struct fmd_dc_task *dc = task->dc;
 	struct fmd_component *dev;
+	bool failed = false;
 	char tag[40];
 	json_t *rec;
 
@@ -826,15 +918,22 @@ int fmd_journal_dc(struct fmd_ctx *ctx, const struct fmd_task *task)
 	if (rec && dc->n_pre_handles) {
 		json_t *h = json_array();
 
-		for (int i = 0; i < dc->n_pre_handles; i++)
-			json_array_append_new(h, json_integer(dc->pre_handles[i]));
-		json_object_set_new(json_object_get(rec, "baseline"), "handles", h);
+		for (int i = 0; h && i < dc->n_pre_handles; i++)
+			failed |= json_array_append_new(h,
+					json_integer(dc->pre_handles[i])) != 0;
+		failed |= !h || json_object_set_new(json_object_get(rec, "baseline"),
+						    "handles", h);
 	}
 	/* the body as it came, if it is not long: the Task's Payload */
 	if (rec && dc->body && strlen(dc->body) <= FMD_JOURNAL_BODY_MAX)
-		json_object_set_new(rec, "body", json_string(dc->body));
+		failed |= json_object_set_new(rec, "body", json_string(dc->body)) != 0;
 	else if (rec && dc->body)
-		json_object_set_new(rec, "body_omitted", json_true());
+		failed |= json_object_set_new(rec, "body_omitted", json_true()) != 0;
+	/* a record short of what the task had is not its record: none is */
+	if (failed) {
+		json_decref(rec);
+		rec = NULL;
+	}
 	return journal_intent(ctx, task->id, rec);
 }
 
@@ -887,6 +986,11 @@ void fmd_journal_dc_pre_handles(struct fmd_ctx *ctx, const struct fmd_task *task
 		for (int i = 0; h && i < task->dc->n_pre_handles; i++)
 			failed |= json_array_append_new(h,
 					json_integer(task->dc->pre_handles[i])) != 0;
+		/* a list that is short is not put in the record */
+		if (failed) {
+			json_decref(h);
+			h = NULL;
+		}
 		failed |= !h || json_object_set_new(base, "handles", h);
 	} else if (base) {
 		json_object_del(base, "handles");
@@ -996,9 +1100,15 @@ static json_t *drt_json(const struct cxlmi_cmd_fmapi_drt_entry *e,
 {
 	json_t *a = json_array();
 
-	for (unsigned int i = 0; a && i < n; i++)
-		json_array_append_new(a, json_pack("[i, i]", e[i].entry_type & 0x3,
-						   e[i].routing_target));
+	for (unsigned int i = 0; a && i < n; i++) {
+		/* a list that is short would be read as all of it */
+		if (json_array_append_new(a, json_pack("[i, i]",
+						       e[i].entry_type & 0x3,
+						       e[i].routing_target))) {
+			json_decref(a);
+			return NULL;
+		}
+	}
 	return a;
 }
 
@@ -1037,8 +1147,13 @@ static json_t *rgt_json(const struct cxlmi_cmd_fmapi_rgt_entry *e)
 {
 	json_t *ports = json_array();
 
-	for (int i = 0; ports && i < 8; i++)
-		json_array_append_new(ports, json_integer(e->egress_port[i]));
+	for (int i = 0; ports && i < 8; i++) {
+		/* the 8 of them, or no record */
+		if (json_array_append_new(ports, json_integer(e->egress_port[i]))) {
+			json_decref(ports);
+			ports = NULL;
+		}
+	}
 	return json_pack("{s:o, s:i, s:i}", "ports", ports,
 			 "highest", e->highest_entry,
 			 "routing", e->dynamic_routing);
@@ -1073,11 +1188,16 @@ static json_t *pids_json(const struct cxlmi_cmd_fmapi_pid_assignment *list,
 {
 	json_t *a = json_array();
 
-	for (unsigned int i = 0; a && i < n; i++)
-		json_array_append_new(a, json_pack("[i, i, i]",
-						   list[i].pid & FMD_PID_MASK,
-						   list[i].target_id,
-						   list[i].instance_id));
+	for (unsigned int i = 0; a && i < n; i++) {
+		/* a list that is short would be read as all of it */
+		if (json_array_append_new(a, json_pack("[i, i, i]",
+						       list[i].pid & FMD_PID_MASK,
+						       list[i].target_id,
+						       list[i].instance_id))) {
+			json_decref(a);
+			return NULL;
+		}
+	}
 	return a;
 }
 
@@ -1155,8 +1275,12 @@ int fmd_journal_pid(struct fmd_ctx *ctx, const struct fmd_task *task)
 
 /* ---- start-up ---- */
 
-static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
-			 bool bind)
+/*
+ * -ENOMEM if the task and its op could not be made: the vPPB would be held
+ * by nothing, and the start is refused (fmd_journal_recover()).
+ */
+static int recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
+			bool bind)
 {
 	const json_t *scope = json_object_get(rec, "scope");
 	const json_t *base = json_object_get(rec, "baseline");
@@ -1182,9 +1306,9 @@ static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 				     &key, &before,
 				     (uint8_t)get_int(scope, "unbind_option", 0), !c);
 	if (!task) {
-		fmd_err(ctx, "journal: %s: no memory for its task: kept for the "
-			"next start", id);
-		return;
+		fmd_err(ctx, "journal: %s: no memory for its task: not started",
+			id);
+		return -ENOMEM;
 	}
 	/*
 	 * The switch's VCSs are read now: one that shows the vPPB settled
@@ -1194,6 +1318,7 @@ static void recover_vppb(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	 */
 	if (c && c->ep)
 		fmd_vcs_refresh(ctx, fmd_to_switch(c));
+	return 0;
 }
 
 static void recover_ld_alloc(struct fmd_ctx *ctx, const char *id, const json_t *rec)
@@ -1264,8 +1389,12 @@ static void recover_partition(struct fmd_ctx *ctx, const char *id, const json_t 
 			 "not known until it is", id, dev->id);
 }
 
-static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
-		       bool add)
+/*
+ * -ENOMEM if the task could not be made: the host and Tag would be held by
+ * nothing, and the start is refused (fmd_journal_recover()).
+ */
+static int recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
+		      bool add)
 {
 	const json_t *scope = json_object_get(rec, "scope");
 	const json_t *base = json_object_get(rec, "baseline");
@@ -1327,7 +1456,7 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	if (dev && fmd_memdev_dcd(dev))
 		fmd_dc_task_recovered(ctx, dev, task);
 	pthread_mutex_unlock(&ctx->dcd_lock);
-	return;
+	return 0;
 nomem:
 	if (dc) {
 		free(dc->body);
@@ -1336,8 +1465,8 @@ nomem:
 		free(dc->seen);
 		free(dc);
 	}
-	fmd_err(ctx, "journal: %s: no memory for its task: kept for the next start",
-		id);
+	fmd_err(ctx, "journal: %s: no memory for its task: not started", id);
+	return -ENOMEM;
 }
 
 /*
@@ -1784,29 +1913,38 @@ static void recover_pid(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	fmd_journal_end(ctx, id, PID_PARTIAL);
 }
 
-void fmd_journal_recover(struct fmd_ctx *ctx)
+/*
+ * An operation that holds something (a vPPB, a host and Tag) and cannot be
+ * made again for lack of memory is not left for the next start while this
+ * one takes requests: the same command could be sent a second time. The
+ * start is refused instead, with the file as it is.
+ */
+int fmd_journal_recover(struct fmd_ctx *ctx)
 {
 	struct fmd_journal *j = ctx->journal;
 	const char *id;
 	json_t *rec;
+	int rc = 0;
 
 	if (!j)
-		return;
+		return 0;
 	pthread_rwlock_wrlock(&ctx->fabric_lock);
 	json_object_foreach(j->replay, id, rec) {
 		const char *kind = get_str(rec, "kind");
 
+		if (rc)
+			break;
 		fmd_warn(ctx, "journal: operation %s (%s of %s) of an earlier run "
 			 "had not ended", id, kind,
 			 get_str(json_object_get(rec, "dev"), "id"));
 		if (!strcmp(kind, "bind") || !strcmp(kind, "unbind"))
-			recover_vppb(ctx, id, rec, !strcmp(kind, "bind"));
+			rc = recover_vppb(ctx, id, rec, !strcmp(kind, "bind"));
 		else if (!strcmp(kind, "ld_alloc"))
 			recover_ld_alloc(ctx, id, rec);
 		else if (!strcmp(kind, "sld_partition"))
 			recover_partition(ctx, id, rec);
 		else if (!strcmp(kind, "dc_add") || !strcmp(kind, "dc_release"))
-			recover_dc(ctx, id, rec, !strcmp(kind, "dc_add"));
+			rc = recover_dc(ctx, id, rec, !strcmp(kind, "dc_add"));
 		else if (!strcmp(kind, "pbr_claim"))
 			recover_pbr_claim(ctx, id, rec);
 		else if (!strcmp(kind, "pbr_update_pid"))
@@ -1826,6 +1964,9 @@ void fmd_journal_recover(struct fmd_ctx *ctx)
 	json_decref(j->replay);
 	j->replay = NULL;
 	pthread_rwlock_unlock(&ctx->fabric_lock);
+	if (rc)
+		return rc;
 
 	fmd_journal_compact(ctx);
+	return 0;
 }

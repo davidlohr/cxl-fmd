@@ -25017,6 +25017,67 @@ static struct fmd_ctx *journal_ctx(const char *dir)
 	return ctx;
 }
 
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * The "op" record the journal's file in @dir has last of @id, with no
+ * "end" of it after: what the next start would take up, NULL if nothing.
+ * With no @id, of whichever Id the file's last "op" or "end" is: for a
+ * journal of one operation.
+ */
+static json_t *journal_file_op(const char *dir, const char *id)
+{
+	char path[512], *line = NULL;
+	json_t *found = NULL;
+	size_t cap = 0;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, FMD_JOURNAL_FILE);
+	f = fopen(path, "r");
+	while (f && getline(&line, &cap, f) > 0) {
+		json_t *rec = json_loads(line, 0, NULL);
+		const char *t = json_string_value(json_object_get(rec, "t"));
+		const char *of = json_string_value(json_object_get(rec, "id"));
+
+		if (t && of && (!id || !strcmp(of, id)) &&
+		    (!strcmp(t, "op") || !strcmp(t, "end"))) {
+			json_decref(found);
+			found = strcmp(t, "op") ? NULL : json_incref(rec);
+		}
+		json_decref(rec);
+	}
+	free(line);
+	if (f)
+		fclose(f);
+	return found;
+}
+
+/*
+ * Whether @rec, the record of a Dynamic Capacity add or release, has what
+ * its task had: the request's @body, or that it was left out if it is
+ * longer than FMD_JOURNAL_BODY_MAX, and in its baseline the handles @h (@n
+ * of them) of the event records read and not cleared before an add, no
+ * list for none.
+ */
+static bool journal_dc_rec_whole(const json_t *rec, const char *body,
+				 const uint16_t *h, int n)
+{
+	const json_t *list = json_object_get(json_object_get(rec, "baseline"), "handles");
+	const char *b = json_string_value(json_object_get(rec, "body"));
+
+	if (strlen(body) > FMD_JOURNAL_BODY_MAX ?
+	    !json_is_true(json_object_get(rec, "body_omitted")) : !b || strcmp(b, body))
+		return false;
+	if (n ? !json_is_array(list) || (int)json_array_size(list) != n : list != NULL)
+		return false;
+	for (int i = 0; i < n; i++) {
+		if (!json_is_integer(json_array_get(list, i)) ||
+		    json_integer_value(json_array_get(list, i)) != h[i])
+			return false;
+	}
+	return true;
+}
+#endif
+
 /* what Task @id serves: TaskState, and Oem.Cxl.OperatorDecision or "" */
 static bool journal_served(struct fmd_ctx *ctx, const char *id, const char *state,
 			   bool decision)
@@ -26491,6 +26552,1082 @@ static void test_dc_read_again_nomem(void)
 
 #ifdef FMD_HAVE_ALLOC_WRAP
 /*
+ * A fault in a Dynamic Capacity release: in the tick that judges its task
+ * (dc_judge_release(), through fmd_dcd_retry_stale()), and in the request
+ * itself (fmd_redfish_action_dc_release(): the task, the baseline, 5605h
+ * and the read after it).
+ *
+ * The host of hw_dcd() has three 256 MB extents: A, of dc_tag, and B1 and
+ * B2, of dc_tag_b. The release is of B1 and B2: Tag-based, 512 MiB of
+ * dc_tag_b, or (variant bit 0) Prescriptive, the two extents. What must
+ * hold is docs/DCD-FM-API.md, "Tasks of an add or a release" and "How a
+ * task ends":
+ * - a release is Completed when "all of it is gone", and Running while
+ *   "any of what it named is still in the host's 5603h"; it is judged "on
+ *   a read of its host that completed", and "a read that fails changes
+ *   nothing". So a fault never ends it while the device still lists a
+ *   part, and the extent list is read in pages here, so that a read cut
+ *   short would be a list without B2;
+ * - Exception is "never on what the host does", and for a response that
+ *   could not be read only after "3 reads of the host that complete and
+ *   show nothing of it"; "A read whose tag list fails does not count";
+ * - "The task is made, and the request recorded in it, before 5604h or
+ *   5605h is sent; if it cannot be made (no memory), nothing is sent", "A
+ *   request cxl-fmd or the device refuses is answered at once, with no
+ *   task", and "When no response to 5604h or 5605h can be read, the task
+ *   is kept, Running, and the request is answered 202 with it", "its
+ *   message starting "Outcome unknown"". So a 5605h the device was sent
+ *   and did not refuse is always followed by a task.
+ * And, of the host as it is served: an extent the device lists in every
+ * read it answers is never dropped, as that would say the host released
+ * it (hw_refresh_extents()).
+ */
+#define DCREL_A		(1ULL << 30)
+#define DCREL_B1	((1ULL << 30) + (1ULL << 28))
+#define DCREL_B2	((1ULL << 30) + (1ULL << 29))
+
+static const struct dc_ext dcrel_all[3] = {
+	{ DCREL_A, 1ULL << 28, dc_tag, 0 },
+	{ DCREL_B1, 1ULL << 28, dc_tag_b, 0 },
+	{ DCREL_B2, 1ULL << 28, dc_tag_b, 0 },
+};
+static const struct dc_ext dcrel_part[2] = {
+	{ DCREL_A, 1ULL << 28, dc_tag, 0 },
+	{ DCREL_B2, 1ULL << 28, dc_tag_b, 0 },
+};
+static const struct dc_tag_row dcrel_tags[2] = {
+	{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+	{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+};
+
+/* what the host has of the release, as the device lists it */
+enum {
+	DCREL_GONE,	/* A */
+	DCREL_PART,	/* A and B2, a page each */
+	DCREL_NONE,	/* A, B1 and B2, in two pages */
+	DCREL_ONE_PAGE,	/* the three in one page */
+};
+
+#define DCREL_PRESCRIPTIVE	0x01
+#define DCREL_STATE(v)		(((v) >> 1) & 3)
+#define DCREL_LOST		0x08	/* the response to 5605h was not read */
+#define DCREL_STALE		0x02	/* the request: the host is to be read first */
+#define DCREL_JOURNAL		0x04	/* the request: with the operation journal */
+
+struct dcrel {
+	char id[FMD_MAX_ID_LEN];
+	char tid[FMD_TASK_ID_LEN];
+	char dir[64];		/* of the journal, if there is one */
+	bool cmd_failed;	/* the step's fault was a command of the device's */
+	/* the request step */
+	int rc;
+	bool served;		/* a Task came back with it */
+	int n_5605;		/* 5605h commands the device was sent */
+	int fault_5605;		/* CXLMI_MOCK_LOST or _REPLY if the fault was its */
+};
+
+/* a read of the host, 5601h, 5603h and 5608h, with @have of the release */
+static void dcrel_answer(struct cxlmi_endpoint *ep, int have, uint32_t gen)
+{
+	answer_dcd_regions(ep);
+	switch (have) {
+	case DCREL_GONE:
+		answer_dc_extents(ep, gen, 0, 1, dcrel_all, 1);
+		break;
+	case DCREL_PART:
+		answer_dc_extents(ep, gen, 0, 2, dcrel_part, 1);
+		answer_dc_extents(ep, gen, 1, 2, dcrel_part + 1, 1);
+		break;
+	case DCREL_NONE:
+		answer_dc_extents(ep, gen, 0, 3, dcrel_all, 2);
+		answer_dc_extents(ep, gen, 2, 3, dcrel_all + 2, 1);
+		break;
+	default:
+		answer_dc_extents(ep, gen, 0, 3, dcrel_all, 3);
+		break;
+	}
+	answer_dc_tags(ep, gen + 100, have == DCREL_GONE ? 1 : 2, 0x03, dcrel_tags,
+		       have == DCREL_GONE ? 1 : 2);
+}
+
+/* the body of the request, into @body (640 bytes) */
+static void dcrel_body(struct fault_run *r, char *body, size_t size)
+{
+	struct dcrel *p = r->priv;
+
+	if (r->variant & DCREL_PRESCRIPTIVE)
+		snprintf(body, size, "{\"Policy\": \"Prescriptive\", "
+			 "\"ForcedRemoval\": false, \"SanitizeOnRelease\": false, "
+			 "\"ExtentList\": ["
+			 "{\"@odata.id\": \"/redfish/v1/Chassis/%s/PCIeDevices/%s/"
+			 "MemoryExtents/ext_0_50000000\"}, "
+			 "{\"@odata.id\": \"/redfish/v1/Chassis/%s/PCIeDevices/%s/"
+			 "MemoryExtents/ext_0_60000000\"}]}", p->id, p->id, p->id, p->id);
+	else
+		snprintf(body, size, "{\"Policy\": \"TagBased\", "
+			 "\"ForcedRemoval\": false, \"SanitizeOnRelease\": false, "
+			 "\"Length\": 512, \"Tag\": \"" TAG_B "\"}");
+}
+
+static int dcrel_request(struct fault_run *r, const char **msg, json_t **task)
+{
+	struct dcrel *p = r->priv;
+	char body[640];
+
+	dcrel_body(r, body, sizeof(body));
+	*msg = NULL;
+	*task = NULL;
+	return fmd_redfish_action_dc_release(r->ctx, p->id, p->id, "0", body,
+					     strlen(body), msg, task);
+}
+
+/* hw_dcd()'s host with A, B1 and B2 read, and nothing queued */
+static struct fmd_component *dcrel_device(struct fault_run *r, bool journal)
+{
+	struct fmd_component *dev;
+	struct dcrel *p;
+
+	p = __real_calloc(1, sizeof(*p));
+	r->priv = p;
+	if (!p)
+		return NULL;
+	if (journal) {
+		/* in memory where it can be: a state directory per case */
+		snprintf(p->dir, sizeof(p->dir), "/dev/shm/cxl-fmd-journal-XXXXXX");
+		if (!mkdtemp(p->dir))
+			journal_tmpdir(p->dir, sizeof(p->dir));
+		r->ctx = journal_ctx(p->dir);
+	} else {
+		r->ctx = new_ctx();
+	}
+	r->ep[0] = new_device(r->ctx);
+	r->n_ep = 1;
+	device_id(p->id, sizeof(p->id), r->serial);
+	dev = hw_dcd(r->ctx, r->ep[0], r->serial, 0x00);
+	if (!dev)
+		return NULL;
+	cxlmi_mock_clear_responses(r->ep[0]);
+	dcrel_answer(r->ep[0], DCREL_ONE_PAGE, 2);
+	if (fmd_dcd_refresh(r->ctx, dev, 0))
+		return NULL;
+	cxlmi_mock_clear_responses(r->ep[0]);
+	return dev;
+}
+
+static struct fmd_task *dcrel_task(struct fmd_ctx *ctx, const char *tid)
+{
+	for (struct fmd_task *t = ctx->tasks; t; t = t->next) {
+		if (!strcmp(t->id, tid))
+			return t;
+	}
+	return NULL;
+}
+
+/* the release tasks that are followed */
+static int dcrel_running(struct fmd_ctx *ctx, char *tid)
+{
+	int n = 0;
+
+	for (struct fmd_task *t = ctx->tasks; t; t = t->next) {
+		if (!fmd_task_is_dc(t) || t->kind != FMD_TASK_DC_RELEASE ||
+		    t->state != FMD_TASK_RUNNING)
+			continue;
+		if (tid)
+			snprintf(tid, FMD_TASK_ID_LEN, "%s", t->id);
+		n++;
+	}
+	return n;
+}
+
+/*
+ * Which of A (bit 0), B1 (bit 1) and B2 (bit 2) the host is served with.
+ * An extent the device lists in every answer it gives must be there; one
+ * it lists no more may stay while the host is stale.
+ */
+static int dcrel_view(struct fault_run *r)
+{
+	struct dcrel *p = r->priv;
+	struct fmd_component *dev = fmd_topology_find(&r->ctx->topology, p->id);
+	int v = 0;
+
+	if (!dev)
+		return -1;
+	v |= fmd_dc_find_extent(dev, 0, DCREL_A) ? 1 : 0;
+	v |= fmd_dc_find_extent(dev, 0, DCREL_B1) ? 2 : 0;
+	v |= fmd_dc_find_extent(dev, 0, DCREL_B2) ? 4 : 0;
+	return v;
+}
+
+static int dcrel_listed(int have)
+{
+	return have == DCREL_GONE ? 1 : have == DCREL_PART ? 5 : 7;
+}
+
+/* one tick with nothing failing, the device listing @have: the task then */
+static json_t *dcrel_tick(struct fault_run *r, int have, uint32_t gen, int *monitor)
+{
+	struct dcrel *p = r->priv;
+
+	cxlmi_mock_clear_responses(r->ep[0]);
+	dcrel_answer(r->ep[0], have, gen);
+	fmd_dcd_retry_stale(r->ctx);
+	return dc_task_now(r->ctx, p->tid, monitor);
+}
+
+static size_t dcrel_released(json_t *task)
+{
+	return json_array_size(dc_task_oem(task, "ReleasedExtents"));
+}
+
+/* the task ended as a release the host carried out in full */
+static void dcrel_check_completed(struct fault_run *r, json_t *task, int monitor,
+				  const char *what, const char *when)
+{
+	CHECK(!strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+	      dcrel_released(task) == 2 && dcrel_view(r) == 1,
+	      "%s, %s: %s, monitor %d, %zu extent(s) released, view %#x (%s)", what,
+	      when, dc_task_state(task), monitor, dcrel_released(task), dcrel_view(r),
+	      dc_task_msg(task));
+}
+
+/*
+ * The tick. The release was accepted, or (DCREL_LOST) its response was
+ * not read and two reads have counted as showing nothing of it, the tick
+ * coming an interval after the last, so that one more complete read that
+ * shows nothing ends it "Outcome unknown: nothing observed".
+ */
+static bool dcrel_judge_setup(struct fault_run *r)
+{
+	struct fmd_component *dev = dcrel_device(r, false);
+	int have = DCREL_STATE(r->variant);
+	struct dcrel *p = r->priv;
+	const char *msg = NULL;
+	struct fmd_task *t;
+	json_t *task = NULL;
+	int rc;
+
+	if (!dev)
+		return false;
+	if (r->variant & DCREL_LOST) {
+		answer(r->ep[0], 0x5605, (void *)r6_lost, sizeof(r6_lost));
+	} else {
+		answer_rc(r->ep[0], 0x5605, CXLMI_RET_SUCCESS);
+		dcrel_answer(r->ep[0], DCREL_ONE_PAGE, 2);
+	}
+	rc = dcrel_request(r, &msg, &task);
+	dc_task_id(task, p->tid);
+	json_decref(task);
+	t = dcrel_task(r->ctx, p->tid);
+	if (rc != FMD_OP_STARTED || !t || t->state != FMD_TASK_RUNNING ||
+	    t->dc->unknown_send != !!(r->variant & DCREL_LOST))
+		return false;
+	if (r->variant & DCREL_LOST) {
+		t->dc->quiet_reads = FMD_DC_QUIET_READS - 1;
+		dc_quiet_wait(r->ctx, t);
+	}
+	cxlmi_mock_clear_responses(r->ep[0]);
+	/* a host that did nothing leaves the generation as it was */
+	dcrel_answer(r->ep[0], have, have == DCREL_NONE ? 2 : 3);
+	return true;
+}
+
+static void dcrel_judge_step(struct fault_run *r)
+{
+	struct dcrel *p = r->priv;
+
+	int kind = atomic_load(&fault.kind);
+
+	fmd_dcd_retry_stale(r->ctx);
+	p->cmd_failed = kind >= FAULT_ALLOC_KINDS && atomic_load(&fault.fired);
+}
+
+static void dcrel_judge_check(struct fault_run *r, const char *what)
+{
+	int have = DCREL_STATE(r->variant), monitor, view;
+	bool lost = r->variant & DCREL_LOST;
+	struct dcrel *p = r->priv;
+	struct fmd_task *t;
+	const char *state;
+	json_t *task;
+
+	task = dc_task_now(r->ctx, p->tid, &monitor);
+	state = dc_task_state(task);
+	view = dcrel_view(r);
+	CHECK(view >= 0 && (view & dcrel_listed(have)) == dcrel_listed(have),
+	      "%s: the host is served with %#x of the extents, the device lists %#x",
+	      what, view, dcrel_listed(have));
+	/* never ended on a host that still has a part of it */
+	CHECK(have == DCREL_GONE || strcmp(state, "Completed"),
+	      "%s: Completed, %zu extent(s) released, and the device lists %#x (%s)",
+	      what, dcrel_released(task), dcrel_listed(have), dc_task_msg(task));
+	/*
+	 * Exception only for a response not read, of which a complete read,
+	 * tag list and all, shows nothing: no read a command failed in
+	 */
+	CHECK(strcmp(state, "Exception") ||
+	      (lost && have == DCREL_NONE && !p->cmd_failed),
+	      "%s: Exception (%s)", what, dc_task_msg(task));
+	if (!strcmp(state, "Completed"))
+		dcrel_check_completed(r, task, monitor, what, "the faulted tick");
+	if (strcmp(state, "Running")) {
+		json_decref(task);
+		return;
+	}
+	json_decref(task);
+
+	/* nothing fails: the task is where the device's list puts it */
+	t = dcrel_task(r->ctx, p->tid);
+	if (lost && t)
+		dc_quiet_wait(r->ctx, t);
+	task = dcrel_tick(r, have, have == DCREL_NONE ? 2 : 3, &monitor);
+	state = dc_task_state(task);
+	switch (have) {
+	case DCREL_GONE:
+		dcrel_check_completed(r, task, monitor, what, "the tick after");
+		json_decref(task);
+		return;
+	case DCREL_PART:
+		CHECK(!strcmp(state, "Running") && dcrel_released(task) == 1 &&
+		      dcrel_view(r) == 5,
+		      "%s, the tick after, B1 gone: %s, %zu extent(s) released, view "
+		      "%#x (%s)", what, state, dcrel_released(task), dcrel_view(r),
+		      dc_task_msg(task));
+		break;
+	default:
+		if (lost) {
+			CHECK(!strcmp(state, "Exception") && monitor == 500 &&
+			      !strncmp(dc_task_msg(task), "Outcome unknown: nothing "
+				       "observed", 33) && dcrel_view(r) == 7,
+			      "%s, the tick after, the third read with nothing of a "
+			      "lost release: %s, monitor %d, view %#x (%s)", what,
+			      state, monitor, dcrel_view(r), dc_task_msg(task));
+			json_decref(task);
+			return;
+		}
+		CHECK(!strcmp(state, "Running") && dcrel_released(task) == 0 &&
+		      dcrel_view(r) == 7,
+		      "%s, the tick after, nothing gone: %s, %zu extent(s) released, "
+		      "view %#x (%s)", what, state, dcrel_released(task),
+		      dcrel_view(r), dc_task_msg(task));
+		break;
+	}
+	json_decref(task);
+	/* and the host releases the rest */
+	task = dcrel_tick(r, DCREL_GONE, 4, &monitor);
+	dcrel_check_completed(r, task, monitor, what, "the host done");
+	json_decref(task);
+}
+
+/*
+ * The request. With DCREL_STALE the last read of the host failed, so it
+ * is read before anything is sent. Each read is answered alike, in two
+ * pages, as of a host that has not acted yet: an answer left queued by a
+ * command that failed is the one the next read would have had anyway.
+ *
+ * With DCREL_JOURNAL there is an operation journal, and cxl-fmd is then
+ * stopped and started: "the 5604h or 5605h of each task is recorded, with
+ * its request, its baseline and its hold, and synced to the disk before
+ * it is sent; a task that has not ended when cxl-fmd stops is made again
+ * when it starts, under its Id" (docs/DCD-FM-API.md, "Across a restart").
+ * So the task of a 5605h that was sent is there after the restart,
+ * whatever failed before or after the command, and ends on what the host
+ * did. The sync is left out (dcrel_no_sync()): nothing here stops the
+ * machine, and a sync per case is most of the sweep's time.
+ */
+static int dcrel_no_sync(int fd)
+{
+	(void)fd;
+	return 0;
+}
+
+static void dcrel_req_answers(struct fault_run *r)
+{
+	cxlmi_mock_clear_responses(r->ep[0]);
+	dcrel_answer(r->ep[0], DCREL_NONE, 2);
+	answer_rc(r->ep[0], 0x5605, CXLMI_RET_SUCCESS);
+	dcrel_answer(r->ep[0], DCREL_NONE, 2);
+}
+
+static bool dcrel_req_setup(struct fault_run *r)
+{
+	struct fmd_component *dev = dcrel_device(r, r->variant & DCREL_JOURNAL);
+
+	if (!dev)
+		return false;
+	if (r->variant & DCREL_STALE) {
+		answer_dcd_host(r->ep[0], 0, NULL, 0, dcrel_tags, 2);
+		if (!fmd_dcd_refresh(r->ctx, dev, 0) ||
+		    fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_OK)
+			return false;
+	}
+	dcrel_req_answers(r);
+	return true;
+}
+
+/* what the device was sent, and which command the fault was */
+static void dcrel_req_cmd(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+			  struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	struct dcrel *p = priv;
+
+	fault_cmd(ep, req, rsp, NULL);
+	if ((req->command_set << 8 | req->command) != 0x5605)
+		return;
+	p->n_5605++;
+	p->fault_5605 = rsp->action;
+}
+
+static void dcrel_req_step(struct fault_run *r)
+{
+	struct dcrel *p = r->priv;
+	const char *msg = NULL;
+	json_t *task = NULL;
+
+	cxlmi_mock_set_handler(r->ep[0], dcrel_req_cmd, p);
+	p->rc = dcrel_request(r, &msg, &task);
+	cxlmi_mock_set_handler(r->ep[0], NULL, NULL);
+	p->served = task != NULL;
+	json_decref(task);
+}
+
+static void dcrel_req_check(struct fault_run *r, const char *what)
+{
+	struct dcrel *p = r->priv;
+	bool refused = p->fault_5605 == CXLMI_MOCK_REPLY;
+	bool unread = p->fault_5605 == CXLMI_MOCK_LOST;
+	int following = dcrel_running(r->ctx, p->tid), monitor;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	CHECK(p->n_5605 <= 1, "%s: 5605h sent %d times", what, p->n_5605);
+	CHECK(dcrel_view(r) == 7, "%s: the host is served with %#x of its three "
+	      "extents", what, dcrel_view(r));
+	if (p->n_5605 && !refused) {
+		/* the device has it, or may: a task follows it */
+		CHECK(p->rc == FMD_OP_STARTED && following == 1,
+		      "%s: 5605h was sent%s, and the request is %d with %d task(s) "
+		      "following it", what, unread ? ", its response lost" : "", p->rc,
+		      following);
+	} else {
+		/* not sent, or refused by the device: no task, and no 202 */
+		CHECK(p->rc != FMD_OP_STARTED && !following && !p->served,
+		      "%s: 5605h %s, and the request is %d with %d task(s)%s", what,
+		      refused ? "refused" : "not sent", p->rc, following,
+		      p->served ? " and a Task in its answer" : "");
+		/* "If the record cannot be written and synced, nothing is sent" */
+		if ((r->variant & DCREL_JOURNAL) && !p->n_5605) {
+			json_t *rec = journal_file_op(p->dir, NULL);
+
+			CHECK(!rec && !fmd_journal_open_ops(r->ctx),
+			      "%s: 5605h not sent, and the journal's file has %s with "
+			      "no end, %d operation(s) open", what,
+			      rec ? "a record" : "no record", fmd_journal_open_ops(r->ctx));
+			json_decref(rec);
+		}
+	}
+	if (following != 1) {
+		if (following || p->n_5605 > 1 || (p->n_5605 && !refused))
+			return;
+		/* nothing is held by what failed: the same request goes through */
+		dcrel_req_answers(r);
+		rc = dcrel_request(r, &msg, &task);
+		json_decref(task);
+		following = dcrel_running(r->ctx, p->tid);
+		CHECK(rc == FMD_OP_STARTED && following == 1,
+		      "%s, the request again: %d, %d task(s) (%s)", what, rc,
+		      following, msg ? msg : "");
+		if (following != 1)
+			return;
+	} else {
+		task = dc_task_now(r->ctx, p->tid, &monitor);
+		CHECK(!strcmp(dc_task_state(task), "Running") && monitor == 202 &&
+		      (!unread || !strncmp(dc_task_msg(task), "Outcome unknown", 15)),
+		      "%s: the task is %s, monitor %d (%s)", what, dc_task_state(task),
+		      monitor, dc_task_msg(task));
+		json_decref(task);
+	}
+	if (r->variant & DCREL_JOURNAL) {
+		json_t *rec = journal_file_op(p->dir, p->tid);
+		struct fmd_task *t;
+		char body[640];
+
+		/*
+		 * The record the next start reads is the task's, whichever
+		 * allocation it was built with failed: with the request's body
+		 * (a release has no event records read before it), and among
+		 * the operations under way in this run
+		 */
+		dcrel_body(r, body, sizeof(body));
+		CHECK(rec && fmd_journal_open_ops(r->ctx) == 1,
+		      "%s: task %s follows the release, the journal's file has %s of "
+		      "it and %d operation(s) are open", what, p->tid,
+		      rec ? "the record" : "no record", fmd_journal_open_ops(r->ctx));
+		CHECK(!rec || journal_dc_rec_whole(rec, body, NULL, 0),
+		      "%s: the record of task %s is not the release's: %s body", what,
+		      p->tid, json_object_get(rec, "body") ? "its" : "no");
+		json_decref(rec);
+		fmd_ctx_free(r->ctx);
+		r->ctx = new_ctx();
+		rc = fmd_journal_open(r->ctx, p->dir);
+		CHECK(rc == 0 && r->ctx->journal,
+		      "%s, cxl-fmd started again: the journal it wrote is not "
+		      "read (%d), with 5605h sent", what, rc);
+		r->ep[0] = new_device(r->ctx);
+		if (rc || !hw_dcd(r->ctx, r->ep[0], r->serial, 0x00))
+			return;
+		fmd_journal_recover(r->ctx);
+		t = fmd_task_find(r->ctx, p->tid);
+		CHECK(t && t->recovered && t->kind == FMD_TASK_DC_RELEASE &&
+		      t->state == FMD_TASK_RUNNING,
+		      "%s, cxl-fmd started again: task %s is %d", what, p->tid,
+		      t ? (int)t->state : -1);
+		if (!t)
+			return;
+	}
+	/* the host releases the two extents: the task ends on that */
+	task = dcrel_tick(r, DCREL_GONE, 3, &monitor);
+	dcrel_check_completed(r, task, monitor, what, "the host done");
+	json_decref(task);
+}
+
+static void dcrel_done(struct fault_run *r)
+{
+	struct dcrel *p = r->priv;
+	char dir[64] = "";
+
+	if (p)
+		snprintf(dir, sizeof(dir), "%s", p->dir);
+	fault_done(r);
+	if (dir[0])
+		journal_rmdir(dir);
+}
+
+static void test_fault_dcrel(void)
+{
+	static const char *const have[] = {
+		"all released", "a part released", "none released",
+	};
+	int (*saved_sync)(int fd);
+	int before = failures;
+	char name[96];
+
+	for (int v = 0; v < 16; v++) {
+		struct fault_flow f = {
+			.name = name,
+			.setup = dcrel_judge_setup, .step = dcrel_judge_step,
+			.check = dcrel_judge_check, .done = fault_done,
+			.serial = 0x50000 + 0x200 * v, .variant = v,
+			.min_alloc = 4, .min_cmd = 6,
+		};
+
+		if (DCREL_STATE(v) > DCREL_NONE)
+			continue;
+		snprintf(name, sizeof(name), "%s release%s judged, %s",
+			 v & DCREL_PRESCRIPTIVE ? "Prescriptive" : "Tag-based",
+			 v & DCREL_LOST ? " (response lost)" : "", have[DCREL_STATE(v)]);
+		fault_sweep(&f);
+	}
+	saved_sync = fmd_journal_sync;
+	fmd_journal_sync = dcrel_no_sync;
+	for (int v = 0; v < 6; v++) {
+		struct fault_flow f = {
+			.name = name,
+			.setup = dcrel_req_setup, .step = dcrel_req_step,
+			.check = dcrel_req_check, .done = dcrel_done,
+			.serial = 0x54000 + 0x400 * v, .variant = v,
+			.min_alloc = 32, .min_cmd = 8,
+		};
+
+		snprintf(name, sizeof(name), "%s release requested%s",
+			 v & DCREL_PRESCRIPTIVE ? "Prescriptive" : "Tag-based",
+			 v & DCREL_STALE ? ", host stale" :
+			 v & DCREL_JOURNAL ? ", journal and restart" : "");
+		fault_sweep(&f);
+	}
+	fmd_journal_sync = saved_sync;
+	report("a fault ends no release its host has not made, and loses none "
+	       "the device was sent", before);
+}
+#endif
+
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * A fault in the add request itself, fmd_redfish_action_dc_add(): the read
+ * of a host whose last read failed, which the request makes first ("On
+ * hardware a host whose last read failed, or is owed, or a tag list that
+ * could not be read, is read first", "Tasks of an add or a release",
+ * docs/DCD-FM-API.md), the task and, with a state directory (variant 1
+ * and 2), its journal record, 5604h, and the read after it. The add is of
+ * 256 MiB of dc_tag_b, Free, to hw_dcd()'s host, which has dc_tag's extent
+ * alone; the read after the command has the host's LD in the tag's
+ * Pending Reference Bitmap, and the tick after has its extent.
+ *
+ * Whichever allocation or command fails, one of two things holds, and
+ * which is the device's to say (dc_add_cmd() counts the 5604h it is sent):
+ *
+ * - The device had 5604h, and answered Success or its answer was lost: the
+ *   request is answered with a task (FMD_OP_STARTED, the 202), Running,
+ *   that follows the host and the Tag. "A command whose response could not
+ *   be read (Comment 3) is answered `202` with its task too, its message
+ *   starting "Outcome unknown": the device may have it, so the task, and
+ *   the hold below, stay". An add the device has and nothing follows would
+ *   be one a client is told failed, and sends again.
+ * - The device was not sent 5604h, or refused it ("A request cxl-fmd or
+ *   the device refuses is answered at once, with no task"): the request is
+ *   not answered as started, no task is left, the journal has no operation
+ *   open ("When the operation is over (the device refused it, ...) a second
+ *   record says so", "Operations under way across a restart",
+ *   docs/Redfish-API.md), and nothing is held: the same add again, with
+ *   nothing failing, is sent and answered with its task.
+ *
+ * Then, with nothing failing, the task ends Completed on the tick that
+ * has the extent in the host's list. Variant 1 restarts cxl-fmd first
+ * (fmd_ctx_free(), the journal opened again, discovery,
+ * fmd_journal_recover()): the task is "its `Task` again, under its Id",
+ * and ends the same way. Variant 2 ends it in the run that sent it, and
+ * the journal then has nothing open.
+ */
+struct dc_add_run {
+	char dir[64];			/* the state directory, "" for none */
+	char id[FMD_MAX_ID_LEN];
+	int rc;				/* of the request the fault was made in */
+	bool has_task;			/* it was answered with a Task */
+	atomic_int sent;		/* 5604h the device was sent */
+	atomic_int taken;		/* ... and did not refuse */
+	atomic_int lost;		/* ... whose answer was lost */
+};
+
+static const struct dc_ext dc_add_exts[2] = {
+	{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+	{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 },
+};
+static const struct dc_tag_row dc_add_before[1] = {
+	{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+};
+static const struct dc_tag_row dc_add_pend[2] = {
+	{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+	{ dc_tag_b, false, { 0 }, 0, { 0 }, 1 },
+};
+static const struct dc_tag_row dc_add_took[2] = {
+	{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+	{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+};
+
+/*
+ * The sweep's command fault, and what became of each 5604h: the handler
+ * fault_arm() set is replaced by this one, which asks it first.
+ */
+static void dc_add_cmd(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+		       struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	struct dc_add_run *a = priv;
+
+	fault_cmd(ep, req, rsp, NULL);
+	if (req->command_set != 0x56 || req->command != 0x04)
+		return;
+	atomic_fetch_add(&a->sent, 1);
+	if (rsp->action == CXLMI_MOCK_LOST)
+		atomic_fetch_add(&a->lost, 1);
+	if (rsp->action != CXLMI_MOCK_REPLY)
+		atomic_fetch_add(&a->taken, 1);
+}
+
+/* what the device answers a request of a host whose last read failed */
+static void dc_add_answers(struct cxlmi_endpoint *ep, uint32_t gen)
+{
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, gen, dc_add_exts, 1, dc_add_before, 1);
+	answer_rc(ep, 0x5604, CXLMI_RET_SUCCESS);
+	answer_dcd_host(ep, gen + 1, dc_add_exts, 1, dc_add_pend, 2);
+}
+
+static const char dc_add_body[] = "{\"Policy\": \"Free\", \"RegionNumber\": 0, "
+				  "\"Length\": 256, \"Tag\": \"" TAG_B "\"}";
+
+/*
+ * With a journal, two zero-length Add Capacity Responses of no Tag are
+ * read and not cleared before the add: its record has their handles
+ */
+static const struct r6_rec dc_add_recs[2] = { { .handle = 0x91 }, { .handle = 0x92 } };
+static const uint16_t dc_add_handles[2] = { 0x91, 0x92 };
+
+static int dc_add_request(struct fault_run *r, bool *has_task)
+{
+	struct dc_add_run *a = r->priv;
+	const char *msg = NULL;
+	json_t *task = NULL;
+	int rc;
+
+	rc = fmd_redfish_action_dc_add(r->ctx, a->id, a->id, "0", dc_add_body,
+				       strlen(dc_add_body), &msg, &task);
+	*has_task = task != NULL;
+	json_decref(task);
+	return rc;
+}
+
+/* the add task that follows hw_dcd()'s host and dc_tag_b, if there is one */
+static struct fmd_task *dc_add_task(struct fmd_ctx *ctx, const char *dev_id, int *n)
+{
+	struct fmd_task *found = NULL;
+
+	*n = 0;
+	for (struct fmd_task *t = ctx->tasks; t; t = t->next) {
+		(*n)++;
+		if (t->kind == FMD_TASK_DC_ADD && t->dc && t->dc->host_id == 0 &&
+		    !strcmp(t->dc->dev_id, dev_id) &&
+		    !memcmp(t->dc->tag, dc_tag_b, FMD_DC_TAG_LEN))
+			found = t;
+	}
+	return found;
+}
+
+/*
+ * The sweep makes no claim of what is on the disk after a crash: the next
+ * run is of this process, and reads what was written. Not waiting for the
+ * disk keeps the hundreds of cases short: no sync of the journal, and its
+ * directory in memory where there is one (the journal syncs a directory it
+ * makes the file in).
+ */
+static int dc_add_no_sync(int fd)
+{
+	(void)fd;
+	return 0;
+}
+
+static void dc_add_tmpdir(char *dir, size_t len)
+{
+	snprintf(dir, len, "/dev/shm/cxl-fmd-journal-XXXXXX");
+	if (!mkdtemp(dir))
+		journal_tmpdir(dir, len);
+}
+
+static bool dc_add_setup(struct fault_run *r)
+{
+	struct dc_add_run *a = __real_calloc(1, sizeof(*a));
+	struct fmd_component *dev;
+
+	if (!a)
+		return false;
+	r->priv = a;
+	if (r->variant) {
+		dc_add_tmpdir(a->dir, sizeof(a->dir));
+		r->ctx = journal_ctx(a->dir);
+	} else {
+		r->ctx = new_ctx();
+	}
+	r->ep[0] = new_device(r->ctx);
+	r->n_ep = 1;
+	device_id(a->id, sizeof(a->id), r->serial);
+	dev = hw_dcd(r->ctx, r->ep[0], r->serial, 0x00);
+	if (!dev)
+		return false;
+	if (r->variant) {
+		/* a page of two records, and its clear fails */
+		cxlmi_mock_clear_responses(r->ep[0]);
+		r6_answer_records(r->ep[0], dc_add_recs, 2);
+		answer_rc(r->ep[0], 0x0101, CXLMI_RET_INTERNAL);
+		answer_dcd_host(r->ep[0], 1, dc_add_exts, 1, dc_add_before, 1);
+		fmd_dcd_poll_events(r->ctx);
+	}
+	/* the host's last read failed: the request reads it first */
+	cxlmi_mock_clear_responses(r->ep[0]);
+	answer_dcd_host(r->ep[0], 0, dc_add_exts, 1, dc_add_before, 1);
+	fmd_dcd_refresh(r->ctx, dev, 0);
+	if (fmd_dc_host_sync(dev, 0) == FMD_DC_SYNC_OK || r->ctx->tasks)
+		return false;
+	dc_add_answers(r->ep[0], 2);
+	return true;
+}
+
+static void dc_add_step(struct fault_run *r)
+{
+	struct dc_add_run *a = r->priv;
+
+	cxlmi_mock_set_handler(r->ep[0], dc_add_cmd, a);
+	a->rc = dc_add_request(r, &a->has_task);
+}
+
+/*
+ * cxl-fmd started again on the state directory: discovery, with the host's
+ * LD still in the tag's Pending Reference Bitmap, and the journal's open
+ * operations taken up. *@rc is what opening the journal returned.
+ */
+static bool dc_add_restart(struct fault_run *r, int *rc)
+{
+	struct dc_add_run *a = r->priv;
+	struct fmd_component *dev;
+
+	fmd_ctx_free(r->ctx);
+	r->ctx = new_ctx();
+	*rc = fmd_journal_open(r->ctx, a->dir);
+	if (*rc || !r->ctx->journal)
+		return false;
+	r->ep[0] = new_device(r->ctx);
+	dev = hw_dcd(r->ctx, r->ep[0], r->serial, 0x00);
+	if (!dev)
+		return false;
+	cxlmi_mock_clear_responses(r->ep[0]);
+	answer_dcd_host(r->ep[0], 6, dc_add_exts, 1, dc_add_pend, 2);
+	if (fmd_dcd_refresh(r->ctx, dev, 0))
+		return false;
+	fmd_journal_recover(r->ctx);
+	return true;
+}
+
+static void dc_add_check(struct fault_run *r, const char *what)
+{
+	struct dc_add_run *a = r->priv;
+	int sent = atomic_load(&a->sent), taken = atomic_load(&a->taken);
+	char tid[FMD_TASK_ID_LEN] = "";
+	struct fmd_task *t;
+	json_t *task;
+	int n, monitor, jrc = 0;
+
+	/* the handler stays, with no fault armed: it counts the add sent again */
+	cxlmi_mock_set_handler(r->ep[0], dc_add_cmd, a);
+	t = dc_add_task(r->ctx, a->id, &n);
+
+	CHECK(sent <= 1, "%s: 5604h sent %d times by one request", what, sent);
+	if (taken) {
+		/* the device has the add: a task follows it, and the answer says so */
+		CHECK(t && n == 1 && t->state == FMD_TASK_RUNNING,
+		      "%s: the device has the add, and %d task(s) %s (request: %d)", what,
+		      n, !t ? "of which none follows it" :
+		      t->state == FMD_TASK_RUNNING ? "follow it" : "that is not Running",
+		      a->rc);
+		CHECK(a->rc == FMD_OP_STARTED,
+		      "%s: the device has the add, and the request is answered %d", what,
+		      a->rc);
+		if (t && atomic_load(&a->lost)) {
+			task = dc_task_now(r->ctx, t->id, &monitor);
+			CHECK(!strcmp(dc_task_state(task), "Running") && monitor == 202 &&
+			      !strncmp(dc_task_msg(task), "Outcome unknown", 15),
+			      "%s: no answer to 5604h read: %s, monitor %d (%s)", what,
+			      dc_task_state(task), monitor, dc_task_msg(task));
+			json_decref(task);
+		}
+	} else {
+		bool has_task = false;
+		int rc;
+
+		/* not sent, or refused: nothing follows it and nothing is held */
+		CHECK(a->rc != FMD_OP_STARTED && !a->has_task,
+		      "%s: 5604h %s, and the request is answered as started (%d)", what,
+		      sent ? "refused" : "not sent", a->rc);
+		CHECK(n == 0, "%s: 5604h %s, and %d task(s) left", what,
+		      sent ? "refused" : "not sent", n);
+		CHECK(!fmd_journal_open_ops(r->ctx),
+		      "%s: 5604h %s, and %d operation(s) open in the journal", what,
+		      sent ? "refused" : "not sent", fmd_journal_open_ops(r->ctx));
+		/*
+		 * Nor has the file one for the next start to take up, of a
+		 * command that was not sent. (The end of one the device refused
+		 * "is not synced: if it is lost, the next start looks again at
+		 * an operation that is over", and one allocation short it is
+		 * not written.)
+		 */
+		if (r->variant && !sent) {
+			json_t *rec = journal_file_op(a->dir, NULL);
+
+			CHECK(!rec, "%s: 5604h not sent, and the journal's file has a "
+			      "record of %s with no end", what,
+			      json_string_value(json_object_get(rec, "id")));
+			json_decref(rec);
+		}
+		if (n)
+			return;
+		/* the same add again, nothing failing */
+		dc_add_answers(r->ep[0], 4);
+		rc = dc_add_request(r, &has_task);
+		t = dc_add_task(r->ctx, a->id, &n);
+		CHECK(rc == FMD_OP_STARTED && has_task && t && n == 1 &&
+		      t->state == FMD_TASK_RUNNING && atomic_load(&a->sent) == sent + 1,
+		      "%s: the same add again, nothing failing: %d, %d task(s), 5604h "
+		      "sent %d time(s)", what, rc, n, atomic_load(&a->sent) - sent);
+	}
+	if (!t || t->state != FMD_TASK_RUNNING)
+		return;
+	snprintf(tid, sizeof(tid), "%s", t->id);
+
+	/*
+	 * The add the device has, or may have, has its record, in the file
+	 * and among the operations under way, and the record is the task's:
+	 * "Before one of those commands is sent, a record of it is written
+	 * and synced", and the next start makes "its `Task` again, under its
+	 * Id, with its request, baseline and hold on the host and Tag"
+	 * ("Operations under way across a restart", docs/Redfish-API.md). One
+	 * short of the body, or of the event records read before the add, is
+	 * not that record, whichever allocation it was built with failed.
+	 */
+	if (r->variant) {
+		json_t *rec = journal_file_op(a->dir, tid);
+
+		CHECK(rec && fmd_journal_open_ops(r->ctx) == 1,
+		      "%s: task %s follows the add, the journal's file has %s of it "
+		      "and %d operation(s) are open", what, tid,
+		      rec ? "the record" : "no record", fmd_journal_open_ops(r->ctx));
+		CHECK(!rec || journal_dc_rec_whole(rec, dc_add_body, dc_add_handles, 2),
+		      "%s: the record of task %s is not the add's: %s body, %zu of "
+		      "the 2 event records read before it", what, tid,
+		      json_object_get(rec, "body") ? "its" : "no",
+		      json_array_size(json_object_get(json_object_get(rec, "baseline"),
+						      "handles")));
+		json_decref(rec);
+	}
+
+	/* the task has its record: it is made again by the next run */
+	if (r->variant == 1) {
+		if (!dc_add_restart(r, &jrc)) {
+			/*
+			 * a journal the next run refuses is a cxl-fmd that does
+			 * not start, with an add the device has
+			 */
+			CHECK(false, "%s: task %s, and no restart: the journal it left "
+			      "is opened with %d", what, tid, jrc);
+			return;
+		}
+		t = fmd_task_find(r->ctx, tid);
+		CHECK(t && t->state == FMD_TASK_RUNNING && t->kind == FMD_TASK_DC_ADD &&
+		      t->dc->host_id == 0 && !strcmp(t->dc->dev_id, a->id) &&
+		      !memcmp(t->dc->tag, dc_tag_b, FMD_DC_TAG_LEN),
+		      "%s: task %s after a restart: %s", what, tid,
+		      !t ? "not made again" : "not as it was");
+		if (!t)
+			return;
+	}
+
+	/* nothing fails: the host has the extent, and the add ends on it */
+	cxlmi_mock_clear_responses(r->ep[0]);
+	answer_dcd_host(r->ep[0], 8, dc_add_exts, 2, dc_add_took, 2);
+	/* a host newly in the Reference Bitmap has its extents read again */
+	answer_dc_extents(r->ep[0], 8, 0, 2, dc_add_exts, 2);
+	fmd_dcd_retry_stale(r->ctx);
+	task = dc_task_now(r->ctx, tid, &monitor);
+	CHECK(!strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 1,
+	      "%s, the tick with the extent: %s, monitor %d, %zu extent(s) (%s)", what,
+	      dc_task_state(task), monitor,
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")), dc_task_msg(task));
+	json_decref(task);
+	if (r->variant != 2)
+		return;
+	/* over, and the journal knows: nothing is taken up by the next run */
+	CHECK(!fmd_journal_open_ops(r->ctx), "%s: the add over, and %d operation(s) "
+	      "open in the journal", what, fmd_journal_open_ops(r->ctx));
+}
+
+/*
+ * Variant 3: the add is made and followed, with a journal, and the step is
+ * the drain that reads the first of the two records again and clears it.
+ * The add "keeps it no more" (dc_tasks_handles_cleared()), and its record
+ * is written again with the one handle left. An allocation short, that
+ * list is not put in the record: the record keeps the two it had, in the
+ * file and among the operations under way, which is what the journal
+ * written again (fmd_journal_compact()) has. A list with neither would
+ * have the next start take a record read before the add for its answer.
+ */
+static bool dc_add_drain_setup(struct fault_run *r)
+{
+	struct dc_add_run *a;
+	struct fmd_task *t;
+	int n;
+
+	if (!dc_add_setup(r))
+		return false;
+	a = r->priv;
+	a->rc = dc_add_request(r, &a->has_task);
+	t = dc_add_task(r->ctx, a->id, &n);
+	if (a->rc != FMD_OP_STARTED || !t || t->dc->n_pre_handles != 2)
+		return false;
+	cxlmi_mock_clear_responses(r->ep[0]);
+	r6_answer_records(r->ep[0], dc_add_recs, 1);
+	answer_rc(r->ep[0], 0x0101, CXLMI_RET_SUCCESS);
+	answer_no_events(r->ep[0], false);
+	answer_dcd_host(r->ep[0], 4, dc_add_exts, 1, dc_add_pend, 2);
+	return true;
+}
+
+static void dc_add_drain_step(struct fault_run *r)
+{
+	fmd_dcd_poll_events(r->ctx);
+}
+
+static void dc_add_drain_check(struct fault_run *r, const char *what)
+{
+	struct dc_add_run *a = r->priv;
+	struct fmd_task *t;
+	json_t *rec;
+	int n, rc;
+
+	/* a record of before the add is not its answer, and ends nothing */
+	t = dc_add_task(r->ctx, a->id, &n);
+	CHECK(t && t->state == FMD_TASK_RUNNING && fmd_journal_open_ops(r->ctx) == 1,
+	      "%s: the add is %d, %d operation(s) open (%s)", what,
+	      t ? (int)t->state : -1, fmd_journal_open_ops(r->ctx), t ? t->message : "");
+	if (!t)
+		return;
+	cxlmi_mock_clear_responses(r->ep[0]);
+	rc = fmd_journal_compact(r->ctx);
+	rec = journal_file_op(a->dir, t->id);
+	CHECK(!rc && rec &&
+	      (journal_dc_rec_whole(rec, dc_add_body, t->dc->pre_handles,
+				    t->dc->n_pre_handles) ||
+	       journal_dc_rec_whole(rec, dc_add_body, dc_add_handles, 2)),
+	      "%s: the journal written again (%d) has %zu handle(s) in the add's "
+	      "record, neither the %d the task keeps nor the 2 it had", what, rc,
+	      json_array_size(json_object_get(json_object_get(rec, "baseline"), "handles")),
+	      t->dc->n_pre_handles);
+	json_decref(rec);
+}
+
+static void dc_add_done(struct fault_run *r)
+{
+	struct dc_add_run *a = r->priv;
+
+	if (r->ctx)
+		fmd_ctx_free(r->ctx);
+	if (a && a->dir[0])
+		journal_rmdir(a->dir);
+	free(a);
+}
+
+static void test_fault_dcadd(void)
+{
+	static const char *const names[3] = {
+		"add request", "add request, journal and restart",
+		"add request, journal",
+	};
+	static const struct fault_flow drain = {
+		.name = "add, a record read before it cleared",
+		.setup = dc_add_drain_setup, .step = dc_add_drain_step,
+		.check = dc_add_drain_check, .done = dc_add_done,
+		.serial = 0x5b000, .variant = 3,
+		.min_alloc = 20, .min_cmd = 8,
+	};
+	int before = failures;
+
+	fmd_journal_sync = dc_add_no_sync;
+	for (int v = 0; v < 3; v++) {
+		const struct fault_flow f = {
+			.name = names[v],
+			.setup = dc_add_setup, .step = dc_add_step,
+			.check = dc_add_check, .done = dc_add_done,
+			.serial = 0x58000 + 0x1000 * v, .variant = v,
+			.min_alloc = 8, .min_cmd = 14,
+		};
+
+		fault_sweep(&f);
+	}
+	fault_sweep(&drain);
+	fmd_journal_sync = fdatasync;
+	report("a fault in an add request leaves a task if the device has the add, "
+	       "and nothing if not", before);
+}
+#endif
+
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
  * A fault in a bind or an unbind of vPPB 1 of VCS 2, LD 1 of port 5, on a
  * switch that is played by a handler, not by queued responses: what a read
  * shows is then what the switch has whichever command before it failed,
@@ -27111,6 +28248,959 @@ static void test_fault_bind(void)
 	}
 	report("a fault in a bind or an unbind ends no task on what the switch "
 	       "did not show, and leaves none it has unfollowed", before);
+}
+#endif
+
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * A fault in the restart that takes an operation up again from the journal
+ * (docs/Redfish-API.md, "Operations under way across a restart"). Each
+ * flow runs one operation whose response is lost, with a journal, and
+ * stops; the step is the next start, as src/main.c makes it: the journal
+ * is opened (fmd_journal_open()), the fabric discovered, and the records
+ * with no end taken up (fmd_journal_recover()). One allocation of that
+ * start fails, or one of its commands. Whichever it is:
+ *
+ *  - a start whose journal cannot be opened is refused ("start-up fails
+ *    (exit 1)", the table of "Starting cxl-fmd on hardware"); one that
+ *    opens it has read the record: a journal that opens with fewer
+ *    records than it has is a start without a journal, and the file is
+ *    written again without them at the end of that start;
+ *  - a start that cannot take the record up for lack of memory is refused
+ *    as well (fmd_journal_recover() returns an error, on which src/main.c
+ *    exits): "if one cannot be for lack of memory, start-up fails (exit
+ *    1) and the journal is left as it is". Only an allocation that failed
+ *    refuses a start: a command that did never does;
+ *  - the operation is not lost: its record is open in the journal, for
+ *    this run or the next start, unless this start ended it on what the
+ *    device showed, and it is never ended on what could not be read or
+ *    allocated ("each operation with no second record is taken up
+ *    again");
+ *  - what it holds is held while it is not ended: the command is not sent
+ *    a second time ("its vPPB held", "its hold on the host and Tag",
+ *    "while it cannot be [read], no chunk of its device changes");
+ *  - the journal is left as one the next start can read, and that start,
+ *    with nothing failing, makes the operation again and ends it on what
+ *    the device shows.
+ *
+ * The journal's sync is not what is failed here (test_journal_fail_closed()
+ * does that), and is made a no-op: a sweep makes a few thousand starts.
+ */
+struct jrec {
+	char dir[64];
+	char id[FMD_MAX_ID_LEN];	/* the switch or the device */
+	char tid[FMD_TASK_ID_LEN];
+	char tid2[FMD_TASK_ID_LEN];	/* of a second record, if there is one */
+	char cid[FMD_CONN_ID_LEN];
+	char body[512];
+	uint64_t serial;		/* of the device, the same at each start */
+	int open_rc;			/* of the start a fault is made in */
+	int open_ops;			/* the records it read */
+	int rec_rc;			/* of its fmd_journal_recover() */
+	bool nomem;			/* an allocation of it failed */
+	long before_len;		/* the journal's file before that start */
+	char before[8192];
+};
+
+/* the boot id of a run before the start a fault is made in, and of that start */
+#define JREC_BOOT "0badcafe"
+
+/*
+ * Whether the fault of a step, of @kind as it was armed when the step
+ * began, was an allocation, and failed
+ */
+static bool jrec_nomem(int kind)
+{
+	return kind >= 0 && kind < FAULT_ALLOC_KINDS && atomic_load(&fault.fired);
+}
+
+static int jrec_sync(int fd)
+{
+	(void)fd;
+	return 0;
+}
+
+/* how many of one opcode an endpoint is sent */
+static struct {
+	uint16_t opcode;
+	unsigned int n;
+} jrec_seen;
+
+static void jrec_count(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+		       struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	(void)ep;
+	(void)rsp;
+	(void)priv;
+	if ((req->command_set << 8 | req->command) == jrec_seen.opcode)
+		jrec_seen.n++;
+}
+
+static void jrec_watch(struct cxlmi_endpoint *ep, uint16_t opcode)
+{
+	jrec_seen.opcode = opcode;
+	jrec_seen.n = 0;
+	cxlmi_mock_set_handler(ep, jrec_count, NULL);
+}
+
+static unsigned int jrec_watched(struct cxlmi_endpoint *ep)
+{
+	cxlmi_mock_set_handler(ep, NULL, NULL);
+	return jrec_seen.n;
+}
+
+static struct jrec *jrec_new(struct fault_run *r)
+{
+	struct jrec *p = calloc(1, sizeof(*p));
+
+	if (!p) {
+		printf("FAIL  no memory for a journal flow\n");
+		exit(1);
+	}
+	r->priv = p;
+	p->serial = r->serial;
+	/* in memory if it can be: each start syncs the directory, twice */
+	snprintf(p->dir, sizeof(p->dir), "/dev/shm/cxl-fmd-journal-XXXXXX");
+	if (!mkdtemp(p->dir))
+		journal_tmpdir(p->dir, sizeof(p->dir));
+	return p;
+}
+
+/* the journal's file, into @text; its size, -1 if it is not read whole */
+static long jrec_file(const struct jrec *p, char *text, size_t len)
+{
+	char path[512];
+	long n = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/%s", p->dir, FMD_JOURNAL_FILE);
+	f = fopen(path, "r");
+	if (f) {
+		n = (long)fread(text, 1, len, f);
+		if (n == (long)len || ferror(f))
+			n = -1;
+		fclose(f);
+	}
+	return n;
+}
+
+/*
+ * The context of the start a fault is made in. A run with the boot id
+ * JREC_BOOT was there since the one that left the record, and left none:
+ * its boot record is in the journal, and this start has drawn the same
+ * boot id. "A run not known of could have its boot id drawn again"
+ * (journal_replay()), and a Task of this run then the Id of one of that
+ * run's: the journal opened, the boot id is another (jrec_started()). The
+ * file as it is now is kept, for what a start that is refused leaves of it.
+ */
+static struct fmd_ctx *jrec_ctx(struct jrec *p)
+{
+	struct fmd_ctx *ctx = new_ctx();
+	char path[512];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/%s", p->dir, FMD_JOURNAL_FILE);
+	f = fopen(path, "a");
+	if (f) {
+		fprintf(f, "{\"t\":\"boot\",\"v\":%d,\"boot\":\"" JREC_BOOT "\"}\n",
+			FMD_JOURNAL_VERSION);
+		fclose(f);
+	}
+	snprintf(ctx->topology.boot_id, FMD_BOOT_ID_LEN, "%s", JREC_BOOT);
+	p->before_len = jrec_file(p, p->before, sizeof(p->before));
+	CHECK(f && p->before_len > 0, "the journal of %s before the start: %ld bytes",
+	      p->dir, p->before_len);
+	return ctx;
+}
+
+/*
+ * A start that is refused leaves the file as it is ("refused, with the
+ * file as it is", src/journal.c): every byte it had is there, in its
+ * place. It may be longer, by this start's boot record and by the end of
+ * a record that was taken up and ended before the one that was not; it is
+ * not written again (fmd_journal_compact()), which would leave out what
+ * this start did not read, or did not make again.
+ */
+static void jrec_check_kept(struct fault_run *r, const char *what)
+{
+	static char now[2 * sizeof(((struct jrec *)0)->before)];
+	struct jrec *p = r->priv;
+	long n = jrec_file(p, now, sizeof(now));
+
+	CHECK(p->before_len > 0 && n >= p->before_len &&
+	      !memcmp(now, p->before, (size_t)p->before_len),
+	      "%s: the start is refused, and the journal's file, of %ld bytes before "
+	      "it, is of %ld%s", what, p->before_len, n,
+	      n < p->before_len ? "" : " that do not begin with them");
+}
+
+static void jrec_done(struct fault_run *r)
+{
+	struct jrec *p = r->priv;
+
+	if (r->ctx)
+		fmd_ctx_free(r->ctx);
+	if (p)
+		journal_rmdir(p->dir);
+	free(p);
+}
+
+/*
+ * The start a fault is made in has stopped: the next one, on the same
+ * state directory, with nothing failing. Its journal opens, with the
+ * record. If the start before ended the operation (@ended) it need not
+ * have it, and may: the end's record is not synced, and "if it is lost,
+ * the next start looks again at an operation that is over, and ends it on
+ * what the device shows". @ended is then put right.
+ */
+static bool jrec_next_start(struct fault_run *r, const char *what, bool *ended)
+{
+	struct jrec *p = r->priv;
+	int rc, n;
+
+	if (r->ctx)
+		fmd_ctx_free(r->ctx);
+	r->ctx = new_ctx();
+	rc = fmd_journal_open(r->ctx, p->dir);
+	CHECK(rc == 0 && r->ctx->journal, "%s: the journal at the next start: %d", what,
+	      rc);
+	if (rc)
+		return false;
+	n = fmd_journal_open_ops(r->ctx);
+	CHECK(n == 1 || (*ended && !n),
+	      "%s: %d record(s) open at the next start, the operation %s", what, n,
+	      *ended ? "ended" : "not ended");
+	if (n != 1 && !(*ended && !n))
+		return false;
+	*ended = !n;
+	return true;
+}
+
+/*
+ * What holds of any start, whatever it found: one that is refused has no
+ * journal, or has not taken its record up, and an allocation of it failed;
+ * one that is not has read the record. A start refused takes no request,
+ * so there is nothing more to ask of it: the next one finds the record.
+ */
+static bool jrec_started(struct fault_run *r, const char *what)
+{
+	struct jrec *p = r->priv;
+
+	if (p->open_rc) {
+		CHECK(p->open_rc < 0 && !r->ctx->journal && p->nomem,
+		      "%s: a journal not opened: %d%s", what, p->open_rc,
+		      p->nomem ? "" : ", no allocation having failed");
+		jrec_check_kept(r, what);
+		return false;
+	}
+	/* opened: every run the journal names is known, and this is none of them */
+	CHECK(strcmp(r->ctx->topology.boot_id, JREC_BOOT),
+	      "%s: the journal opened, and this run has the boot id %s of a run it "
+	      "names", what, r->ctx->topology.boot_id);
+	CHECK(p->open_ops == 1, "%s: the journal opened with %d record(s) of the 1 "
+	      "it has", what, p->open_ops);
+	if (p->open_ops != 1)
+		return false;
+	if (p->rec_rc) {
+		CHECK(p->rec_rc == -ENOMEM && p->nomem &&
+		      fmd_journal_open_ops(r->ctx) == 1,
+		      "%s: the record not taken up: %d%s, %d record(s) open", what,
+		      p->rec_rc, p->nomem ? "" : ", no allocation having failed",
+		      fmd_journal_open_ops(r->ctx));
+		jrec_check_kept(r, what);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * A bind whose 5201h response is lost (journal_bind()). At the start the
+ * fault is made in, vPPB 1 of VCS 2 reads 01h, bind in progress, or
+ * (variant 1) bound to LD 1 of port 5. At 01h the task is Interrupted,
+ * holding the vPPB, or is not made and its record kept: nothing the switch
+ * said ends it. Bound, it may be Completed too, with its Connection. A
+ * clean start then has the task, and a read that shows the vPPB bound
+ * completes it.
+ */
+static struct cxlmi_endpoint *jrec_bind_switch(struct fmd_ctx *ctx, uint64_t serial)
+{
+	struct cxlmi_endpoint *ep = new_switch(ctx, serial);
+
+	/* the MLD on port 5, as w1_setup() answers for it */
+	answer_ld_info(ep, 2ULL * 4 << 28, 2);
+	answer_ld_allocations(ep, 2, 0, 4);
+	return ep;
+}
+
+/*
+ * Get Virtual CXL Switch Info is answered for the VCS it asks for, as a
+ * switch does, and not from the queue: there, the answer of a 5200h that
+ * was lost would be the next one's, VCS 0's for VCS 2. The fault, if it
+ * is this command's, comes first.
+ */
+static struct {
+	const uint8_t *vppb1;		/* of VCS 2 */
+	uint8_t pl[4 + 4 + 3 * 4];
+} jrec_vcs;
+
+static void jrec_vcs_cmd(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+			 struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	const uint8_t *q = req->payload;
+	uint8_t *b = jrec_vcs.pl + 4;
+
+	fault_cmd(ep, req, rsp, priv);
+	if (rsp->action != CXLMI_MOCK_PASS || req->command_set != 0x52 ||
+	    req->command != 0x00 || req->payload_size < 4 || q[0] != 0 || q[1] < 3 ||
+	    q[2] != 1 || (q[3] != 0 && q[3] != 2))
+		return;
+	memset(jrec_vcs.pl, 0, sizeof(jrec_vcs.pl));
+	jrec_vcs.pl[0] = 1;			/* Number of VCSs */
+	b[0] = q[3];				/* Virtual CXL Switch ID */
+	b[1] = 0x01;				/* VCS State: enabled */
+	b[2] = q[3] ? 1 : 0;			/* USP ID */
+	b[3] = 3;				/* Number of vPPBs */
+	b[4] = 0x02;				/* vPPB 0: bound physical port */
+	b[5] = b[2];
+	b[6] = 0xff;
+	memcpy(b + 8, q[3] ? jrec_vcs.vppb1 : port2, 3);
+	memcpy(b + 12, unbound, 3);
+	rsp->action = CXLMI_MOCK_REPLY;
+	rsp->rc = CXLMI_RET_SUCCESS;
+	rsp->payload = jrec_vcs.pl;
+	rsp->payload_size = sizeof(jrec_vcs.pl);
+}
+
+/* the start, after the journal is opened; nothing here is the test's own */
+static int jrec_bind_start(struct fault_run *r)
+{
+	int rc;
+
+	jrec_vcs.vppb1 = unbound;
+	cxlmi_mock_set_handler(r->ep[0], jrec_vcs_cmd, NULL);
+	fmd_discover(r->ctx);
+	jrec_vcs.vppb1 = r->variant ? vppb_ld1 : vppb_busy;
+	rc = fmd_journal_recover(r->ctx);
+	cxlmi_mock_set_handler(r->ep[0], NULL, NULL);
+	cxlmi_mock_clear_responses(r->ep[0]);
+	return rc;
+}
+
+/*
+ * Variant 2: the journal has the record of a second bind as well, the
+ * first's under another Id and of vPPB 2 of the VCS. A start takes both up
+ * or is refused, whichever it could not make again: one that went on from
+ * the first to the second, and was not refused as the second was made,
+ * "would take requests with that operation held by nothing" (src/journal.c).
+ */
+static bool jrec_bind_second(struct jrec *p)
+{
+	json_t *rec = journal_file_op(p->dir, p->tid);
+	char path[512], *line;
+	FILE *f;
+
+	snprintf(p->tid2, sizeof(p->tid2), "%.*s-2", FMD_BOOT_ID_LEN - 1, p->tid);
+	snprintf(path, sizeof(path), "%s/%s", p->dir, FMD_JOURNAL_FILE);
+	if (!rec || json_object_set_new(rec, "id", json_string(p->tid2)) ||
+	    json_object_set_new(json_object_get(rec, "scope"), "vppb", json_integer(2)) ||
+	    json_object_set_new(json_object_get(rec, "hold"), "vppb", json_integer(2))) {
+		json_decref(rec);
+		return false;
+	}
+	line = json_dumps(rec, JSON_COMPACT);
+	json_decref(rec);
+	f = line ? fopen(path, "a") : NULL;
+	if (f) {
+		fprintf(f, "%s\n", line);
+		fclose(f);
+	}
+	free(line);
+	return f != NULL;
+}
+
+static void jrec_two_check(struct fault_run *r, const char *what)
+{
+	struct jrec *p = r->priv;
+	bool one, two;
+
+	if (p->open_rc || p->rec_rc) {
+		CHECK(p->nomem, "%s: the start is refused (%d, %d), no allocation "
+		      "having failed", what, p->open_rc, p->rec_rc);
+		jrec_check_kept(r, what);
+		return;
+	}
+	one = fmd_task_find(r->ctx, p->tid) != NULL;
+	two = fmd_task_find(r->ctx, p->tid2) != NULL;
+	CHECK(p->open_ops == 2 && one && two,
+	      "%s: the start is not refused: of the %d record(s) it read, the task "
+	      "of the first is %s and that of the second %s", what, p->open_ops,
+	      one ? "made again" : "not made", two ? "made again" : "not made");
+}
+
+static bool jrec_bind_setup(struct fault_run *r)
+{
+	struct jrec *p = jrec_new(r);
+	struct cxlmi_endpoint *ep;
+	struct fmd_switch *sw;
+	struct fmd_host *host;
+	struct fmd_task *task;
+	struct fmd_ctx *ctx;
+	json_t *resp = NULL;
+	int rc;
+
+	ctx = journal_ctx(p->dir);
+	ep = new_switch(ctx, p->serial);
+	sw = w1_setup(ctx, ep, p->serial, p->id, &host);
+	if (!sw || !host) {
+		fmd_ctx_free(ctx);
+		return false;
+	}
+	read_vppb1(ctx, ep, sw, unbound);
+	w1_post_body(p->body, sizeof(p->body), host, p->id);
+	snprintf(p->cid, sizeof(p->cid), "%s_vcs2_vppb1_p5_ld1", p->id);
+	for (int i = 0; i < 2; i++) {
+		answer_vcs(ep, 0, 0, port2, unbound);
+		answer_vcs(ep, 2, 1, unbound, unbound);
+	}
+	answer(ep, 0x5201, (void *)r6_lost, sizeof(r6_lost));
+	rc = fmd_redfish_post_connection(ctx, "CXL", p->body, strlen(p->body), &resp);
+	json_decref(resp);
+	task = ctx->tasks;
+	if (rc != FMD_OP_STARTED || !task || fmd_journal_open_ops(ctx) != 1) {
+		fmd_ctx_free(ctx);
+		return false;
+	}
+	snprintf(p->tid, sizeof(p->tid), "%s", task->id);
+	fmd_ctx_free(ctx);
+	if (r->variant == 2 && !jrec_bind_second(p))
+		return false;
+
+	r->ctx = jrec_ctx(p);
+	r->ep[0] = jrec_bind_switch(r->ctx, p->serial);
+	r->n_ep = 1;
+	return true;
+}
+
+static void jrec_bind_step(struct fault_run *r)
+{
+	struct jrec *p = r->priv;
+	int kind = atomic_load(&fault.kind);
+
+	p->open_rc = fmd_journal_open(r->ctx, p->dir);
+	if (!p->open_rc) {
+		p->open_ops = fmd_journal_open_ops(r->ctx);
+		p->rec_rc = jrec_bind_start(r);
+	}
+	p->nomem = jrec_nomem(kind);
+}
+
+static void jrec_bind_check(struct fault_run *r, const char *what)
+{
+	struct jrec *p = r->priv;
+	struct fmd_task *task;
+	struct fmd_switch *sw;
+	bool ended = false, wrong;
+	json_t *resp = NULL;
+	unsigned int sent;
+	int rc;
+
+	if (jrec_started(r, what)) {
+		task = fmd_task_find(r->ctx, p->tid);
+		ended = task && task->state == FMD_TASK_COMPLETED;
+		/* 01h is not an outcome, and a read that failed shows none */
+		wrong = task && task->state != FMD_TASK_INTERRUPTED &&
+			!(r->variant && ended);
+		CHECK(!wrong, "%s: the task is %d (%s)", what,
+		      task ? (int)task->state : -1, task ? task->message : "");
+		/* ended, for good: there is no more to say of it */
+		if (wrong)
+			return;
+		CHECK(fmd_journal_open_ops(r->ctx) == (ended ? 0 : 1),
+		      "%s: %d record(s) open, the task %s", what,
+		      fmd_journal_open_ops(r->ctx), !task ? "not made" :
+		      ended ? "Completed" : "not ended");
+		if (ended)
+			CHECK(!ops_count(r->ctx) &&
+			      journal_served(r->ctx, p->tid, "Completed", false),
+			      "%s: Completed, %d op(s)", what, ops_count(r->ctx));
+		else if (task)
+			CHECK(task->recovered && ops_count(r->ctx) == 1 &&
+			      fmd_task_cancellable(task) &&
+			      journal_served(r->ctx, p->tid, "Interrupted", true),
+			      "%s: the task made again, %d op(s)", what,
+			      ops_count(r->ctx));
+		/*
+		 * Taken up, before any request is: with its switch found
+		 * and no task, nothing holds the vPPB, and a POST would
+		 * send a second Bind vPPB
+		 */
+		sw = fmd_topology_find_switch(&r->ctx->topology, p->id);
+		CHECK(ended || task || !sw, "%s: the bind is not taken up, its "
+		      "switch found and its record open: nothing holds the vPPB",
+		      what);
+		if (task && !ended) {
+			/* held: the POST again sends no second Bind vPPB */
+			answer_vcs(r->ep[0], 0, 0, port2, unbound);
+			answer_vcs(r->ep[0], 2, 1, vppb_busy, unbound);
+			answer_vcs(r->ep[0], 0, 0, port2, unbound);
+			answer_vcs(r->ep[0], 2, 1, vppb_busy, unbound);
+			answer(r->ep[0], 0x5201, (void *)r6_lost, sizeof(r6_lost));
+			jrec_watch(r->ep[0], 0x5201);
+			rc = fmd_redfish_post_connection(r->ctx, "CXL", p->body,
+							 strlen(p->body), &resp);
+			sent = jrec_watched(r->ep[0]);
+			CHECK(!sent, "%s: the POST again: %d, Bind vPPB sent %u "
+			      "time(s)", what, rc, sent);
+			json_decref(resp);
+			resp = NULL;
+			cxlmi_mock_clear_responses(r->ep[0]);
+			/* a second bind is then under way: no more to say */
+			if (sent)
+				return;
+		}
+	}
+
+	/* the next start, nothing failing */
+	if (!jrec_next_start(r, what, &ended))
+		return;
+	r->ep[0] = jrec_bind_switch(r->ctx, p->serial);
+	rc = jrec_bind_start(r);
+	CHECK(!rc, "%s: the record taken up at the next start: %d", what, rc);
+	task = fmd_task_find(r->ctx, p->tid);
+	sw = fmd_topology_find_switch(&r->ctx->topology, p->id);
+	if (ended) {
+		CHECK(!task && sw, "%s: ended before, and made again at the next "
+		      "start", what);
+		return;
+	}
+	if (r->variant) {
+		CHECK(task && task->state == FMD_TASK_COMPLETED && !ops_count(r->ctx) &&
+		      !fmd_journal_open_ops(r->ctx) &&
+		      conn_state(r->ctx, p->cid) == FMD_CONN_ENABLED &&
+		      journal_served(r->ctx, p->tid, "Completed", false),
+		      "%s: bound at the next start: task %d, %d open", what,
+		      task ? (int)task->state : -1, fmd_journal_open_ops(r->ctx));
+		return;
+	}
+	CHECK(sw && task && task->recovered && task->state == FMD_TASK_INTERRUPTED &&
+	      ops_count(r->ctx) == 1 && fmd_journal_open_ops(r->ctx) == 1 &&
+	      conn_state(r->ctx, p->cid) == FMD_CONN_STARTING &&
+	      journal_served(r->ctx, p->tid, "Interrupted", true),
+	      "%s: at 01h at the next start: task %d, %d op(s), %d open", what,
+	      task ? (int)task->state : -1, ops_count(r->ctx),
+	      fmd_journal_open_ops(r->ctx));
+	if (!sw || !task)
+		return;
+	read_vppb1(r->ctx, r->ep[0], sw, vppb_ld1);
+	CHECK(task->state == FMD_TASK_COMPLETED && !ops_count(r->ctx) &&
+	      !fmd_journal_open_ops(r->ctx) &&
+	      conn_state(r->ctx, p->cid) == FMD_CONN_ENABLED &&
+	      journal_served(r->ctx, p->tid, "Completed", false),
+	      "%s: read bound after the next start: task %d (%s)", what,
+	      (int)task->state, task->message);
+}
+
+/*
+ * A Dynamic Capacity add of 256 MiB of tag ...bb whose 5604h response is
+ * lost (journal_dc_add()). At the start the fault is made in, the host has
+ * the one extent it had before the add, or (variant 1) the added one too.
+ * The task is Running, served Interrupted, or is not made and its record
+ * kept; it is not Exception, which takes 3 reads that show nothing, a poll
+ * interval apart, counted from the restart, and it is not Completed on an
+ * extent of its baseline. Nor is it at a read, in that run, that shows
+ * what the host had before the add. A clean start then has the task, with
+ * its baseline, and it ends on the one extent added.
+ */
+static const struct dc_ext jrec_dc_exts[2] = {
+	{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+	{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, r6_tag_bb, 0 },
+};
+
+/* hw_dcd()'s answers to discovery, the host with @n of jrec_dc_exts */
+static void jrec_dc_answers(struct cxlmi_endpoint *ep, uint64_t serial, int n)
+{
+	uint8_t info[0x54] = { 0 };
+
+	answer_identify(ep, serial, 0x03);
+	answer_memdev_identify(ep, 64, 64, 0);
+	info[0x00] = 1;				/* Number of Hosts */
+	info[0x01] = 1;				/* Number of Supported DC Regions */
+	put16(info + 0x04, 0x07);		/* Free, Contiguous, Prescriptive */
+	put16(info + 0x08, 0x03);		/* Tag-based, Prescriptive */
+	put64(info + 0x0c, 4);			/* Total Dynamic Capacity: 1 GiB */
+	put64(info + 0x14, 1ULL << 28);		/* Region 0: 256 MB blocks */
+	answer(ep, 0x5600, info, sizeof(info));
+	answer_dcd_host_nt(ep, 2, jrec_dc_exts, n);
+	answer_rc(ep, 0x5608, CXLMI_RET_UNSUPPORTED);
+}
+
+static int jrec_dc_start(struct fault_run *r)
+{
+	fmd_discover(r->ctx);
+	cxlmi_mock_clear_responses(r->ep[0]);
+	return fmd_journal_recover(r->ctx);
+}
+
+static bool jrec_dc_setup(struct fault_run *r)
+{
+	struct jrec *p = jrec_new(r);
+	struct cxlmi_endpoint *ep;
+	struct fmd_task *t;
+	struct fmd_ctx *ctx;
+
+	ctx = journal_ctx(p->dir);
+	ep = new_device(ctx);
+	device_id(p->id, sizeof(p->id), p->serial);
+	t = hw_dcd(ctx, ep, p->serial, 0x08) ? r6_lost_add(ctx, ep, p->id) : NULL;
+	if (!t || fmd_journal_open_ops(ctx) != 1) {
+		fmd_ctx_free(ctx);
+		return false;
+	}
+	snprintf(p->tid, sizeof(p->tid), "%s", t->id);
+	fmd_ctx_free(ctx);
+
+	r->ctx = jrec_ctx(p);
+	r->ep[0] = new_device(r->ctx);
+	r->n_ep = 1;
+	jrec_dc_answers(r->ep[0], p->serial, r->variant ? 2 : 1);
+	return true;
+}
+
+/*
+ * The record of an add has its request's body, a string with escapes, and
+ * jansson 2.14 stops the program (an assert in lex_scan_string(), load.c)
+ * when an allocation fails while it reads one: nothing cxl-fmd can do about
+ * its own start then. The journal is opened with jansson's allocations as
+ * they are; the bind's and the LD's flows fail them there, in the same
+ * code. The other kinds of allocation are failed here as well.
+ */
+static void jrec_dc_step(struct fault_run *r)
+{
+	struct jrec *p = r->priv;
+	int kind = atomic_load(&fault.kind);
+	json_malloc_t armed_malloc;
+	json_free_t armed_free;
+
+	json_get_alloc_funcs(&armed_malloc, &armed_free);
+	if (armed_malloc == fault_json_malloc)
+		json_set_alloc_funcs(fault_json_real_malloc, fault_json_real_free);
+	p->open_rc = fmd_journal_open(r->ctx, p->dir);
+	json_set_alloc_funcs(armed_malloc, armed_free);
+	if (!p->open_rc) {
+		p->open_ops = fmd_journal_open_ops(r->ctx);
+		p->rec_rc = jrec_dc_start(r);
+	}
+	p->nomem = jrec_nomem(kind);
+}
+
+/* the add as it is served: its state, and how many extents it says it added */
+static bool jrec_dc_served(struct fault_run *r, const char *state, size_t extents)
+{
+	struct jrec *p = r->priv;
+	json_t *task;
+	int monitor;
+	bool ok;
+
+	task = dc_task_now(r->ctx, p->tid, &monitor);
+	ok = !strcmp(dc_task_state(task), state) &&
+	     json_array_size(dc_task_oem(task, "AcceptedExtents")) == extents;
+	if (!ok)
+		printf("      Task %s: %s, %zu extent(s) (%s)\n", p->tid,
+		       dc_task_state(task),
+		       json_array_size(dc_task_oem(task, "AcceptedExtents")),
+		       dc_task_msg(task));
+	json_decref(task);
+	return ok;
+}
+
+static void jrec_dc_check(struct fault_run *r, const char *what)
+{
+	struct jrec *p = r->priv;
+	struct fmd_component *dev;
+	const char *msg = NULL;
+	struct fmd_task *t;
+	bool ended = false, wrong;
+	json_t *task = NULL;
+	unsigned int sent;
+	int rc;
+
+	if (jrec_started(r, what)) {
+		t = fmd_task_find(r->ctx, p->tid);
+		ended = t && t->state == FMD_TASK_COMPLETED;
+		wrong = t && t->state != FMD_TASK_RUNNING && !(r->variant && ended);
+		CHECK(!wrong, "%s: the task is %d (%s)", what, t ? (int)t->state : -1,
+		      t ? t->message : "");
+		if (wrong)
+			return;
+		CHECK(fmd_journal_open_ops(r->ctx) == (ended ? 0 : 1),
+		      "%s: %d record(s) open, the task %s", what,
+		      fmd_journal_open_ops(r->ctx), !t ? "not made" :
+		      ended ? "Completed" : "not ended");
+		if (ended)
+			CHECK(jrec_dc_served(r, "Completed", 1), "%s: Completed", what);
+		else if (t)
+			CHECK(t->recovered && t->kind == FMD_TASK_DC_ADD &&
+			      fmd_task_cancellable(t) &&
+			      journal_served(r->ctx, p->tid, "Interrupted", true),
+			      "%s: the task made again", what);
+		/*
+		 * Taken up, before any request is: with its device found
+		 * and no task, nothing holds the host and Tag, and the
+		 * same add would be sent a second time
+		 */
+		dev = fmd_topology_find(&r->ctx->topology, p->id);
+		CHECK(ended || t || !dev || !fmd_memdev_dcd(dev), "%s: the add is not "
+		      "taken up, its device found and its record open: nothing "
+		      "holds the host and Tag", what);
+		if (t && !ended) {
+			/* held: the same add again sends no second 5604h */
+			answer_dc_refresh(r->ep[0], 0x08);
+			answer(r->ep[0], 0x5604, (void *)r6_lost, sizeof(r6_lost));
+			answer_dc_refresh(r->ep[0], 0x08);
+			jrec_watch(r->ep[0], 0x5604);
+			rc = fmd_redfish_action_dc_add(r->ctx, p->id, p->id, "0",
+						       r6_tag_add, strlen(r6_tag_add),
+						       &msg, &task);
+			sent = jrec_watched(r->ep[0]);
+			CHECK(!sent, "%s: the add again: %d, 5604h sent %u time(s)",
+			      what, rc, sent);
+			json_decref(task);
+			cxlmi_mock_clear_responses(r->ep[0]);
+			if (sent)
+				return;
+		}
+		t = fmd_task_find(r->ctx, p->tid);
+		if (t && !ended && !r->variant) {
+			/* a read of what the host had before the add ends nothing */
+			answer_dc_refresh(r->ep[0], 0x08);
+			fmd_dcd_retry_stale(r->ctx);
+			CHECK(t->state == FMD_TASK_RUNNING &&
+			      fmd_journal_open_ops(r->ctx) == 1,
+			      "%s: a read with nothing of the add: task %d (%s)", what,
+			      (int)t->state, t->message);
+			cxlmi_mock_clear_responses(r->ep[0]);
+			if (t->state != FMD_TASK_RUNNING)
+				return;
+		}
+	}
+
+	/* the next start, nothing failing */
+	if (!jrec_next_start(r, what, &ended))
+		return;
+	r->ep[0] = new_device(r->ctx);
+	jrec_dc_answers(r->ep[0], p->serial, r->variant ? 2 : 1);
+	rc = jrec_dc_start(r);
+	CHECK(!rc, "%s: the record taken up at the next start: %d", what, rc);
+	t = fmd_task_find(r->ctx, p->tid);
+	if (ended) {
+		CHECK(!t, "%s: ended before, and made again at the next start", what);
+		return;
+	}
+	CHECK(t && t->recovered && t->state == FMD_TASK_RUNNING && t->dc->n_base == 1 &&
+	      fmd_journal_open_ops(r->ctx) == 1 &&
+	      journal_served(r->ctx, p->tid, "Interrupted", true),
+	      "%s: the add at the next start: task %d, baseline of %d", what,
+	      t ? (int)t->state : -1, t ? t->dc->n_base : -1);
+	if (!t)
+		return;
+	answer_dcd_host_nt(r->ep[0], 3, jrec_dc_exts, 2);
+	answer_rc(r->ep[0], 0x5608, CXLMI_RET_UNSUPPORTED);
+	fmd_dcd_retry_stale(r->ctx);
+	CHECK(t->state == FMD_TASK_COMPLETED && !fmd_journal_open_ops(r->ctx) &&
+	      jrec_dc_served(r, "Completed", 1),
+	      "%s: the capacity listed after the next start: task %d (%s)", what,
+	      (int)t->state, t->message);
+}
+
+/*
+ * A Set LD Allocations of LD 0 whose response is lost and cannot be read
+ * back (journal_ld_alloc()); it has no task. At the start the fault is
+ * made in, Get LD Allocations has 5 units for LD 0 where discovery had 4.
+ * Either the record ends, on that read, and LD 0 is served with what it
+ * said; or it is open, and then LD 0, if it was found, is fenced: a chunk
+ * POST on LD 1 sends no Set LD Allocations. A clean start then reads LD 0
+ * and ends the record.
+ */
+static const char jrec_ld_post[] = "{\"MemoryChunkSizeMiB\": 256, \"InterleaveSets\": "
+	"[{\"Memory\": {\"@odata.id\": \"/redfish/v1/Chassis/%s/Memory/%s_ld%d\"}}]}";
+
+static int jrec_ld_start(struct fault_run *r)
+{
+	int rc;
+
+	fmd_discover(r->ctx);
+	cxlmi_mock_clear_responses(r->ep[0]);
+	answer_get_ld(r->ep[0], 0, 5);
+	rc = fmd_journal_recover(r->ctx);
+	cxlmi_mock_clear_responses(r->ep[0]);
+	return rc;
+}
+
+static bool jrec_ld_setup(struct fault_run *r)
+{
+	struct jrec *p = jrec_new(r);
+	char dom[FMD_MAX_ID_LEN + 16];
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+	json_t *resp = NULL;
+	struct fmd_ld *ld0;
+	int rc;
+
+	ctx = journal_ctx(p->dir);
+	ep = new_mld_sized(ctx, p->serial, 2, 0, 4, 10ULL << 30);
+	fmd_discover(ctx);
+	device_id(p->id, sizeof(p->id), p->serial);
+	snprintf(dom, sizeof(dom), "%s_domain0", p->id);
+	snprintf(p->body, sizeof(p->body), jrec_ld_post, p->id, p->id, 0);
+	ld0 = fmd_topology_find_ld(&ctx->topology, p->id, 0);
+	if (!ld0) {
+		fmd_ctx_free(ctx);
+		return false;
+	}
+	answer_get_ld(ep, 0, 4);
+	answer_rc(ep, 0x5402, CXLMI_RET_INTERNAL);
+	answer_rc(ep, 0x5401, CXLMI_RET_INTERNAL);
+	rc = fmd_redfish_post_memory_chunk(ctx, p->id, dom, p->body, strlen(p->body),
+					   &resp);
+	json_decref(resp);
+	rc = rc == -14 && ld0->alloc_unknown && fmd_journal_open_ops(ctx) == 1;
+	fmd_ctx_free(ctx);
+	if (!rc)
+		return false;
+
+	r->ctx = jrec_ctx(p);
+	r->ep[0] = new_mld_sized(r->ctx, p->serial, 2, 0, 4, 10ULL << 30);
+	r->n_ep = 1;
+	return true;
+}
+
+static void jrec_ld_step(struct fault_run *r)
+{
+	struct jrec *p = r->priv;
+	int kind = atomic_load(&fault.kind);
+
+	p->open_rc = fmd_journal_open(r->ctx, p->dir);
+	if (!p->open_rc) {
+		p->open_ops = fmd_journal_open_ops(r->ctx);
+		p->rec_rc = jrec_ld_start(r);
+	}
+	p->nomem = jrec_nomem(kind);
+}
+
+static void jrec_ld_check(struct fault_run *r, const char *what)
+{
+	struct jrec *p = r->priv;
+	char dom[FMD_MAX_ID_LEN + 16];
+	struct fmd_ld *ld0, *ld1;
+	json_t *resp = NULL;
+	bool ended = false;
+	unsigned int sent;
+	int rc;
+
+	snprintf(dom, sizeof(dom), "%s_domain0", p->id);
+	if (jrec_started(r, what)) {
+		ld0 = fmd_topology_find_ld(&r->ctx->topology, p->id, 0);
+		ld1 = fmd_topology_find_ld(&r->ctx->topology, p->id, 1);
+		ended = !fmd_journal_open_ops(r->ctx);
+		if (ended)
+			CHECK(ld0 && !ld0->alloc_unknown && !ld0->journal_id[0] &&
+			      ld0->memory_size == 5ULL << 28,
+			      "%s: the record ended, LD 0 %s, %" PRIu64 " MiB", what,
+			      !ld0 ? "not found" : ld0->alloc_unknown ? "not known" :
+			      "known", ld0 ? ld0->memory_size >> 20 : 0);
+		else
+			CHECK(fmd_journal_open_ops(r->ctx) == 1 &&
+			      (!ld0 || (ld0->alloc_unknown && ld0->journal_id[0])),
+			      "%s: %d record(s) open, LD 0 %s", what,
+			      fmd_journal_open_ops(r->ctx), !ld0 ? "not found" :
+			      ld0->alloc_unknown ? "fenced" : "not fenced");
+		if (!ended && ld1) {
+			/* LD 0 cannot be read: nothing of its device changes */
+			snprintf(p->body, sizeof(p->body), jrec_ld_post, p->id, p->id, 1);
+			answer_rc(r->ep[0], 0x5401, CXLMI_RET_INTERNAL);
+			answer_get_ld(r->ep[0], 1, 4);
+			answer_set_ld(r->ep[0], 1, 5);
+			jrec_watch(r->ep[0], 0x5402);
+			rc = fmd_redfish_post_memory_chunk(r->ctx, p->id, dom, p->body,
+							   strlen(p->body), &resp);
+			sent = jrec_watched(r->ep[0]);
+			CHECK(!sent, "%s: a POST on LD 1 while LD 0 is not read: %d, "
+			      "5402h sent %u time(s)", what, rc, sent);
+			json_decref(resp);
+			cxlmi_mock_clear_responses(r->ep[0]);
+			if (sent)
+				return;
+		}
+	}
+
+	/* the next start, nothing failing */
+	if (!jrec_next_start(r, what, &ended))
+		return;
+	r->ep[0] = new_mld_sized(r->ctx, p->serial, 2, 0, 4, 10ULL << 30);
+	rc = jrec_ld_start(r);
+	CHECK(!rc, "%s: the record taken up at the next start: %d", what, rc);
+	ld0 = fmd_topology_find_ld(&r->ctx->topology, p->id, 0);
+	if (ended) {
+		/* nothing to read again: LD 0 is as discovery has it */
+		CHECK(ld0 && !ld0->alloc_unknown && !ld0->journal_id[0],
+		      "%s: ended before, LD 0 at the next start", what);
+		return;
+	}
+	CHECK(ld0 && !ld0->alloc_unknown && !ld0->journal_id[0] &&
+	      ld0->memory_size == 5ULL << 28 && !fmd_journal_open_ops(r->ctx),
+	      "%s: LD 0 read at the next start: %s, %" PRIu64 " MiB, %d open", what,
+	      !ld0 ? "not found" : ld0->alloc_unknown ? "not known" : "known",
+	      ld0 ? ld0->memory_size >> 20 : 0, fmd_journal_open_ops(r->ctx));
+}
+
+static void test_fault_jrec(void)
+{
+	static const struct fault_flow flows[] = {
+		{
+			.name = "restart, a bind at 01h",
+			.setup = jrec_bind_setup, .step = jrec_bind_step,
+			.check = jrec_bind_check, .done = jrec_done,
+			.serial = 0x70000, .variant = 0,
+			.min_alloc = 100, .min_cmd = 30,
+		}, {
+			.name = "restart, a bind that is bound",
+			.setup = jrec_bind_setup, .step = jrec_bind_step,
+			.check = jrec_bind_check, .done = jrec_done,
+			.serial = 0x71000, .variant = 1,
+			.min_alloc = 100, .min_cmd = 30,
+		}, {
+			.name = "restart, two binds",
+			.setup = jrec_bind_setup, .step = jrec_bind_step,
+			.check = jrec_two_check, .done = jrec_done,
+			.serial = 0x75000, .variant = 2,
+			.min_alloc = 100, .min_cmd = 30,
+		}, {
+			.name = "restart, a DC add not listed",
+			.setup = jrec_dc_setup, .step = jrec_dc_step,
+			.check = jrec_dc_check, .done = jrec_done,
+			.serial = 0x72000, .variant = 0,
+			.min_alloc = 40, .min_cmd = 12,
+		}, {
+			.name = "restart, a DC add listed",
+			.setup = jrec_dc_setup, .step = jrec_dc_step,
+			.check = jrec_dc_check, .done = jrec_done,
+			.serial = 0x73000, .variant = 1,
+			.min_alloc = 40, .min_cmd = 12,
+		}, {
+			.name = "restart, a Set LD Allocations",
+			.setup = jrec_ld_setup, .step = jrec_ld_step,
+			.check = jrec_ld_check, .done = jrec_done,
+			.serial = 0x74000, .variant = 0,
+			.min_alloc = 100, .min_cmd = 24,
+		},
+	};
+	int before = failures;
+
+	fmd_journal_sync = jrec_sync;
+	for (size_t i = 0; i < sizeof(flows) / sizeof(flows[0]); i++)
+		fault_sweep(&flows[i]);
+	fmd_journal_sync = fdatasync;
+	report("a fault in the restart loses no operation of the journal", before);
 }
 #endif
 
@@ -45846,6 +47936,168 @@ static void test_rgt_journal(void)
 	       before);
 }
 
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * The record of a Set DRT (variant 0), a Set RGT (1) or an Assign PID (2)
+ * of the second switch of the line, as test_drt_journal(),
+ * test_rgt_journal() and test_pids_journal() write it, with one allocation
+ * failing. Its lists are what the next start reads the switch against, and
+ * "a list that is short would be read as all of it" (drt_json(),
+ * src/journal.c): so the record is written whole, its operation under way,
+ * or it is not written, nothing is under way, and the caller is told
+ * (-EIO), which sends nothing ("If the record cannot be written and
+ * synced, nothing is sent", docs/Redfish-API.md, "Operations under way
+ * across a restart"). The same record again, nothing failing, is written.
+ * No command is sent in the step: there is none to fail.
+ */
+struct pbrj {
+	char dir[64];
+	char id[FMD_TASK_ID_LEN];
+	struct sim_fabric *sim;
+	struct fmd_switch *s1;
+	int rc;
+};
+
+static const char *const pbrj_kind[3] = { "pbr_drt", "pbr_rgt", "pbr_pids" };
+static const char *const pbrj_scope[3] = {
+	"{\"path\":\"PBR_PORT 5\",\"drt\":0,\"start\":32,\"entries\":[[1,5],[1,4]],"
+	"\"replaced\":[[0,0],[2,9]]}",
+	"{\"path\":\"PBR_PORT 5\",\"rgt\":0,\"start\":2,"
+	"\"entry\":{\"ports\":[5,4,0,0,0,0,0,0],\"highest\":9,\"routing\":0},"
+	"\"replaced\":{\"ports\":[0,0,0,0,0,0,0,0],\"highest\":0,\"routing\":0}}",
+	"{\"path\":\"PBR_PORT 5\",\"operation\":0,"
+	"\"assignments\":[[48,1,0],[49,3,0]]}",
+};
+
+static int pbrj_write(struct fault_run *r)
+{
+	static const struct cxlmi_cmd_fmapi_drt_entry drt[2] = { { 1, 5 }, { 1, 4 } },
+		drt_had[2] = { { 0, 0 }, { 2, 9 } };
+	static const struct cxlmi_cmd_fmapi_rgt_entry rgt = {
+		.egress_port = { 5, 4 }, .highest_entry = 0x09 }, rgt_had = { 0 };
+	static const struct cxlmi_cmd_fmapi_pid_assignment pids[2] = {
+		{ .pid = 0x030, .target_id = 1 },
+		{ .pid = 0x031, .target_id = 3 },
+	};
+	struct pbrj *p = r->priv;
+
+	switch (r->variant) {
+	case 0:
+		return fmd_journal_pbr_drt(r->ctx, p->id, p->s1, 0, 0x020, 2, drt, drt_had);
+	case 1:
+		return fmd_journal_pbr_rgt(r->ctx, p->id, p->s1, 0, 2, &rgt, &rgt_had);
+	default:
+		return fmd_journal_pbr_pids(r->ctx, p->id, p->s1, pids, 2);
+	}
+}
+
+static bool pbrj_setup(struct fault_run *r)
+{
+	struct pbrj *p = __real_calloc(1, sizeof(*p));
+
+	r->priv = p;
+	if (!p)
+		return false;
+	dc_add_tmpdir(p->dir, sizeof(p->dir));
+	r->ctx = pbr_journal_ctx(p->dir);
+	p->sim = sim_line(new_device(r->ctx), 2);
+	sim_own_all(p->sim);
+	fmd_discover(r->ctx);
+	p->s1 = crawl_switch(r->ctx, 1);
+	fmd_op_id(r->ctx, p->id, sizeof(p->id));
+	return p->s1 != NULL;
+}
+
+static void pbrj_step(struct fault_run *r)
+{
+	struct pbrj *p = r->priv;
+
+	p->rc = pbrj_write(r);
+}
+
+/* the record of the operation is the one asked for, and it is under way */
+static bool pbrj_whole(struct fault_run *r)
+{
+	struct pbrj *p = r->priv;
+	json_t *rec = journal_file_op(p->dir, p->id);
+	json_t *want = json_loads(pbrj_scope[r->variant], 0, NULL);
+	const char *kind = json_string_value(json_object_get(rec, "kind"));
+	const char *dev = json_string_value(json_object_get(json_object_get(rec, "dev"),
+							    "id"));
+	bool ok;
+
+	ok = want && kind && !strcmp(kind, pbrj_kind[r->variant]) &&
+	     dev && !strcmp(dev, p->s1->base.id) &&
+	     json_equal(json_object_get(rec, "scope"), want) &&
+	     fmd_journal_open_ops(r->ctx) == 1;
+	json_decref(want);
+	json_decref(rec);
+	return ok;
+}
+
+static void pbrj_check(struct fault_run *r, const char *what)
+{
+	struct pbrj *p = r->priv;
+	json_t *rec = journal_file_op(p->dir, p->id);
+	char *text = rec ? json_dumps(rec, JSON_COMPACT) : NULL;
+	int rc;
+
+	if (p->rc)
+		CHECK(p->rc == -EIO && !rec && !fmd_journal_open_ops(r->ctx),
+		      "%s: the record is refused (%d), %d operation(s) under way, and "
+		      "the file has: %s", what, p->rc, fmd_journal_open_ops(r->ctx),
+		      text ? text : "no record");
+	else
+		CHECK(pbrj_whole(r), "%s: the record is written, %d operation(s) under "
+		      "way, and is not %s: %s", what, fmd_journal_open_ops(r->ctx),
+		      pbrj_scope[r->variant], text ? text : "no record");
+	free(text);
+	json_decref(rec);
+
+	/* nothing failing */
+	rc = pbrj_write(r);
+	CHECK(!rc && pbrj_whole(r), "%s, the record again, nothing failing: %d, %d "
+	      "operation(s) under way", what, rc, fmd_journal_open_ops(r->ctx));
+}
+
+static void pbrj_done(struct fault_run *r)
+{
+	struct pbrj *p = r->priv;
+
+	if (p && p->sim)
+		sim_free(p->sim);
+	if (r->ctx)
+		fmd_ctx_free(r->ctx);
+	if (p && p->dir[0])
+		journal_rmdir(p->dir);
+	free(p);
+}
+
+static void test_fault_pbr_journal(void)
+{
+	static const char *const names[3] = {
+		"the record of a Set DRT", "the record of a Set RGT",
+		"the record of an Assign PID",
+	};
+	int before = failures;
+
+	fmd_journal_sync = dc_add_no_sync;
+	for (int v = 0; v < 3; v++) {
+		const struct fault_flow f = {
+			.name = names[v],
+			.setup = pbrj_setup, .step = pbrj_step,
+			.check = pbrj_check, .done = pbrj_done,
+			.serial = 0x7c000 + 0x1000 * v, .variant = v,
+			.min_alloc = 60,
+		};
+
+		fault_sweep(&f);
+	}
+	fmd_journal_sync = fdatasync;
+	report("a fault leaves a PBR record whole, or not written", before);
+}
+#endif
+
 /*
  * The PID binding an ISL that goes down was on is unbound, under
  * --pbr-manage, once the routes go round it. The fabric of sim_bound(),
@@ -47333,6 +49585,9 @@ static void test_pbr_sim(void)
 	test_rgt_isl_down();
 	test_rgt_fallback();
 	test_rgt_journal();
+#ifdef FMD_HAVE_ALLOC_WRAP
+	test_fault_pbr_journal();
+#endif
 	test_rescan_lost();
 	test_rescan_lost_reask();
 	test_rescan_lost_task();
@@ -49612,7 +51867,10 @@ int main(int argc, char **argv)
 	test_dc_returned_live();
 #ifdef FMD_HAVE_ALLOC_WRAP
 	test_dc_read_again_nomem();
+	test_fault_dcrel();
+	test_fault_dcadd();
 	test_fault_bind();
+	test_fault_jrec();
 #endif
 	test_journal_file();
 	test_journal_fail_closed();

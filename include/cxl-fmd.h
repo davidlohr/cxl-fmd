@@ -3454,15 +3454,19 @@ void fmd_tasks_reconcile(struct fmd_ctx *ctx, struct fmd_switch *sw,
  * Open the journal in @dir, made if it is not there: take its lock (-EBUSY
  * if another cxl-fmd has it), read what it holds, cut a last line a crash
  * left part-written. -EPROTO for a file of another version, or with a
- * line that cannot be read before its last: nothing is started on it.
+ * line that cannot be read before its last, -ENOMEM if a record of it
+ * could not be kept: nothing is started on it, and no record of the file
+ * is lost.
  */
 int fmd_journal_open(struct fmd_ctx *ctx, const char *dir);
 /*
  * After discovery, before any request: make again what the records not
  * ended stand for, end those settled, and write the file again with the
- * rest (fmd_journal_compact()).
+ * rest (fmd_journal_compact()). -ENOMEM if a bind, an unbind or a DC task
+ * could not be made again: what it held is not held, no request is to be
+ * taken, and the file is not written again.
  */
-void fmd_journal_recover(struct fmd_ctx *ctx);
+int fmd_journal_recover(struct fmd_ctx *ctx);
 int fmd_journal_compact(struct fmd_ctx *ctx);
 /* close it, ending nothing: what is under way is so at the next start */
 void fmd_journal_close(struct fmd_ctx *ctx);
