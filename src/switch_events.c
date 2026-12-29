@@ -42,6 +42,8 @@
  * A record that is read is cleared: "event records shall be cleared from the
  * device for the device to recycle those entries for a future event". A
  * switch whose logs are never read fills them and loses what comes after.
+ * But for one that could not be kept, for want of memory: it stays in the
+ * switch with those after it, to be read again (fmd_event_log_drain()).
  */
 
 #include <errno.h>
@@ -121,16 +123,22 @@ static void handle_record(struct fmd_ctx *ctx, struct fmd_switch *sw, int log,
 	fmd_dbg(ctx, "%s: event record of a kind that is not acted on", sw->base.id);
 }
 
-/* each record of a switch's log: kept, and acted on */
-static void switch_record(struct fmd_ctx *ctx, struct fmd_component *comp,
-			  int which, const struct cxlmi_event_record *rec,
-			  void *arg)
+/*
+ * Each record of a switch's log: kept, and acted on. One that could not be
+ * kept is not acted on either: it is left in the switch (-1), and is both
+ * when it is read again.
+ */
+static int switch_record(struct fmd_ctx *ctx, struct fmd_component *comp,
+			 int which, const struct cxlmi_event_record *rec,
+			 void *arg)
 {
 	struct fmd_switch *sw = fmd_to_switch(comp);
 
-	/* whatever it is: it is not in the switch any more */
-	fmd_log_add(comp, which, rec);
+	/* whatever it is: it is not in the switch any more once cleared */
+	if (fmd_log_add(comp, which, rec))
+		return -1;
 	handle_record(ctx, sw, which, (struct cxlmi_event_record *)rec, arg);
+	return 0;
 }
 
 /* Read one log of a switch to its end, clearing what is read */

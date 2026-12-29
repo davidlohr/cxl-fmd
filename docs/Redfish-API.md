@@ -412,6 +412,13 @@ does allow one under each `CXLLogicalDevice`, and this is cxl-fmd's mapping:
     is drained to refresh its hosts' capacity, and whose records are not kept
     (a known gap).
 
+  A record that cxl-fmd has no memory to keep is not one of them: it is not
+  cleared, and neither are the records after it in its log (of the Dynamic
+  Capacity Event Log, none of its page, whose records are acted on all the
+  same, as when their clear fails), so that it is read again when the log
+  next is. Nor does a log service give up a record it keeps for want of
+  memory: the oldest goes only when it holds `MaxNumberOfRecords`.
+
   `LogService.ClearLog` drops cxl-fmd's copies.
 - Only logs that are the FM's are read: a component's own MCTP CCI, and the
   FM-owned LD of an MLD behind a switch port, if its LDs could be read: the
@@ -453,8 +460,11 @@ does allow one under each `CXLLogicalDevice`, and this is cxl-fmd's mapping:
   the device cannot log without overwriting an existing log event"), so
   every record of that page was stored before the overflow, as Comment 1
   asks. It is not always the last record before the overflow: more of those
-  can follow on later pages. An LD of an MLD that did not keep that record
-  has none tagged; its `LogService` still says `Overflow`. The Dynamic
+  can follow on later pages. When cxl-fmd has no memory to keep a record of
+  that page, the overflow is put on the last record of it that was kept: the
+  device does not say Overflow again once that one is cleared. An LD of an
+  MLD that did not keep that record has none tagged; its `LogService` still
+  says `Overflow`. The Dynamic
   Capacity Event Log puts it on the newest record kept of each LD.
   `OverflowErrorCount` is left out when the device gives an Overflow Error
   Count of 0, which "indicates the device does not have a count of errors

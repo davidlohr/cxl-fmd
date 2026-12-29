@@ -156,6 +156,7 @@ failed, then what a retry with nothing failing must come to:
 | `test_fault_dcadd` | the request of an add, and the drain that clears an event record read before it | an add the device was sent is followed, with its record whole in the journal, and one it was not leaves nothing behind |
 | `test_fault_bind` | a bind and an unbind: the request, and what ends the task | no task ends on what was not read, and the Connections served are what the switch last said |
 | `test_fault_jrec` | a restart with an operation under way, or two | each operation is taken up again or the start is refused, with the journal's file as it was; a start that is not refused has no boot id of a run the journal names |
+| `test_fault_events` | a drain of an event log | no record is lost, and no task its answer |
 | `test_fault_pbr_journal` (with `pbr-sim`) | the journal record of a Set DRT, a Set RGT and an Assign PID | the record is written whole, or is not written and the caller is told |
 
 With a linker that has no `--wrap` these tests are left out, with a warning

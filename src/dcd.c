@@ -2617,7 +2617,7 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 	struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
 	uint8_t hosts[FMD_DC_LD_BITMAP_BYTES] = { 0 };	/* bit h: host h */
 	int list[FMD_DC_MAX_HOST_ID + 1], n = 0;
-	bool overflow = false, named = false;
+	bool overflow = false, named = false, nomem = false;
 	uint16_t overflow_count = 0;
 	uint64_t first_ns = 0, last_ns = 0;
 	int rc = 0, err = 0;
@@ -2671,8 +2671,13 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 			int host = fmd_dc_event_host_id(rec);
 
 			clr->handles[i] = rec->handle;
-			/* the record is gone once cleared: kept for Redfish */
-			fmd_dc_record_keep(dev, rec);
+			/*
+			 * The record is gone once cleared: kept for Redfish.
+			 * One that could not be kept is acted on all the
+			 * same, and its page is not cleared (below).
+			 */
+			if (fmd_dc_record_keep(dev, rec))
+				nomem = true;
 			if (memcmp(rec->uuid, dc_event_uuid, sizeof(dc_event_uuid)))
 				continue;
 			if (!fmd_dc_event_is_fm(type))
@@ -2690,6 +2695,22 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 			/* before the clear: the record will not name it again */
 			dc_host_dirty(dev, host);
 			dc_event_counts(dev, host, rec->data);
+		}
+
+		/*
+		 * A page with a record that could not be kept, for want of
+		 * memory, is not cleared: cleared, the record would be
+		 * nowhere. It is as a page whose clear failed: read and
+		 * acted on, and read again by the next drain, which keeps
+		 * what this one could not.
+		 */
+		if (nomem) {
+			fmd_warn(ctx, "%s: a DC event record could not be kept: "
+				 "its page is left in the device", dev->id);
+			dc_uncleared_note(fmd_memdev_dcd(dev), rsp->records,
+					  rsp->record_count, true);
+			err = -ENOMEM;
+			break;
 		}
 
 		clr->event_log = DC_EVENT_LOG;

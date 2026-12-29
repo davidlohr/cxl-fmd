@@ -29204,6 +29204,837 @@ static void test_fault_jrec(void)
 }
 #endif
 
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * Draining event records with one allocation or command failing. Event
+ * records are "read with Get Event Records and then cleared, so what
+ * cxl-fmd keeps is the only copy: each record is kept before it is cleared,
+ * whatever its kind" (docs/Redfish-API.md, "Event logs"), and some are
+ * acted on: an Add Capacity Response is the answer of an add
+ * (docs/DCD-FM-API.md, "Which add a record answers"), a Binding Change the
+ * end of a bind or unbind (src/switch_events.c). So whichever allocation or
+ * command of a drain fails:
+ *
+ *  - a record the device no longer has is one cxl-fmd kept, as a LogEntry;
+ *  - the task the record answers does not end on what the device did not
+ *    say;
+ *  - a tick with nothing failing ends as a drain with nothing failing
+ *    would have: the task ended as the device has it, the record cleared
+ *    from the device, "for the device to recycle those entries for a future
+ *    event" (CXL r4.0 Section 8.2.10.2.2), and kept once, however many
+ *    times it was read.
+ *
+ * The device is a handler here, not a queue of responses: it has its
+ * record until a Clear Event Records (0101h) that names its handle is
+ * answered Success, and returns it to each Get Event Records (0100h) of
+ * its log until then, as a device does; a command that is lost, or
+ * answered Internal Error, changes nothing in it. What it is asked and
+ * does not model it answers Unsupported (an empty queue).
+ */
+#define EVF_HANDLE	0x00a7
+#define EVF_HANDLE2	0x00a8
+#define EVF_LOST	7		/* Overflow Error Count */
+#define EVF_LOST_NS	1000000000ULL	/* both Overflow Event Timestamps */
+
+struct evf_dev {
+	bool is_switch;
+	uint8_t log;			/* the log its record is in */
+	uint8_t rec[0x80];		/* the record (Table 8-221) */
+	bool has_rec;			/* not cleared yet */
+	uint8_t rec2[0x80];		/* one stored after it, of EVF_HANDLE2 */
+	bool has_rec2;
+	bool overflow;			/* the log says Overflow, until a clear */
+	bool read;			/* a 0100h was answered with the record */
+	bool log_fault;			/* the fault was a 0100h or a 0101h */
+	bool act_failed;		/* evf_page_act() could not keep a record */
+	int rc;				/* what fmd_event_log_drain() returned */
+	bool stray;			/* a 0101h named a handle it has not */
+	bool accepted;			/* a DCD: its host has the add's capacity */
+	uint8_t vppb1[3];		/* a switch: vPPB 1 of VCS 2, as it is now */
+	uint16_t bg_opcode, bg_rc;	/* a switch: its last background operation */
+	char id[FMD_MAX_ID_LEN];
+	char tid[FMD_TASK_ID_LEN];	/* the task its record answers */
+	uint8_t out[0x20 + 2 * 0x80];	/* the payload of its reply */
+};
+
+static void evf_dev_cmd(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+			struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	uint16_t opcode = req->command_set << 8 | req->command;
+	const uint8_t *in = req->payload;
+	struct evf_dev *d = priv;
+	uint8_t *out = d->out;
+	size_t len = 0;
+
+	/* the one that fails never reached the device, or was not carried out */
+	fault_cmd(ep, req, rsp, NULL);
+	if (rsp->action != CXLMI_MOCK_PASS && !req->ti)
+		d->log_fault |= opcode == 0x0100 || opcode == 0x0101;
+	if (rsp->action != CXLMI_MOCK_PASS || req->ti)
+		return;
+
+	memset(out, 0, sizeof(d->out));
+	rsp->rc = CXLMI_RET_SUCCESS;
+	switch (opcode) {
+	case 0x0100:		/* Get Event Records, Table 8-232 */
+		len = 0x20;
+		if (req->payload_size < 1 || in[0] != d->log)
+			break;
+		if (d->overflow) {
+			out[0x00] = 0x01;		/* Flags: Overflow */
+			put16(out + 0x02, EVF_LOST);	/* Overflow Error Count */
+			put64(out + 0x04, EVF_LOST_NS);	/* First Overflow Event Timestamp */
+			put64(out + 0x0c, EVF_LOST_NS);	/* Last Overflow Event Timestamp */
+		}
+		if (d->has_rec) {
+			memcpy(out + len, d->rec, sizeof(d->rec));
+			len += sizeof(d->rec);
+			d->read = true;
+		}
+		if (d->has_rec2) {
+			memcpy(out + len, d->rec2, sizeof(d->rec2));
+			len += sizeof(d->rec2);
+		}
+		put16(out + 0x14, (len - 0x20) / 0x80);	/* Event Record Count */
+		break;
+	case 0x0101: {		/* Clear Event Records, Table 8-233 */
+		bool first = false, second = false;
+
+		if (req->payload_size < 6)
+			return;
+		for (int i = 0; i < in[2] && 8 + 2 * (size_t)i <= req->payload_size; i++) {
+			uint16_t handle = in[6 + 2 * i] | in[7 + 2 * i] << 8;
+
+			if (d->has_rec && in[0] == d->log && handle == EVF_HANDLE)
+				first = true;
+			else if (d->has_rec2 && in[0] == d->log && handle == EVF_HANDLE2)
+				second = true;
+			else
+				d->stray = true;
+		}
+		/*
+		 * "If the device detects an older event record that will not
+		 * be cleared when Clear Event Records is executed, the device
+		 * shall return the Invalid Handle return code and shall not
+		 * clear any of the specified event records" (Section
+		 * 8.2.10.2.3)
+		 */
+		if (second && d->has_rec && !first)
+			d->stray = true;
+		if (d->stray) {
+			rsp->rc = CXLMI_RET_HANDLE;
+			break;
+		}
+		d->has_rec &= !first;
+		d->has_rec2 &= !second;
+		/*
+		 * Overflow "shall remain set until the host has consumed one
+		 * or more events and returned the event handles to the
+		 * device" (Table 8-232)
+		 */
+		if (first || second)
+			d->overflow = false;
+		break;
+	}
+	case 0x0002:		/* Background Operation Status, Table 8-217 */
+		if (!d->is_switch)
+			return;
+		out[0] = 100 << 1;			/* complete */
+		put16(out + 2, d->bg_opcode);
+		put16(out + 4, d->bg_rc);
+		len = 8;
+		break;
+	case 0x5200:		/* Get Virtual CXL Switch Info, as answer_vcs() */
+		if (!d->is_switch || req->payload_size < 4 || in[2] != 1 ||
+		    (in[3] != 0 && in[3] != 2))
+			return;
+		out[0] = 1;				/* Number of VCSs */
+		out[4] = in[3];				/* Virtual CXL Switch ID */
+		out[5] = 0x01;				/* VCS State: enabled */
+		out[6] = in[3] ? 1 : 0;			/* USP ID */
+		out[7] = 3;				/* Number of vPPBs */
+		out[8] = 0x02;				/* vPPB 0: the USP */
+		out[9] = out[6];
+		out[10] = 0xff;
+		memcpy(out + 12, in[3] ? d->vppb1 : port2, 3);
+		memcpy(out + 16, unbound, 3);
+		len = 4 + 4 + 3 * 4;
+		break;
+	case 0x5601:		/* as answer_dc_refresh(ep, 08h) */
+		if (d->is_switch)
+			return;
+		out[0x02] = 1;				/* Number of Available Regions */
+		out[0x03] = 1;				/* Number of Regions Returned */
+		put64(out + 0x04, 1ULL << 30);		/* Region Base */
+		put64(out + 0x0c, 4);			/* Region Decode Length */
+		put64(out + 0x14, 1ULL << 30);		/* Region Length */
+		put64(out + 0x1c, 1ULL << 28);		/* Region Block Size */
+		out[0x24] = 0x08;			/* Attributes1: Sharable */
+		put16(out + 0x2c, 64);			/* Number of Extents Supported */
+		put16(out + 0x30, d->accepted ? 62 : 63);
+		put16(out + 0x34, 16);			/* Number of Tags Supported */
+		put16(out + 0x38, d->accepted ? 14 : 15);
+		len = 0x04 + 0x28 + 0x10;
+		break;
+	case 0x5603:		/* Get DC Region Extent Lists, Table 7-71 */
+		if (d->is_switch)
+			return;
+		out[0x08] = d->accepted ? 2 : 1;	/* Returned Extent Count */
+		out[0x0c] = out[0x08];			/* Total Extent Count */
+		put64(out + 0x10, 9);			/* Extent List Generation Number */
+		put64(out + 0x18, 1ULL << 30);		/* the one it had: Starting DPA */
+		put64(out + 0x20, 1ULL << 28);		/* Length */
+		memcpy(out + 0x28, dc_tag, 16);		/* Tag */
+		len = 0x18 + 0x28;
+		if (d->accepted) {
+			/* the add's: what its record has at 38h */
+			memcpy(out + len, d->rec + 0x38, 0x20);
+			len += 0x28;
+		}
+		break;
+	default:
+		return;
+	}
+	rsp->action = CXLMI_MOCK_REPLY;
+	rsp->payload = len ? out : NULL;
+	rsp->payload_size = len;
+}
+
+/* how many records of @handle in log @which @comp keeps */
+static int evf_kept(struct fmd_component *comp, int which, uint16_t handle)
+{
+	struct fmd_log *log = comp ? comp->log : NULL;
+	int n = 0;
+
+	for (int i = 0; log && i < log->count; i++) {
+		struct fmd_log_entry *e = &log->entries[(log->first + i) % log->allocated];
+
+		n += e->log == which && e->record.handle == handle;
+	}
+	return n;
+}
+
+/* how many LogEntry resources the collection @entries has; frees it */
+static int evf_served(json_t *entries)
+{
+	int n = entries ? (int)json_array_size(json_object_get(entries, "Members")) : -1;
+
+	json_decref(entries);
+	return n;
+}
+
+static void evf_done(struct fault_run *r)
+{
+	if (r->ep[0])
+		cxlmi_mock_set_handler(r->ep[0], NULL, NULL);
+	if (r->ctx)
+		fmd_ctx_free(r->ctx);
+	free(r->priv);
+}
+
+/*
+ * (1) The Dynamic Capacity Event Log of hw_dcd(.., 08h), whose 5608h is
+ * Unsupported, with an add of 256 MiB of Tag bb followed and one Add
+ * Capacity Response of that host and Tag in the log: of no Length, the
+ * host accepted none and nothing else will ever say so (the add ends
+ * Exception, docs/DCD-FM-API.md, the table of "Task states"); or (variant
+ * bit 0) of the 256 MiB, which the host's 5603h then lists (Completed). A
+ * tick is fmd_dcd_poll_events() and fmd_dcd_retry_stale(), as the event
+ * thread has it (poll_dc_events_if_due()): a host whose read failed after
+ * its record was cleared is read by the second ("Discovery and refresh",
+ * step 5).
+ */
+static bool evf_dc_setup(struct fault_run *r)
+{
+	struct evf_dev *d = calloc(1, sizeof(*d));
+	struct fmd_component *dev;
+	struct fmd_task *t;
+
+	r->priv = d;
+	if (!d)
+		return false;
+	r->ctx = new_ctx();
+	r->ep[0] = new_device(r->ctx);	/* n_ep 0: evf_dev_cmd() makes the faults */
+	device_id(d->id, sizeof(d->id), r->serial);
+	dev = hw_dcd(r->ctx, r->ep[0], r->serial, 0x08);
+	t = dev ? dc_rec_add(r->ctx, r->ep[0], d->id, r6_tag_add) : NULL;
+	if (!t)
+		return false;
+	snprintf(d->tid, sizeof(d->tid), "%s", t->id);
+	cxlmi_mock_clear_responses(r->ep[0]);
+
+	d->log = FMD_LOG_DYNAMIC_CAPACITY;
+	put_dc_record(d->rec, EVF_HANDLE, 0x04, 0, 0, 0, 0);
+	memcpy(d->rec + 0x48, r6_tag_bb, 16);			/* the extent's Tag */
+	if (r->variant & 1) {
+		put64(d->rec + 0x38, (1ULL << 30) + (1ULL << 28));	/* Starting DPA */
+		put64(d->rec + 0x40, 1ULL << 28);			/* Length */
+		d->accepted = true;
+	}
+	d->has_rec = true;
+	cxlmi_mock_set_handler(r->ep[0], evf_dev_cmd, d);
+	return true;
+}
+
+static void evf_dc_step(struct fault_run *r)
+{
+	fmd_dcd_poll_events(r->ctx);
+}
+
+static void evf_dc_check(struct fault_run *r, const char *what)
+{
+	struct evf_dev *d = r->priv;
+	bool cap = r->variant & 1;
+	const char *want = cap ? "Completed" : "Exception";
+	const char *wrong = cap ? "Exception" : "Completed";
+	struct fmd_component *dev = fmd_topology_find(&r->ctx->topology, d->id);
+	struct fmd_dcd_info *dcd = dev ? fmd_memdev_dcd(dev) : NULL;
+	int monitor, kept, served;
+	json_t *task;
+
+	CHECK(dcd, "%s: the DCD is gone", what);
+	if (!dcd)
+		return;
+
+	/* the drain that had the fault */
+	task = dc_task_now(r->ctx, d->tid, &monitor);
+	kept = evf_kept(dev, FMD_LOG_DYNAMIC_CAPACITY, EVF_HANDLE);
+	CHECK(strcmp(dc_task_state(task), wrong),
+	      "%s: the add is %s, and its host %s (%s)", what, dc_task_state(task),
+	      cap ? "accepted it" : "accepted none of it", dc_task_msg(task));
+	CHECK(d->has_rec || kept == 1,
+	      "%s: the record was cleared from the device and %d kept", what, kept);
+	CHECK(kept <= 1 && !d->stray, "%s: %d kept of one record%s", what, kept,
+	      d->stray ? ", and a handle cleared that the device has not" : "");
+	/*
+	 * A record read and left in the device, its clear failed or, kept by
+	 * nothing, not tried, is read again: an add sent before it is must
+	 * not take it as its answer, "its handle is kept with the add, and
+	 * the record, read again, is passed over" (docs/DCD-FM-API.md, "Which
+	 * add a record answers"). The handle the add would keep is the
+	 * device's (fmd_dc_task_prepare()).
+	 */
+	CHECK((dcd->n_dc_uncleared == 1 && dcd->dc_uncleared[0] == EVF_HANDLE) ==
+	      (d->read && d->has_rec),
+	      "%s: the record was %s and is %s, and %d handle(s) are kept as read and "
+	      "not cleared", what, d->read ? "read" : "not read",
+	      d->has_rec ? "still in the device" : "cleared", dcd->n_dc_uncleared);
+	json_decref(task);
+
+	/* a tick with nothing failing: as if nothing had */
+	fmd_dcd_poll_events(r->ctx);
+	fmd_dcd_retry_stale(r->ctx);
+	task = dc_task_now(r->ctx, d->tid, &monitor);
+	kept = evf_kept(dev, FMD_LOG_DYNAMIC_CAPACITY, EVF_HANDLE);
+	served = evf_served(fmd_redfish_ld_log(r->ctx, d->id, d->id, "0", "entries", 0));
+	CHECK(!strcmp(dc_task_state(task), want) &&
+	      (!cap || json_array_size(dc_task_oem(task, "AcceptedExtents")) == 1),
+	      "%s, the tick after: the add is %s with %zu extent(s), and its host %s (%s)",
+	      what, dc_task_state(task),
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")),
+	      cap ? "accepted it" : "accepted none of it", dc_task_msg(task));
+	CHECK(!d->has_rec && !d->stray,
+	      "%s, the tick after: the record is %s", what,
+	      d->has_rec ? "still in the device" : "cleared, with a handle the "
+	      "device has not");
+	CHECK(kept == 1 && served == 1,
+	      "%s, the tick after: %d kept of one record, %d LogEntry served", what,
+	      kept, served);
+	CHECK(!dcd->n_dc_uncleared,
+	      "%s, the tick after: %d handle(s) are kept as read and not cleared", what,
+	      dcd->n_dc_uncleared);
+	json_decref(task);
+}
+
+/*
+ * (2) The logs of the switch of new_switch(), with a bind or unbind of
+ * LD 1 of port 5 at vPPB 1 of VCS 2 running in the background and its
+ * Binding Change (Table 7-80) in a log: variant 0 a bind that succeeded
+ * (Informational, the vPPB bound), 1 an unbind that failed (Warning, the
+ * vPPB still bound, Background Operation Status with Invalid Input), 2 an
+ * unbind that succeeded (Informational, the vPPB unbound); 3 as 0, the
+ * switch's log with EVF_EARLIER records kept of earlier drains, which the
+ * switch has no more and which are not the oldest of a full log
+ * (MaxNumberOfRecords is 256, docs/Redfish-API.md): they stay. A tick is
+ * fmd_switch_events_poll() and fmd_tasks_poll(), as the event loop has it:
+ * a task whose record was read and whose vPPB could not be then is ended
+ * by Background Operation Status, which the second asks for.
+ *
+ * The Connection's Oem.Cxl.Origin is not looked at: the mark it is from is
+ * "Advisory only" (struct fmd_binding_mark).
+ */
+#define EVF_EARLIER	16
+
+static const uint8_t evf_ld1[3] = { 0x03, 5, 1 };
+
+/* how many of the EVF_EARLIER records @comp still keeps */
+static int evf_earlier(struct fmd_component *comp)
+{
+	int n = 0;
+
+	for (int i = 0; i < EVF_EARLIER; i++)
+		n += evf_kept(comp, 0, 0x100 + i) == 1;
+	return n;
+}
+
+static bool evf_sw_setup(struct fault_run *r)
+{
+	bool unbind = r->variant == 1 || r->variant == 2, failed = r->variant == 1;
+	const uint8_t *was = unbind ? evf_ld1 : unbound;
+	struct evf_dev *d = calloc(1, sizeof(*d));
+	struct cxlmi_endpoint *ep;
+	struct fmd_bind_key key;
+	struct fmd_switch *sw;
+	struct fmd_task *task;
+	int rc;
+
+	r->priv = d;
+	if (!d)
+		return false;
+	r->ctx = new_ctx();
+	ep = r->ep[0] = new_device(r->ctx);	/* n_ep 0, as evf_dc_setup() */
+	answer_identify(ep, r->serial, 0x00);
+	answer_switch_ports(ep, 6, 0x00, 0x00);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, was, unbound);
+	fmd_discover(r->ctx);
+	device_id(d->id, sizeof(d->id), r->serial);
+	sw = fmd_topology_find_switch(&r->ctx->topology, d->id);
+	if (!sw)
+		return false;
+
+	/* the VCSs are read first, as a POST does, and the command started */
+	key = bind_key(d->id, 2, 1, 5, 1);
+	cxlmi_mock_clear_responses(ep);
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, was, unbound);
+	fmd_vcs_refresh(r->ctx, sw);
+	task = fmd_task_alloc(r->ctx, unbind ? FMD_TASK_UNBIND : FMD_TASK_BIND, sw, &key);
+	if (!task)
+		return false;
+	answer_vcs(ep, 0, 0, port2, unbound);
+	answer_vcs(ep, 2, 1, was, unbound);
+	answer_rc(ep, unbind ? 0x5202 : 0x5201, CXLMI_RET_BACKGROUND);
+	rc = unbind ? fmd_vppb_unbind(r->ctx, sw, 2, 1, 5, 1, FMD_UNBIND_MANAGED_HOT_REMOVE) :
+		      fmd_vppb_bind(r->ctx, sw, 2, 1, 5, 1);
+	if (rc != FMD_OP_STARTED) {
+		fmd_task_discard(task);
+		return false;
+	}
+	task = fmd_task_activate(r->ctx, task, FMD_UNBIND_MANAGED_HOT_REMOVE);
+	if (!task)
+		return false;
+	snprintf(d->tid, sizeof(d->tid), "%s", task->id);
+	cxlmi_mock_clear_responses(ep);
+
+	/* what the switch has now: the operation over, and its record */
+	d->is_switch = true;
+	d->log = failed ? 1 : 0;
+	memcpy(d->vppb1, r->variant == 2 ? unbound : evf_ld1, 3);
+	d->bg_opcode = unbind ? 0x5202 : 0x5201;
+	d->bg_rc = failed ? CXLMI_RET_INPUT : CXLMI_RET_SUCCESS;
+	memcpy(d->rec, virtual_switch_event, 16);	/* Event Record Identifier */
+	d->rec[0x10] = 0x80;				/* Event Record Length */
+	put16(d->rec + 0x14, EVF_HANDLE);		/* Event Record Handle */
+	d->rec[0x30] = 2;				/* VCS ID */
+	d->rec[0x31] = 1;				/* vPPB ID */
+	d->rec[0x32] = 0x00;				/* Event Type: Binding Change */
+	memcpy(d->rec + 0x33, d->vppb1, 3);		/* the binding it has now */
+	d->has_rec = true;
+	for (int i = 0; r->variant == 3 && i < EVF_EARLIER; i++) {
+		struct cxlmi_event_record rec = { .handle = 0x100 + i };
+
+		/* Physical Switch Event Records of port 4, read and cleared before */
+		memcpy(rec.uuid, physical_switch_event, sizeof(rec.uuid));
+		rec.data[0] = 4;
+		if (fmd_log_add(&sw->base, 0, &rec))
+			return false;
+	}
+	cxlmi_mock_set_handler(ep, evf_dev_cmd, d);
+	return true;
+}
+
+static void evf_sw_step(struct fault_run *r)
+{
+	fmd_switch_events_poll(r->ctx);
+}
+
+static void evf_sw_check(struct fault_run *r, const char *what)
+{
+	struct evf_dev *d = r->priv;
+	bool failed = r->variant == 1;
+	enum fmd_task_state want = failed ? FMD_TASK_EXCEPTION : FMD_TASK_COMPLETED;
+	enum fmd_task_state wrong = failed ? FMD_TASK_COMPLETED : FMD_TASK_EXCEPTION;
+	struct fmd_switch *sw = fmd_topology_find_switch(&r->ctx->topology, d->id);
+	struct fmd_task *task = fmd_task_find(r->ctx, d->tid);
+	struct fmd_bind_key key = bind_key(d->id, 2, 1, 5, 1);
+	int earlier = r->variant == 3 ? EVF_EARLIER : 0;
+	char cid[FMD_CONN_ID_LEN];
+	int kept, served;
+
+	CHECK(sw && task, "%s: the switch or its task is gone", what);
+	if (!sw || !task)
+		return;
+	fmd_conn_id_format(&key, cid, sizeof(cid));
+
+	/* the drain that had the fault */
+	kept = evf_kept(&sw->base, d->log, EVF_HANDLE);
+	CHECK(task->state != wrong, "%s: the task is %s, and the switch %s (%s)", what,
+	      failed ? "Completed" : "Exception",
+	      failed ? "logged it as failed" : "did it", task->message);
+	CHECK(d->has_rec || kept == 1,
+	      "%s: the record was cleared from the switch and %d kept", what, kept);
+	CHECK(kept <= 1 && !d->stray, "%s: %d kept of one record%s", what, kept,
+	      d->stray ? ", and a handle cleared that the switch has not" : "");
+	CHECK(!earlier || evf_earlier(&sw->base) == earlier,
+	      "%s: %d of the %d records of earlier drains are kept", what,
+	      evf_earlier(&sw->base), earlier);
+
+	/* a tick with nothing failing: as if nothing had */
+	fmd_switch_events_poll(r->ctx);
+	fmd_tasks_poll(r->ctx);
+	sw = fmd_topology_find_switch(&r->ctx->topology, d->id);
+	task = fmd_task_find(r->ctx, d->tid);
+	CHECK(sw && task, "%s, the tick after: the switch or its task is gone", what);
+	if (!sw || !task)
+		return;
+	kept = evf_kept(&sw->base, d->log, EVF_HANDLE);
+	served = evf_served(fmd_redfish_switch_log(r->ctx, d->id, "EventLog", "entries", 0));
+	CHECK(task->state == want, "%s, the tick after: task state %d, and the switch "
+	      "%s (%s)", what, (int)task->state,
+	      failed ? "logged it as failed" : "did it", task->message);
+	CHECK(!ops_count(r->ctx) &&
+	      (r->variant == 2 ? conn_state(r->ctx, cid) < 0 :
+	       conn_state(r->ctx, cid) >= 0 && conn_state(r->ctx, cid) != FMD_CONN_STARTING &&
+	       conn_state(r->ctx, cid) != FMD_CONN_UPDATING),
+	      "%s, the tick after: Connection state %d, %d ops", what,
+	      conn_state(r->ctx, cid), ops_count(r->ctx));
+	CHECK(!d->has_rec && !d->stray,
+	      "%s, the tick after: the record is %s", what,
+	      d->has_rec ? "still in the switch" : "cleared, with a handle the "
+	      "switch has not");
+	CHECK(kept == 1 && served == 1 + earlier,
+	      "%s, the tick after: %d kept of one record, %d LogEntry served of %d",
+	      what, kept, served, 1 + earlier);
+}
+
+/*
+ * (3) The four logs of an SLD on an endpoint of its own, with a General
+ * Media Event Record in its Warning Event Log: no task, and the LogEntry of
+ * LD 0's DeviceLog is all that is left of the record once it is cleared. A
+ * tick is fmd_switch_events_poll(), which reads the devices' logs too.
+ */
+static bool evf_sld_setup(struct fault_run *r)
+{
+	struct evf_dev *d = calloc(1, sizeof(*d));
+
+	r->priv = d;
+	if (!d)
+		return false;
+	r->ctx = new_ctx();
+	r->ep[0] = new_device(r->ctx);	/* n_ep 0, as evf_dc_setup() */
+	answer_identify(r->ep[0], r->serial, 0x03);
+	answer_memdev_identify(r->ep[0], 64, 64, 0);
+	fmd_discover(r->ctx);
+	device_id(d->id, sizeof(d->id), r->serial);
+	if (!fmd_topology_find_sld(&r->ctx->topology, d->id))
+		return false;
+	cxlmi_mock_clear_responses(r->ep[0]);
+
+	d->log = 1;
+	memcpy(d->rec, general_media_event, 16);	/* Event Record Identifier */
+	d->rec[0x10] = 0x80;				/* Event Record Length */
+	put16(d->rec + 0x14, EVF_HANDLE);		/* Event Record Handle */
+	d->has_rec = true;
+	cxlmi_mock_set_handler(r->ep[0], evf_dev_cmd, d);
+	return true;
+}
+
+static void evf_sld_check(struct fault_run *r, const char *what)
+{
+	struct evf_dev *d = r->priv;
+	struct fmd_component *dev = fmd_topology_find(&r->ctx->topology, d->id);
+	int kept = evf_kept(dev, d->log, EVF_HANDLE), served;
+
+	/* the drain that had the fault */
+	CHECK(d->has_rec || kept == 1,
+	      "%s: the record was cleared from the device and %d kept", what, kept);
+	CHECK(kept <= 1 && !d->stray, "%s: %d kept of one record%s", what, kept,
+	      d->stray ? ", and a handle cleared that the device has not" : "");
+
+	/* a tick with nothing failing: as if nothing had */
+	fmd_switch_events_poll(r->ctx);
+	dev = fmd_topology_find(&r->ctx->topology, d->id);
+	kept = evf_kept(dev, d->log, EVF_HANDLE);
+	served = evf_served(fmd_redfish_ld_log(r->ctx, d->id, d->id, "0", "entries", 0));
+	CHECK(!d->has_rec && !d->stray,
+	      "%s, the tick after: the record is %s", what,
+	      d->has_rec ? "still in the device" : "cleared, with a handle the "
+	      "device has not");
+	CHECK(kept == 1 && served == 1,
+	      "%s, the tick after: %d kept of one record, %d LogEntry served", what,
+	      kept, served);
+}
+
+/*
+ * (4) A Warning Event Log with a page of two records, the second stored
+ * after the first, on a device with no memory for both: "A record that
+ * cxl-fmd has no memory to keep is not one of them: it is not cleared, and
+ * neither are the records after it in its log" (docs/Redfish-API.md, "Event
+ * logs"); the one before it, kept, is cleared, alone.
+ *
+ * Variants 0 and 1 are the SLD of (3), whose log says Overflow, with
+ * EVF_EARLIER - 1 records kept of earlier drains: its log service has room
+ * for one record more, and keeping the second is what allocates. "Overflow
+ * information is captured in properties of the `LogEntry` prior to the
+ * overflow condition" (docs/Redfish-API.md, Comment 1), and the device says
+ * Overflow only "until the host has consumed one or more events and
+ * returned the event handles to the device" (Table 8-232): a drain that
+ * returns the first record's handle alone has the LogEntry of a record it
+ * kept carry the overflow, as nothing says it again. A tick of variant 0 is
+ * fmd_switch_events_poll(); of variant 1 the drain itself, with a callback
+ * that keeps as device_record_count() does: what it returns is looked at.
+ *
+ * Variant 2 is an MLD of two LDs on an endpoint of its own: the first
+ * record has the LD-ID Valid Flag and is LD 0's, the second has not and is
+ * "in the DeviceLog of ... every LD of it for a record about the whole
+ * device" (src/event_log.c); LD 1 has no log yet, so keeping the second
+ * there allocates after LD 0 kept it. "the LDs that did keep it keep it
+ * once, when it is read again" (fmd_device_record_keep()).
+ */
+static int evf_page_cut;	/* cases that cleared the first record alone */
+
+static bool evf_page_setup(struct fault_run *r)
+{
+	struct evf_dev *d = calloc(1, sizeof(*d));
+	struct fmd_component *dev;
+	bool mld = r->variant == 2;
+
+	r->priv = d;
+	if (!d)
+		return false;
+	r->ctx = new_ctx();
+	if (mld) {
+		r->ep[0] = new_mld(r->ctx, r->serial, 2, 0, 4);
+	} else {
+		r->ep[0] = new_device(r->ctx);	/* n_ep 0, as evf_dc_setup() */
+		answer_identify(r->ep[0], r->serial, 0x03);
+		answer_memdev_identify(r->ep[0], 64, 64, 0);
+	}
+	fmd_discover(r->ctx);
+	device_id(d->id, sizeof(d->id), r->serial);
+	dev = fmd_topology_find(&r->ctx->topology, d->id);
+	if (!dev || (mld ? !fmd_topology_find_ld(&r->ctx->topology, d->id, 1) :
+			   !fmd_topology_find_sld(&r->ctx->topology, d->id)))
+		return false;
+	cxlmi_mock_clear_responses(r->ep[0]);
+
+	d->log = 1;
+	memcpy(d->rec, general_media_event, 16);	/* Event Record Identifier */
+	d->rec[0x10] = 0x80;				/* Event Record Length */
+	d->rec[0x11] = mld ? 0x80 : 0x00;		/* LD-ID Valid Flag; LD-ID 0 */
+	put16(d->rec + 0x14, EVF_HANDLE);		/* Event Record Handle */
+	memcpy(d->rec2, general_media_event, 16);
+	d->rec2[0x10] = 0x80;
+	put16(d->rec2 + 0x14, EVF_HANDLE2);
+	d->has_rec = d->has_rec2 = true;
+	d->overflow = !mld;
+	for (int i = 0; !mld && i < EVF_EARLIER - 1; i++) {
+		struct cxlmi_event_record rec = { .handle = 0x100 + i };
+
+		memcpy(rec.uuid, general_media_event, sizeof(rec.uuid));
+		if (fmd_log_add(dev, 0, &rec))
+			return false;
+	}
+	cxlmi_mock_set_handler(r->ep[0], evf_dev_cmd, d);
+	return true;
+}
+
+static int evf_page_act(struct fmd_ctx *ctx, struct fmd_component *comp, int which,
+			const struct cxlmi_event_record *rec, void *arg)
+{
+	struct evf_dev *d = arg;
+	int rc = fmd_device_record_keep(ctx, comp, which, rec);
+
+	d->act_failed |= rc < 0;
+	return rc;
+}
+
+static void evf_page_step(struct fault_run *r)
+{
+	struct evf_dev *d = r->priv;
+	struct fmd_overflow o;
+
+	if (r->variant == 1)
+		d->rc = fmd_event_log_drain(r->ctx, fmd_topology_find(&r->ctx->topology, d->id),
+					    CXLMI_NO_TUNNEL, d->log, evf_page_act, d, &o);
+	else
+		fmd_switch_events_poll(r->ctx);
+}
+
+/*
+ * How many of the components record @second ? EVF_HANDLE2 : EVF_HANDLE is
+ * to be kept in keep it, of *@of; -1 if one keeps it more than once
+ */
+static int evf_page_kept(struct fault_run *r, bool second, int *of)
+{
+	struct evf_dev *d = r->priv;
+	struct fmd_component *c[2] = { fmd_topology_find(&r->ctx->topology, d->id) };
+	int n = 0;
+
+	*of = 1;
+	if (r->variant == 2) {
+		struct fmd_ld *ld0 = fmd_topology_find_ld(&r->ctx->topology, d->id, 0);
+		struct fmd_ld *ld1 = fmd_topology_find_ld(&r->ctx->topology, d->id, 1);
+
+		c[0] = ld0 ? &ld0->base : NULL;
+		c[1] = ld1 ? &ld1->base : NULL;
+		*of = second ? 2 : 1;
+	}
+	for (int i = 0; i < *of; i++) {
+		int kept = evf_kept(c[i], d->log, second ? EVF_HANDLE2 : EVF_HANDLE);
+
+		if (kept > 1)
+			return -1;
+		n += kept;
+	}
+	return n;
+}
+
+static void evf_page_check(struct fault_run *r, const char *what)
+{
+	struct evf_dev *d = r->priv;
+	bool mld = r->variant == 2;
+	int kept, of, served[2];
+
+	/* the drain that had the fault */
+	for (int i = 0; i < 2; i++) {
+		bool has = i ? d->has_rec2 : d->has_rec;
+
+		kept = evf_page_kept(r, i, &of);
+		CHECK(has || kept == of,
+		      "%s: record %d was cleared from the device and %d kept of %d", what,
+		      i, kept, of);
+		CHECK(kept >= 0 && !d->stray, "%s: record %d is kept %s%s", what, i,
+		      kept < 0 ? "twice" : "once at most",
+		      d->stray ? ", and a handle cleared that the device has not, or "
+		      "not its oldest" : "");
+		/*
+		 * "Event records shall be cleared from the device for the
+		 * device to recycle those entries for a future event" (CXL
+		 * r4.0 Section 8.2.10.2.2): the record before one that could
+		 * not be kept too
+		 */
+		CHECK(d->log_fault || !has || kept != of,
+		      "%s: record %d is kept and was not cleared, with no command of "
+		      "its log failing", what, i);
+	}
+	if (!d->log_fault && !d->has_rec && d->has_rec2)
+		evf_page_cut++;
+	/* what fmd_event_log_drain() says it returns: "what @act returned" */
+	CHECK(r->variant != 1 || !d->act_failed || d->rc < 0,
+	      "%s: a record could not be kept and the drain returned %d", what, d->rc);
+
+	/* a tick with nothing failing: as if nothing had */
+	fmd_switch_events_poll(r->ctx);
+	CHECK(!d->has_rec && !d->has_rec2 && !d->stray,
+	      "%s, the tick after: %s", what,
+	      d->stray ? "a handle cleared that the device has not, or not its oldest" :
+	      "a record is still in the device");
+	for (int i = 0; i < 2; i++) {
+		kept = evf_page_kept(r, i, &of);
+		CHECK(kept == of, "%s, the tick after: record %d is kept %d times of %d",
+		      what, i, kept, of);
+	}
+	served[0] = evf_served(fmd_redfish_ld_log(r->ctx, d->id, d->id, "0", "entries", 0));
+	served[1] = mld ? evf_served(fmd_redfish_ld_log(r->ctx, d->id, d->id, "1",
+							"entries", 0)) : 1;
+	CHECK(served[0] == (mld ? 2 : 2 + EVF_EARLIER - 1) && served[1] == 1,
+	      "%s, the tick after: %d LogEntry served of LD 0 and %d of LD 1", what,
+	      served[0], mld ? served[1] : 0);
+
+	/* the overflow is on one record of the page that said it, whichever was kept */
+	if (r->variant == 0) {
+		struct fmd_component *dev = fmd_topology_find(&r->ctx->topology, d->id);
+		struct fmd_log_entry *a = dev ? log_handle(dev, EVF_HANDLE) : NULL;
+		struct fmd_log_entry *b = dev ? log_handle(dev, EVF_HANDLE2) : NULL;
+		struct fmd_log_entry *e = a && a->overflow ? a : b;
+		json_t *entry = e ? fmd_redfish_ld_log(r->ctx, d->id, d->id, "0", "entry",
+						       e->id) : NULL;
+
+		CHECK(a && b && a->overflow + b->overflow == 1 &&
+		      json_integer_value(json_object_get(entry, "OverflowErrorCount")) ==
+		      EVF_LOST && json_object_get(entry, "FirstOverflowTimestamp") &&
+		      json_object_get(entry, "LastOverflowTimestamp"),
+		      "%s, the tick after: the log lost %d records, and %d of the two "
+		      "LogEntry of the page that said so carry it", what, EVF_LOST,
+		      a && b ? a->overflow + b->overflow : -1);
+		json_decref(entry);
+	}
+}
+
+static void test_fault_events(void)
+{
+	static const struct fault_flow sld = {
+		.name = "SLD drain, General Media record",
+		.setup = evf_sld_setup, .step = evf_sw_step,
+		.check = evf_sld_check, .done = evf_done,
+		.serial = 0x7e000, .min_alloc = 8, .min_cmd = 8,
+	};
+	static const char *const dc_names[2] = {
+		"DC drain, add refused", "DC drain, add accepted",
+	};
+	static const char *const sw_names[4] = {
+		"switch drain, bind done", "switch drain, unbind failed",
+		"switch drain, unbind done", "switch drain, bind done, 16 records kept",
+	};
+	static const char *const page_names[3] = {
+		"SLD drain, a page of two records", "SLD log drain, a page of two records",
+		"MLD drain, a page of two records",
+	};
+	int before = failures;
+
+	for (int v = 0; v < 2; v++) {
+		const struct fault_flow f = {
+			.name = dc_names[v],
+			.setup = evf_dc_setup, .step = evf_dc_step,
+			.check = evf_dc_check, .done = evf_done,
+			.serial = 0x78000 + 0x1000 * v, .variant = v,
+			.min_alloc = 6, .min_cmd = 8,
+		};
+
+		fault_sweep(&f);
+	}
+	for (int v = 0; v < 4; v++) {
+		const struct fault_flow f = {
+			.name = sw_names[v],
+			.setup = evf_sw_setup, .step = evf_sw_step,
+			.check = evf_sw_check, .done = evf_done,
+			.serial = 0x7a000 + 0x1000 * v, .variant = v,
+			.min_alloc = 10, .min_cmd = 10,
+		};
+
+		fault_sweep(&f);
+	}
+	fault_sweep(&sld);
+	for (int v = 0; v < 3; v++) {
+		const struct fault_flow f = {
+			.name = page_names[v],
+			.setup = evf_page_setup, .step = evf_page_step,
+			.check = evf_page_check, .done = evf_done,
+			.serial = 0x7f000 + 0x1000 * v, .variant = v,
+			.min_alloc = v == 1 ? 3 : 8, .min_cmd = v == 1 ? 6 : 12,
+		};
+
+		evf_page_cut = 0;
+		fault_sweep(&f);
+		CHECK(evf_page_cut, "%s: in no case was the first record kept and "
+		      "cleared, and the second not kept", f.name);
+	}
+	report("a fault in a drain loses no event record, and no task its answer", before);
+}
+#endif
+
 /* the size of the journal of @dir, -1 if it cannot be read */
 static long long journal_bytes(const char *dir)
 {
@@ -51871,6 +52702,7 @@ int main(int argc, char **argv)
 	test_fault_dcadd();
 	test_fault_bind();
 	test_fault_jrec();
+	test_fault_events();
 #endif
 	test_journal_file();
 	test_journal_fail_closed();

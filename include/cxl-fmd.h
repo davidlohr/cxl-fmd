@@ -5225,7 +5225,8 @@ struct fmd_overflow {
 	uint64_t first_ns;
 	uint64_t last_ns;
 	/*
-	 * The last record of the first page that said Overflow: one stored
+	 * The last record of the first page that said Overflow, or the last
+	 * of it that was kept if the drain ended on that page: one stored
 	 * before it, which carries it (fmd_log_overflowed()). Valid if
 	 * @marked.
 	 */
@@ -5233,9 +5234,14 @@ struct fmd_overflow {
 	struct cxlmi_event_record before;
 };
 
-typedef void (*fmd_event_record_fn)(struct fmd_ctx *ctx, struct fmd_component *comp,
-				    int log, const struct cxlmi_event_record *rec,
-				    void *arg);
+/*
+ * What a drain does with each record it reads: 0 once the record is kept or
+ * acted on and may be cleared, less than 0 if it could not be kept and must
+ * stay in the device (fmd_event_log_drain()).
+ */
+typedef int (*fmd_event_record_fn)(struct fmd_ctx *ctx, struct fmd_component *comp,
+				   int log, const struct cxlmi_event_record *rec,
+				   void *arg);
 
 int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 			struct cxlmi_tunnel_info *ti, int which,
@@ -5249,8 +5255,8 @@ void fmd_log_overflowed(struct fmd_component *comp, int which, uint16_t count,
 void fmd_log_clear(struct fmd_component *comp);
 void fmd_log_free(struct fmd_component *comp);
 bool fmd_device_logs_read(struct fmd_ctx *ctx, struct fmd_component *dev);
-void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
-			    int which, const struct cxlmi_event_record *rec);
+int fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
+			   int which, const struct cxlmi_event_record *rec);
 void fmd_device_events_enable(struct fmd_ctx *ctx, struct fmd_component *dev);
 
 /*
@@ -5306,8 +5312,8 @@ static inline bool fmd_dc_event_is_fm(uint8_t type)
 	return type == FMD_DC_EVENT_ADD_RESPONSE ||
 	       type == FMD_DC_EVENT_RELEASED;
 }
-void fmd_dc_record_keep(struct fmd_component *dev,
-			const struct cxlmi_event_record *rec);
+int fmd_dc_record_keep(struct fmd_component *dev,
+		       const struct cxlmi_event_record *rec);
 void fmd_dc_log_overflowed(struct fmd_component *dev, uint16_t count,
 			   uint64_t first_ns, uint64_t last_ns);
 int fmd_device_logs_poll(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep);

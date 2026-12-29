@@ -151,7 +151,11 @@ static struct fmd_log_entry *log_at(struct fmd_log *log, int i)
 	return &log->entries[(log->first + i) % log->allocated];
 }
 
-/* room for one more record, up to the capacity: 0, or -1 if there is none */
+/*
+ * Room for one more record, up to the capacity: 0, or 1 if the log is at
+ * its capacity, or -1 if there was no memory for it. The two are not the
+ * same: only a full log gives up its oldest record.
+ */
 static int log_grow(struct fmd_log *log)
 {
 	struct fmd_log_entry *entries;
@@ -160,7 +164,7 @@ static int log_grow(struct fmd_log *log)
 	if (log->count < log->allocated)
 		return 0;
 	if (log->allocated >= log->capacity)
-		return -1;
+		return 1;
 
 	allocated = log->allocated ? log->allocated * 2 : 16;
 	if (allocated > log->capacity)
@@ -179,11 +183,18 @@ static int log_grow(struct fmd_log *log)
 	return 0;
 }
 
+/*
+ * Keep @rec: 0 if it is kept, or was already, or -1 if it is not, for want
+ * of memory. The log is then as it was: no record kept earlier is given up
+ * for one that could not be. The caller that read @rec from a device must
+ * not clear it there.
+ */
 int fmd_log_add(struct fmd_component *comp, int which,
 		const struct cxlmi_event_record *rec)
 {
 	struct fmd_log *log = log_of(comp);
 	struct fmd_log_entry *entry;
+	int rc;
 
 	if (!log)
 		return -1;
@@ -199,10 +210,11 @@ int fmd_log_add(struct fmd_component *comp, int which,
 			return 0;
 	}
 
+	rc = log_grow(log);
+	if (rc < 0)
+		return -1;
 	/* full: the oldest goes, as the service says it does */
-	if (log_grow(log) < 0) {
-		if (!log->allocated)
-			return -1;
+	if (rc) {
 		log->first = (log->first + 1) % log->allocated;
 		log->count--;
 	}
@@ -289,6 +301,14 @@ void fmd_log_free(struct fmd_component *comp)
  * Read one event log of a component to its end, clearing what is read.
  * @act is called for each record before it is cleared: the record exists
  * nowhere else afterwards. If the log reported Overflow, @overflow says so.
+ *
+ * A record that @act could not keep (it returns less than 0) is not
+ * cleared, and neither is any after it: "Events shall be cleared in
+ * temporal order", and for "an older event record that will not be cleared"
+ * the device "shall not clear any of the specified event records" (Section
+ * 8.2.10.2.3). The records of the page before it are cleared, and the drain
+ * ends there with what @act returned. What was left is in the device still,
+ * and is read again by the next drain.
  */
 int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 			struct cxlmi_tunnel_info *ti, int which,
@@ -298,7 +318,8 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 	struct cxlmi_cmd_get_event_records_req req = { .event_log = which };
 	struct cxlmi_cmd_get_event_records_rsp *rsp;
 	struct cxlmi_cmd_clear_event_records_req *clr;
-	int rc = 0;
+	int rc = 0, kept = 0, n;
+	bool fresh;
 
 	memset(overflow, 0, sizeof(*overflow));
 	overflow->log = which;
@@ -330,23 +351,43 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 				   FMD_EVENT_RECORDS_MAX);
 
 		/* see fmd_log_overflowed() */
-		if ((rsp->flags & FMD_EVENT_FLAG_OVERFLOW) && !overflow->marked) {
+		fresh = (rsp->flags & FMD_EVENT_FLAG_OVERFLOW) && !overflow->marked;
+		if (fresh) {
 			overflow->marked = true;
 			overflow->before = rsp->records[rsp->record_count - 1];
 		}
 
-		for (int i = 0; i < rsp->record_count; i++) {
-			clr->handles[i] = rsp->records[i].handle;
-			act(ctx, comp, which, &rsp->records[i], arg);
+		for (n = 0; n < rsp->record_count; n++) {
+			kept = act(ctx, comp, which, &rsp->records[n], arg);
+			if (kept < 0)
+				break;
+			clr->handles[n] = rsp->records[n].handle;
 		}
+		if (kept < 0)
+			fmd_warn(ctx, "%s: an event record of log %d could not be "
+				 "kept: left in the device", comp->id, which);
+		/*
+		 * The page was cut short: the last of its records that was
+		 * kept carries the overflow, as the device does not say
+		 * Overflow again once that one is cleared
+		 */
+		if (fresh && kept < 0 && n)
+			overflow->before = rsp->records[n - 1];
 
-		clr->event_log = which;
-		clr->clear_flags = 0;
-		clr->nr_recs = rsp->record_count;
-		rc = cxlmi_cmd_clear_event_records(comp->ep, ti, clr);
-		if (rc) {
-			fmd_warn(ctx, "%s: clear event records of log %d failed: %d",
-				 comp->id, which, rc);
+		/* only what was kept, if anything was */
+		if (n) {
+			clr->event_log = which;
+			clr->clear_flags = 0;
+			clr->nr_recs = n;
+			rc = cxlmi_cmd_clear_event_records(comp->ep, ti, clr);
+			if (rc) {
+				fmd_warn(ctx, "%s: clear event records of log %d "
+					 "failed: %d", comp->id, which, rc);
+				break;
+			}
+		}
+		if (kept < 0) {
+			rc = kept;
 			break;
 		}
 
@@ -389,15 +430,20 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
  * them either.
  */
 
-void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
-			    int which, const struct cxlmi_event_record *rec)
+/*
+ * Keep a record of @dev where it belongs: 0, also for one that belongs
+ * nowhere, or -1 if a log that it belongs in could not keep it
+ * (fmd_log_add()). It must then stay in the device; the LDs that did keep
+ * it keep it once, when it is read again.
+ */
+int fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
+			   int which, const struct cxlmi_event_record *rec)
 {
 	struct fmd_component *child;
+	int rc = 0;
 
-	if (dev->type == FMD_COMPONENT_SLD) {
-		fmd_log_add(dev, which, rec);
-		return;
-	}
+	if (dev->type == FMD_COMPONENT_SLD)
+		return fmd_log_add(dev, which, rec);
 
 	/*
 	 * An MLD: "If set to 1, the LD-ID field in this record is valid";
@@ -408,23 +454,27 @@ void fmd_device_record_keep(struct fmd_ctx *ctx, struct fmd_component *dev,
 		struct fmd_ld *ld = fmd_device_find_ld(dev, rec->ld_id);
 
 		if (ld)
-			fmd_log_add(&ld->base, which, rec);
-		else
-			fmd_warn(ctx, "%s: event record for LD %d, which it does not "
-				 "have: not kept", dev->id, rec->ld_id);
-		return;
+			return fmd_log_add(&ld->base, which, rec);
+		fmd_warn(ctx, "%s: event record for LD %d, which it does not "
+			 "have: not kept", dev->id, rec->ld_id);
+		return 0;
 	}
-	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD)
-		fmd_log_add(child, which, rec);
+	fmd_for_each_child_type(dev, child, FMD_COMPONENT_LD) {
+		if (fmd_log_add(child, which, rec))
+			rc = -1;
+	}
+	return rc;
 }
 
-/* a record of a log kept, and counted */
-static void device_record_count(struct fmd_ctx *ctx, struct fmd_component *dev,
-				int which, const struct cxlmi_event_record *rec,
-				void *arg)
+/* a record of a log kept, and counted; one not kept is counted when it is */
+static int device_record_count(struct fmd_ctx *ctx, struct fmd_component *dev,
+			       int which, const struct cxlmi_event_record *rec,
+			       void *arg)
 {
-	fmd_device_record_keep(ctx, dev, which, rec);
+	if (fmd_device_record_keep(ctx, dev, which, rec))
+		return -1;
 	(*(int *)arg)++;
+	return 0;
 }
 
 /*
@@ -760,9 +810,12 @@ void fmd_events_reask(struct fmd_ctx *ctx)
  * 8-229). A Multi-Headed device's are not kept either, though its Dynamic
  * Capacity Event Log is drained to refresh its hosts (src/dcd.c): they are
  * cleared from it and lost, a known gap.
+ *
+ * 0, also for a record that is not kept by this rule, or -1 if one that is
+ * to be kept could not be (fmd_log_add()): it must not be cleared.
  */
-void fmd_dc_record_keep(struct fmd_component *dev,
-			const struct cxlmi_event_record *rec)
+int fmd_dc_record_keep(struct fmd_component *dev,
+		       const struct cxlmi_event_record *rec)
 {
 	struct fmd_component *comp;
 	uint8_t type = rec->data[0];
@@ -770,11 +823,12 @@ void fmd_dc_record_keep(struct fmd_component *dev,
 	if (cxlmi_event_record_uuid_to_type(rec->uuid) !=
 	    CXLMI_EVENT_RECORD_DYNAMIC_CAPACITY ||
 	    !fmd_dc_event_is_fm(type) || dev->type == FMD_COMPONENT_MHD)
-		return;
+		return 0;
 
 	comp = fmd_dc_host_component(dev, fmd_dc_event_host_id(rec));
-	if (comp)
-		fmd_log_add(comp, FMD_LOG_DYNAMIC_CAPACITY, rec);
+	if (!comp)
+		return 0;
+	return fmd_log_add(comp, FMD_LOG_DYNAMIC_CAPACITY, rec);
 }
 
 /* The Dynamic Capacity Event Log of @dev overflowed: every host's LD */
