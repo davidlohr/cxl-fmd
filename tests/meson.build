@@ -29,8 +29,8 @@ else
     warning('libcxlmi has no cxlmi_mock_set_handler(): the tests on a simulated PBR fabric (pbr-sim) are skipped')
 endif
 
-# The tests make calloc() and realloc() fail as cxl-fmd's own code calls
-# them, and not as the libraries do: the linker's --wrap, where it has it.
+# The tests make an allocation fail as cxl-fmd's own code calls it, and not
+# as the libraries do: the linker's --wrap, where it has it.
 discovery_link_args = []
 alloc_wrap = [
     '-Wl,--wrap=calloc',

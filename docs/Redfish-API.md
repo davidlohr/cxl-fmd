@@ -1389,7 +1389,7 @@ Host systems that can access CXL memory.
 
 For switch-attached topologies, each Virtual CXL Switch (VCS) represents a host connection via its Upstream Switch Port (USP). The FM discovers hosts by enumerating active VCSes.
 
-For direct-attached topologies (no switch), a default "local" host is automatically created representing the system running cxl-fmd. This ensures the Systems collection always contains at least one system when devices are present.
+For direct-attached topologies (no switch), a default "local" host is automatically created representing the system running cxl-fmd. This ensures the Systems collection always contains at least one system when devices are present. It is made when there is no host and a memory device that is on no switch port, which is decided at start-up and again at the end of each `--rescan`: a directly attached device that was not ready at start-up (see "Devices that are not ready") has its "local" host from the re-scan that finds it. It is not made for the devices on a switch's ports, whose hosts are those of the switch's VCSs: a switch whose VCSs could not be read yet has no host for the moment, and gets no "local" one in their place.
 
 For switch-attached topologies, real discovery makes a host only for a VCS
 whose VCS State is Enabled: its USP ID is "Valid only when the VCS is
@@ -3584,7 +3584,16 @@ Mock topologies, discovery and start-up:
   Memory Device (4000h) of an SLD, and the tunnelled Identify of an MLD
   on a switch port; the others (Get Head Info, QoS, Get Partition Info,
   Get Health Info, the CEL, per-LD commands) do not keep a device from
-  being added. A memory device opened through the kernel is not sent
+  being added. Of those, an MLD's Get QoS Control (5403h), Get QoS
+  Allocated BW (5406h) and Get QoS BW Limit (5408h) that failed that way
+  at discovery (or that cxl-fmd had no memory to read) are read again on
+  each `--rescan` until they answer; until then `CXL/Congestion`,
+  `TemporaryThroughputReductionEnabled` and the LDs' `QoS` are served
+  with zeros that are not the device's. A device cxl-fmd has no memory
+  for (the component, one of its LDs or heads, its `MemoryDomain` or a
+  chunk) is not added either, and is not kept in part: it is discovered
+  again on the next `--rescan` (on a switch port, at the next read of the
+  switch's ports), which is not counted as a failed try. A memory device opened through the kernel is not sent
   Identify, nor Get Response Message Limit: what they would say is read
   from sysfs when it is opened, which is not asked again, and what is
   not there (a payload_max, PCI IDs) is taken as nothing (2^8 bytes, 0),
@@ -3594,7 +3603,8 @@ Mock topologies, discovery and start-up:
   3 memory device (no serial file, and not of class 050210h) is not
   discovered. Get DCD Info (5600h) is read the same way, but the device
   is added without it: whether it is a DCD is asked again on the same
-  terms, on the `--rescan` timer only (with `--rescan 0`, not at all).
+  terms, on the `--rescan` timer only (with `--rescan 0`, not at all);
+  so is one that answered when cxl-fmd had no memory to keep what it said.
   An endpoint whose probe failed when libcxlmi opened it (its Identify
   was answered Retry Required or Internal Error, or not at all) has
   FM-API off, and libcxlmi fails each FM-API command on it with

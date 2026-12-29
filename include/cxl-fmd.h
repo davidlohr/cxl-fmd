@@ -1430,6 +1430,12 @@ struct fmd_mld {
 		uint16_t reqcmp_basis;                   /* ReqCmpBasis */
 		uint16_t completion_collection_interval;
 	} qos_control;
+	/*
+	 * Get QoS Control failed for the moment at discovery: qos_control
+	 * is not what the device said, and is read again
+	 * (fmd_mld_qos_refresh())
+	 */
+	bool qos_control_unread;
 
 	/* QoS Status (5405h) response data */
 	struct {
@@ -1496,6 +1502,13 @@ struct fmd_ld {
 
 	/* From Get QoS BW Limit (5408h) */
 	uint8_t qos_limit_bw;                /* Fraction of 256 */
+
+	/*
+	 * The command failed for the moment at discovery: the fraction is
+	 * not what the device said, and is read again (fmd_mld_qos_refresh())
+	 */
+	bool qos_allocated_bw_unread;
+	bool qos_limit_bw_unread;
 
 	/* Supported CCI commands bitmask (from CEL) */
 	uint64_t supported_cmds;
@@ -5517,6 +5530,15 @@ int fmd_mld_set_ld_allocation(struct fmd_ctx *ctx, struct fmd_mld *mld,
  * the device says, and those not read are made alloc_unknown.
  */
 int fmd_ld_alloc_refresh(struct fmd_ctx *ctx, struct fmd_component *dev);
+
+/*
+ * The QoS of @mld that discovery could not read for the moment (Get QoS
+ * Control, Get QoS Allocated BW, Get QoS BW Limit: qos_control_unread of
+ * struct fmd_mld, qos_allocated_bw_unread and qos_limit_bw_unread of its
+ * LDs), read again; nothing is sent for what was read. From fmd_rescan().
+ * fabric_lock held exclusively.
+ */
+void fmd_mld_qos_refresh(struct fmd_ctx *ctx, struct fmd_mld *mld);
 int fmd_ld_alloc_refresh_ld(struct fmd_ctx *ctx, struct fmd_component *dev,
 			    struct fmd_ld *ld);
 

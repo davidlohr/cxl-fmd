@@ -5955,8 +5955,10 @@ static void test_discovery_transient(void)
 	answer_memdev_identify(ep, 64, 64, 0);
 	rc = fmd_rescan(ctx);
 	c = find_serial(ctx, 0xf09e);
-	CHECK(rc == 1 && c && c->type == FMD_COMPONENT_SLD &&
-	      fmd_to_sld(c)->memory_size == 16ULL << 30,
+	/* two added: the SLD, and the "local" host it is the first device of */
+	CHECK(rc == 2 && c && c->type == FMD_COMPONENT_SLD &&
+	      fmd_to_sld(c)->memory_size == 16ULL << 30 &&
+	      fmd_topology_find_host(&ctx->topology, "local"),
 	      "SLD 4000h: re-scan %d, SLD of %" PRIu64 " bytes", rc,
 	      c && c->type == FMD_COMPONENT_SLD ?
 	      (uint64_t)fmd_to_sld(c)->memory_size : 0);
@@ -28253,6 +28255,1117 @@ static void test_fault_bind(void)
 
 #ifdef FMD_HAVE_ALLOC_WRAP
 /*
+ * A fault while an endpoint is discovered: an SLD, an SLD with Dynamic
+ * Capacity, a switch with an MLD of two LDs on a port, the same MLD on
+ * an endpoint of its own, and a Multi-Headed device of two heads and two
+ * pool LDs.
+ *
+ * The device is one that answers each request by what the request asks,
+ * the same each time it is asked, and not from a queue: a command that is
+ * lost, or answered Internal Error, then leaves no response behind for
+ * the next command of its opcode to take, which no device would do. It
+ * makes the command faults itself (fault_hit()), so the sweep is given no
+ * endpoint to make them on.
+ *
+ * What must hold, whichever allocation or command of fmd_discover() fails:
+ *
+ *  1. Nothing is kept of the device that it did not say, at once and after
+ *     the re-scan: see disc_said().
+ *  2. A device that was not added "is discovered again: on the next
+ *     --rescan (for a device on a switch port, the next read of the
+ *     switch's ports)", and Get DCD Info "is asked again on the same
+ *     terms, on the --rescan timer" (docs/Redfish-API.md, "Devices that
+ *     are not ready"); a host whose 5601h or 5603h fails "is read again on
+ *     the next --event-poll tick" (docs/DCD-FM-API.md). So after one
+ *     re-scan and one tick with nothing failing, what is served of the
+ *     device (disc_view()) is what is served of it after a discovery in
+ *     which nothing failed, and the same re-scan and tick: there whole,
+ *     with nothing of it missing and nothing it did not say.
+ *  3. Its host is there: see disc_check().
+ *
+ * Left out of 2, as nothing says they are asked again, and nothing wrong
+ * is served for want of them: the Message Payload limit of a component
+ * that did not answer Get Response Message Limit (held to 256 bytes), the
+ * MCTP Event Interrupt Policy that was not set (the logs are read on the
+ * --event-poll timer), and what disc_said() looks at instead.
+ *
+ * Of the Multi-Headed device only the allocations are failed, no command:
+ * its Get Head Info (5501h) and the Identify Memory Device (4000h) of its
+ * pool LDs "do not keep a device from being added", and nothing reads them
+ * again, so a head with no Port Number and a pool LD of no size stay so.
+ * An allocation is not the device's to fail: it is not added with fewer
+ * heads or LDs than it reported, and the next re-scan finds it whole.
+ */
+enum {
+	DISC_SLD,		/* an SLD on an endpoint of its own */
+	DISC_DCD,		/* the same, with Dynamic Capacity */
+	DISC_SWITCH,		/* a switch, an MLD of two LDs on its port 5 */
+	DISC_MLD,		/* that MLD, on an endpoint of its own */
+	DISC_MHD,		/* 2 heads, 2 pool LDs of 1 GiB, one on each */
+};
+
+struct disc_dev {
+	int kind;
+	uint64_t serial;	/* of the component on the endpoint */
+	uint64_t mld;		/* of the MLD on port 5 of the switch */
+	uint16_t policy;	/* MCTP Event Interrupt Policy, as set */
+	uint8_t pl[512];	/* its answer, until it is asked again */
+};
+
+struct disc_run {
+	struct disc_dev dev;
+	char *want_dev, *want_fab;	/* disc_view() of a discovery nothing failed in */
+	int rc;				/* of the discovery the fault was made in */
+};
+
+/* Identify (0001h), Table 8-216, as answer_identify() */
+static size_t disc_identify(uint8_t *pl, uint64_t serial, uint8_t type)
+{
+	put16(pl + 0x00, 0x8086);
+	put16(pl + 0x02, 0x0d93);
+	put64(pl + 0x08, serial);
+	pl[0x10] = 9;				/* Maximum Supported Message Size */
+	pl[0x11] = type;
+	return 0x12;
+}
+
+/*
+ * What a memory device, or an LD of one, says of itself: its CEL (0400h,
+ * 0401h), Identify Memory Device (4000h) with @units of 256 MB, Get
+ * Partition Info (4100h) and Get Health Info (4200h). 0 if @op is none.
+ */
+static size_t disc_memdev(uint8_t *pl, uint16_t op, const uint8_t *in,
+			  size_t in_size, uint64_t units)
+{
+	static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
+	static const uint16_t ops[] = { 0x4000, 0x4100, 0x4200, 0x4101, 0x4501 };
+	uint8_t cel[4 * 5] = { 0 };
+	uint32_t off, len;
+
+	switch (op) {
+	case 0x0400:				/* Get Supported Logs */
+		pl[0] = 1;
+		memcpy(pl + 8, cel_uuid, 16);
+		pl[8 + 16] = sizeof(cel);	/* Log Size */
+		return 8 + 20;
+	case 0x0401:				/* Get Log: Offset, Length */
+		if (in_size < 0x18 || memcmp(in, cel_uuid, 16))
+			return 0;
+		for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+			put16(cel + 4 * i, ops[i]);
+		put16(cel + 4 * 3 + 2, 0x0001);	/* 4101h: after a cold reset */
+		off = in[0x10] | in[0x11] << 8;
+		len = in[0x14] | in[0x15] << 8;
+		if (off >= sizeof(cel) || len > sizeof(cel) - off)
+			return 0;
+		memcpy(pl, cel + off, len);
+		return len;
+	case 0x4000:				/* Identify Memory Device */
+		memcpy(pl, "TEST-1.0", 8);
+		put64(pl + 0x10, units);
+		put64(pl + 0x18, units);
+		return 0x45;
+	case 0x4100:				/* Get Partition Info */
+		put64(pl + 0x00, units);
+		return 0x20;
+	case 0x4200:				/* Get Health Info */
+		pl[3] = 5;			/* Life Used */
+		return 0x12;
+	default:
+		return 0;
+	}
+}
+
+/* The Dynamic Capacity of hw_dcd(): one host, one region, one extent, one tag */
+static size_t disc_dcd(uint8_t *pl, uint16_t op, const uint8_t *in, size_t in_size)
+{
+	uint32_t start;
+
+	switch (op) {
+	case 0x5600:				/* Get DCD Info */
+		pl[0x00] = 1;			/* Number of Hosts */
+		pl[0x01] = 1;			/* Number of Supported DC Regions */
+		put16(pl + 0x04, 0x07);
+		put16(pl + 0x08, 0x03);
+		put64(pl + 0x0c, 4);		/* Total Dynamic Capacity: 1 GiB */
+		put64(pl + 0x14, 1ULL << 28);
+		return 0x54;
+	case 0x5601:				/* Get Host DC Region Configuration */
+		if (in_size < 4 || in[0] || in[1] || in[3])
+			return 0;
+		pl[0x02] = 1;
+		pl[0x03] = 1;
+		put64(pl + 0x04, 1ULL << 30);	/* Region Base */
+		put64(pl + 0x0c, 4);		/* Region Decode Length */
+		put64(pl + 0x14, 1ULL << 30);	/* Region Length */
+		put64(pl + 0x1c, 1ULL << 28);	/* Region Block Size */
+		put16(pl + 0x04 + 0x28 + 0x0, 64);
+		put16(pl + 0x04 + 0x28 + 0x4, 63);
+		put16(pl + 0x04 + 0x28 + 0x8, 16);
+		put16(pl + 0x04 + 0x28 + 0xc, 15);
+		return 0x04 + 0x28 + 0x10;
+	case 0x5603:				/* Get DC Region Extent Lists */
+		if (in_size < 12 || in[0] || in[1])
+			return 0;
+		start = in[8] | in[9] << 8;
+		pl[0x04] = start;		/* Starting Extent Index */
+		pl[0x0c] = 1;			/* Total Extent Count */
+		put64(pl + 0x10, 7);		/* Extent List Generation Number */
+		if (start)
+			return 0x18;
+		pl[0x08] = 1;			/* Returned Extent Count */
+		put64(pl + 0x18, 1ULL << 30);	/* Starting DPA */
+		put64(pl + 0x20, 1ULL << 28);	/* Length */
+		memcpy(pl + 0x28, dc_tag, 16);
+		return 0x18 + 0x28;
+	case 0x5608:				/* Dynamic Capacity List Tags */
+		if (in_size < 8)
+			return 0;
+		start = in[0] | in[1] << 8;
+		put64(pl + 0x00, 9);		/* Generation Number */
+		pl[0x04] = 1;			/* Total Number of Tags */
+		pl[0x0c] = 0x03;		/* Validity Bitmap */
+		if (start)
+			return 0x10;
+		pl[0x08] = 1;			/* Number of Tags Returned */
+		memcpy(pl + 0x10, dc_tag, 16);
+		pl[0x10 + 0x14] = 0x01;		/* host 0 holds a reference */
+		return 0x10 + 0x54;
+	default:
+		return 0;
+	}
+}
+
+/* The MLD on port 5, as its FM-owned LD says it: two LDs of 1 GiB */
+static size_t disc_mld(uint8_t *pl, uint16_t op, const uint8_t *in, size_t in_size,
+		       uint64_t serial)
+{
+	uint8_t start, n;
+
+	switch (op) {
+	case 0x0001:
+		return disc_identify(pl, serial, 0x03);
+	case 0x5400:				/* Get LD Info */
+		put64(pl + 0x00, 2ULL << 30);	/* Memory Size */
+		put16(pl + 0x08, 2);		/* LD Count */
+		return 0x0b;
+	case 0x5401:				/* Get LD Allocations */
+		if (in_size < 2)
+			return 0;
+		start = in[0];
+		n = start < 2 ? 2 - start : 0;
+		if (n > in[1])
+			n = in[1];
+		pl[0] = 2;			/* Number of LDs */
+		pl[1] = 0;			/* Memory Granularity: 256 MB */
+		pl[2] = start;
+		pl[3] = n;
+		for (int i = 0; i < n; i++)
+			put64(pl + 4 + 16 * i, 4);
+		return 4 + 16 * n;
+	case 0x5403:				/* Get QoS Control */
+		pl[0] = 0x01;
+		pl[1] = 10;
+		pl[2] = 25;
+		pl[3] = 8;
+		return 7;
+	case 0x5405:				/* Get QoS Status */
+		pl[0] = 3;
+		return 1;
+	case 0x5406:				/* Get QoS Allocated BW */
+	case 0x5408:				/* Get QoS BW Limit */
+		if (in_size < 2 || in[1] > 2)
+			return 0;
+		n = in[0] < 2 - in[1] ? in[0] : 2 - in[1];
+		pl[0] = n;
+		pl[1] = in[1];
+		for (int i = 0; i < n; i++)
+			pl[2 + i] = op == 0x5406 ? 0x80 : 0xff;
+		return 2 + n;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * The Multi-Headed device, as its LD Pool CCI says it: pool LD 0 on the
+ * head of port 1, LD 1 on that of port 2, both links up (Tables 7-61 and
+ * 7-64, as answer_mhd()), and a Memory Size of 2 GiB
+ */
+static size_t disc_mhd(uint8_t *pl, uint16_t op, const uint8_t *in, size_t in_size)
+{
+	uint8_t start, n;
+
+	switch (op) {
+	case 0x5500:				/* Get Multi-Headed Info */
+	case 0x5501:				/* Get Head Info */
+		if (in_size < 2)
+			return 0;
+		start = in[0];
+		n = start < 2 ? 2 - start : 0;
+		if (n > in[1])
+			n = in[1];
+		if (op == 0x5500) {
+			pl[0] = 2;		/* Number of LDs */
+			pl[1] = 2;		/* Number of Heads */
+			pl[4] = start;
+			pl[5] = n;		/* LD Map Length */
+			for (int i = 0; i < n; i++)
+				pl[8 + i] = 1 + start + i;
+			return 8 + n;
+		}
+		pl[0] = n;			/* Number of Heads */
+		for (int i = 0; i < n; i++) {
+			pl[4 + 9 * i] = 1 + start + i;	/* Port Number */
+			pl[4 + 9 * i + 6] = 0x04;	/* LTSSM State: L0 */
+		}
+		return 4 + 9 * n;
+	case 0x5400:				/* Get LD Info */
+		put64(pl + 0x00, 2ULL << 30);	/* Memory Size */
+		put16(pl + 0x08, 2);		/* LD Count */
+		return 0x0b;
+	default:
+		return 0;
+	}
+}
+
+/* The switch of answer_switch_ports_mld() and new_switch(), itself */
+static size_t disc_switch(uint8_t *pl, uint16_t op, const uint8_t *in, size_t in_size)
+{
+	uint8_t *b;
+	int n = 0;
+
+	switch (op) {
+	case 0x5100:				/* Identify Switch Device */
+		pl[0x02] = 6;			/* Number of Physical Ports */
+		pl[0x03] = 3;			/* Number of VCSs */
+		pl[0x04] = 0x3f;		/* Active Port Bitmask */
+		pl[0x24] = 0x05;		/* Active VCS Bitmask: 0 and 2 */
+		put16(pl + 0x44, 6);
+		put16(pl + 0x46, 3);
+		pl[0x48] = 2;
+		return 0x49;
+	case 0x5101:				/* Get Physical Port State */
+		if (in_size < 1 || in_size < 1u + in[0])
+			return 0;
+		for (int i = 0; i < in[0]; i++) {
+			b = pl + 4 + 16 * n;
+			switch (in[1 + i]) {
+			case 0:
+				port_block(b, 0, 0x04, 0, 0x00, 0x04, 0x0004);
+				break;
+			case 1:
+				port_block(b, 1, 0x14, 0, 0x00, 0x04, 0x0000);
+				break;
+			case 2:
+				port_block(b, 2, 0x03, 0x02, 0x01, 0x04, 0x0004);
+				break;
+			case 3:
+				port_block(b, 3, 0x00, 0, 0x00, 0x00, 0x0004);
+				break;
+			case 4:
+				port_block(b, 4, 0x03, 0, 0x00, 0x00, 0x0000);
+				break;
+			case 5:
+				port_block(b, 5, 0x03, 0x02, 0x05, 0x04, 0x0004);
+				b[0xf] = 1;	/* Supported LD Count: 1 more */
+				break;
+			default:
+				port_block(b, in[1 + i], 0x0f, 0, 0, 0, 0);
+				break;
+			}
+			n++;
+		}
+		pl[0] = n;
+		return 4 + 16 * n;
+	case 0x5200:				/* Get Virtual CXL Switch Info */
+		if (in_size < 4 || in[2] != 1 || (in[3] != 0 && in[3] != 2))
+			return 0;
+		/* its three vPPBs, from Start vPPB, up to vPPB List Limit */
+		pl[0] = 1;
+		b = pl + 4;
+		b[0] = in[3];			/* Virtual CXL Switch ID */
+		b[1] = 0x01;			/* VCS State: enabled */
+		b[2] = in[3] ? 1 : 0;		/* USP ID */
+		b[3] = 3;			/* Number of vPPBs */
+		for (int v = in[0]; v < 3 && n < in[1]; v++, n++) {
+			uint8_t *e = b + 4 + 4 * n;
+
+			memcpy(e, unbound, 3);
+			if (v == 0) {
+				e[0] = 0x02;
+				e[1] = b[2];
+				e[2] = 0xff;
+			} else if (v == 1 && !in[3]) {
+				memcpy(e, port2, 3);
+			}
+		}
+		return 4 + 4 + 4 * n;
+	default:
+		return 0;
+	}
+}
+
+static void disc_answer(struct cxlmi_endpoint *ep, const struct cxlmi_mock_req *req,
+			struct cxlmi_mock_rsp *rsp, void *priv)
+{
+	uint16_t op = req->command_set << 8 | req->command;
+	const uint8_t *in = req->payload;
+	struct disc_dev *d = priv;
+	size_t n = 0;
+
+	(void)ep;
+	/* no command of the Multi-Headed device fails: see above */
+	if (d->kind != DISC_MHD && fault_hit(FAULT_CMD_LOST)) {
+		rsp->action = CXLMI_MOCK_LOST;
+		return;
+	}
+	rsp->action = CXLMI_MOCK_REPLY;
+	if (d->kind != DISC_MHD && fault_hit(FAULT_CMD_RC)) {
+		rsp->rc = CXLMI_RET_INTERNAL;
+		return;
+	}
+
+	memset(d->pl, 0, sizeof(d->pl));
+	if (!req->ti) {
+		/* the component on the endpoint */
+		switch (op) {
+		case 0x0001:
+			n = disc_identify(d->pl, d->serial,
+					  d->kind == DISC_SWITCH ? 0x00 : 0x03);
+			break;
+		case 0x0003:			/* Get Response Message Limit */
+			d->pl[0] = 9;
+			n = 1;
+			break;
+		case 0x0105:			/* Set MCTP Event Interrupt Policy */
+			if (req->payload_size >= 2)
+				d->policy = in[0] | in[1] << 8;
+			/* fall through */
+		case 0x0104:			/* Get MCTP Event Interrupt Policy */
+			put16(d->pl, d->policy);
+			n = 2;
+			break;
+		default:
+			if (d->kind == DISC_SWITCH)
+				n = disc_switch(d->pl, op, in, req->payload_size);
+			else if (d->kind == DISC_MLD)
+				n = disc_mld(d->pl, op, in, req->payload_size,
+					     d->serial);
+			else if (d->kind == DISC_MHD)
+				n = disc_mhd(d->pl, op, in, req->payload_size);
+			else
+				n = disc_memdev(d->pl, op, in, req->payload_size, 64);
+			if (!n && d->kind == DISC_DCD)
+				n = disc_dcd(d->pl, op, in, req->payload_size);
+			break;
+		}
+	} else if (d->kind == DISC_SLD || d->kind == DISC_DCD) {
+		n = 0;
+	} else if (d->kind == DISC_SWITCH &&
+		   cxlmi_tunnel_equal(req->ti, CXLMI_TUNNEL_SWITCH(5))) {
+		n = disc_mld(d->pl, op, in, req->payload_size, d->mld);
+	} else {
+		for (int ld = 0; ld < 2 && !n; ld++) {
+			if (!cxlmi_tunnel_equal(req->ti, d->kind != DISC_SWITCH ?
+						CXLMI_TUNNEL_MLD(ld) :
+						CXLMI_TUNNEL_SWITCH_MLD(5, ld)))
+				continue;
+			if (op == 0x0001)
+				n = disc_identify(d->pl, d->mld, 0x03);
+			else
+				n = disc_memdev(d->pl, op, in, req->payload_size, 4);
+		}
+	}
+
+	/* what it does not have is "The command is not supported" */
+	if (!n) {
+		rsp->rc = CXLMI_RET_UNSUPPORTED;
+		return;
+	}
+	rsp->rc = CXLMI_RET_SUCCESS;
+	rsp->payload = d->pl;
+	rsp->payload_size = n;
+}
+
+/*
+ * What differs between two resources for no reason of the device's: an
+ * entity tag and the time of a read are of one run of cxl-fmd, and the
+ * members of a collection are in the order they were added. Taken out, or
+ * put in order. VolatileSizeLimitMiB is taken out too: it is from Get
+ * Partition Info, which need not be read (see disc_said()).
+ */
+static void disc_plain(json_t *j)
+{
+	const char *key;
+	json_t *v;
+	void *tmp;
+	size_t i, n;
+
+	if (json_is_object(j)) {
+		json_object_foreach_safe(j, tmp, key, v) {
+			size_t len = strlen(key);
+
+			if (!strcmp(key, "@odata.etag") ||
+			    !strcmp(key, "VolatileSizeLimitMiB") ||
+			    (len >= 13 && !strcmp(key + len - 13, "LastRefreshed")))
+				json_object_del(j, key);
+			else
+				disc_plain(v);
+		}
+		return;
+	}
+	if (!json_is_array(j))
+		return;
+	n = json_array_size(j);
+	json_array_foreach(j, i, v)
+		disc_plain(v);
+	/* links, by what they link to */
+	for (i = 1; i < n; i++) {
+		for (size_t k = i; k; k--) {
+			json_t *a = json_array_get(j, k - 1), *b = json_array_get(j, k);
+			const char *x = json_string_value(json_object_get(a, "@odata.id"));
+			const char *y = json_string_value(json_object_get(b, "@odata.id"));
+
+			if (!x || !y || strcmp(x, y) <= 0)
+				break;
+			json_incref(a);
+			json_array_set(j, k - 1, b);
+			json_array_set_new(j, k, a);
+		}
+	}
+}
+
+/* @j, a resource or NULL for none, under @name; takes the reference */
+static void disc_put(FILE *f, const char *name, json_t *j)
+{
+	char *text;
+
+	disc_plain(j);
+	text = j ? json_dumps(j, JSON_SORT_KEYS | JSON_COMPACT) : NULL;
+	fprintf(f, "%s: %s\n", name, text ? text : j ? "(not dumped)" : "none");
+	free(text);
+	json_decref(j);
+}
+
+/* the Id of member @i of collection @coll, into @id; false past the last */
+static bool disc_member(json_t *coll, size_t i, char id[FMD_MAX_ID_LEN])
+{
+	const char *uri = json_string_value(json_object_get(json_array_get(
+				json_object_get(coll, "Members"), i), "@odata.id"));
+	const char *last = uri ? strrchr(uri, '/') : NULL;
+
+	if (!last)
+		return false;
+	snprintf(id, FMD_MAX_ID_LEN, "%s", last + 1);
+	return true;
+}
+
+/* all that is served of memory device @id, and of what it has */
+static void disc_view_memdev(FILE *f, struct fmd_ctx *ctx, const char *id)
+{
+	char m[FMD_MAX_ID_LEN], c[FMD_MAX_ID_LEN];
+	json_t *coll, *chunks;
+
+	disc_put(f, "Chassis", fmd_redfish_chassis(ctx, id));
+	disc_put(f, "PCIeDevices", fmd_redfish_pcie_devices(ctx, id));
+	disc_put(f, "PCIeDevice", fmd_redfish_pcie_device(ctx, id, id));
+	coll = fmd_redfish_cxl_logical_devices(ctx, id, id);
+	for (size_t i = 0; disc_member(coll, i, m); i++) {
+		json_t *regions = fmd_redfish_dc_memory_regions(ctx, id, id, m);
+
+		disc_put(f, "CXLLogicalDevice",
+			 fmd_redfish_cxl_logical_device(ctx, id, id, m));
+		for (size_t k = 0; disc_member(regions, k, c); k++)
+			disc_put(f, "MemoryRegion",
+				 fmd_redfish_dc_memory_region(ctx, id, id, m, c));
+		disc_put(f, "MemoryRegions", regions);
+	}
+	disc_put(f, "CXLLogicalDevices", coll);
+	coll = fmd_redfish_dc_memory_extents(ctx, id, id);
+	for (size_t i = 0; disc_member(coll, i, m); i++)
+		disc_put(f, "MemoryExtent",
+			 fmd_redfish_dc_memory_extent(ctx, id, id, m));
+	disc_put(f, "MemoryExtents", coll);
+	coll = fmd_redfish_memory_collection(ctx, id);
+	for (size_t i = 0; disc_member(coll, i, m); i++) {
+		disc_put(f, "Memory", fmd_redfish_memory(ctx, id, m));
+		disc_put(f, "MemoryMetrics", fmd_redfish_memory_metrics(ctx, id, m));
+	}
+	disc_put(f, "MemoryCollection", coll);
+	coll = fmd_redfish_memory_domains(ctx, id);
+	for (size_t i = 0; disc_member(coll, i, m); i++) {
+		disc_put(f, "MemoryDomain", fmd_redfish_memory_domain(ctx, id, m));
+		chunks = fmd_redfish_memory_chunks(ctx, id, m);
+		for (size_t k = 0; disc_member(chunks, k, c); k++)
+			disc_put(f, "MemoryChunk",
+				 fmd_redfish_memory_chunk(ctx, id, m, c));
+		disc_put(f, "MemoryChunks", chunks);
+	}
+	disc_put(f, "MemoryDomains", coll);
+}
+
+/* all that is served of switch @id: its ports, its VCSs and their vPPBs */
+static void disc_view_switch(FILE *f, struct fmd_ctx *ctx, const char *id)
+{
+	char m[FMD_MAX_ID_LEN], v[FMD_MAX_ID_LEN];
+	json_t *coll, *vppbs;
+
+	disc_put(f, "Switch", fmd_redfish_switch(ctx, "CXL", id));
+	disc_put(f, "Chassis", fmd_redfish_chassis(ctx, id));
+	coll = fmd_redfish_ports_collection(ctx, "CXL", id);
+	for (size_t i = 0; disc_member(coll, i, m); i++)
+		disc_put(f, "Port", fmd_redfish_port(ctx, "CXL", id, m));
+	disc_put(f, "Ports", coll);
+	coll = fmd_redfish_vcs_collection(ctx, "CXL", id);
+	for (size_t i = 0; disc_member(coll, i, m); i++) {
+		disc_put(f, "VCS", fmd_redfish_vcs(ctx, "CXL", id, m));
+		vppbs = fmd_redfish_vppb_collection(ctx, "CXL", id, m);
+		for (size_t k = 0; disc_member(vppbs, k, v); k++)
+			disc_put(f, "vPPB", fmd_redfish_vppb(ctx, "CXL", id, m, v));
+		disc_put(f, "vPPBs", vppbs);
+	}
+	disc_put(f, "VCSs", coll);
+}
+
+static int disc_line_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* the lines of @text in order: the order things were added in says nothing */
+static char *disc_sorted(char *text)
+{
+	size_t n = 0, len = text ? strlen(text) : 0, k = 0;
+	char **lines, *out, *p, *save = NULL;
+
+	for (size_t i = 0; i < len; i++)
+		n += text[i] == '\n';
+	lines = calloc(n ? n : 1, sizeof(*lines));
+	out = malloc(len + 1);
+	if (!text || !lines || !out) {
+		free(lines);
+		free(out);
+		free(text);
+		return NULL;
+	}
+	for (p = strtok_r(text, "\n", &save); p && k < n; p = strtok_r(NULL, "\n", &save))
+		lines[k++] = p;
+	qsort(lines, k, sizeof(*lines), disc_line_cmp);
+	p = out;
+	for (size_t i = 0; i < k; i++)
+		p += sprintf(p, "%s\n", lines[i]);
+	*p = '\0';
+	free(lines);
+	free(text);
+	return out;
+}
+
+/*
+ * What cxl-fmd has of the device of @d, as text. *@dev: what it serves of
+ * it, and what it keeps of it that it serves from. *@fab: the hosts, and
+ * what joins the device to them: Systems, Endpoints, Connections.
+ */
+static bool disc_view(struct fmd_ctx *ctx, const struct disc_dev *d, char **dev,
+		      char **fab)
+{
+	struct fmd_fabric *root = ctx->topology.root;
+	char id[FMD_MAX_ID_LEN], m[FMD_MAX_ID_LEN];
+	struct fmd_component *c, *child;
+	size_t size = 0;
+	json_t *coll;
+	FILE *f;
+
+	*dev = *fab = NULL;
+	f = open_memstream(dev, &size);
+	if (!f)
+		return false;
+	fprintf(f, "%d switches, %d ports, %d devices, %d LDs, %d domains\n",
+		root->switch_count, root->port_count, root->device_count,
+		root->ld_count, root->domain_count);
+	fprintf(f, "%d endpoints known, %d to retry\n", ctx->nknown_eps,
+		ctx->nretry_eps);
+
+	device_id(id, sizeof(id), d->serial);
+	c = fmd_topology_find(&ctx->topology, id);
+	if (d->kind == DISC_SWITCH) {
+		struct fmd_switch *sw = c && c->type == FMD_COMPONENT_SWITCH ?
+					fmd_to_switch(c) : NULL;
+
+		if (sw)
+			fprintf(f, "switch: %d VCSs%s%s, %d DSPs, %d USPs\n",
+				sw->num_vcs, sw->vcs_unread ? ", unread" : "",
+				fmd_switch_complete(sw) ? "" : ", not complete",
+				sw->num_dsps, sw->num_usps);
+		disc_view_switch(f, ctx, id);
+		device_id(id, sizeof(id), d->mld);
+		c = fmd_topology_find(&ctx->topology, id);
+	}
+	if (d->kind == DISC_SWITCH || d->kind == DISC_MLD) {
+		if (c && c->type == FMD_COMPONENT_MLD) {
+			struct fmd_mld *mld = fmd_to_mld(c);
+
+			fprintf(f, "MLD on %s: %d LDs of %d, pool %" PRIu64 "%s%s\n",
+				c->parent && c->parent->type == FMD_COMPONENT_PORT ?
+				c->parent->id : "nothing",
+				mld->ld_count, mld->max_ld_count,
+				(uint64_t)mld->pool_capacity,
+				mld->ld_info_unread ? ", LDs unread" : "",
+				mld->dcd_pending ? ", DCD Info pending" : "");
+			fmd_for_each_child_type(c, child, FMD_COMPONENT_LD)
+				fprintf(f, "LD %d: %" PRIu64 " bytes, health %d\n",
+					fmd_to_ld(child)->ld_id,
+					(uint64_t)fmd_to_ld(child)->memory_size,
+					fmd_to_ld(child)->health_valid);
+		}
+		disc_view_memdev(f, ctx, id);
+	} else {
+		if (c && c->type == FMD_COMPONENT_MHD) {
+			struct fmd_mhd *mhd = fmd_to_mhd(c);
+
+			fprintf(f, "MHD: %d heads, %d LDs, pool %" PRIu64 "%s\n",
+				mhd->num_heads, mhd->total_lds,
+				(uint64_t)mhd->pool_capacity,
+				mhd->ld_map_complete ? "" : ", LD Map not whole");
+			fmd_for_each_child_type(c, child, FMD_COMPONENT_HEAD)
+				fprintf(f, "head %d: port %d, %d LDs\n",
+					fmd_to_head(child)->head_id,
+					fmd_to_head(child)->port_number_valid ?
+					fmd_to_head(child)->port_number : -1,
+					fmd_to_head(child)->ld_count);
+			fmd_for_each_child_type(c, child, FMD_COMPONENT_LD)
+				fprintf(f, "LD %d: %" PRIu64 " bytes, on head %d\n",
+					fmd_to_ld(child)->ld_id,
+					(uint64_t)fmd_to_ld(child)->memory_size,
+					fmd_to_ld(child)->binding_point_id);
+		}
+		if (c && c->type == FMD_COMPONENT_SLD) {
+			struct fmd_sld *sld = fmd_to_sld(c);
+
+			fprintf(f, "SLD: %" PRIu64 " bytes, health %d%s%s\n",
+				(uint64_t)sld->memory_size, sld->health_valid,
+				sld->dcd ? ", DCD" : "",
+				sld->dcd_pending ? ", DCD Info pending" : "");
+		}
+		disc_view_memdev(f, ctx, id);
+	}
+	disc_put(f, "ChassisCollection", fmd_redfish_chassis_collection(ctx));
+	disc_put(f, "Switches", fmd_redfish_switches_collection(ctx, "CXL"));
+	fclose(f);
+
+	f = open_memstream(fab, &size);
+	if (!f) {
+		free(*dev);
+		*dev = NULL;
+		return false;
+	}
+	fprintf(f, "%d hosts\n", root->host_count);
+	coll = fmd_redfish_endpoints_collection(ctx, "CXL");
+	for (size_t i = 0; disc_member(coll, i, m); i++)
+		disc_put(f, "Endpoint", fmd_redfish_endpoint(ctx, "CXL", m));
+	disc_put(f, "Endpoints", coll);
+	coll = fmd_redfish_connections_collection(ctx, "CXL");
+	for (size_t i = 0; disc_member(coll, i, m); i++)
+		disc_put(f, "Connection", fmd_redfish_connection(ctx, "CXL", m));
+	disc_put(f, "Connections", coll);
+	coll = fmd_redfish_systems_collection(ctx);
+	for (size_t i = 0; disc_member(coll, i, m); i++)
+		disc_put(f, "System", fmd_redfish_system(ctx, m));
+	disc_put(f, "Systems", coll);
+	fclose(f);
+
+	*dev = disc_sorted(*dev);
+	*fab = disc_sorted(*fab);
+	return *dev && *fab;
+}
+
+/* where @got first differs from @want, for a message: some of each */
+static const char *disc_differs(const char *got, const char *want)
+{
+	static char buf[2][64], text[160];
+	const char *v[2] = { got, want };
+	size_t p = 0, from;
+
+	if (!got || !want)
+		return "no view";
+	while (got[p] && got[p] == want[p])
+		p++;
+	from = p;
+	while (from && p - from < 24 && got[from - 1] != '\n')
+		from--;
+	for (int i = 0; i < 2; i++)
+		snprintf(buf[i], sizeof(buf[i]), "%.*s",
+			 (int)strcspn(v[i] + from, "\n"), v[i] + from);
+	snprintf(text, sizeof(text), "has <%s>, not <%s>", buf[0], buf[1]);
+	return text;
+}
+
+/*
+ * What does not keep a device from being added, "Get Partition Info, Get
+ * Health Info, the CEL, per-LD commands" (docs/Redfish-API.md, "Devices
+ * that are not ready"), is what the device said, or is not there, and
+ * nothing says it is read again: the Active Volatile Capacity @part (of
+ * @units of 256 MB), and the commands @cmds of its CEL, the security
+ * actions being "only those whose command the CEL lists. A device whose
+ * CEL could not be read ... have none" (the same file, "Requests after the
+ * review").
+ */
+#define DISC_SECURITY_CMDS \
+	(FMD_CMD_GET_SECURITY_STATE | FMD_CMD_SET_PASSPHRASE | \
+	 FMD_CMD_DISABLE_PASSPHRASE | FMD_CMD_UNLOCK | \
+	 FMD_CMD_FREEZE_SECURITY_STATE | FMD_CMD_PASSPHRASE_SECURE_ERASE)
+
+static void disc_said_optional(const char *what, const char *when, const char *of,
+			       uint64_t part, uint64_t units, uint64_t cmds)
+{
+	CHECK(part == 0 || part == units || part == units << 28,
+	      "%s, %s: %s has an Active Volatile Capacity of %" PRIu64
+	      ", and said %" PRIu64 " of 256 MB", what, when, of, part, units);
+	CHECK((cmds & DISC_SECURITY_CMDS & ~FMD_CMD_SET_PASSPHRASE) == 0,
+	      "%s, %s: %s has the security commands %#" PRIx64 ", and its CEL "
+	      "lists Set Passphrase alone", what, when, of,
+	      (uint64_t)(cmds & DISC_SECURITY_CMDS));
+}
+
+/*
+ * Nothing is kept of the device that it did not say: "What kind of device
+ * is on an endpoint, and what LDs it has of what size, is decided only on
+ * what it says ... A device that fails one of these commands otherwise ...
+ * is not added" (docs/Redfish-API.md, "Devices that are not ready"). It is
+ * not there, or it is of the kind, the capacity and the LDs it reported,
+ * and so is what it has of Dynamic Capacity, of which a read that failed
+ * leaves "the regions, counters and extents of its last complete read"
+ * (docs/DCD-FM-API.md): here, none.
+ */
+static void disc_said(struct fault_run *r, const char *what, const char *when)
+{
+	struct disc_run *run = r->priv;
+	char id[FMD_MAX_ID_LEN];
+	struct fmd_component *c, *m, *child;
+
+	device_id(id, sizeof(id), run->dev.serial);
+	c = fmd_topology_find(&r->ctx->topology, id);
+	if (run->dev.kind == DISC_SWITCH) {
+		struct fmd_port *port;
+
+		CHECK(!c || c->type == FMD_COMPONENT_SWITCH,
+		      "%s, %s: the switch is a component of type %d", what, when,
+		      c ? (int)c->type : -1);
+		/* the 2^9 bytes of its Identify, or the 2^8 of one that did not say */
+		CHECK(!c || c->msg_limit <= 512, "%s, %s: a Message Payload of %u "
+		      "bytes to a switch that said 512", what, when,
+		      c ? c->msg_limit : 0);
+		CHECK(r->ctx->topology.root->port_count <= 6, "%s, %s: %d ports of "
+		      "a switch that has 6", what, when,
+		      r->ctx->topology.root->port_count);
+		device_id(id, sizeof(id), run->dev.mld);
+		m = fmd_topology_find(&r->ctx->topology, id);
+		if (!m)
+			return;
+		port = m->parent && m->parent->type == FMD_COMPONENT_PORT ?
+		       fmd_to_port(m->parent) : NULL;
+		CHECK(m->type == FMD_COMPONENT_MLD && port && port->port_number == 5 &&
+		      port->base.parent == c, "%s, %s: the MLD of port 5 is a "
+		      "component of type %d on %s", what, when, m->type,
+		      m->parent ? m->parent->id : "nothing");
+	} else {
+		m = c;
+	}
+	if (run->dev.kind == DISC_SWITCH || run->dev.kind == DISC_MLD) {
+		struct fmd_mld *mld;
+
+		if (!m)
+			return;
+		if (run->dev.kind == DISC_MLD)
+			CHECK(m->type == FMD_COMPONENT_MLD, "%s, %s: the MLD is a "
+			      "component of type %d", what, when, m->type);
+		if (m->type != FMD_COMPONENT_MLD)
+			return;
+		mld = fmd_to_mld(m);
+		CHECK(!mld->ld_info_unread && mld->ld_count == 2 &&
+		      mld->max_ld_count == 2 && mld->pool_capacity == 2ULL << 30,
+		      "%s, %s: an MLD of %d LDs of %d%s, of %" PRIu64 " bytes",
+		      what, when, mld->ld_count, mld->max_ld_count,
+		      mld->ld_info_unread ? " (not read)" : "",
+		      (uint64_t)mld->pool_capacity);
+		/* Get QoS Status, as PortMetrics has it: "absent" if not read */
+		CHECK(!mld->qos_status.backpressure_avg_valid ||
+		      mld->qos_status.backpressure_avg_pct == 3,
+		      "%s, %s: a Backpressure Average Percentage of %d", what, when,
+		      mld->qos_status.backpressure_avg_pct);
+		CHECK(count_lds(m) == 2, "%s, %s: the MLD has %d of the 2 LDs it "
+		      "reported", what, when, count_lds(m));
+		/* and what its memory is served from: not there in part */
+		{
+			struct fmd_component *dom = NULL, *ch;
+			int chunks = 0;
+
+			fmd_for_each_child_type(m, child, FMD_COMPONENT_DOMAIN)
+				dom = child;
+			if (dom)
+				fmd_for_each_child_type(dom, ch, FMD_COMPONENT_CHUNK)
+					chunks++;
+			CHECK(dom && chunks == 2, "%s, %s: the MLD is there with%s "
+			      "MemoryDomain and %d of its 2 chunks", what, when,
+			      dom ? " its" : " no", chunks);
+		}
+		fmd_for_each_child_type(m, child, FMD_COMPONENT_LD) {
+			struct fmd_ld *ld = fmd_to_ld(child);
+
+			CHECK(ld->ld_id < 2 && ld->memory_size == 1ULL << 30,
+			      "%s, %s: LD %d of %" PRIu64 " bytes", what, when,
+			      ld->ld_id, (uint64_t)ld->memory_size);
+			disc_said_optional(what, when, child->id,
+					   ld->partition.active_vmem, 4,
+					   ld->supported_cmds);
+		}
+	} else if (run->dev.kind == DISC_MHD) {
+		struct fmd_mhd *mhd;
+		int heads = 0;
+
+		if (!c)
+			return;
+		CHECK(c->type == FMD_COMPONENT_MHD, "%s, %s: the Multi-Headed "
+		      "device is a component of type %d", what, when, c->type);
+		if (c->type != FMD_COMPONENT_MHD)
+			return;
+		mhd = fmd_to_mhd(c);
+		fmd_for_each_child_type(c, child, FMD_COMPONENT_HEAD)
+			heads++;
+		CHECK(mhd->num_heads == 2 && mhd->total_lds == 2 && heads == 2 &&
+		      count_lds(c) == 2, "%s, %s: the Multi-Headed device has %d "
+		      "of the %d heads and %d of the %d LDs it reported", what,
+		      when, heads, mhd->num_heads, count_lds(c), mhd->total_lds);
+		fmd_for_each_child_type(c, child, FMD_COMPONENT_LD)
+			CHECK(fmd_to_ld(child)->memory_size == 1ULL << 30,
+			      "%s, %s: pool LD %d of %" PRIu64 " bytes", what, when,
+			      fmd_to_ld(child)->ld_id,
+			      (uint64_t)fmd_to_ld(child)->memory_size);
+	} else if (c) {
+		struct fmd_dc_region *region;
+		struct fmd_dc_extent *ext;
+		struct fmd_sld *sld;
+
+		CHECK(c->type == FMD_COMPONENT_SLD, "%s, %s: the SLD is a component "
+		      "of type %d", what, when, c->type);
+		if (c->type != FMD_COMPONENT_SLD)
+			return;
+		sld = fmd_to_sld(c);
+		CHECK(sld->memory_size == 16ULL << 30 &&
+		      sld->volatile_size == 16ULL << 30 && !sld->persistent_size,
+		      "%s, %s: an SLD of %" PRIu64 " bytes", what, when,
+		      (uint64_t)sld->memory_size);
+		CHECK(c->msg_limit <= 512, "%s, %s: a Message Payload of %u bytes "
+		      "to a device that said 512", what, when, c->msg_limit);
+		disc_said_optional(what, when, c->id, sld->partition.active_vmem,
+				   64, sld->supported_cmds);
+		/* "absent when the CEL could not be read" (ActivationResets) */
+		CHECK(!sld->set_partition_effect.known ||
+		      sld->set_partition_effect.effect == 0x0001,
+		      "%s, %s: a Command Effect of Set Partition Info of %#x",
+		      what, when, sld->set_partition_effect.effect);
+		CHECK(run->dev.kind == DISC_DCD || !sld->dcd,
+		      "%s, %s: Dynamic Capacity of an SLD that has none", what, when);
+		if (!sld->dcd)
+			return;
+		CHECK(sld->dcd->num_hosts == 1 && sld->dcd->num_regions == 1 &&
+		      sld->dcd->total_dc_capacity == 1ULL << 30,
+		      "%s, %s: a DCD of %d hosts, %d regions", what, when,
+		      sld->dcd->num_hosts, sld->dcd->num_regions);
+		region = fmd_dc_find_region(c, 0, 0);
+		CHECK(!region || (region->base_dpa == 1ULL << 30 &&
+				  region->region_len == 1ULL << 30 &&
+				  region->block_size == 1ULL << 28),
+		      "%s, %s: region 0 at %#" PRIx64 ", of %#" PRIx64 " bytes",
+		      what, when, region ? (uint64_t)region->base_dpa : 0,
+		      region ? (uint64_t)region->region_len : 0);
+		ext = fmd_dc_find_extent(c, 0, 1ULL << 30);
+		CHECK(!ext || (ext->len == 1ULL << 28 &&
+			       !memcmp(ext->tag, dc_tag, sizeof(dc_tag))),
+		      "%s, %s: an extent of %#" PRIx64 " bytes", what, when,
+		      ext ? (uint64_t)ext->len : 0);
+	}
+}
+
+/* a re-scan and an --event-poll tick in which nothing fails */
+static void disc_again(struct fmd_ctx *ctx)
+{
+	fmd_rescan(ctx);
+	fmd_dcd_retry_stale(ctx);
+}
+
+static bool disc_setup(struct fault_run *r)
+{
+	struct disc_run *run = calloc(1, sizeof(*run));
+	struct cxlmi_endpoint *ep;
+	struct fmd_ctx *ctx;
+
+	r->priv = run;
+	if (!run)
+		return false;
+	run->dev.kind = r->variant;
+	run->dev.serial = r->serial;
+	run->dev.mld = r->serial + 0x800;
+
+	/* what a discovery gives when nothing fails */
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	cxlmi_mock_set_handler(ep, disc_answer, &run->dev);
+	fmd_discover(ctx);
+	disc_again(ctx);
+	disc_view(ctx, &run->dev, &run->want_dev, &run->want_fab);
+	fmd_ctx_free(ctx);
+	run->dev.policy = 0;
+
+	/* and the same device, new to this context */
+	r->ctx = new_ctx();
+	r->ep[0] = new_device(r->ctx);
+	r->n_ep = 0;		/* disc_answer() makes the command faults */
+	cxlmi_mock_set_handler(r->ep[0], disc_answer, &run->dev);
+	return run->want_dev && run->want_fab;
+}
+
+static void disc_step(struct fault_run *r)
+{
+	struct disc_run *run = r->priv;
+
+	run->rc = fmd_discover(r->ctx);
+}
+
+static void disc_check(struct fault_run *r, const char *what)
+{
+	struct fmd_topology *topo = &r->ctx->topology;
+	struct disc_run *run = r->priv;
+	struct fmd_component *c;
+	char id[FMD_MAX_ID_LEN];
+	char *dev, *fab;
+	bool hosts;
+
+	disc_said(r, what, "at once");
+	/* a discovery that fails is the end of cxl-fmd (main()): no re-scan */
+	if (run->rc < 0)
+		return;
+
+	/* nothing fails: what was not read is, and it is there whole */
+	disc_again(r->ctx);
+	disc_said(r, what, "after a re-scan");
+	disc_view(r->ctx, &run->dev, &dev, &fab);
+	CHECK(dev && !strcmp(dev, run->want_dev), "%s: after a re-scan with "
+	      "nothing failing it %s", what, disc_differs(dev, run->want_dev));
+
+	/*
+	 * "Direct-attached | Default "local" host ... For direct-attached
+	 * topologies (no switch), a default "local" host is automatically
+	 * created representing the system running cxl-fmd. This ensures
+	 * the Systems collection always contains at least one system when
+	 * devices are present" (docs/Redfish-API.md, "Host Discovery"):
+	 * whenever the device was found, and none beside the hosts of the
+	 * two VCSs of the switch, "One host per VCS (via USP)".
+	 */
+	if (run->dev.kind == DISC_SWITCH)
+		hosts = !fmd_topology_find_host(topo, "local");
+	else
+		hosts = !topo->root->device_count ||
+			fmd_topology_find_host(topo, "local");
+	CHECK(hosts, "%s: after a re-scan with nothing failing, %d device(s), %d "
+	      "switch(es) and %s \"local\" host", what, topo->root->device_count,
+	      topo->root->switch_count,
+	      fmd_topology_find_host(topo, "local") ? "a" : "no");
+	/* its Connection and its Endpoints are then as its host has them */
+	if (hosts)
+		CHECK(fab && !strcmp(fab, run->want_fab), "%s: after a re-scan "
+		      "with nothing failing its fabric %s", what,
+		      disc_differs(fab, run->want_fab));
+	free(dev);
+	free(fab);
+
+	/*
+	 * A DCD whose Get DCD Info was read late is "the DCD as at
+	 * discovery, its DC event notification asked for"
+	 * (docs/Redfish-API.md, "Requests after the review"): if the device
+	 * was asked for notifications at all, then for Bit[4] too, the
+	 * Dynamic Capacity Event Log (Table 8-236).
+	 */
+	device_id(id, sizeof(id), run->dev.serial);
+	c = fmd_topology_find(topo, id);
+	if (c && fmd_memdev_dcd(c))
+		CHECK(!run->dev.policy || (run->dev.policy & CXLMI_EVENT_NOTIFY_DCD),
+		      "%s: after a re-scan with nothing failing, the DCD is asked "
+		      "for the notifications %#x", what, run->dev.policy);
+}
+
+static void disc_done(struct fault_run *r)
+{
+	struct disc_run *run = r->priv;
+
+	if (r->ctx)
+		fmd_ctx_free(r->ctx);
+	if (run) {
+		free(run->want_dev);
+		free(run->want_fab);
+	}
+	free(run);
+}
+
+/*
+ * The default "local" host is for the devices that are on no switch port:
+ * a switch that has no host, with no VCS read or none enabled, does not
+ * take it from a device that is directly attached beside it.
+ */
+static void disc_local_beside_switch(void)
+{
+	struct disc_dev d = { .kind = DISC_SLD, .serial = 0x6f000 };
+	struct fmd_ctx *ctx = new_ctx();
+	struct fmd_switch *sw = fmd_switch_create("sw_no_host");
+	struct cxlmi_endpoint *ep = new_device(ctx);
+
+	if (!sw) {
+		printf("FAIL  cannot create a switch\n");
+		exit(1);
+	}
+	fmd_topology_add(&ctx->topology, &sw->base, NULL);
+	cxlmi_mock_set_handler(ep, disc_answer, &d);
+	fmd_discover(ctx);
+	CHECK(ctx->topology.root->switch_count == 1 &&
+	      ctx->topology.root->device_count == 1 &&
+	      fmd_topology_find_host(&ctx->topology, "local"),
+	      "a directly attached device beside a switch with no host: %d "
+	      "switch(es), %d device(s), %s \"local\" host",
+	      ctx->topology.root->switch_count, ctx->topology.root->device_count,
+	      fmd_topology_find_host(&ctx->topology, "local") ? "a" : "no");
+	fmd_ctx_free(ctx);
+}
+
+static void test_fault_disc(void)
+{
+	static const char *const names[] = {
+		"discovery of an SLD", "discovery of a DCD",
+		"discovery of a switch with an MLD on a port",
+		"discovery of an MLD",
+		"discovery of a Multi-Headed device",
+	};
+	int before = failures;
+
+	for (int v = DISC_SLD; v <= DISC_MHD; v++) {
+		const struct fault_flow f = {
+			.name = names[v],
+			.setup = disc_setup, .step = disc_step,
+			.check = disc_check, .done = disc_done,
+			.serial = 0x68000 + 0x1000 * v, .variant = v,
+			.min_alloc = v == DISC_SWITCH ? 20 : v >= DISC_MLD ? 10 : 6,
+			.min_cmd = v == DISC_SWITCH ? 40 : v == DISC_MHD ? 0 : 20,
+		};
+
+		fault_sweep(&f);
+	}
+	disc_local_beside_switch();
+	report("a fault at discovery adds nothing a device did not say, and the "
+	       "next re-scan finds it whole", before);
+}
+#endif
+
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
  * A fault in the restart that takes an operation up again from the journal
  * (docs/Redfish-API.md, "Operations under way across a restart"). Each
  * flow runs one operation whose response is lost, with a journal, and
@@ -31516,8 +32629,10 @@ static void test_ioctl_memdev_retry(void)
 	answer_poisoned(ep);
 	answer_memdev_identify(ep, 64, 64, 0);
 
+	/* the device, and the "local" host that start-up had no device for */
 	added = fmd_rescan(ctx);
-	CHECK(added == 1, "a re-scan added %d", added);
+	CHECK(added == 2 && fmd_topology_find_host(&ctx->topology, "local"),
+	      "a re-scan added %d", added);
 	device_id(id, sizeof(id), 0xdeadbeef);
 	sld = fmd_topology_find_sld(&ctx->topology, id);
 	CHECK(sld, "no SLD %s", id);
@@ -52701,6 +53816,7 @@ int main(int argc, char **argv)
 	test_fault_dcrel();
 	test_fault_dcadd();
 	test_fault_bind();
+	test_fault_disc();
 	test_fault_jrec();
 	test_fault_events();
 #endif

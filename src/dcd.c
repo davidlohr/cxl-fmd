@@ -2501,9 +2501,16 @@ int fmd_dcd_discover(struct fmd_ctx *ctx, struct fmd_component *dev)
 		fmd_retry_reset(retry);
 	}
 
+	/*
+	 * No memory for what it said is not the device saying that it has
+	 * no Dynamic Capacity: it is asked again, as one that did not answer
+	 */
 	dcd = calloc(1, sizeof(*dcd));
-	if (!dcd)
+	if (!dcd) {
+		if (pending)
+			*pending = true;
 		return -ENOMEM;
+	}
 
 	dcd->num_hosts = info.num_hosts;
 	dcd->num_regions = info.num_supported_dc_regions > FMD_MAX_DC_REGIONS

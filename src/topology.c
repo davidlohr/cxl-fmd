@@ -1178,8 +1178,8 @@ static void set_range_type(struct fmd_mem_chunk *chunk,
 
 /*
  * The domain of memory device @dev, of @capacity bytes with all of it
- * remaining, in *@domain, added under @dev. Returns 0, -1 if there is no
- * memory for it, or add_resource()'s error.
+ * remaining, in *@domain, added under @dev. Returns 0, -ENOMEM if there is
+ * no memory for it, or add_resource()'s error.
  */
 static int add_domain(struct fmd_ctx *ctx, struct fmd_component *dev,
 		      uint64_t capacity, struct fmd_mem_domain **domain)
@@ -1189,7 +1189,7 @@ static int add_domain(struct fmd_ctx *ctx, struct fmd_component *dev,
 	(void)snprintf(id, sizeof(id), "%.50s_domain0", dev->id);
 	*domain = fmd_domain_create(id);
 	if (!*domain)
-		return -1;
+		return -ENOMEM;
 
 	(*domain)->capacity = capacity;
 	(*domain)->remaining = capacity;
@@ -1216,7 +1216,7 @@ int fmd_create_sld_memory_resources(struct fmd_ctx *ctx, struct fmd_sld *sld)
 	(void)snprintf(id, sizeof(id), "%.50s_chunk0", sld->base.id);
 	chunk = fmd_chunk_create(id);
 	if (!chunk)
-		return -1;
+		return -ENOMEM;
 
 	chunk->base_address = 0;
 	chunk->size = sld->memory_size;
@@ -1330,7 +1330,7 @@ static int create_ld_memory_resources(struct fmd_ctx *ctx, struct fmd_component 
 		(void)snprintf(id, sizeof(id), "%.50s_ld%u_chunk", dev->id, ld->ld_id);
 		chunk = ld_chunk_create(id, ld, base_addr, ld->memory_size);
 		if (!chunk)
-			return -1;
+			return -ENOMEM;
 
 		rc = add_resource(ctx, &chunk->base, &domain->base);
 		if (rc)

@@ -505,6 +505,103 @@ static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
 }
 
 /*
+ * Get QoS Control (5403h) of @mld, on @ep through @ti. One that fails for
+ * the moment (enum fmd_probe) is not the device saying that nothing is
+ * enabled: it is marked unread, and read again (fmd_mld_qos_refresh()).
+ * Any other failure is the device's answer, and is not asked again.
+ */
+static void mld_qos_control_read(struct fmd_ctx *ctx, struct fmd_mld *mld,
+				 struct cxlmi_endpoint *ep,
+				 struct cxlmi_tunnel_info *ti)
+{
+	struct cxlmi_cmd_fmapi_get_qos_control_rsp qos_ctrl = {0};
+	int rc = cxlmi_cmd_fmapi_get_qos_control(ep, ti, &qos_ctrl);
+
+	mld->qos_control_unread = rc &&
+				  fmd_probe_result(rc) == FMD_PROBE_TRANSIENT;
+	if (rc) {
+		fmd_dbg(ctx, "%s: get qos control failed: %d%s", mld->base.id,
+			rc, mld->qos_control_unread ? ": read again later" : "");
+		return;
+	}
+
+	/* Table 7-52, all of it */
+	mld->qos_control.enabled = qos_ctrl.qos_telemetry_control & 0x01;
+	mld->qos_control.temp_throughput_reduction_enabled =
+		qos_ctrl.qos_telemetry_control & 0x02;
+	mld->qos_control.egress_moderate_pct = qos_ctrl.egress_moderate_percentage;
+	mld->qos_control.egress_severe_pct = qos_ctrl.egress_severe_percentage;
+	mld->qos_control.backpressure_sample_interval = qos_ctrl.backpressure_sample_interval;
+	mld->qos_control.reqcmp_basis = qos_ctrl.recmpbasis;
+	mld->qos_control.completion_collection_interval =
+		qos_ctrl.completion_collection_interval;
+}
+
+/*
+ * Get QoS Allocated BW (5406h), or Get QoS BW Limit (5408h) if @limit, of
+ * the first @nld LDs of @mld, on @ep through @ti: the fraction of each in
+ * @frac, which has room for FMD_MAX_LD_COUNT. Returns how many the device
+ * listed, 0 for a failure that is its answer, and -EAGAIN when they could
+ * not be read for the moment (enum fmd_probe) or there was no memory for
+ * the response: nothing is then known of them, and they are to be read
+ * again.
+ */
+static int mld_qos_bw_read(struct fmd_ctx *ctx, struct fmd_mld *mld,
+			   struct cxlmi_endpoint *ep,
+			   struct cxlmi_tunnel_info *ti, uint8_t nld,
+			   bool limit, uint8_t *frac)
+{
+	/* the two responses are one layout: a count, then a byte for each LD */
+	union {
+		struct cxlmi_cmd_fmapi_get_qos_allocated_bw_rsp alloc;
+		struct cxlmi_cmd_fmapi_get_qos_bw_limit_rsp limit;
+	} *rsp;
+	const char *name = limit ? "bw limit" : "allocated bw";
+	int rc, n;
+
+	if (nld > FMD_MAX_LD_COUNT)
+		nld = FMD_MAX_LD_COUNT;
+	rsp = calloc(1, sizeof(*rsp) + FMD_CCI_LIST_MAX * sizeof(uint8_t));
+	if (!rsp) {
+		fmd_warn(ctx, "%s: out of memory for get qos %s: read again "
+			 "later", mld->base.id, name);
+		return -EAGAIN;
+	}
+
+	if (limit) {
+		struct cxlmi_cmd_fmapi_get_qos_bw_limit_req req = {
+			.number_ld = nld,
+			.start_ld_id = 0
+		};
+
+		rc = cxlmi_cmd_fmapi_get_qos_bw_limit(ep, ti, &req, &rsp->limit);
+		FMD_CCI_LIST_CLAMP(rsp->limit.number_ld, nld);
+		n = rsp->limit.number_ld;
+		memcpy(frac, rsp->limit.qos_limit_fraction, n);
+	} else {
+		struct cxlmi_cmd_fmapi_get_qos_allocated_bw_req req = {
+			.number_ld = nld,
+			.start_ld_id = 0
+		};
+
+		rc = cxlmi_cmd_fmapi_get_qos_allocated_bw(ep, ti, &req, &rsp->alloc);
+		FMD_CCI_LIST_CLAMP(rsp->alloc.number_ld, nld);
+		n = rsp->alloc.number_ld;
+		memcpy(frac, rsp->alloc.qos_allocation_fraction, n);
+	}
+	free(rsp);
+
+	if (rc) {
+		bool again = fmd_probe_result(rc) == FMD_PROBE_TRANSIENT;
+
+		fmd_dbg(ctx, "%s: get qos %s failed: %d%s", mld->base.id, name,
+			rc, again ? ": read again later" : "");
+		return again ? -EAGAIN : 0;
+	}
+	return n;
+}
+
+/*
  * Discover MLD - Complex memory device with multiple LDs
  *
  * Commands: Get LD Info (5400h), Get LD Allocations (5401h),
@@ -520,6 +617,15 @@ static int discovered_add(struct fmd_ctx *ctx, struct fmd_component *comp,
  * 0 once it is added and read, 1 if it is added without its LDs, and a
  * negative value when it is not added, @mld then freed. The other
  * commands do not keep it from being added.
+ *
+ * -ENOMEM is as -EAGAIN, without the count of tries: there was no memory
+ * for it or for one of its LDs, which says nothing of the device. It is
+ * not added, or is removed again: an MLD is not kept with fewer LDs than
+ * it reported.
+ *
+ * Get QoS Control, Get QoS Allocated BW and Get QoS BW Limit that could
+ * not be read for the moment are marked unread, and read again by
+ * fmd_mld_qos_refresh().
  */
 static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 			struct fmd_component *parent)
@@ -527,15 +633,12 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	struct cxlmi_cmd_fmapi_get_ld_info_rsp ld_info = {0};
 	struct cxlmi_cmd_fmapi_get_ld_allocations_req alloc_req;
 	struct cxlmi_cmd_fmapi_get_ld_allocations_rsp *alloc_rsp = NULL;
-	struct cxlmi_cmd_fmapi_get_qos_control_rsp qos_ctrl = {0};
 	struct cxlmi_cmd_fmapi_get_qos_status_rsp qos_status = {0};
-	struct cxlmi_cmd_fmapi_get_qos_allocated_bw_req bw_req;
-	struct cxlmi_cmd_fmapi_get_qos_allocated_bw_rsp *alloc_bw = NULL;
-	struct cxlmi_cmd_fmapi_get_qos_bw_limit_rsp *limit_bw = NULL;
+	uint8_t alloc_bw[FMD_MAX_LD_COUNT], limit_bw[FMD_MAX_LD_COUNT];
+	int nalloc_bw, nlimit_bw;
 	struct cxlmi_endpoint *ep;
 	struct cxlmi_tunnel_info ti_buf, *ti;
 	size_t rsp_size;
-	size_t bw_rsp_size;
 	uint64_t granularity = CXL_CAPACITY_UNIT; /* until 5401h says otherwise */
 	uint64_t ld_bytes[FMD_MAX_LD_COUNT];	/* allocation of each LD */
 	uint8_t nld, nalloc = 0;
@@ -611,7 +714,7 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	if (!alloc_rsp) {
 		fmd_warn(ctx, "%s: failed to allocate LD allocations buffer", mld->base.id);
 		fmd_component_free(&mld->base);
-		return -1;
+		return -ENOMEM;
 	}
 
 	/*
@@ -704,19 +807,7 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 		 mld->base.id, mld->ld_count, mld->max_ld_count);
 
 	/* Get QoS Control (5403h) */
-	rc = cxlmi_cmd_fmapi_get_qos_control(ep, ti, &qos_ctrl);
-	if (rc == 0) {
-		/* Table 7-52, all of it */
-		mld->qos_control.enabled = qos_ctrl.qos_telemetry_control & 0x01;
-		mld->qos_control.temp_throughput_reduction_enabled =
-			qos_ctrl.qos_telemetry_control & 0x02;
-		mld->qos_control.egress_moderate_pct = qos_ctrl.egress_moderate_percentage;
-		mld->qos_control.egress_severe_pct = qos_ctrl.egress_severe_percentage;
-		mld->qos_control.backpressure_sample_interval = qos_ctrl.backpressure_sample_interval;
-		mld->qos_control.reqcmp_basis = qos_ctrl.recmpbasis;
-		mld->qos_control.completion_collection_interval =
-			qos_ctrl.completion_collection_interval;
-	}
+	mld_qos_control_read(ctx, mld, ep, ti);
 
 	/* Get QoS Status (5405h) */
 	rc = cxlmi_cmd_fmapi_get_qos_status(ep, ti, &qos_status);
@@ -726,31 +817,8 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 	}
 
 	/* Get QoS Allocated BW (5406h) and BW Limit (5408h) */
-	bw_req.number_ld = nld;
-	bw_req.start_ld_id = 0;
-
-	bw_rsp_size = sizeof(struct cxlmi_cmd_fmapi_get_qos_allocated_bw_rsp) +
-		      FMD_CCI_LIST_MAX * sizeof(uint8_t);
-	alloc_bw = calloc(1, bw_rsp_size);
-	limit_bw = calloc(1, bw_rsp_size);
-
-	if (alloc_bw) {
-		rc = cxlmi_cmd_fmapi_get_qos_allocated_bw(ep, ti, &bw_req, alloc_bw);
-		if (rc)
-			fmd_dbg(ctx, "%s: get qos allocated bw failed: %d", mld->base.id, rc);
-		FMD_CCI_LIST_CLAMP(alloc_bw->number_ld, nld);
-	}
-
-	if (limit_bw) {
-		struct cxlmi_cmd_fmapi_get_qos_bw_limit_req limit_req = {
-			.number_ld = nld,
-			.start_ld_id = 0
-		};
-		rc = cxlmi_cmd_fmapi_get_qos_bw_limit(ep, ti, &limit_req, limit_bw);
-		if (rc)
-			fmd_dbg(ctx, "%s: get qos bw limit failed: %d", mld->base.id, rc);
-		FMD_CCI_LIST_CLAMP(limit_bw->number_ld, nld);
-	}
+	nalloc_bw = mld_qos_bw_read(ctx, mld, ep, ti, nld, false, alloc_bw);
+	nlimit_bw = mld_qos_bw_read(ctx, mld, ep, ti, nld, true, limit_bw);
 
 	/* Create LD children */
 	for (i = 0; i < mld->ld_count && i < FMD_MAX_LD_COUNT; i++) {
@@ -759,20 +827,33 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 
 		(void)snprintf(ld_id_str, sizeof(ld_id_str), "%.50s_ld%d", mld->base.id, i);
 
+		/*
+		 * The LDs it has are what it reported: without one of them
+		 * it is not that device, and is not kept as one of fewer.
+		 * It goes, to be discovered again whole.
+		 */
 		ld = fmd_ld_create(ld_id_str, i);
-		if (!ld)
-			continue;
+		if (!ld) {
+			fmd_err(ctx, "%s: out of memory for LD %d: not added, "
+				"discovered again later", mld->base.id, i);
+			fmd_topology_remove(&ctx->topology, &mld->base);
+			return -ENOMEM;
+		}
 		ld->base.msg_limit = tunnelled_msg_limit(&mld->base);
 
 		/* Memory size from allocations */
 		if (i < nalloc)
 			ld->memory_size = ld_bytes[i];
 
-		/* QoS from bandwidth responses */
-		if (alloc_bw && i < alloc_bw->number_ld)
-			ld->qos_allocated_bw = alloc_bw->qos_allocation_fraction[i];
-		if (limit_bw && i < limit_bw->number_ld)
-			ld->qos_limit_bw = limit_bw->qos_limit_fraction[i];
+		/* QoS from bandwidth responses: a fraction not read is not 0 */
+		if (nalloc_bw < 0)
+			ld->qos_allocated_bw_unread = true;
+		else if (i < nalloc_bw)
+			ld->qos_allocated_bw = alloc_bw[i];
+		if (nlimit_bw < 0)
+			ld->qos_limit_bw_unread = true;
+		else if (i < nlimit_bw)
+			ld->qos_limit_bw = limit_bw[i];
 
 		/* Add to topology */
 		if (discovered_add(ctx, &ld->base, &mld->base))
@@ -782,10 +863,52 @@ static int discover_mld(struct fmd_ctx *ctx, struct fmd_mld *mld,
 		discover_ld(ctx, ld, mld);
 	}
 
-	free(alloc_bw);
-	free(limit_bw);
-
 	return 0;
+}
+
+void fmd_mld_qos_refresh(struct fmd_ctx *ctx, struct fmd_mld *mld)
+{
+	uint8_t frac[FMD_MAX_LD_COUNT];
+	struct cxlmi_tunnel_info *ti, ti_buf;
+	struct fmd_component *child;
+	uint8_t nld = mld->ld_count < FMD_MAX_LD_COUNT ? mld->ld_count :
+							 FMD_MAX_LD_COUNT;
+
+	if (!mld->base.ep || !fmd_mld_tunnel(mld, &ti_buf, &ti))
+		return;
+
+	if (mld->qos_control_unread)
+		mld_qos_control_read(ctx, mld, mld->base.ep, ti);
+
+	for (int limit = 0; limit < 2; limit++) {
+		bool unread = false;
+		int n;
+
+		fmd_for_each_child_type(&mld->base, child, FMD_COMPONENT_LD) {
+			const struct fmd_ld *ld = fmd_to_ld(child);
+
+			unread |= limit ? ld->qos_limit_bw_unread :
+					  ld->qos_allocated_bw_unread;
+		}
+		if (!unread)
+			continue;
+		n = mld_qos_bw_read(ctx, mld, mld->base.ep, ti, nld, limit, frac);
+		if (n < 0)
+			continue;	/* unread still */
+		fmd_for_each_child_type(&mld->base, child, FMD_COMPONENT_LD) {
+			struct fmd_ld *ld = fmd_to_ld(child);
+
+			if (limit) {
+				ld->qos_limit_bw_unread = false;
+				if (ld->ld_id < n)
+					ld->qos_limit_bw = frac[ld->ld_id];
+			} else {
+				ld->qos_allocated_bw_unread = false;
+				if (ld->ld_id < n)
+					ld->qos_allocated_bw = frac[ld->ld_id];
+			}
+		}
+	}
 }
 
 
@@ -879,6 +1002,10 @@ static uint8_t ld_map_head(const uint8_t *head_port, int nheads, uint8_t port_nu
  * @mhd is added, and is left as it is when @mhd is not.
  * Returns 0 once it is added and read, 1 if it is added but could not be
  * read whole, and a negative value when it is not added, @mhd then freed.
+ * -ENOMEM: there was no memory for it, its heads or its pool LDs, which
+ * says nothing of the device. It is not added, or is removed again, to be
+ * discovered again later: it is not kept with fewer heads or LDs than it
+ * reported. @replaces may be gone by then.
  */
 static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 			struct fmd_component *replaces)
@@ -920,7 +1047,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	mh_rsp = calloc(1, mh_rsp_size);
 	if (!mh_rsp) {
 		fmd_component_free(&mhd->base);
-		return -1;
+		return -ENOMEM;
 	}
 
 	/*
@@ -1010,10 +1137,8 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	head_rsp_size = sizeof(struct cxlmi_cmd_fmapi_get_head_info_rsp) +
 			FMD_CCI_LIST_MAX * sizeof(struct cxlmi_cmd_fmapi_get_head_info_blkfmt);
 	head_rsp = calloc(1, head_rsp_size);
-	if (!head_rsp) {
-		free(mh_rsp);
-		return 1;
-	}
+	if (!head_rsp)
+		goto nomem;
 
 	rc = cxlmi_cmd_fmapi_get_head_info(ep, CXLMI_NO_TUNNEL, &head_req, head_rsp);
 	if (rc) {
@@ -1033,7 +1158,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 
 		head = fmd_head_create(head_id_str, i);
 		if (!head)
-			continue;
+			goto nomem;
 
 		head->state = FMD_HEAD_ENABLED;
 
@@ -1082,7 +1207,7 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 
 		ld = fmd_ld_create(ld_id_str, i);
 		if (!ld)
-			continue;
+			goto nomem;
 
 		/*
 		 * The LD Map gives the port number of the head an LD is
@@ -1182,6 +1307,16 @@ static int discover_mhd(struct fmd_ctx *ctx, struct fmd_mhd *mhd,
 	free(head_rsp);
 
 	return 0;
+
+nomem:
+	/* its heads and pool LDs are what it reported, not those there was
+	 * memory for */
+	fmd_err(ctx, "%s: out of memory for its heads and LDs: not added, "
+		"discovered again later", mhd->base.id);
+	free(mh_rsp);
+	free(head_rsp);
+	fmd_topology_remove(&ctx->topology, &mhd->base);
+	return -ENOMEM;
 }
 
 
@@ -1354,7 +1489,10 @@ static bool port_mld_replaced(struct fmd_ctx *ctx, struct fmd_port *port,
  *
  * An SLD is added as the switch reports it. An MLD is identified through
  * the switch, and added once what it is has been read (discover_mld()):
- * -EAGAIN says that it could not be for the moment.
+ * -EAGAIN says that it could not be for the moment. -ENOMEM says that
+ * there was no memory for the device, its LDs or its memory resources:
+ * nothing of it is kept, and the port, which has no device then, has it
+ * discovered at its next read (check_port_device()).
  */
 static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 {
@@ -1371,7 +1509,7 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 	case FMD_CONN_SLD: {
 		struct fmd_sld *sld = fmd_sld_create(dev_id);
 		if (!sld)
-			return -1;
+			return -ENOMEM;
 
 		/*
 		 * All the switch says of an SLD is that one is there. An SLD
@@ -1477,7 +1615,7 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 
 		mld = fmd_mld_create(dev_id);
 		if (!mld)
-			return -1;
+			return -ENOMEM;
 		if (rc == 0)
 			mld->identify = identify;
 
@@ -1491,6 +1629,14 @@ static int discover_port_device(struct fmd_ctx *ctx, struct fmd_port *port)
 		if (rc)
 			return rc;
 		rc = fmd_create_mld_memory_resources(ctx, mld);
+		if (rc == -ENOMEM) {
+			/* as memdev_set_up(): not kept without them */
+			fmd_err(ctx, "%s: out of memory for the memory resources "
+				"of %s: not added, discovered again later",
+				port->base.parent->id, dev_id);
+			fmd_topology_remove(&ctx->topology, &mld->base);
+			return rc;
+		}
 		if (rc == 0)
 			fmd_dcd_discover(ctx, &mld->base);
 
@@ -2413,6 +2559,11 @@ static uint16_t endpoint_msg_limit(struct cxlmi_endpoint *ep,
  * was read whole, its Dynamic Capacity if they were made, and its events
  * enabled whatever the outcome. Returns @rc, or the error of making the
  * memory resources.
+ *
+ * -ENOMEM: there was no memory for them. A device is not served without
+ * its domain and chunks, as one that has no memory: @dev is removed, which
+ * the caller is not to use again, and its endpoint discovers it again
+ * later (discover_new_endpoints()).
  */
 static int memdev_set_up(struct fmd_ctx *ctx, struct fmd_component *dev,
 			 int rc)
@@ -2431,6 +2582,12 @@ static int memdev_set_up(struct fmd_ctx *ctx, struct fmd_component *dev,
 		default:
 			break;
 		}
+	}
+	if (rc == -ENOMEM) {
+		fmd_err(ctx, "%s: out of memory for its memory resources: not "
+			"added, discovered again later", dev->id);
+		fmd_topology_remove(&ctx->topology, dev);
+		return rc;
 	}
 	if (rc == 0)
 		fmd_dcd_discover(ctx, dev);
@@ -2452,7 +2609,7 @@ static int discover_new_mhd(struct fmd_ctx *ctx, const char *dev_id,
 	int rc;
 
 	if (!mhd)
-		return -1;
+		return -ENOMEM;
 
 	mhd->identify = *identify;
 	mhd->base.ep = ep;
@@ -2463,11 +2620,15 @@ static int discover_new_mhd(struct fmd_ctx *ctx, const char *dev_id,
 	if (rc < 0)
 		return rc;
 	rc = memdev_set_up(ctx, &mhd->base, rc);
+	if (rc == -ENOMEM)
+		return rc;	/* @mhd is gone */
 
 	fmd_info(ctx, "%s: MHD with %d heads, %d LDs",
 		 dev_id, mhd->num_heads, mhd->total_lds);
 	return rc;
 }
+
+static void endpoint_forget(struct cxlmi_endpoint *ep);
 
 /*
  * @ep has answered Identify with the serial number of @known, a device
@@ -2587,6 +2748,16 @@ static int discover_known_endpoint(struct fmd_ctx *ctx, struct fmd_component *kn
 		rc = discover_new_mhd(ctx, dev_id, ep, identify,
 				      endpoint_msg_limit(ep, identify, from_sysfs),
 				      known);
+		/*
+		 * No memory for the Multi-Headed device after @known was
+		 * removed for it: @ep discovers it again later. So does
+		 * the endpoint @known was reached on, or the route to that
+		 * head is lost: a port's device is discovered at the next
+		 * read of the port.
+		 */
+		if (rc == -ENOMEM && !port && was.ep &&
+		    !fmd_topology_find(&ctx->topology, dev_id))
+			endpoint_forget(was.ep);
 		if (rc < 0)
 			return rc;
 		/* @known is gone; the device is the MHD now */
@@ -2764,8 +2935,9 @@ int fmd_switch_remote_add(struct fmd_ctx *ctx, const struct fmd_switch *via,
  * whose Identify was read from sysfs (@from_sysfs: see fmd_sysfs_identify()).
  * Returns 0 if it was added, 1 if it is one that is already known, -EAGAIN
  * if it could not be discovered for the moment (nothing is added: it is to
- * be tried again), and another negative value or a CCI return code if it
- * could not be discovered, or not whole.
+ * be tried again), -ENOMEM if there was no memory for it (nothing of it is
+ * kept: it is to be discovered again), and another negative value or a CCI
+ * return code if it could not be discovered, or not whole.
  */
 static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			     const struct cxlmi_cmd_identify_rsp *id, int index,
@@ -2808,7 +2980,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	case CXL_COMPONENT_SWITCH: {
 		struct fmd_switch *sw = fmd_switch_create(dev_id);
 		if (!sw)
-			return -1;
+			return -ENOMEM;
 
 		sw->identify = identify;
 		sw->base.ep = ep;
@@ -2826,9 +2998,12 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			fmd_pbr_claim_take(ctx, sw);
 			observe = fmd_pbr_probe(ctx, sw);
 			if (observe < 0) {
-				/* not again, if the claim cannot be kept */
+				/*
+				 * not again, if the claim cannot be kept:
+				 * not -ENOMEM, which has it discovered again
+				 */
 				if (fmd_pbr_claim_keep(ctx, sw))
-					observe = -ENOMEM;
+					observe = -ECANCELED;
 				fmd_component_free(&sw->base);
 				return observe;
 			}
@@ -2837,7 +3012,14 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 		if (rc || observe)
 			return rc;
 
+		/*
+		 * It is added, and its endpoint is known: what there was no
+		 * memory to read of it is read by the re-scan
+		 * (fmd_rescan()), not by discovering it again.
+		 */
 		rc = fmd_switch_set_up(ctx, sw);
+		if (rc == -ENOMEM)
+			rc = -EIO;
 		break;
 	}
 
@@ -2909,7 +3091,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			/* SLD - direct-attached, no tunneling ever */
 			struct fmd_sld *sld = fmd_sld_create(dev_id);
 			if (!sld)
-				return -1;
+				return -ENOMEM;
 
 			sld->identify = identify;
 			sld->base.ep = ep;
@@ -2919,6 +3101,8 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			if (rc < 0)
 				return rc;
 			rc = memdev_set_up(ctx, &sld->base, rc);
+			if (rc == -ENOMEM)
+				return rc;	/* @sld is gone */
 
 			fmd_info(ctx, "%s: SLD with %" PRIu64 " MB",
 				 dev_id, (uint64_t)(sld->memory_size / (1024ULL * 1024)));
@@ -2926,7 +3110,7 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			/* FM-owned LD on a type 3 MLD directly attached */
 			struct fmd_mld *mld = fmd_mld_create(dev_id);
 			if (!mld)
-				return -1;
+				return -ENOMEM;
 
 			mld->identify = identify;
 			mld->switch_port = -1;  /* Direct-attached */
@@ -2937,6 +3121,8 @@ static int discover_endpoint(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 			if (rc < 0)
 				return rc;
 			rc = memdev_set_up(ctx, &mld->base, rc);
+			if (rc == -ENOMEM)
+				return rc;	/* @mld is gone */
 
 			if (mld->ld_info_unread)
 				fmd_info(ctx, "%s: MLD, its LDs not known", dev_id);
@@ -3036,6 +3222,18 @@ static void endpoint_mark_known(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep)
 		e->known = true;
 		ctx->nknown_eps++;
 	}
+}
+
+/*
+ * @ep, discovered, is to be discovered again: what was found on it has
+ * gone for want of memory. nknown_eps is not taken back.
+ */
+static void endpoint_forget(struct cxlmi_endpoint *ep)
+{
+	struct fmd_endpoint *e = endpoint_record(ep, false);
+
+	if (e)
+		e->known = false;
 }
 
 /* Whether @ep was opened through the kernel's mailbox */
@@ -3495,6 +3693,18 @@ static int discover_new_endpoints(struct fmd_ctx *ctx)
 			rc = discover_endpoint(ctx, found[i].ep,
 					       &found[i].identify, ctx->nknown_eps,
 					       found[i].from_sysfs);
+			/*
+			 * No memory says nothing of the device, and is not
+			 * one of its tries: nothing of it was kept, and the
+			 * endpoint is not known, so the next re-scan
+			 * discovers it.
+			 */
+			if (rc == -ENOMEM) {
+				fmd_err(ctx, "out of memory: an endpoint's "
+					"device is not discovered before the "
+					"next re-scan");
+				continue;
+			}
 			if (rc == -EAGAIN) {
 				struct fmd_retry *retry =
 					endpoint_retry(ctx, found[i].ep, true);
@@ -3644,6 +3854,53 @@ static int ld_devices(struct fmd_ctx *ctx, char (**ids)[FMD_MAX_ID_LEN])
 	return component_ids(ctx, types, ARRAY_SIZE(types), ids);
 }
 
+/* whether a memory device is directly attached: on no switch port */
+static bool direct_device(struct fmd_ctx *ctx)
+{
+	static const enum fmd_component_type types[] = {
+		FMD_COMPONENT_SLD, FMD_COMPONENT_MLD, FMD_COMPONENT_MHD,
+	};
+	struct fmd_component *comp;
+
+	for (size_t t = 0; t < ARRAY_SIZE(types); t++) {
+		fmd_for_each_type(&ctx->topology, comp, types[t]) {
+			if (!comp->parent || comp->parent->type != FMD_COMPONENT_PORT)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * The default "local" host, the system running cxl-fmd, which the directly
+ * attached devices are the memory of: made when there is no host and a
+ * device that is on no switch port. Decided each time the topology may
+ * have changed, at the end of fmd_discover() and of fmd_rescan(), not
+ * once: a device that was not ready at start-up is found by a re-scan, and
+ * a host that could not be allocated is made by the next. Not for the
+ * devices on a switch's ports: they are not this system's, and the hosts
+ * of a switch are those of its VCSs, which may not have been read yet.
+ * fabric_lock held exclusively, or start-up.
+ */
+static void local_host_decide(struct fmd_ctx *ctx)
+{
+	const struct fmd_fabric *root = ctx->topology.root;
+	struct fmd_host *host;
+
+	if (root->host_count || !direct_device(ctx))
+		return;
+	host = fmd_host_create("local");
+	if (!host) {
+		fmd_err(ctx, "out of memory: no \"local\" host before the next "
+			"re-scan");
+		return;
+	}
+	snprintf(host->name, sizeof(host->name), "Local System");
+	host->direct_attached = true;
+	if (!discovered_add(ctx, &host->base, NULL))
+		fmd_dbg(ctx, "Created default local host for direct-attached devices");
+}
+
 /*
  * Bring the topology up to date with what is there now.
  *
@@ -3785,6 +4042,9 @@ int fmd_rescan(struct fmd_ctx *ctx)
 		if (dev && (dev->type == FMD_COMPONENT_MLD ||
 			    dev->type == FMD_COMPONENT_MHD))
 			fmd_ld_alloc_refresh(ctx, dev);
+		/* and the QoS that discovery could not read */
+		if (dev && dev->type == FMD_COMPONENT_MLD)
+			fmd_mld_qos_refresh(ctx, fmd_to_mld(dev));
 	}
 	free(lds);
 
@@ -3811,6 +4071,9 @@ int fmd_rescan(struct fmd_ctx *ctx)
 	 * before it is known to be this FM's still (fmd_pbr_recheck()).
 	 */
 	fmd_events_reask(ctx);
+
+	/* the "local" host, of devices this re-scan found */
+	local_host_decide(ctx);
 
 	added = ctx->topology.added - added;
 	removed = ctx->topology.removed - removed;
@@ -3846,22 +4109,7 @@ int fmd_discover(struct fmd_ctx *ctx)
 	/* a PID that two of what was found have */
 	fmd_pbr_pid_conflicts(ctx);
 
-	/*
-	 * If no hosts were discovered (no switches with VCS), create a default
-	 * local host. This represents the system running cxl-fmd for direct-
-	 * attached devices.
-	 */
-	if (ctx->topology.root->host_count == 0 &&
-	    ctx->topology.root->device_count > 0) {
-		struct fmd_host *local_host = fmd_host_create("local");
-		if (local_host) {
-			snprintf(local_host->name, sizeof(local_host->name),
-				 "Local System");
-			local_host->direct_attached = true;
-			if (!discovered_add(ctx, &local_host->base, NULL))
-				fmd_dbg(ctx, "Created default local host for direct-attached devices");
-		}
-	}
+	local_host_decide(ctx);
 
 	fmd_info(ctx, "Discovery complete: %d switch(es), %d device(s), %d LD(s), %d host(s)",
 		 ctx->topology.root->switch_count,
