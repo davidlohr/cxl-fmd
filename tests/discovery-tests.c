@@ -32247,18 +32247,21 @@ static bool sim_no_reply(int rc)
 }
 
 /* the opcodes of the CEL of the component along @ti; returns how many, -1 */
+/* room for the logs CXL r4.0 Table 8-250 defines */
+#define SIM_SUPPORTED_LOGS 7
+
 static int sim_cel(struct cxlmi_endpoint *ep, struct cxlmi_tunnel_info *ti,
 		   uint16_t *opcodes, int max)
 {
 	static const uint8_t cel_uuid[16] = CXLMI_LOG_UUID_CEL;
-	uint8_t buf[8 + CXLMI_MAX_SUPPORTED_LOGS * 0x14];
+	uint8_t buf[8 + SIM_SUPPORTED_LOGS * 0x14];
 	struct cxlmi_cmd_get_supported_logs_rsp *logs = (void *)buf;
 	struct cxlmi_cmd_get_log_cel_rsp cel[64];
 	struct cxlmi_cmd_get_log_req req = { 0 };
 	int n;
 
 	if (cxlmi_cmd_get_supported_logs(ep, ti, logs,
-					 CXLMI_MAX_SUPPORTED_LOGS) ||
+					 SIM_SUPPORTED_LOGS) ||
 	    logs->num_supported_log_entries != 1 ||
 	    memcmp(logs->entries[0].uuid, cel_uuid, 16) ||
 	    logs->entries[0].log_size % 4 ||
@@ -37723,7 +37726,7 @@ static void test_sim_events(void)
 	int before = failures, rc, n;
 	uint16_t cel[64], h[5];
 
-	rsp = calloc(1, sizeof(*rsp) + CXLMI_MAX_SUPPORTED_EVENT_RECORDS *
+	rsp = calloc(1, sizeof(*rsp) + FMD_EVENT_RECORDS_MAX *
 		     sizeof(rsp->records[0]));
 	clr = calloc(1, sizeof(*clr) + 8 * sizeof(clr->handles[0]));
 	if (!rsp || !clr) {
@@ -37749,7 +37752,7 @@ static void test_sim_events(void)
 
 	/* a page: the oldest first, and More Event Records (Bit[1]) */
 	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(rc == 0 && rsp->flags == 0x02 &&
 	      rsp->record_count == SIM_EVENTS_PAGE &&
 	      rsp->records[0].handle == 1 && rsp->records[1].handle == 2 &&
@@ -37762,7 +37765,7 @@ static void test_sim_events(void)
 	      rsp->records[0].handle, rsp->records[0].data[0]);
 	/* read is not cleared: the same again */
 	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(rc == 0 && rsp->record_count == SIM_EVENTS_PAGE &&
 	      rsp->records[0].handle == 1 && sim->sw[1].event_reads == 2,
 	      "the log read again %d: %u record(s), the first with handle %u",
@@ -37805,7 +37808,7 @@ static void test_sim_events(void)
 	      "three records cleared: %d, %d record(s) left", rc,
 	      sim_events(sim, 1, 0));
 	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(rc == 0 && rsp->flags == 0 && rsp->record_count == 1 &&
 	      rsp->records[0].handle == 4,
 	      "what is left %d: flags %02xh, %u record(s), handle %u", rc,
@@ -37818,7 +37821,7 @@ static void test_sim_events(void)
 	      sim_events(sim, 0, 0), sim->sw[0].event_reads,
 	      sim->sw[0].event_clears);
 	rc = cxlmi_cmd_get_event_records(ep, CXLMI_NO_TUNNEL, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(rc == 0 && rsp->record_count == 1 &&
 	      rsp->records[0].handle == 1 && rsp->records[0].data[0] == 4,
 	      "the first switch's log %d: %u record(s)", rc,
@@ -37827,7 +37830,7 @@ static void test_sim_events(void)
 	/* a switch has no fifth log */
 	req.event_log = 4;
 	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(rc == CXLMI_RET_INPUT, "the Dynamic Capacity Event Log: %d", rc);
 
 	/*
@@ -37840,7 +37843,7 @@ static void test_sim_events(void)
 	sim_event(sim, 1, 3, virtual_switch_event, NULL, 0);
 	req.event_log = 3;
 	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(n == SIM_MAX_EVENTS && rc == 0 && rsp->flags == 0x03 &&
 	      rsp->overflow_err_count == 2 &&
 	      rsp->record_count == SIM_EVENTS_PAGE &&
@@ -37856,7 +37859,7 @@ static void test_sim_events(void)
 	      "Clear All Events: %d, %d record(s) left", rc,
 	      sim_events(sim, 1, 3));
 	rc = cxlmi_cmd_get_event_records(ep, &to1, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	CHECK(rc == 0 && rsp->flags == 0 && rsp->record_count == 0,
 	      "the log after it %d: flags %02xh, %u record(s)", rc,
 	      rsp->flags, rsp->record_count);
@@ -37868,7 +37871,7 @@ static void test_sim_events(void)
 	sim_set_fm(sim, pbr_other_uuid);
 	req.event_log = 0;
 	rc = cxlmi_cmd_get_event_records(ep, CXLMI_NO_TUNNEL, &req, rsp,
-					 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+					 FMD_EVENT_RECORDS_MAX);
 	clr->event_log = 0;
 	clr->clear_flags = 0;
 	clr->nr_recs = 1;

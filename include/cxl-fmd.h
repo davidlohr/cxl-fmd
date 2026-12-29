@@ -5249,6 +5249,12 @@ void fmd_events_reask(struct fmd_ctx *ctx);
 /* The log of a kept record that came from the Dynamic Capacity Event Log */
 #define FMD_LOG_DYNAMIC_CAPACITY	4
 /* Flags of Get Event Records, Table 8-232: Bit[0] Overflow */
+/*
+ * The room given to one Get Event Records (0100h), and so the most
+ * handles of one Clear Event Records (0101h): cxl-fmd's choice
+ */
+#define FMD_EVENT_RECORDS_MAX		20
+
 #define FMD_EVENT_FLAG_OVERFLOW		(1 << 0)
 /* The Host ID of a Dynamic Capacity Event Record, Bytes 32h-33h (Table 8-229) */
 static inline int fmd_dc_event_host_id(const struct cxlmi_event_record *rec)

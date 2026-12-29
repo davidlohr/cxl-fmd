@@ -2617,9 +2617,9 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 		return -EOPNOTSUPP;
 
 	rsp = calloc(1, sizeof(*rsp) +
-		     CXLMI_MAX_SUPPORTED_EVENT_RECORDS * sizeof(rsp->records[0]));
+		     FMD_EVENT_RECORDS_MAX * sizeof(rsp->records[0]));
 	clr = calloc(1, sizeof(*clr) +
-		     CXLMI_MAX_SUPPORTED_EVENT_RECORDS * sizeof(clr->handles[0]));
+		     FMD_EVENT_RECORDS_MAX * sizeof(clr->handles[0]));
 	if (!rsp || !clr) {
 		free(rsp);
 		free(clr);
@@ -2630,7 +2630,7 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 
 	for (int page = 0; page < DC_EVENT_MAX_PAGES; page++) {
 		rc = cxlmi_cmd_get_event_records(ep, ti, &req, rsp,
-						 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+						 FMD_EVENT_RECORDS_MAX);
 		if (rc && !page)
 			goto out;
 		/*
@@ -2654,7 +2654,7 @@ static int drain_dc_events(struct fmd_ctx *ctx, struct fmd_component *dev)
 			break;
 		/* clr has room for no more handles than this */
 		FMD_CCI_LIST_CLAMP(rsp->record_count,
-				   CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+				   FMD_EVENT_RECORDS_MAX);
 
 		for (int i = 0; i < rsp->record_count; i++) {
 			struct cxlmi_event_record *rec = &rsp->records[i];

@@ -304,9 +304,9 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 	overflow->log = which;
 
 	rsp = calloc(1, sizeof(*rsp) +
-		     CXLMI_MAX_SUPPORTED_EVENT_RECORDS * sizeof(rsp->records[0]));
+		     FMD_EVENT_RECORDS_MAX * sizeof(rsp->records[0]));
 	clr = calloc(1, sizeof(*clr) +
-		     CXLMI_MAX_SUPPORTED_EVENT_RECORDS * sizeof(clr->handles[0]));
+		     FMD_EVENT_RECORDS_MAX * sizeof(clr->handles[0]));
 	if (!rsp || !clr) {
 		free(rsp);
 		free(clr);
@@ -315,7 +315,7 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 
 	for (int page = 0; page < EVENT_MAX_PAGES; page++) {
 		rc = cxlmi_cmd_get_event_records(comp->ep, ti, &req, rsp,
-						 CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+						 FMD_EVENT_RECORDS_MAX);
 		if (rc)
 			break;
 		if (rsp->flags & FMD_EVENT_FLAG_OVERFLOW) {
@@ -327,7 +327,7 @@ int fmd_event_log_drain(struct fmd_ctx *ctx, struct fmd_component *comp,
 		if (!rsp->record_count)
 			break;
 		FMD_CCI_LIST_CLAMP(rsp->record_count,
-				   CXLMI_MAX_SUPPORTED_EVENT_RECORDS);
+				   FMD_EVENT_RECORDS_MAX);
 
 		/* see fmd_log_overflowed() */
 		if ((rsp->flags & FMD_EVENT_FLAG_OVERFLOW) && !overflow->marked) {
