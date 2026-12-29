@@ -64,6 +64,39 @@ static int failures, checks;
 	}								\
 } while (0)
 
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * calloc() and realloc() as cxl-fmd's own code calls them (the build wraps
+ * them for this program, and not for the libraries): one call of each can
+ * be made to fail, the one after as many as *_fail_after have passed; -1
+ * for none.
+ */
+static int calloc_fail_after = -1, realloc_fail_after = -1;
+
+void *__real_calloc(size_t n, size_t size);
+void *__real_realloc(void *p, size_t size);
+void *__wrap_calloc(size_t n, size_t size);
+void *__wrap_realloc(void *p, size_t size);
+
+void *__wrap_calloc(size_t n, size_t size)
+{
+	if (calloc_fail_after >= 0 && !calloc_fail_after--) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	return __real_calloc(n, size);
+}
+
+void *__wrap_realloc(void *p, size_t size)
+{
+	if (realloc_fail_after >= 0 && !realloc_fail_after--) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	return __real_realloc(p, size);
+}
+#endif
+
 static void report(const char *test, int before)
 {
 	printf("%s %s\n", failures == before ? "ok   " : "FAIL ", test);
@@ -26125,6 +26158,136 @@ static void test_dc_returned_live(void)
 	report("what a read showed of an add is not unsaid by a later one", before);
 }
 
+#ifdef FMD_HAVE_ALLOC_WRAP
+/*
+ * An allocation that fails while a host is read ends no add on less than
+ * the host has, nor (@pending) one whose host is still answering, on the
+ * tag list of the read before. The add is of 512 MiB of dc_tag_b, its 5604h response
+ * lost and no pending bit seen; on the tick, 5603h has b1 alone and 5608h
+ * has the host as one that accepted, so the extents are to be read again,
+ * and then have b2 too (journal_dc_evidence(), 0). Each calloc() and each
+ * realloc() of that tick fails in turn: whichever does, the task is not
+ * Completed with b1 alone, and a tick with nothing failing ends it on
+ * both. That includes the comparison that decides whether to read again
+ * (dc_add_read_again()), which cannot say "no" when it could not be made.
+ */
+static void dc_nomem_case(uint64_t serial, const char *policy, bool pending, bool re,
+			  int nth, bool *fired)
+{
+	const struct dc_ext all[3] = {
+		{ 1ULL << 30, 1ULL << 28, dc_tag, 0 },
+		{ (1ULL << 30) + (1ULL << 28), 1ULL << 28, dc_tag_b, 0 },
+		{ (1ULL << 30) + (1ULL << 29), 1ULL << 28, dc_tag_b, 0 },
+	};
+	const struct dc_tag_row took[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 1, { 0 }, 0 },
+	};
+	const struct dc_tag_row pend[2] = {
+		{ dc_tag, false, { 0 }, 1, { 0 }, 0 },
+		{ dc_tag_b, false, { 0 }, 0, { 0 }, 1 },
+	};
+	char id[FMD_MAX_ID_LEN], tid[FMD_TASK_ID_LEN] = "", body[256];
+	int *after = re ? &realloc_fail_after : &calloc_fail_after;
+	struct fmd_component *dev;
+	struct cxlmi_endpoint *ep;
+	const char *msg = NULL;
+	struct fmd_ctx *ctx;
+	json_t *task = NULL;
+	int rc, monitor;
+
+	*fired = false;
+	ctx = new_ctx();
+	ep = new_device(ctx);
+	device_id(id, sizeof(id), serial);
+	dev = hw_dcd(ctx, ep, serial, 0x00);
+	if (!dev)
+		goto out;
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 2, all, 1, took, 1);
+	rc = fmd_dcd_refresh(ctx, dev, 0);
+	CHECK(!rc, "a tag list read before the add: %d", rc);
+	answer(ep, 0x5604, (void *)r6_lost, sizeof(r6_lost));
+	snprintf(body, sizeof(body), "{\"Policy\": \"%s\", \"RegionNumber\": 0, "
+		 "\"Length\": 512, \"Tag\": \"" TAG_B "\"}", policy);
+	rc = fmd_redfish_action_dc_add(ctx, id, id, "0", body, strlen(body), &msg, &task);
+	json_decref(task);
+	task = NULL;
+	CHECK(rc == FMD_OP_STARTED && ctx->tasks && !ctx->tasks->dc->pend_seen,
+	      "the %s add: %d (%s)", policy, rc, msg ? msg : "");
+	if (rc != FMD_OP_STARTED || !ctx->tasks)
+		goto out;
+	snprintf(tid, sizeof(tid), "%s", ctx->tasks->id);
+
+	cxlmi_mock_clear_responses(ep);
+	if (pending) {
+		/* still answering: a tag list not read is not the one before */
+		answer_dcd_host(ep, 3, all, 2, pend, 2);
+		answer_dc_extents(ep, 4, 0, 2, all, 2);
+	} else {
+		answer_dcd_host(ep, 3, all, 2, took, 2);
+		answer_dc_extents(ep, 4, 0, 3, all, 3);
+	}
+	*after = nth;
+	fmd_dcd_retry_stale(ctx);
+	*fired = *after < 0;
+	*after = -1;
+	task = dc_task_now(ctx, tid, &monitor);
+	if (pending)
+		CHECK(!strcmp(dc_task_state(task), "Running"),
+		      "%s, host pending, %s %d failing: %s (%s)", policy,
+		      re ? "realloc" : "calloc", nth, dc_task_state(task),
+		      dc_task_msg(task));
+	CHECK(strcmp(dc_task_state(task), "Completed") ||
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 2,
+	      "%s, %s %d failing: ended on %zu of the 2 extents the host has (%s)",
+	      policy, re ? "realloc" : "calloc", nth,
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")), dc_task_msg(task));
+	CHECK(strcmp(dc_task_state(task), "Exception"),
+	      "%s, %s %d failing: %s (%s)", policy, re ? "realloc" : "calloc", nth,
+	      dc_task_state(task), dc_task_msg(task));
+	if (strcmp(dc_task_state(task), "Running"))
+		goto out;
+	json_decref(task);
+	/* nothing fails: the add ends on all the host has */
+	cxlmi_mock_clear_responses(ep);
+	answer_dcd_host(ep, 5, all, 3, took, 2);
+	answer_dc_extents(ep, 5, 0, 3, all, 3);
+	fmd_dcd_retry_stale(ctx);
+	task = dc_task_now(ctx, tid, &monitor);
+	CHECK(!strcmp(dc_task_state(task), "Completed") && monitor == 200 &&
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")) == 2,
+	      "%s, after %s %d failed: %s, %zu extent(s) (%s)", policy,
+	      re ? "realloc" : "calloc", nth, dc_task_state(task),
+	      json_array_size(dc_task_oem(task, "AcceptedExtents")), dc_task_msg(task));
+out:
+	json_decref(task);
+	fmd_ctx_free(ctx);
+}
+
+static void test_dc_read_again_nomem(void)
+{
+	static const char *const policy[] = { "Free", "Contiguous" };
+	int before = failures, cases = 0, of[2] = { 0, 0 };
+	bool fired;
+
+	for (int p = 0; p < 4; p++) {
+		for (int re = 0; re < 2; re++) {
+			for (int nth = 0; nth < 256; nth++) {
+				dc_nomem_case(0x4a00 + cases, policy[p / 2], p % 2, re,
+					      nth, &fired);
+				if (!fired)
+					break;
+				cases++;
+				of[p % 2]++;
+			}
+		}
+	}
+	CHECK(of[0] >= 8 && of[1] >= 8, "allocations failed in turn: %d", cases);
+	report("an allocation that fails ends no add on less than its host has", before);
+}
+#endif
+
 /* the size of the journal of @dir, -1 if it cannot be read */
 static long long journal_bytes(const char *dir)
 {
@@ -48621,6 +48784,9 @@ int main(int argc, char **argv)
 	test_dc_other_region();
 	test_journal_restart();
 	test_dc_returned_live();
+#ifdef FMD_HAVE_ALLOC_WRAP
+	test_dc_read_again_nomem();
+#endif
 	test_journal_file();
 	test_journal_fail_closed();
 	test_journal_boot_id();

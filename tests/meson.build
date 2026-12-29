@@ -29,11 +29,23 @@ else
     warning('libcxlmi has no cxlmi_mock_set_handler(): the tests on a simulated PBR fabric (pbr-sim) are skipped')
 endif
 
+# The tests make calloc() and realloc() fail as cxl-fmd's own code calls
+# them, and not as the libraries do: the linker's --wrap, where it has it.
+discovery_link_args = []
+alloc_wrap = ['-Wl,--wrap=calloc', '-Wl,--wrap=realloc']
+if cc.has_multi_link_arguments(alloc_wrap)
+    discovery_link_args += alloc_wrap
+    discovery_args += '-DFMD_HAVE_ALLOC_WRAP'
+else
+    warning('the linker has no --wrap: the tests of allocations that fail are skipped')
+endif
+
 discovery_tests = executable(
     'discovery-tests',
     discovery_src,
     include_directories: inc,
     c_args: discovery_args,
+    link_args: discovery_link_args,
     dependencies: [
         libcxlmi_dep,
         microhttpd_dep,

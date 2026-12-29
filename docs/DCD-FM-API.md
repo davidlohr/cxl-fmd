@@ -1159,7 +1159,12 @@ one that ends on that read, and on each read of the host while an add is
 held on the tag's Reference Bitmap (below). The second read narrows the
 gap between the two lists and does not close it: nothing makes them one
 view of the device. If
-that read fails, the host is stale and the task runs on. A 5608h that fails is such a
+that read fails, the host is stale and the task runs on. When cxl-fmd
+is out of memory to tell whether an add needs it, the 5603h is read once
+more, and one that cannot be read for want of memory leaves the host
+stale too; a tag list that cannot be read for want of memory is one
+that failed, not the one read before: no add is ended on a list that
+may be short or old. A 5608h that fails is such a
 read for an add with a tag, on hardware: whether the host is in the
 tag's Pending Reference Bitmap is not known, and capacity of the tag in
 its 5603h may be another add's, so the task stays `Running`, its message

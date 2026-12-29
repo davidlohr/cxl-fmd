@@ -138,6 +138,14 @@ The responses are written byte by byte from the payload tables of the CXL
 specification, with the table number next to each, so the decoding is checked
 against the specification and not against libcxlmi's structures.
 
+The harness can make an allocation of cxl-fmd's own code fail: it is
+linked with the linker's `--wrap` for `calloc()` and `realloc()`
+(`tests/meson.build`), which leaves those of the libraries alone, and
+`test_dc_read_again_nomem` fails each one of a tick in turn, to check that
+none ends a Dynamic Capacity add on less than its host has. With a linker
+that has no `--wrap` the test is left out, with a warning from `meson
+setup`; the CI jobs check that it ran.
+
 The harness links `src/options.c` too: `test_opts_from_json` checks what a
 setting of the configuration file is turned into (an integer through the
 command line's own parser, so one out of range is refused rather than cut

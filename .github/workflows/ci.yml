@@ -49,6 +49,11 @@ jobs:
       - name: Test
         run: meson test -C build --print-errorlogs
 
+      # an allocation is made to fail with the linker's --wrap: without
+      # it those tests are left out, with a warning and no failure
+      - name: Check the allocation-failure tests ran
+        run: grep -q 'an allocation that fails ends no add' build/meson-logs/testlog.txt
+
       - name: Upload the test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -83,6 +88,11 @@ jobs:
       - name: Test
         run: meson test -C build --print-errorlogs --timeout-multiplier 4
 
+      # an allocation is made to fail with the linker's --wrap: without
+      # it those tests are left out, with a warning and no failure
+      - name: Check the allocation-failure tests ran
+        run: grep -q 'an allocation that fails ends no add' build/meson-logs/testlog.txt
+
       - name: Upload the test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -116,6 +126,11 @@ jobs:
       # makes it exit with a failure, which fails the test it served
       - name: Test
         run: meson test -C build --print-errorlogs --timeout-multiplier 6
+
+      # an allocation is made to fail with the linker's --wrap: without
+      # it those tests are left out, with a warning and no failure
+      - name: Check the allocation-failure tests ran
+        run: grep -q 'an allocation that fails ends no add' build/meson-logs/testlog.txt
 
       - name: Upload the test log
         if: failure()

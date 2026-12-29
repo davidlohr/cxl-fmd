@@ -1967,8 +1967,11 @@ static int hw_refresh_extents(struct fmd_ctx *ctx, struct fmd_component *dev,
 	int rc = 0;
 
 	rsp = calloc(1, sizeof(*rsp) + DC_EXT_LIST_PAGE * sizeof(rsp->extents[0]));
-	if (!rsp)
+	if (!rsp) {
+		/* not read: stale, as for any read that fails */
+		dc_host_synced(dev, host_id, -ENOMEM, 0);
 		return -ENOMEM;
+	}
 
 	for (;;) {
 		memset(&req, 0, sizeof(req));
@@ -2158,9 +2161,13 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 	int retries = 0;
 	int rc = 0;
 
+	/* not read, for want of memory: the last list is not known to be current */
 	rsp = calloc(1, sizeof(*rsp) + DC_TAG_LIST_PAGE * sizeof(rsp->tags_list[0]));
-	if (!rsp)
+	if (!rsp) {
+		dcd->tags.known = false;
+		dcd->tags.unsupported = false;
 		return -ENOMEM;
+	}
 
 	for (;;) {
 		memset(&req, 0, sizeof(req));
@@ -2225,6 +2232,8 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 			struct fmd_dc_tag *tmp = realloc(v, ncap * sizeof(*v));
 
 			if (!tmp) {
+				dcd->tags.known = false;
+				dcd->tags.unsupported = false;
 				rc = -ENOMEM;
 				goto out;
 			}
@@ -4277,7 +4286,9 @@ static bool dc_task_of(const struct fmd_task *task, const struct fmd_component *
  *   the Selection Policy is set to Prescriptive or Enable Shared Access",
  *   Table 7-72), and its host answers as any other may, in more than one
  *   message, so what the first read has may not be all of it.
- * Once for an add that ends on the read that follows.
+ * Once for an add that ends on the read that follows. An add whose
+ * extents could not be compared here, for want of memory, is read again
+ * too: "no" would end it on a read that may be short.
  */
 static bool dc_add_read_again(struct fmd_component *dev, const struct fmd_dc_task *dc)
 {
@@ -4287,14 +4298,15 @@ static bool dc_add_read_again(struct fmd_component *dev, const struct fmd_dc_tas
 
 	if (dc->pend_seen)
 		return true;
+	/* out of memory: what they lack is not known, so they are read again */
 	n = host_ranges(dev, dc->host_id, &cur);
 	if (n < 0)
-		return false;
+		return true;
 	m = ranges_minus(cur, n, dc->base, dc->n_base, dc->tag, dc->region_id,
 			 &added, &bytes);
 	free(cur);
 	if (m < 0)
-		return false;
+		return true;
 	free(added);
 	if (!bytes)
 		return dc_add_ref_accepted(dev, dc);
