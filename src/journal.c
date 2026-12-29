@@ -65,9 +65,11 @@
  *    (fmd_journal_dc_pend_seen()).
  *    The record of an add is also written again when a read drops from
  *    its baseline what the host no longer has, or has its LD out of the
- *    Tag's Reference Bitmap (fmd_journal_dc_baseline()), and when the
+ *    Tag's Reference Bitmap (fmd_journal_dc_baseline()), when the
  *    handle of an event record kept with it is dropped
- *    (fmd_journal_dc_pre_handles()).
+ *    (fmd_journal_dc_pre_handles()), and when a read shows capacity of
+ *    it, or its host's LD in the Tag's Reference Bitmap, and does not end
+ *    it (fmd_journal_dc_seen()).
  *  - a Claim Ownership: the switch is asked who its primary FM is
  *    (Identify PBR Component, 0700h), and the record ends on the answer:
  *    this FM ("done"), another ("lost"), or none ("failed"). It holds
@@ -225,13 +227,17 @@ static json_t *ranges_json(const struct fmd_dc_range *r, int n)
 	json_t *a = json_array();
 	char tag[40];
 
-	for (int i = 0; i < n; i++) {
+	for (int i = 0; a && i < n; i++) {
 		fmd_dc_tag_to_str(r[i].tag, tag, sizeof(tag));
-		json_array_append_new(a, json_pack("{s:o, s:o, s:s, s:i}",
-						   "dpa", hex64(r[i].dpa),
-						   "len", hex64(r[i].len),
-						   "tag", tag,
-						   "region", r[i].region_id));
+		/* a list that is short would be read as all of it */
+		if (json_array_append_new(a, json_pack("{s:o, s:o, s:s, s:i}",
+						       "dpa", hex64(r[i].dpa),
+						       "len", hex64(r[i].len),
+						       "tag", tag,
+						       "region", r[i].region_id))) {
+			json_decref(a);
+			return NULL;
+		}
 	}
 	return a;
 }
@@ -913,6 +919,31 @@ void fmd_journal_dc_baseline(struct fmd_ctx *ctx, const struct fmd_task *task)
 }
 
 /*
+ * What a read showed of the add @task (dc->seen, dc->ref_seen), in its
+ * record: a restart must not take for refused an add its host accepted
+ * and gave back.
+ */
+void fmd_journal_dc_seen(struct fmd_ctx *ctx, const struct fmd_task *task)
+{
+	struct fmd_journal *j = ctx->journal;
+	json_t *rec, *seen;
+
+	if (!j)
+		return;
+	pthread_mutex_lock(&j->lock);
+	rec = json_object_get(j->live, task->id);
+	seen = rec ? json_pack("{s:o, s:b}", "extents",
+			       ranges_json(task->dc->seen, task->dc->n_seen),
+			       "ref", task->dc->ref_seen) : NULL;
+	if (rec && (!seen || json_object_set_new(rec, "seen", seen) ||
+		    j->broken || write_line(j, j->fd, &j->size, rec, false)))
+		fmd_warn(ctx, "journal: what was seen of %s could not be written: "
+			 "the next start may take it for refused if its host has "
+			 "released the capacity", task->id);
+	pthread_mutex_unlock(&j->lock);
+}
+
+/*
  * Who claims and what it gives the switch are the request of Table 8-304
  * (FM PID, UUID, Assigned PID); the baseline is the PID the switch had,
  * FFFh for none. The path is how the switch was reached then, as text for
@@ -1278,6 +1309,12 @@ static void recover_dc(struct fmd_ctx *ctx, const char *id, const json_t *rec,
 	if (n < 0)
 		goto nomem;
 	dc->n_base = n;
+	n = ranges_from(json_object_get(json_object_get(rec, "seen"), "extents"),
+			&dc->seen);
+	if (n < 0)
+		goto nomem;
+	dc->n_seen = n;
+	dc->ref_seen = json_is_true(json_object_get(json_object_get(rec, "seen"), "ref"));
 
 	pthread_mutex_lock(&ctx->dcd_lock);
 	task = fmd_task_recover_dc(ctx, id, add ? FMD_TASK_DC_ADD : FMD_TASK_DC_RELEASE,
@@ -1296,6 +1333,7 @@ nomem:
 		free(dc->body);
 		free(dc->req);
 		free(dc->base);
+		free(dc->seen);
 		free(dc);
 	}
 	fmd_err(ctx, "journal: %s: no memory for its task: kept for the next start",

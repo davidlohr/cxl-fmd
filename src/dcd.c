@@ -3611,6 +3611,54 @@ static void dc_task_done(struct fmd_dc_task *dc, struct fmd_dc_range *v, int n)
 	dc->n_done = n;
 }
 
+static bool ranges_same(const struct fmd_dc_range *a, int na,
+			const struct fmd_dc_range *b, int nb)
+{
+	if (na != nb)
+		return false;
+	for (int i = 0; i < na; i++) {
+		if (a[i].dpa != b[i].dpa || a[i].len != b[i].len ||
+		    a[i].region_id != b[i].region_id ||
+		    memcmp(a[i].tag, b[i].tag, FMD_DC_TAG_LEN))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * A read of both lists of the host of the add @task, after its command,
+ * has the @n ranges @added that its baseline has not, or none and the
+ * host's LD in the Reference Bitmap of the tag where it was not before
+ * (dc_add_ref_accepted()): the host accepted that, and "may release
+ * Dynamic Capacity back to the device, at any time" (CXL r4.0 Section
+ * 9.13.3), so it is kept, in the journal too, for a read that has
+ * neither. The ranges are those last listed; a read that lists none
+ * leaves them. Out of memory, what was kept stays.
+ */
+static void dc_add_saw(struct fmd_ctx *ctx, struct fmd_component *dev,
+		       struct fmd_task *task, const struct fmd_dc_range *added, int n)
+{
+	struct fmd_dc_task *dc = task->dc;
+	struct fmd_dc_range *v;
+
+	if (n > 0) {
+		if (ranges_same(dc->seen, dc->n_seen, added, n))
+			return;
+		v = malloc(n * sizeof(*v));
+		if (!v)
+			return;
+		memcpy(v, added, n * sizeof(*v));
+		free(dc->seen);
+		dc->seen = v;
+		dc->n_seen = n;
+	} else if (!dc->ref_seen && dc_add_ref_accepted(dev, dc)) {
+		dc->ref_seen = true;
+	} else {
+		return;
+	}
+	fmd_journal_dc_seen(ctx, task);
+}
+
 /* an add a zero-length Add Capacity Response may answer, or another of its host */
 #define DC_AMBIGUOUS_MSG "An ambiguous Add Capacity Response, with no " \
 	"capacity, was read: it may answer this add or another of this host; " \
@@ -3645,6 +3693,43 @@ static void dc_add_cap_due(struct fmd_component *dev, const struct fmd_dc_task *
 			     dc->tag);
 }
 
+/*
+ * The add @task, of which a read after its command showed capacity, or
+ * its host's LD in the Reference Bitmap of the tag (dc_add_saw()), and of
+ * which the read just made, of both lists, has neither: its host
+ * accepted, and has released what it accepted. That is no refusal: the
+ * task ends Completed, with what was last listed of it, if anything was,
+ * as what the host accepted, and as one that has less than was asked
+ * (dc->partial), as the host has none of it now.
+ */
+static void dc_add_end_returned(struct fmd_ctx *ctx, struct fmd_component *dev,
+				struct fmd_task *task)
+{
+	struct fmd_dc_task *dc = task->dc;
+	char got[32], msg[sizeof(task->message)];
+	uint64_t bytes = 0;
+
+	for (int i = 0; i < dc->n_seen; i++)
+		bytes += dc->seen[i].len;
+	size_str(bytes, got, sizeof(got));
+	if (dc->n_seen) {
+		snprintf(msg, sizeof(msg), "The host accepted %s of the capacity "
+			 "added, in %d extent(s), and has released it since: its "
+			 "extent list has none of it", got, dc->n_seen);
+		/* the task ends here: what was seen is what it accepted */
+		dc_task_done(dc, dc->seen, dc->n_seen);
+		dc->seen = NULL;
+		dc->n_seen = 0;
+	} else
+		snprintf(msg, sizeof(msg), "The host accepted capacity of the add "
+			 "and has released it since: its LD was in the Reference "
+			 "Bitmap of the tag and is not, and its extent list has "
+			 "none of it; how much it accepted was not read");
+	dc->partial = true;
+	dc_add_cap_due(dev, dc);
+	fmd_dc_task_end(ctx, task, true, FMD_TASK_OBSERVED, msg);
+}
+
 void fmd_dc_add_unanswered(struct fmd_ctx *ctx, const struct fmd_task *task)
 {
 	struct fmd_component *dev = fmd_topology_find(&ctx->topology, task->dc->dev_id);
@@ -3653,10 +3738,11 @@ void fmd_dc_add_unanswered(struct fmd_ctx *ctx, const struct fmd_task *task)
 	if (!dcd || !dev_is_hw(dev))
 		return;
 	/*
-	 * The tag list says its host accepted: it is owed no zero-length
-	 * record, and is due the one with capacity if none was read
+	 * The tag list says its host accepted, or a read showed that it
+	 * had (dc_add_saw()): it is owed no zero-length record, and is due
+	 * the one with capacity if none was read
 	 */
-	if (task->dc->ref_held) {
+	if (task->dc->ref_held || task->dc->n_seen || task->dc->ref_seen) {
 		dc_add_cap_due(dev, task->dc);
 		return;
 	}
@@ -3880,15 +3966,45 @@ static void dc_base_ref_seen(struct fmd_ctx *ctx, struct fmd_component *dev,
 	fmd_journal_dc_baseline(ctx, task);
 }
 
+/*
+ * What the read of its host that was made before the add @task was listed
+ * (the one a request makes after the command, or that of a restart's
+ * discovery) has of it: the task is judged on the next, which may have
+ * none of it left (dc_add_saw()).
+ */
+static void dc_add_saw_before(struct fmd_ctx *ctx, struct fmd_component *dev,
+			      struct fmd_task *task)
+{
+	struct fmd_dc_range *cur, *added;
+	uint64_t bytes;
+	int n, m;
+
+	n = host_ranges(dev, task->dc->host_id, &cur);
+	if (n < 0)
+		return;
+	m = ranges_minus(cur, n, task->dc->base, task->dc->n_base, task->dc->tag,
+			 task->dc->region_id, &added, &bytes);
+	free(cur);
+	if (m < 0)
+		return;
+	dc_add_saw(ctx, dev, task, added, m);
+	free(added);
+}
+
 void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
 			   struct fmd_task *task)
 {
 	/*
 	 * A mock is loaded again from its file, with no add offered: its
-	 * host, seen pending in the run before, has not answered anything
+	 * host, seen pending in the run before, has not answered anything,
+	 * and has nothing of what was seen of the add
 	 */
 	if (!dev_is_hw(dev)) {
 		task->dc->pend_seen = false;
+		free(task->dc->seen);
+		task->dc->seen = NULL;
+		task->dc->n_seen = 0;
+		task->dc->ref_seen = false;
 		return;
 	}
 	if (fmd_dc_host_sync(dev, task->dc->host_id) != FMD_DC_SYNC_OK)
@@ -3896,9 +4012,11 @@ void fmd_dc_task_recovered(struct fmd_ctx *ctx, struct fmd_component *dev,
 	dc_base_trim(ctx, dev, task);
 	dc_base_ref_seen(ctx, dev, task);
 	/* pending in the tag list discovery read: the device has the add */
-	if (task->kind == FMD_TASK_DC_ADD &&
-	    dc_pend(dev, task->dc->host_id, task->dc->tag) == DC_PEND_YES)
+	if (task->kind != FMD_TASK_DC_ADD)
+		return;
+	if (dc_pend(dev, task->dc->host_id, task->dc->tag) == DC_PEND_YES)
 		dc_add_pend_seen(ctx, task);
+	dc_add_saw_before(ctx, dev, task);
 }
 
 static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
@@ -3953,6 +4071,8 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 	if (pend == DC_PEND_YES) {
 		dc_add_pend_seen(ctx, task);
+		/* what is listed of it meanwhile, or the bit (dc_add_saw()) */
+		dc_add_saw(ctx, dev, task, dc->done, dc->n_done);
 		/*
 		 * "no host response yet" (Table 7-78), in a list read after
 		 * any record: one taken as this add's answer was not
@@ -3998,6 +4118,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (!dc->none_record && (pend == DC_PEND_NO || pend == DC_PEND_NO_EVIDENCE) &&
 	    dc_add_ref_accepted(dev, dc)) {
 		dc->ref_held = true;
+		dc_add_saw(ctx, dev, task, NULL, 0);
 		snprintf(task->message, sizeof(task->message), "The host answered "
 			 "the add, and its LD is in the Reference Bitmap of the tag: "
 			 "waiting for its extent list to have the capacity; a DELETE "
@@ -4005,7 +4126,33 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return;
 	}
 
-	if (dc->none_record || (pend == DC_PEND_NO && dc->pend_seen)) {
+	/*
+	 * Neither list has anything of the add, and a read after the command
+	 * had (dc_add_saw()): the host accepted, and released it since. The
+	 * capacity that was listed is the device's own word, and outweighs a
+	 * zero-length record taken as this add's answer; the bit alone does
+	 * not, as for an add held on it above. And the bit is gone only in a
+	 * tag list that has Reference Bitmaps: one without says nothing of
+	 * it, and the add is held as it was on the bit, to be neither
+	 * refused on the Pending Reference Bitmap nor counted out, and ended
+	 * by a DELETE of its monitor on a device that never has them again.
+	 */
+	if (dc->n_seen || (dc->ref_seen && !dc->none_record &&
+			   dc_ref(dev, dc->host_id, dc->tag) == 0)) {
+		dc_add_end_returned(ctx, dev, task);
+		return;
+	}
+	if (dc->ref_seen && !dc->none_record && dc_ref(dev, dc->host_id, dc->tag) < 0) {
+		dc->ref_held = true;
+		snprintf(task->message, sizeof(task->message), "The host's LD was "
+			 "in the Reference Bitmap of the tag, and the tag list has "
+			 "no Reference Bitmaps now: waiting for its extent list to "
+			 "have the capacity; a DELETE of the task monitor ends the "
+			 "task");
+		return;
+	}
+
+	if (dc->none_record || (pend == DC_PEND_NO && dc->pend_seen && !dc->ref_seen)) {
 		snprintf(msg, sizeof(msg), "The host accepted none of the capacity "
 			 "added: %s", dc->none_record ?
 			 "an Add Capacity Response record named it with no capacity" :
@@ -4017,7 +4164,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return;
 	}
 	/* a pending bit seen is the device's word that it had the add */
-	if (!dc->pend_seen && dc_quiet_read(ctx, task))
+	if (!dc->pend_seen && !dc->ref_seen && dc_quiet_read(ctx, task))
 		return;
 	if (dc->ambiguous_record)
 		snprintf(task->message, sizeof(task->message), "%s", DC_AMBIGUOUS_MSG);
@@ -4526,6 +4673,10 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 	if (task->kind == FMD_TASK_DC_ADD &&
 	    dc_pend(dev, dc->host_id, dc->tag) == DC_PEND_YES)
 		dc_add_pend_seen(ctx, task);
+	if (task->kind == FMD_TASK_DC_ADD && dev_is_hw(dev) &&
+	    fmd_dc_host_sync(dev, dc->host_id) == FMD_DC_SYNC_OK &&
+	    !fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags))
+		dc_add_saw_before(ctx, dev, task);
 	snprintf(task->message, sizeof(task->message), "The device accepted the "
 		 "request: waiting for the host");
 }

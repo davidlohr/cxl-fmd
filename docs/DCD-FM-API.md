@@ -1179,7 +1179,7 @@ answered cannot be told (cxl-fmd's choice).
 
 | Task | `Running` while | `Completed` when | `Exception` when |
 |------|-----------------|------------------|------------------|
-| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much | the LD was seen in the Pending Reference Bitmap after the command (in this run of cxl-fmd or, with the journal, one before it) and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no add there follows a command whose response could not be read; not when another add of that host ended with no answer seen and the record may be its own; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
+| Add | the host's LD is in the tag's Pending Reference Bitmap, "an LD for which the tagged capacity has been added with no host response yet" (Table 7-78), or nothing says the host answered, or (a non-zero Tag, on hardware) the tag list could not be read at the last read, or the tag list has the host as one that accepted and its extent list has none of the add yet (below) | capacity of the add is in the host's 5603h (the parts of its extents with the add's Tag, in its region, that `BaselineExtents` does not have) and the LD is not pending. With less than a Free or Contiguous `Length`, `TaskStatus` is `Warning` and the message says how much. Or a read after the command showed that the host accepted, and it has released the capacity since (below): `TaskStatus` is `Warning` | the LD was seen in the Pending Reference Bitmap after the command (in this run of cxl-fmd or, with the journal, one before it) and is no longer, with none of the add listed in a 5603h read after that 5608h, and the tag's Reference Bitmap does not say the host accepted (below), and no read after the command showed capacity of the add or the host's LD in that bitmap (below); or an Add Capacity Response record, whose extent "specifies the capacity accepted by the host" (Table 8-229), names the host with a `Length` of 0 (taken to be this add's when its Tag is the add's, or, when it is all zeros, when this is the only add followed on that host and no add there follows a command whose response could not be read; not when another add of that host ended with no answer seen and the record may be its own; never when the record was read, and not cleared, before the add was sent: see "Which add a record answers") |
 | Release | any of what it named is still in the host's 5603h; the message says how much has gone | all of it is gone: the extents of a Prescriptive list, or for a Tag-based one `Length` bytes of the Tag, or what `BaselineExtents` has of the Tag when that is less and not none (a `DELETE` is one of these) | never on what the host does: nothing says a host refuses a release |
 | Either | | | the device is gone: what its host did is not known (`500` "Outcome unknown"); or, for a command whose response could not be read, 3 complete reads of the host, each an `--event-poll` interval (10 s with `--event-poll 0`) or more after the command, the restart or the last that counted, show nothing of it (`500` "Outcome unknown: nothing observed") |
 
@@ -1204,6 +1204,30 @@ towards the 3 that end such a task. The bit read before the add is in
 the task's journal record, so the task is held the same after a
 restart, and a `DELETE` ends it likewise.
 
+A host that accepted may give the capacity back before the task ends:
+"The host may release Dynamic Capacity back to the device, at any time,
+without receiving a Release Capacity Event Record" (Section 9.13.3). So
+what a read after the command showed of an add, and did not end it on,
+is kept with the task, and in its journal record: the capacity listed
+that `BaselineExtents` does not have (as last listed), or the host's LD
+in the tag's Reference Bitmap, where it was not before the add, with
+none of it listed. That is so of the read a request makes after its
+command, and of the one discovery makes after a restart: both come
+before the task, which is judged from the next. A later
+read with neither is then no refusal: the task ends `Completed` (`200`),
+with `TaskStatus` `Warning` and a message that the host accepted and has
+released the capacity since. `AcceptedExtents` has what was last listed;
+when only the bit was seen it is empty, and the message says that how
+much the host accepted was not read. The host's extents are as the
+device lists them, with none of the add. A bit that was seen is taken
+to be gone only in a tag list with Reference Bitmaps: with none, or with
+a 5608h that is Unsupported, the add is held as it was on the bit,
+neither refused nor counted out, and a `DELETE` of its monitor ends it.
+A zero-length Add
+Capacity Response record taken as the add's answer still ends it as
+refused when only the bit was seen, and not when capacity was listed
+(cxl-fmd's choices).
+
 The extent list names no add: capacity of the Tag, in the add's region,
 that the host's list gains after an add was sent is taken as that add's
 (cxl-fmd's choice).
@@ -1227,7 +1251,8 @@ host's LD was in it before the add (as that of a host with capacity of
 the tag already is), or whether it was is not known; the Reference
 Bitmaps are not
 valid, when the field "is reserved" (Validity Bitmap Bit[0], Tables 7-77
-and 7-78); or an Add Capacity Response record named the add with no
+and 7-78), and no read after the command had the host's LD in one
+(above); or an Add Capacity Response record named the add with no
 capacity.
 
 `BaselineExtents` of an add is the host as last read before the command,

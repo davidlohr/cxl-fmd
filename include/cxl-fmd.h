@@ -3067,6 +3067,18 @@ struct fmd_dc_task {
 						   ran */
 	struct fmd_dc_range *done;		/* added, or released, as last observed */
 	int n_done;
+	/*
+	 * An add's: what a read of its host after the command showed of it
+	 * and did not end it on: the capacity listed that the baseline has
+	 * not, as last listed (seen), or its LD in the Reference Bitmap of
+	 * the tag where it was not before, with none of it listed
+	 * (ref_seen). The host accepted, whatever a later read has: with
+	 * neither left, it gave the capacity back (dc_judge_add() in
+	 * src/dcd.c). In the journal too (fmd_journal_dc_seen()).
+	 */
+	struct fmd_dc_range *seen;
+	int n_seen;
+	bool ref_seen;
 };
 
 /*
@@ -3488,6 +3500,7 @@ void fmd_journal_dc_pend_seen(struct fmd_ctx *ctx, const char *id);
  * the command.
  */
 void fmd_journal_dc_baseline(struct fmd_ctx *ctx, const struct fmd_task *task);
+void fmd_journal_dc_seen(struct fmd_ctx *ctx, const struct fmd_task *task);
 /*
  * Claim Ownership (0701h) of @sw, Operation 00h, with this FM's PID and
  * UUID (config.fm_pid, pbr.fm_uuid) and @assigned_pid for the switch,

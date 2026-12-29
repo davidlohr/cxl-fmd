@@ -124,6 +124,7 @@ static void task_free(struct fmd_task *task)
 		free(task->dc->req);
 		free(task->dc->base);
 		free(task->dc->done);
+		free(task->dc->seen);
 		free(task->dc);
 	}
 	if (task)
