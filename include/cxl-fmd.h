@@ -5255,6 +5255,15 @@ void fmd_events_reask(struct fmd_ctx *ctx);
  */
 #define FMD_EVENT_RECORDS_MAX		20
 
+/*
+ * The Event Interrupt Settings bits CXL r4.0 Table 8-236 defines;
+ * Bits[14:5] are Reserved, and are not sent
+ */
+#define FMD_EVENT_NOTIFY_BITS						\
+	(CXLMI_EVENT_NOTIFY_INFO | CXLMI_EVENT_NOTIFY_WARN |		\
+	 CXLMI_EVENT_NOTIFY_FAIL | CXLMI_EVENT_NOTIFY_FATAL |		\
+	 CXLMI_EVENT_NOTIFY_DCD | CXLMI_EVENT_NOTIFY_BG_OP)
+
 #define FMD_EVENT_FLAG_OVERFLOW		(1 << 0)
 /* The Host ID of a Dynamic Capacity Event Record, Bytes 32h-33h (Table 8-229) */
 static inline int fmd_dc_event_host_id(const struct cxlmi_event_record *rec)

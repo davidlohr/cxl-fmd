@@ -659,7 +659,7 @@ int fmd_event_interrupts_enable(struct fmd_ctx *ctx, struct cxlmi_endpoint *ep,
 	 * Linux before 6.17 cxl-fmd's wildcard listeners are open before
 	 * cxl-fmd sends it.
 	 */
-	cfg.events = (cur | want) & CXLMI_EVENT_NOTIFY_DEFINED;
+	cfg.events = (cur | want) & FMD_EVENT_NOTIFY_BITS;
 	if (ctx->notify_wildcard)
 		return wildcard_enable(ctx, ep, cfg.events, unheard);
 	/*
