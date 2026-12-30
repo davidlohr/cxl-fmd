@@ -14,6 +14,7 @@
 #include <microhttpd.h>
 
 #include "cxl-fmd.h"
+#include "killpoint.h"
 
 /* Maximum request body size (64KB - sufficient for Redfish PATCH) */
 #define FMD_MAX_REQUEST_BODY (64 * 1024)
@@ -2956,6 +2957,8 @@ static enum MHD_Result handle_request(void *cls,
 	pthread_rwlock_unlock(&ctx->fabric_lock);
 	free(collection);
 
+	/* carried out, or refused: the client has no answer to it yet */
+	FMD_KILL_POINT_HANDLED("request:handled-before-response");
 	return result;
 }
 
@@ -2972,6 +2975,8 @@ static void request_completed(void *cls,
 
 	request_context_free(rctx);
 	*con_cls = NULL;
+	/* libmicrohttpd has given the whole response to the socket */
+	FMD_KILL_POINT_ANSWERED("request:answered");
 }
 
 int fmd_redfish_start(struct fmd_ctx *ctx)

@@ -127,6 +127,7 @@
 #include <jansson.h>
 
 #include "cxl-fmd.h"
+#include "killpoint.h"
 
 #define JOURNAL_TMP "journal.tmp"
 
@@ -284,6 +285,9 @@ static int ranges_from(const json_t *a, struct fmd_dc_range **out)
  * buffer it is given, whose size it is asked for first, and returns 0 for
  * a record it could not dump; the two lengths are the same or the text is
  * not the record's.
+ *
+ * The kill points (include/killpoint.h) are named after the record: "boot",
+ * "op" or "end", and "compact" for a line of the file written again.
  */
 static int write_line(struct fmd_journal *j, int fd, off_t *size,
 		      const json_t *rec, bool sync)
@@ -303,6 +307,10 @@ static int write_line(struct fmd_journal *j, int fd, off_t *size,
 	}
 	line[len++] = '\n';
 	line[len] = '\0';
+	FMD_KILL_POINT("journal:%s-record:before-write",
+		       fd == j->fd ? get_str(rec, "t") : "compact");
+	FMD_KILL_POINT_TORN(fd, line, len, "journal:%s-record:half-written",
+			    fd == j->fd ? get_str(rec, "t") : "compact");
 	while (done < len) {
 		ssize_t n = write(fd, line + done, len - done);
 
@@ -321,10 +329,16 @@ static int write_line(struct fmd_journal *j, int fd, off_t *size,
 		return rc;
 	}
 	*size += (off_t)len;
+	FMD_KILL_POINT("journal:%s-record:written-%s",
+		       fd == j->fd ? get_str(rec, "t") : "compact",
+		       sync ? "before-sync" : "not-synced");
 	if (sync && fmd_journal_sync(fd) < 0) {
 		j->broken = true;
 		return -EIO;
 	}
+	if (sync)
+		FMD_KILL_POINT("journal:%s-record:synced",
+			       fd == j->fd ? get_str(rec, "t") : "compact");
 	return 0;
 }
 
@@ -347,6 +361,7 @@ static int compact_locked(struct fmd_ctx *ctx, struct fmd_journal *j)
 	off_t size = 0;
 	int fd, rc = 0, nfd;
 
+	FMD_KILL_POINT("journal:compact:before-tmp-file");
 	fd = openat(j->dir_fd, JOURNAL_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
 		    0600);
 	if (fd < 0) {
@@ -371,12 +386,14 @@ static int compact_locked(struct fmd_ctx *ctx, struct fmd_journal *j)
 		fmd_err(ctx, "journal: %s/%s not compacted", j->dir, FMD_JOURNAL_FILE);
 		return -EIO;
 	}
+	FMD_KILL_POINT("journal:compact:tmp-synced-before-rename");
 	if (renameat(j->dir_fd, JOURNAL_TMP, j->dir_fd, FMD_JOURNAL_FILE) < 0) {
 		unlinkat(j->dir_fd, JOURNAL_TMP, 0);
 		fmd_err(ctx, "journal: cannot rename %s/%s: %s", j->dir, JOURNAL_TMP,
 			strerror(errno));
 		return -EIO;
 	}
+	FMD_KILL_POINT("journal:compact:renamed-before-dir-sync");
 	nfd = openat(j->dir_fd, FMD_JOURNAL_FILE, O_WRONLY | O_APPEND | O_CLOEXEC);
 	if (fsync(j->dir_fd) < 0 || nfd < 0) {
 		fmd_err(ctx, "journal: %s/%s replaced and not synced: no more "
@@ -389,6 +406,7 @@ static int compact_locked(struct fmd_ctx *ctx, struct fmd_journal *j)
 	close(j->fd);
 	j->fd = nfd;
 	j->size = size;
+	FMD_KILL_POINT("journal:compact:dir-synced");
 	fmd_info(ctx, "journal: %s/%s compacted: %zu operation(s) not ended",
 		 j->dir, FMD_JOURNAL_FILE, json_object_size(j->live));
 	return 0;
@@ -685,6 +703,8 @@ int fmd_journal_open(struct fmd_ctx *ctx, const char *dir)
 			strerror(errno));
 		goto fail;
 	}
+	if (cut != len)
+		FMD_KILL_POINT("journal:open:torn-line-cut");
 	j->size = (off_t)cut;
 	/*
 	 * Each record read is one to take up: a copy that is short of one
@@ -698,6 +718,7 @@ int fmd_journal_open(struct fmd_ctx *ctx, const char *dir)
 		goto fail;
 	}
 
+	FMD_KILL_POINT("journal:open:read-before-boot-record");
 	boot = boot_record(ctx);
 	rc = write_line(j, j->fd, &j->size, boot, true);
 	json_decref(boot);
@@ -706,6 +727,7 @@ int fmd_journal_open(struct fmd_ctx *ctx, const char *dir)
 			strerror(-rc));
 		goto fail;
 	}
+	FMD_KILL_POINT("journal:open:boot-record-durable");
 	ctx->journal = j;
 	fmd_info(ctx, "journal: %s/%s, %zu operation(s) of an earlier run not ended",
 		 dir, FMD_JOURNAL_FILE, json_object_size(j->replay));
@@ -788,6 +810,8 @@ static int journal_intent(struct fmd_ctx *ctx, const char *id, json_t *rec)
 			"%s/%s (%s): nothing is sent", id, j->dir, FMD_JOURNAL_FILE,
 			strerror(-rc));
 	json_decref(rec);
+	if (!rc)
+		FMD_KILL_POINT("journal:intent:durable-before-command");
 	return rc ? -EIO : 0;
 }
 

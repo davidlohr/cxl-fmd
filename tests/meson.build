@@ -182,6 +182,49 @@ if pytest_available and requests_available
     )
 endif
 
+# The kill-point sweep: cxl-fmd-killpoints dies at each step of its journal
+# I/O in turn, and the cxl-fmd that is installed starts on what it left.
+# Three starts a death, and a second or so more for one after the response:
+# about a minute, and several under a sanitizer.
+#
+# cxl-fmd-killpoints is the daemon with kill points (include/killpoint.h):
+# its own sources, main() included, built with FMD_KILL_POINTS, and
+# tests/killpoint.c, which has it die at the point a test names. Never
+# installed: the cxl-fmd that is has none of it. It is built only where
+# the sweep is run.
+if pytest_available and requests_available
+    cxl_fmd_killpoints = executable(
+        'cxl-fmd-killpoints',
+        [src, files('killpoint.c')],
+        include_directories: inc,
+        c_args: ['-DFMD_KILL_POINTS'],
+        dependencies: [
+            libcxlmi_dep,
+            microhttpd_dep,
+            jansson_dep,
+            threads_dep,
+        ],
+        install: false,
+    )
+    test(
+        'kill-points',
+        python,
+        args: [
+            '-m', 'pytest',
+            '-v',
+            '--tb=short',
+            meson.current_source_dir() / 'test_kill_points.py',
+        ],
+        env: {
+            'MESON_BUILD_ROOT': meson.project_build_root(),
+            'CXL_FMD_KILLPOINTS': cxl_fmd_killpoints.full_path(),
+        },
+        depends: cxl_fmd_killpoints,
+        timeout: 300,
+        suite: 'unit',
+    )
+endif
+
 # The options for a PBR fabric, and the FM UUID kept in the state directory
 if pytest_available
     test(

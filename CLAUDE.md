@@ -54,6 +54,7 @@ cxl-fmd/
 │   ├── cxl-fmd.h                 # Main header with data structures
 │   ├── mock.h                    # Mock topology support
 │   ├── options.h                 # struct fmd_opts, the parsed options
+│   ├── killpoint.h               # FMD_KILL_POINT(): nothing but in the tests' cxl-fmd-killpoints
 │   └── generated/enums/          # Auto-generated enums from DMTF schemas
 ├── src/
 │   ├── main.c                    # Entry point: lock, journal, main loop

@@ -101,7 +101,7 @@ meson test -C build --list
 | `redfish` | redfish-endpoints | Basic endpoint accessibility | pytest |
 | `api` | topology-inventory, pbr-fabric, orchestration, tasks, hot-removal, event-logs, concurrency, allocation-model, memory-lifecycle, connections, cxl-business-rules, error-handling, dcd, mock-bindings | Full API tests | pytest, requests |
 | `security` | fuzzing, adversarial | Input fuzzing and security tests | pytest, requests |
-| `unit` | discovery, pbr-sim, mock-topologies, manpage, lock-file, journal, pbr-options, config-file, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), its PBR fabric simulator (`discovery-tests pbr-sim`, skipped with a libcxlmi whose mock has no request handler), the checks of the mock topologies, the man page and the README's options against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), the configuration file (`test_config_file.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address, how MCTP Event Notifications are received before Linux 6.17), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
+| `unit` | discovery, pbr-sim, mock-topologies, manpage, lock-file, journal, kill-points, pbr-options, config-file, docs, unit-topologies, redfish-validator-gate, redfish-protocol-validator-gate | The discovery harness (`discovery-tests`), its PBR fabric simulator (`discovery-tests pbr-sim`, skipped with a libcxlmi whose mock has no request handler), the checks of the mock topologies, the man page and the README's options against `--help`, one cxl-fmd per lock file (`test_lock_file.py`), a bind under way taken up again after a restart with the operation journal (`test_journal.py`), the daemon dying at each step of its journal I/O and started again (`test_kill_points.py`, see "The kill-point sweep"), the options for a PBR fabric and the FM UUID kept in the state directory (`test_pbr_options.py`), the configuration file (`test_config_file.py`), statements the docs must keep (`test_docs.py`: one cxl-fmd per fabric, a lock file that fences one host only, the DCD `DELETE` and zero-Tag contracts, the deferred TLS, authentication and listen address, how MCTP Event Notifications are received before Linux 6.17), 7 combinations of attachment and device type (all but a Multi-Headed MLD on a switch), and what fails a run of either validator (below) | pytest, requests (the pytest ones) |
 | `validator` | redfish-validator-sld, redfish-validator-mld, redfish-validator-event-logs, redfish-validator-hot-removal, redfish-validator-dcd, redfish-validator-dcd-perhost, redfish-validator-degraded, redfish-validator-all, redfish-protocol-validator | The DMTF Redfish Service Validator over `single-sld.json`, `mld-device.json`, `event-logs.json` (a switch, its VCSs, connections, tasks and log services), `hot-removal.json` after a device with a connection has been pulled out, `dcd-device.json`, `dcd-shared-perhost.json`, `degraded-device.json` (`Status.Conditions` and the `CxlHealth` registry), and (`redfish-validator-all`) every other topology in `mock/` and `mock/unit/`. Oem extensions are checked (no `--nooemcheck`), against cxl-fmd's Oem schema `Cxl_v1.xml`, which the validator fetches from `/redfish/v1/Schemas` through `$metadata` (the copy it saves in `schema/dmtf/csdl` is removed after each run). A run fails on any `FAIL`, and on any `WARN` but the deprecated `TemporaryThroughputReductionSupported` cxl-fmd still serves: the validator reports a bad Oem extension only as a `WARN`. `redfish-protocol-validator` runs the DMTF Redfish-Protocol-Validator over every topology in `mock/` and `mock/unit/` (see "DMTF Redfish-Protocol-Validator") | pytest, `.venv-validator` |
 
 ### Test Timeouts
@@ -111,7 +111,7 @@ meson test -C build --list
 | redfish | 120s |
 | api | 180s |
 | security | 180s (fuzzing), 300s (adversarial) |
-| unit | 60s (manpage), 120s (mock-topologies, lock-file, journal, pbr-options, config-file), 300s (unit-topologies) |
+| unit | 60s (manpage), 120s (mock-topologies, lock-file, journal, pbr-options, config-file), 300s (kill-points, unit-topologies) |
 | validator | 600s; 1800s (redfish-validator-all, redfish-protocol-validator) |
 
 Override timeouts:
@@ -162,6 +162,82 @@ failed, then what a retry with nothing failing must come to:
 
 With a linker that has no `--wrap` these tests are left out, with a warning
 from `meson setup`; the CI jobs check that they ran.
+
+### The kill-point sweep
+
+The fault sweeps make a call fail and go on; the kill-point sweep
+(`tests/test_kill_points.py`, `meson test -C build kill-points`) has the
+whole process die, and starts it again. A kill point is a step whose
+interruption leaves a state of its own on the disk or before a client:
+`FMD_KILL_POINT()` (`include/killpoint.h`) names one in `write_line()`
+before a journal line is written, with half of it written, written and not
+synced, and synced; in `compact_locked()` before the temporary file, before
+and after `rename()`, and after the directory is synced; in
+`fmd_journal_open()` around the boot record and after a line cut short is
+cut off; in `journal_intent()` once the record is on the disk and before
+the command is sent; and in `src/redfish/server.c` when a request that
+changes something has been carried out and not answered, and when
+libmicrohttpd has sent its response.
+
+The macro is nothing unless `FMD_KILL_POINTS` is defined, and only
+`cxl-fmd-killpoints` is built with it: a second executable, in
+`tests/meson.build`, of the daemon's own sources and `tests/killpoint.c`,
+never installed. It counts the points it passes and dies by `SIGKILL` at the
+one `CXL_FMD_KILL_AT` numbers, lists them in the file `CXL_FMD_KILL_LOG`
+names, and with `CXL_FMD_KILL_LOSE` cuts each journal file back to its last
+sync as it dies: `SIGKILL` leaves in the page cache what a power failure may
+lose. The `cxl-fmd` that is installed has no code, symbol or string of any
+of it (`test_the_installed_daemon_has_no_kill_point`), and is the daemon the
+sweep starts again after each death.
+
+What is lost with `CXL_FMD_KILL_LOSE` (a death "with what was not synced
+lost", died at wherever a journal file has bytes no sync covers) is the end
+of each journal file, back to its last `fmd_journal_sync()`. A file is
+known from the first line written to it, not from its first sync, with what
+it had then counted as synced: nothing for `journal.tmp`, and for
+`journal.jsonl` what an earlier run left, less a line cut short. So a boot
+record written and not synced is lost, an end record is, and a
+`journal.tmp` that was never synced is lost whole. The file is followed by
+its inode, not its name: once `journal.tmp` is renamed over `journal.jsonl`
+it is the journal that is cut, to an empty file if it was renamed without
+being synced, which loses every record under way and fails the sweep. Not
+lost: a directory entry (a rename or a file made, whose directory was not
+synced, stays; the state without the rename is that of the point before
+it), part of what was not synced, or anything but the end of a file. A
+`half-written` point is never died at with what was not synced lost, and
+`CXL_FMD_KILL_LOSE` does nothing there: the point before it, `before-write`,
+is the one died at with everything not synced lost.
+
+For each operation with a journal record that a mock topology can be asked
+for (a Connection `POST` and `DELETE`, each with a switch that answers at
+once and one that works in the background, `DynamicCapacityAdd`,
+`DynamicCapacityRelease`, a `MemoryExtent` `DELETE`, a `MemoryChunk`
+`DELETE` and `POST` on an MLD, a `Memory` `PATCH`), the points it passes
+from its request to its end record are learnt from a run that is not
+killed, and the operation is run again to die at each. Deaths during a
+start are swept the same way: on a new state directory, on one with a bind
+under way, on one whose last line a death cut short, and on one with the
+record of a Set LD Allocations (a `MemoryChunk` `DELETE`) or of a Set
+Partition Info (a `Memory` `PATCH`) whose daemon died before the command
+was sent, which the start reads the device for and ends: the points of
+that end record are died at too, and the record is gone only once its end
+is written. After each death (`check_restart()`):
+
+| What must hold | |
+|----------------|---|
+| An answer is kept | the operation a client was answered for (`202`, or `201`, `200`, `204`) has its record on the disk; while it has no end record it is its `Task` again, under the Id and URIs the client was given, `Interrupted`, with `Oem.Cxl.OperatorDecision` `Required` |
+| No answer, no surprise | the Tasks served are those of the records with no end, each with its hold (the Connection `Starting` or `Updating`; a second add or release for the host and Tag `409`), and nothing is held without one |
+| The start is not refused | nor is the one after the operator's `DELETE` of each monitor, which finds no task and writes a journal of one line |
+| The file is one a start takes | every line of `journal.jsonl` whole but a last one cut short, at the death and after each start, and no `journal.tmp` left by a start |
+| The request can be made again | answered as the first was, and leaving one hold |
+
+A mock topology is loaded again from its file at each start, so what the
+device did is not what is checked: that the record of a command is on the
+disk before the command is sent is `test_journal_fail_closed` of the
+discovery harness. Not swept: Set Partition Info for a chunk of an SLD,
+which a mock is not sent; the records of a PBR fabric (`--pbr-manage`),
+which hold nothing; and the journal written again past 1 MiB, which is the
+code every start runs.
 
 The harness links `src/options.c` too: `test_opts_from_json` checks what a
 setting of the configuration file is turned into (an integer through the
@@ -841,6 +917,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_manpage.py` | The man page against `--help`, the settings of the configuration file in its CONFIGURATION FILE section, and the README's table of options against `--help` | 7 |
 | `test_lock_file.py` | A second cxl-fmd with the same lock file exits; the default lock file, taken before discovery | 9 |
 | `test_journal.py` | The operation journal: a bind under way served again under its Task Id after a restart, a mock Dynamic Capacity add not answered kept waiting after one, one daemon per state directory, a journal of another version refused | 6 |
+| `test_kill_points.py` | The kill-point sweep: the daemon killed at each step of its journal I/O during each journaled operation a mock can be asked for, and during a start, then started again: an answer kept, no task or hold without the other, no start refused, a journal of whole lines, the request made again; and the installed daemon free of kill points | 16 |
 | `test_config_file.py` | The configuration file: its port served, the command line overriding it, every setting taken and the set of settings that of `--help`, unknown keys, command-line-only keys, wrong types, values out of range refused with the command line's message, the two ends of the `--event-poll` range taken and a value past it, or past a long, named, syntax errors and duplicate keys placed, a file `--config` names that is not there, a default one that need not be, files others can write, of another owner or that are not regular refused, an unknown option reported once, an argument that is no option refused, the last `--config` the one read, the transports of the command line replacing the file's, the checks across options on the two together, `--pbr-manage`, `lock-file` and `state-dir` of the file used, relative paths refused, `--help` not reading it, `--check` reporting it, and `docs/cxl-fmd.conf.example` naming every setting and valid | 115 |
 | `test_pbr_options.py` | `--pbr-manage`, `--fm-pid`, `--pbr-pids` and `--no-pbr`: the values refused, `--check` managing nothing, and the FM UUID drawn once, kept across restarts, and a malformed one refusing the start | 83 |
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
@@ -859,7 +936,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_partition_bound.py` | `PATCH` of a `Memory` refused while a binding exposes the device or LD | 9 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1476** |
+| **Total** | | **1492** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails
