@@ -16,8 +16,9 @@ project(
 
 # Dependencies
 # libcxlmi is always the subproject, never a system one: cxl-fmd follows
-# libcxlmi head (subprojects/libcxlmi.wrap), which no release has, and
-# tests/meson.build reads the headers of the subproject's source
+# libcxlmi head (subprojects/libcxlmi.wrap), which may be ahead of the
+# latest release, and tests/meson.build reads the headers of the
+# subproject's source
 libcxlmi_proj = subproject('libcxlmi', default_options: ['libdbus=enabled'])
 libcxlmi_dep = libcxlmi_proj.get_variable('libcxlmi_dep')
 
