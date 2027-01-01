@@ -1917,7 +1917,32 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 	if (!ctx || !sw)
 		return -EINVAL;
 	if (unlikely(fmd_is_mock(ctx))) {
-		/* mock: the table is all there is */
+		bool acted;
+
+		/*
+		 * Mock: the table is all there is, and its read is one read,
+		 * of every VCS. A fault of the file has the switch answer
+		 * Get Virtual CXL Switch Info otherwise: each VCS is then
+		 * kept as it was, stale, and the read is -EIO, as of a switch
+		 * that answers for none of its VCSs (below); nothing of the
+		 * switch is looked at. An only observed switch is not asked.
+		 */
+		if (!fmd_pbr_observe_only(sw) &&
+		    fmd_mock_fault(ctx, sw->base.id, 0x5200, &acted)) {
+			for (int i = 0; i < sw->num_vcs; i++)
+				fmd_dbg(ctx, "%s: VCS %d query failed", sw->base.id,
+					sw->vcs[i].vcs_id);
+			ret = vcs_not_read(sw, -EIO);
+			fmd_binding_marks_prune(ctx, sw->base.id);
+			fmd_tasks_reconcile(ctx, sw, ret);
+			return ret;
+		}
+		/* read, after a read a fault had fail */
+		if (unlikely(sw->vcs_unread)) {
+			for (int i = 0; i < sw->num_vcs; i++)
+				sw->vcs[i].stale = false;
+			sw->vcs_unread = false;
+		}
 		fmd_mock_bg_settle(ctx, sw);
 		fmd_mock_external_on_read(ctx, sw);
 		fmd_binding_marks_prune(ctx, sw->base.id);
@@ -5604,9 +5629,80 @@ static bool set_partition_refused(int rc)
 }
 
 /*
+ * What Set Partition Info of @next_volatile makes of @part. Not immediate:
+ * "the new configuration shall be reported in the Next Volatile Capacity
+ * and Next Persistent Capacity fields" (Table 8-311). Both are totals, so
+ * the persistent one is what the volatile one leaves. What an immediate
+ * change does to a pending one the specification does not say; cxl-fmd
+ * takes it as replaced.
+ */
+static void partition_apply(const struct cxlmi_cmd_memdev_identify_rsp *id,
+			    struct cxlmi_cmd_memdev_get_partition_info_rsp *part,
+			    uint64_t next_volatile, bool immediate)
+{
+	if (immediate) {
+		part->active_vmem = next_volatile;
+		part->active_pmem = id->total_capacity - next_volatile;
+		part->next_vmem = 0;
+		part->next_pmem = 0;
+	} else {
+		part->next_vmem = next_volatile;
+		part->next_pmem = id->total_capacity - next_volatile;
+	}
+}
+
+/*
+ * Mock: the partition the SLD @dev has when it is not what cxl-fmd has of
+ * it: a Set Partition Info it carried out, with neither its response nor
+ * the read back after it (faults of the file). NULL for any other device:
+ * what cxl-fmd has is then what the mock holds. An LD's partition is read
+ * at discovery only, so nothing would read what a mock kept of it.
+ */
+static struct cxlmi_cmd_memdev_get_partition_info_rsp *
+mock_partition_held(struct fmd_component *dev)
+{
+	struct fmd_sld *sld = dev->type == FMD_COMPONENT_SLD ? fmd_to_sld(dev) : NULL;
+
+	return sld && sld->mock_partition_held ? &sld->mock_partition : NULL;
+}
+
+/*
+ * Mock: Get Partition Info (4100h) of @dev, whose partition cxl-fmd has as
+ * *@part, into *@back. A fault of the file is taken as the same from a
+ * device, and returned; @carried, if not NULL, is what the device has
+ * carried out and cxl-fmd does not know of, which is then kept for the
+ * read that is answered.
+ */
+static int mock_partition_read(struct fmd_ctx *ctx, struct fmd_component *dev,
+			       const struct cxlmi_cmd_memdev_get_partition_info_rsp *part,
+			       const struct cxlmi_cmd_memdev_get_partition_info_rsp *carried,
+			       struct cxlmi_cmd_memdev_get_partition_info_rsp *back)
+{
+	struct cxlmi_cmd_memdev_get_partition_info_rsp *held = mock_partition_held(dev);
+	bool acted;
+	int rc;
+
+	rc = fmd_mock_fault(ctx, dev->id, 0x4100, &acted);
+	if (rc) {
+		if (carried && dev->type == FMD_COMPONENT_SLD) {
+			fmd_to_sld(dev)->mock_partition = *carried;
+			fmd_to_sld(dev)->mock_partition_held = true;
+		}
+		return rc;
+	}
+	*back = carried ? *carried : held ? *held : *part;
+	if (dev->type == FMD_COMPONENT_SLD)
+		fmd_to_sld(dev)->mock_partition_held = false;
+	return 0;
+}
+
+/*
  * Set Partition Info (4101h): have @next_volatile of volatile capacity in
  * all, in units of 256 MB, at the next reset, or at once if @immediate.
- * Sent on @ep through @ti; with no @ep (mock mode) only @part changes.
+ * Sent on @ep through @ti; with no @ep (mock mode) only @part changes,
+ * unless a fault of the file (fmd_mock_fault()) has @dev, the device or
+ * the MLD of the LD, answer otherwise: that is taken as it is from a
+ * device.
  *
  * Changing the persistent capacity loses its data: "Using this command to
  * change the size of the persistent capacity shall result in the loss of
@@ -5616,7 +5712,8 @@ static bool set_partition_refused(int rc)
  * if the command was not carried out, or -EREMOTEIO if whether it was is
  * not known (see set_partition_refused()), *@part then as it was.
  */
-int fmd_memdev_set_partition(struct fmd_ctx *ctx, const char *name,
+int fmd_memdev_set_partition(struct fmd_ctx *ctx, struct fmd_component *dev,
+			     const char *name,
 			     struct cxlmi_endpoint *ep,
 			     struct cxlmi_tunnel_info *ti,
 			     const struct cxlmi_cmd_memdev_identify_rsp *id,
@@ -5625,6 +5722,7 @@ int fmd_memdev_set_partition(struct fmd_ctx *ctx, const char *name,
 {
 	struct cxlmi_cmd_memdev_set_partition_info_req req = { 0 };
 	uint64_t volatile_capacity;
+	bool acted = false;
 	int rc;
 
 	rc = fmd_partition_volatile(id, next_volatile, &volatile_capacity);
@@ -5639,57 +5737,60 @@ int fmd_memdev_set_partition(struct fmd_ctx *ctx, const char *name,
 		req.volatile_capacity = volatile_capacity;
 		req.flags = immediate ? 0x01 : 0x00;	/* Bit[0]: Immediate */
 		rc = cxlmi_cmd_memdev_set_partition_info(ep, ti, &req);
-		if (set_partition_refused(rc)) {
-			fmd_warn(ctx, "%s: set partition info refused: %d", name, rc);
+	} else {
+		rc = fmd_mock_fault(ctx, dev->id, 0x4101, &acted);
+	}
+	if (set_partition_refused(rc)) {
+		fmd_warn(ctx, "%s: set partition info refused: %d", name, rc);
+		return -EIO;
+	}
+	if (rc != 0) {
+		struct cxlmi_cmd_memdev_get_partition_info_rsp back = { 0 };
+		uint64_t now;
+
+		/*
+		 * A 4101h that reached the device staged its change (or
+		 * made it) whether or not its answer came back: what the
+		 * device has is read back (cxl-fmd's choice, as for Set LD
+		 * Allocations).
+		 */
+		fmd_warn(ctx, "%s: set partition info: outcome not known (%d): "
+			 "read back", name, rc);
+		if (ep) {
+			rc = cxlmi_cmd_memdev_get_partition_info(ep, ti, &back);
+		} else {
+			struct cxlmi_cmd_memdev_get_partition_info_rsp *held, has;
+
+			/* what the mock has, with the change if it made it */
+			held = mock_partition_held(dev);
+			has = held ? *held : *part;
+			if (acted)
+				partition_apply(id, &has, next_volatile, immediate);
+			rc = mock_partition_read(ctx, dev, part, acted ? &has : NULL,
+						 &back);
+		}
+		if (rc) {
+			fmd_err(ctx, "%s: partition not known: nothing that "
+				"changes it is sent until it is read", name);
+			return -EREMOTEIO;
+		}
+		*part = back;
+		now = fmd_partition_next_volatile(&back);
+		if (now != next_volatile) {
+			fmd_warn(ctx, "%s: partition not set: %" PRIu64 " MB "
+				 "volatile next, not %" PRIu64 " MB", name,
+				 now * 256, next_volatile * 256);
 			return -EIO;
 		}
-		if (rc != 0) {
-			struct cxlmi_cmd_memdev_get_partition_info_rsp back = { 0 };
-			uint64_t now;
-
-			/*
-			 * A 4101h that reached the device staged its change
-			 * (or made it) whether or not its answer came back:
-			 * what the device has is read back (cxl-fmd's choice,
-			 * as for Set LD Allocations).
-			 */
-			fmd_warn(ctx, "%s: set partition info: outcome not known (%d): "
-				 "read back", name, rc);
-			if (cxlmi_cmd_memdev_get_partition_info(ep, ti, &back)) {
-				fmd_err(ctx, "%s: partition not known: nothing that "
-					"changes it is sent until it is read", name);
-				return -EREMOTEIO;
-			}
-			*part = back;
-			now = fmd_partition_next_volatile(&back);
-			if (now != next_volatile) {
-				fmd_warn(ctx, "%s: partition not set: %" PRIu64 " MB "
-					 "volatile next, not %" PRIu64 " MB", name,
-					 now * 256, next_volatile * 256);
-				return -EIO;
-			}
-			fmd_info(ctx, "%s: partition set to volatile=%" PRIu64
-				 " MB, as read back", name, next_volatile * 256);
-			return 0;
-		}
+		fmd_info(ctx, "%s: partition set to volatile=%" PRIu64
+			 " MB, as read back", name, next_volatile * 256);
+		return 0;
 	}
 
-	/*
-	 * Not immediate: "the new configuration shall be reported in the
-	 * Next Volatile Capacity and Next Persistent Capacity fields"
-	 * (Table 8-311). Both are totals, so the persistent one is what the
-	 * volatile one leaves. What an immediate change does to a pending
-	 * one the specification does not say; cxl-fmd takes it as replaced.
-	 */
-	if (immediate) {
-		part->active_vmem = next_volatile;
-		part->active_pmem = id->total_capacity - next_volatile;
-		part->next_vmem = 0;
-		part->next_pmem = 0;
-	} else {
-		part->next_vmem = next_volatile;
-		part->next_pmem = id->total_capacity - next_volatile;
-	}
+	partition_apply(id, part, next_volatile, immediate);
+	/* mock: and it is what the device has, whatever a fault had kept */
+	if (!ep && dev->type == FMD_COMPONENT_SLD)
+		fmd_to_sld(dev)->mock_partition_held = false;
 
 	fmd_info(ctx, "%s: partition set to volatile=%" PRIu64 " MB (immediate=%d)",
 		 name, next_volatile * 256, immediate);
@@ -5730,7 +5831,7 @@ int fmd_sld_set_partition(struct fmd_ctx *ctx, struct fmd_sld *sld,
 		return -EINVAL;
 
 	/* without an endpoint (mock mode), local state only */
-	rc = fmd_memdev_set_partition(ctx, sld->base.id, sld->base.ep,
+	rc = fmd_memdev_set_partition(ctx, &sld->base, sld->base.id, sld->base.ep,
 				      CXLMI_NO_TUNNEL, &sld->memdev,
 				      &sld->partition,
 				      volatile_bytes / CXL_CAPACITY_UNIT,
@@ -5774,7 +5875,12 @@ int fmd_sld_partition_refresh(struct fmd_ctx *ctx, struct fmd_sld *sld)
 	struct fmd_mem_chunk *chunk;
 	int rc;
 
-	if (!sld->base.ep)
+	/*
+	 * Mock: what cxl-fmd has is what the mock holds, and no reset comes.
+	 * Only a partition that a fault of the file left not known is read,
+	 * and that read is the device's to answer, or not, by the file too.
+	 */
+	if (!sld->base.ep && !(unlikely(fmd_is_mock(ctx)) && sld->partition_unknown))
 		return 0;
 	/*
 	 * A change pending as last read or set: "If both this field and the
@@ -5786,7 +5892,12 @@ int fmd_sld_partition_refresh(struct fmd_ctx *ctx, struct fmd_sld *sld)
 	    !sld->partition.next_pmem && !sld->partition_unknown)
 		return 0;
 
-	rc = cxlmi_cmd_memdev_get_partition_info(sld->base.ep, CXLMI_NO_TUNNEL, &part);
+	if (sld->base.ep)
+		rc = cxlmi_cmd_memdev_get_partition_info(sld->base.ep,
+							 CXLMI_NO_TUNNEL, &part);
+	else
+		rc = mock_partition_read(ctx, &sld->base, &sld->partition, NULL,
+					 &part);
 	if (rc) {
 		fmd_warn(ctx, "%s: get partition info failed: %d: its staged "
 			 "chunks are kept", sld->base.id, rc);

@@ -117,11 +117,13 @@ struct fmd_mock_fault {
 	unsigned int count;
 	unsigned int seen;           /* how many it has been sent so far */
 	/*
-	 * What libcxlmi would return: a CXL return code, or -ETIMEDOUT
-	 * for a command with no response
+	 * What libcxlmi would return: a CXL return code, -ETIMEDOUT for a
+	 * command with no response, -EPROTO for a response shorter than
+	 * the output payload, or 0 for a command that is only late
 	 */
 	int rc;
-	bool acted;                  /* no response, and the device did it */
+	bool acted;                  /* a negative rc, and the device did it */
+	unsigned int delay_ms;       /* how long the device takes to answer */
 };
 
 struct fmd_mock_external {

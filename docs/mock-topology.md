@@ -1276,7 +1276,10 @@ hardware.
 "faults": [
     { "device": "switch_0", "command": "5201h", "result": "busy" },
     { "device": "cxl_dcd0", "command": "5604h", "nth": 2, "count": 3,
-      "result": "response_lost" }
+      "result": "response_lost" },
+    { "device": "switch_0", "command": "5200h", "result": "short_response",
+      "delay_ms": 250 },
+    { "device": "cxl_dcd0", "command": "5603h", "delay_ms": 1000 }
 ]
 ```
 
@@ -1286,7 +1289,8 @@ hardware.
 | `command` | string | - | An opcode as CXL writes it, four hexadecimal digits and a lower-case `h`, of the table below |
 | `nth` | integer | 1 | Which of that command to that component, from 1, the first it would be sent |
 | `count` | integer | 1 | How many in a row, from the `nth` on; 0 is every one from then on |
-| `result` | string | - | A return code by name, `no_response` or `response_lost` |
+| `result` | string | - | A return code by name, `no_response`, `response_lost` or `short_response`. It may be left out of an entry that has `delay_ms` |
+| `delay_ms` | integer | 0 | How long the component takes to answer, in milliseconds, from 0 to 10000 |
 
 `result` is one of:
 
@@ -1300,31 +1304,66 @@ hardware.
   Nothing holds a return code to those the specification gives the
   command.
 - `no_response`: the component does nothing, and no response comes, as
-  libcxlmi reports a command that timed out.
+  libcxlmi reports a command that timed out (`-ETIMEDOUT`).
 - `response_lost`: the component carries the command out, and no response
   comes. cxl-fmd sees what it sees for `no_response`; what it reads
   afterwards differs.
+- `short_response`: the component answers Success with less than the
+  command's output payload, which libcxlmi reports as a response that is
+  malformed (`-EPROTO`). A command that changes what the component holds
+  has been carried out, as Success says; a read has read nothing. To
+  cxl-fmd a response it cannot use is a response that did not come: it
+  does with `short_response` what it does with `response_lost`, or with
+  `no_response` for a read. Where it logs the errno of the command that
+  failed, that is the difference (-71 and not -110): it does for `0002h`,
+  `5402h`, `5602h`, `5603h` and `5608h`, and for `4100h` read before a
+  chunk. A read of a switch's VCSs (`5200h`) that fails, and the read back
+  after Set Partition Info, are logged with no errno, and there only the
+  mock's own line, which names the fault that was due, tells the two apart.
+
+With `delay_ms` the component takes that long before it answers with the
+`result`. With no `result` it then carries the command out and says so, as
+it does with no fault: the entry only makes the command late. cxl-fmd waits
+for the answer as it waits for a component's, with the request that sent
+the command held, and the requests behind it waiting. libcxlmi's timeout
+is not emulated: a command that is late is answered, however late.
 
 The commands are these:
 
-| Command | | Component | `response_lost` |
-|---------|-|-----------|-----------------|
-| `0002h` | Background Operation Status | A switch | No |
-| `5102h` | Physical Port Control | A switch | No |
-| `5201h`, `5202h` | Bind vPPB, Unbind vPPB | A switch | Yes |
-| `5706h` | Configure PID Binding | A PBR switch of this FM's | Yes |
-| `5402h` | Set LD Allocations | An MLD or a Multi-Headed device | Yes |
-| `5604h`, `5605h` | Initiate Dynamic Capacity Add, Release | A device with `dcd` | Yes |
-| `4304h` | Scan Media | An SLD or an MLD | No |
-| `4501h` to `4505h` | Set Passphrase, Disable Passphrase, Unlock, Freeze Security State, Passphrase Secure Erase | An SLD or an MLD | No |
+| Command | | Component | `response_lost` | `short_response` |
+|---------|-|-----------|-----------------|------------------|
+| `0002h` | Background Operation Status | A switch | No | Yes |
+| `5102h` | Physical Port Control | A switch | No | No |
+| `5200h` | Get Virtual CXL Switch Info | A switch that is not only observed | No | Yes |
+| `5201h`, `5202h` | Bind vPPB, Unbind vPPB | A switch | Yes | No |
+| `5706h` | Configure PID Binding | A PBR switch of this FM's | Yes | No |
+| `5402h` | Set LD Allocations | An MLD or a Multi-Headed device | Yes | Yes |
+| `5602h` | Set DC Region Configuration | A device with `dcd` | Yes | Yes |
+| `5603h` | Get DC Region Extent Lists | A device with `dcd` | No | Yes |
+| `5604h`, `5605h` | Initiate Dynamic Capacity Add, Release | A device with `dcd` | Yes | No |
+| `5606h`, `5607h` | Dynamic Capacity Add Reference, Remove Reference | A device with `dcd` | Yes | No |
+| `5608h` | Dynamic Capacity List Tags | A device with `dcd` | No | Yes |
+| `4100h` | Get Partition Info | An SLD or an MLD | No | Yes |
+| `4101h` | Set Partition Info | An SLD or an MLD | Yes | No |
+| `4304h` | Scan Media | An SLD or an MLD | No | No |
+| `4501h` to `4505h` | Set Passphrase, Disable Passphrase, Unlock, Freeze Security State, Passphrase Secure Erase | An SLD or an MLD | No | No |
 
 `response_lost` is refused for a command that changes nothing the mock
-holds, as it would be `no_response`. Any other command, a component the
-file does not have, or a command for a component that does not take it, is
-an error.
+holds, a read among them, as it would be `no_response`. `short_response`
+is refused for a command whose output payload is empty in CXL r4.0: there
+is nothing for its response to be short of. Set DC Region Configuration
+has one, "Set DC Region Configuration Request and Response Payload" (Table
+7-69). Any other command, a component the file does not have, or a command
+for a component that does not take it, is an error. So is `5200h` for a PBR
+switch that is only observed (`"owner": "other"` or `"none"`): its VCSs are
+not asked for, and whose a mock switch is does not change while cxl-fmd
+runs, so the fault would never be due. A fault for a command
+of an LD (`4100h`, `4101h`, `4304h`, `4501h` to `4505h`) is its MLD's, and
+is for the command to any of its LDs.
 
 A command is counted when cxl-fmd would send it: one refused before that
-(a request that is not valid, a device that is bound) is not. A switch
+(a request that is not valid, a device that is bound, a region with
+capacity allocated) is not. A switch
 that has started a command in the background (`bind_time_ms`) and is not
 asked how it went, because the response was lost or Background Operation
 Status is not answered, ends it when its time is up all the same: cxl-fmd
@@ -1336,8 +1375,54 @@ is Retry Required ("An optional single retry may resolve the issue", Table
 a command that succeeds on the retry. With several entries for a command
 of a component, the first of the file that is due is the one.
 
-What a mock reads is what it holds, so a fault is for a command, not for a
-read: no Get command of the table above fails, and no response is short.
+### Reads
+
+What a mock reads is what it holds: there is one copy of a mock switch's
+vPPBs, of a mock device's extents, tags and partition, and it is both what
+the component has and what cxl-fmd has read of it. A read therefore
+fetches nothing, and a fault on a read cannot leave cxl-fmd with old
+values. What it does is what matters to cxl-fmd: the read fails, and what
+cxl-fmd has is marked as it marks what it could not read from hardware,
+and is treated so, until a read of it is answered. A read is counted each
+time cxl-fmd would make it of the component, where the mock has a point
+that stands for the read:
+
+| Command | The reads that are counted | A read that fails |
+|---------|----------------------------|-------------------|
+| `5200h` | Each read of the switch's VCSs, as a whole (`fmd_vcs_refresh()`): the mock has no command for one VCS, and no pages. A request refused before the switch is read (one that is not valid, a Connection that is no vPPB's) makes none. A `POST` of a Connection makes one by the request and one more before Bind vPPB is sent: two for one that gets as far as the bind, and one for one answered from the first read (the vPPB is bound already, `200`; nothing can be bound as the switch reads). A `DELETE` of a Connection, and its `#Cxl.ForceUnbind`, make two in the same way, the second before Unbind vPPB, and one when answered from the first (`404`, `412`, an unbind that is under way). One more follows a Bind vPPB or an Unbind vPPB that a fault answers `background_command_started`. A request that must know whether a device is bound (a chunk `POST` or `DELETE`, a `PATCH` of a `Memory`, a security action, `ScanMedia`) makes one of each switch that could bind it, and a `ResetPPB` one of its switch, unless the port has an MLD on it. A task of a bind or an unbind makes one each time the switch says its operation is over (Background Operation Status, or the Binding Change of an `external` entry that is taken as its end), and one more when it gives up, before it goes `Interrupted`: after 5 in a row of Background Operation Status not answered, or of an operation that is over with the vPPB not read or still busy | Every VCS of the switch is kept as it was and is not taken for what the switch has now: nothing is bound or unbound in it (`503`), and a task waits for a read that is answered |
+| `5603h` | One for each host that is read: the hosts a Set DC Region Configuration, an add or a release was sent for, after the device has answered it Success; a host that is to be read again (a command to it was not answered, or its last read failed), on each turn of the daemon's loop, a second apart, or a tenth of a second while a task is running; and the host of an add or a release, before it is sent, if the host is to be read again or the tag list could not be read | The host is stale: its regions and extents are served with `Health` `Warning`, its Dynamic Capacity tasks are left as they are, an add or a release for it is not sent (`503`), and it is read again on each turn of the loop |
+| `5608h` | One after the hosts of each read above; one after an Add or Remove Reference the device answered Success; and one on each turn of the loop while the list could not be read | The list is not known (`TagsKnown` false, the regions of the device's hosts and the extents that have a tag `Warning`), an add of a tag is not sent (`503`), and the task of one waits. `unsupported` is a device with no tag list, which is not a failure: nothing is marked, and the list is read with the next read of a host |
+| `4100h` | The read back after a Set Partition Info whose outcome is not known (no response, or a return code that does not say the partition is unchanged); and, of an SLD whose partition is not known, the read before a Volatile chunk is created or deleted | After Set Partition Info, the partition is not known (`500`). Before a chunk, the chunk is refused (`500`). An SLD keeps what it had, with what the component did kept aside for the read that is answered; an LD's partition is not read again, as on hardware |
+
+These reads are not counted, and cannot be given a fault: the mock has no
+point that stands for them.
+
+- The reads of discovery, of a re-scan (`--rescan`) and of the
+  `--event-poll` timer: a mock is built from its file, and is not scanned
+  or polled. Identify Switch Device (`5100h`), Get Physical Port State
+  (`5101h`), Get DCD Info (`5600h`), Get Health Info (`4200h`) and the
+  event logs are read only there.
+- The read of the VCSs after a Bind vPPB or an Unbind vPPB the mock
+  switch itself answered, with Success or by starting it in the background
+  (`bind_time_ms`): the mock's vPPB is as the command left it, and the read
+  is not made. (After `background_command_started` from a fault it is, and
+  is counted: see the table.)
+- The reads of the switches of a PID binding, as its steps are checked,
+  and the reads of a switch when the binds, unbinds and PID bindings of the
+  journal are taken up at the start: a mock is what its file says, and is
+  not read for them.
+- Any read of a PBR switch that is only observed: cxl-fmd does not ask one
+  for its VCSs.
+- Get Host DC Region Configuration (`5601h`), which cxl-fmd sends before
+  each `5603h`.
+- The read of a host that a Dynamic Capacity task follows and that is not
+  to be read again: the mock's task is judged on what the mock holds.
+- One page of a list that is read in several. The mock has no pages: a
+  read of the extents of a host, of the tag list or of the vPPBs of a VCS
+  is one command to it, whatever their number, so a fault is for the whole
+  read, and a list that fails or changes part of the way through cannot be
+  described.
+
 `bind_result`, `unbind_result` and `bind_time_ms` of a switch,
 `pbr_faults`, and `host_response` of a `dcd` stay as they are: they say
 how the mock carries a command out, and `faults` what it does in place of

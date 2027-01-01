@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "cxl-fmd.h"
 #include "mock.h"
@@ -3391,12 +3392,16 @@ static void parse_pbr_faults(struct fmd_ctx *ctx, json_t *root)
  * send it, in place of carrying it out and saying so:
  *
  *   "faults": [ { "device": "sw1", "command": "5201h", "nth": 2,
- *                 "count": 1, "result": "busy" } ]
+ *                 "count": 1, "result": "busy", "delay_ms": 100 } ]
  *
  * "result" is a return code of CXL r4.0 Table 8-208 by name, "no_response"
- * (the device does nothing, and no response comes) or "response_lost" (the
- * device carries the command out, and no response comes). The commands are
- * those a mock stands in for, each for the components that take it.
+ * (the device does nothing, and no response comes), "response_lost" (the
+ * device carries the command out, and no response comes) or
+ * "short_response" (the response has less than the command's output
+ * payload). "delay_ms" is how long the device takes to answer; with it
+ * "result" may be left out, and the command is carried out, late. The
+ * commands are those a mock stands in for, each for the components that
+ * take it.
  */
 static const struct {
 	const char *name;
@@ -3419,26 +3424,50 @@ static const struct {
 	{ "interrupted", CXLMI_RET_INTERRUPTED },
 	{ "resources_exhausted", CXLMI_RET_RESOURCEEXHAUSTED },
 	{ "invalid_extent_list", CXLMI_RET_EXTENT_LIST },
+	/* what libcxlmi returns for a command with no reply in time */
 	{ "no_response", -ETIMEDOUT },
 	{ "response_lost", -ETIMEDOUT },
+	/*
+	 * and for a reply with Success that is shorter than the output
+	 * payload (sanity_check_mctp_rsp(), "Response of %zu bytes, shorter
+	 * than %zu")
+	 */
+	{ "short_response", -EPROTO },
 };
+
+/* the most "delay_ms" of a fault */
+#define FMD_MOCK_FAULT_DELAY_MAX 10000
 
 /*
  * Whether a mock @c stands in for @opcode, and so can be given a fault
- * for it; *@state says whether the command changes what the mock holds,
- * so that "response_lost" differs from "no_response".
+ * for it. *@state says whether the command changes what the mock holds,
+ * so that "response_lost" differs from "no_response"; *@output whether
+ * its output payload is not empty (CXL r4.0, the payload tables of each
+ * command), so that a response can be short of it.
  */
 static bool fault_command(struct fmd_component *c, uint16_t opcode,
-			  bool *state)
+			  bool *state, bool *output)
 {
 	/* the Memory of an SLD or of an LD of an MLD has the actions */
 	bool memory = c->type == FMD_COMPONENT_SLD || c->type == FMD_COMPONENT_MLD;
 
 	*state = false;
+	*output = false;
 	switch (opcode) {
-	case 0x0002:	/* Background Operation Status */
+	case 0x0002:	/* Background Operation Status: Table 8-217 */
+		*output = true;
+		return c->type == FMD_COMPONENT_SWITCH;
 	case 0x5102:	/* Physical Port Control */
 		return c->type == FMD_COMPONENT_SWITCH;
+	case 0x5200:	/* Get Virtual CXL Switch Info: Table 7-33 */
+		*output = true;
+		/*
+		 * A PBR switch that is only observed is not asked for its
+		 * VCSs (fmd_vcs_refresh()), and a mock's is whose its file
+		 * says for as long as it runs: the fault would never be due
+		 */
+		return c->type == FMD_COMPONENT_SWITCH &&
+		       !fmd_pbr_observe_only(fmd_to_switch(c));
 	case 0x5201:	/* Bind vPPB */
 	case 0x5202:	/* Unbind vPPB */
 		*state = true;
@@ -3447,13 +3476,29 @@ static bool fault_command(struct fmd_component *c, uint16_t opcode,
 		*state = true;
 		return c->type == FMD_COMPONENT_SWITCH &&
 		       fmd_to_switch(c)->pbr.owner == FMD_PBR_SELF;
-	case 0x5402:	/* Set LD Allocations */
+	case 0x5402:	/* Set LD Allocations: Table 7-51 */
 		*state = true;
+		*output = true;
 		return c->type == FMD_COMPONENT_MLD || c->type == FMD_COMPONENT_MHD;
+	case 0x5602:	/* Set DC Region Configuration: Table 7-69 */
+		*output = true;
+		/* fall through */
 	case 0x5604:	/* Initiate Dynamic Capacity Add */
 	case 0x5605:	/* Initiate Dynamic Capacity Release */
+	case 0x5606:	/* Dynamic Capacity Add Reference */
+	case 0x5607:	/* Dynamic Capacity Remove Reference */
 		*state = true;
 		return fmd_is_memdev(c) && fmd_memdev_dcd(c);
+	case 0x5603:	/* Get DC Region Extent Lists: Table 7-71 */
+	case 0x5608:	/* Dynamic Capacity List Tags: Table 7-77 */
+		*output = true;
+		return fmd_is_memdev(c) && fmd_memdev_dcd(c);
+	case 0x4100:	/* Get Partition Info: Table 8-310 */
+		*output = true;
+		return memory;
+	case 0x4101:	/* Set Partition Info */
+		*state = true;
+		return memory;
 	case 0x4304:	/* Scan Media */
 	case 0x4501:	/* Set Passphrase */
 	case 0x4502:	/* Disable Passphrase */
@@ -3490,9 +3535,9 @@ static void parse_faults(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 		const char *id, *cmd, *result;
 		struct fmd_component *c;
 		unsigned int opcode = 0;
-		json_int_t nth, count;
-		json_t *jn;
-		bool state, found = false;
+		json_int_t nth, count, delay;
+		json_t *jn, *jd;
+		bool state, output, found = false;
 		int len = 0;
 
 		if (!json_is_object(jf)) {
@@ -3518,9 +3563,17 @@ static void parse_faults(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 				   "four hexadecimal digits and h", n, cmd ? cmd : "");
 			continue;
 		}
-		if (!fault_command(c, (uint16_t)opcode, &state)) {
+		if (!fault_command(c, (uint16_t)opcode, &state, &output)) {
 			load_error("faults %zu: %04xh is not a command a mock %s "
 				   "can be given a fault for", n, opcode, id);
+			continue;
+		}
+		jd = json_object_get(jf, "delay_ms");
+		delay = jd ? json_integer_value(jd) : 0;
+		if (jd && (!json_is_integer(jd) || delay < 0 ||
+			   delay > FMD_MOCK_FAULT_DELAY_MAX)) {
+			load_error("faults %zu: delay_ms is not an integer from 0 "
+				   "to %d", n, FMD_MOCK_FAULT_DELAY_MAX);
 			continue;
 		}
 		for (size_t i = 0; result && i < ARRAY_SIZE(fault_results); i++) {
@@ -3529,19 +3582,35 @@ static void parse_faults(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 			f->rc = fault_results[i].rc;
 			found = true;
 		}
+		/* late, and otherwise as with no fault */
+		if (!json_object_get(jf, "result") && jd) {
+			f->rc = 0;
+			found = true;
+		}
 		if (!found) {
 			load_error("faults %zu: result \"%s\" is not a return code "
-				   "by name, no_response or response_lost", n,
-				   result ? result : "");
+				   "by name, no_response, response_lost or "
+				   "short_response", n, result ? result : "");
 			continue;
 		}
-		f->acted = !strcmp(result, "response_lost");
+		f->acted = result && !strcmp(result, "response_lost");
 		if (f->acted && !state) {
 			load_error("faults %zu: response_lost: %04xh changes "
 				   "nothing a mock holds; use no_response", n,
 				   opcode);
 			continue;
 		}
+		if (f->rc == -EPROTO && !output) {
+			load_error("faults %zu: short_response: %04xh has no "
+				   "output payload to be short of", n, opcode);
+			continue;
+		}
+		/*
+		 * Success, with less than the output payload: the command
+		 * was carried out
+		 */
+		if (f->rc == -EPROTO)
+			f->acted = state;
 		jn = json_object_get(jf, "nth");
 		nth = jn ? json_integer_value(jn) : 1;
 		if ((jn && !json_is_integer(jn)) || nth < 1 || nth > INT_MAX) {
@@ -3560,6 +3629,7 @@ static void parse_faults(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
 		f->opcode = (uint16_t)opcode;
 		f->nth = (unsigned int)nth;
 		f->count = (unsigned int)count;
+		f->delay_ms = (unsigned int)delay;
 		fabric->fault_count++;
 	}
 }
@@ -3593,11 +3663,35 @@ int fmd_mock_fault(struct fmd_ctx *ctx, const char *device, uint16_t opcode,
 	if (!due)
 		return 0;
 
+	/*
+	 * The device takes its time, and the caller waits for it as it
+	 * waits for a device, with the locks it sends a command under
+	 */
+	if (due->delay_ms) {
+		struct timespec ts = {
+			.tv_sec = due->delay_ms / 1000,
+			.tv_nsec = (long)(due->delay_ms % 1000) * 1000000L,
+		};
+
+		while (nanosleep(&ts, &ts) && errno == EINTR)
+			;
+	}
+
 	*acted = due->acted;
-	fmd_info(ctx, "%s: mock fault: %04xh %s", device, opcode,
-		 due->rc > 0 ? cxlmi_cmd_retcode_tostr(due->rc) :
-		 due->acted ? "is carried out, and its response lost" :
-			      "is not answered");
+	if (due->rc > 0)
+		fmd_info(ctx, "%s: mock fault: %04xh %s", device, opcode,
+			 cxlmi_cmd_retcode_tostr(due->rc));
+	else if (due->rc == -EPROTO)
+		fmd_info(ctx, "%s: mock fault: %04xh is %s with a short response",
+			 device, opcode,
+			 due->acted ? "carried out, and answered" : "answered");
+	else if (due->rc)
+		fmd_info(ctx, "%s: mock fault: %04xh %s", device, opcode,
+			 due->acted ? "is carried out, and its response lost" :
+				      "is not answered");
+	else
+		fmd_info(ctx, "%s: mock fault: %04xh is answered %u ms late",
+			 device, opcode, due->delay_ms);
 	return due->rc;
 }
 

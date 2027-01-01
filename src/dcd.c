@@ -603,6 +603,37 @@ void fmd_dc_mock_ref_set(struct fmd_dcd_info *dcd, const uint8_t tag[FMD_DC_TAG_
 	}
 }
 
+/*
+ * The tag list of @dev could not be read: the last list is kept, and is not
+ * known to be current; nor is this Unsupported. A mock's list is one of
+ * what the mock holds: the mark stays on it until cxl-fmd reads it
+ * (dc_mock_read_tags()), whatever the mock does meanwhile.
+ */
+static void dc_tags_unread(struct fmd_component *dev)
+{
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+
+	dcd->tags.known = false;
+	dcd->tags.unsupported = false;
+	if (unlikely(!dev_is_hw(dev)))
+		dcd->mock_tags_unread = true;
+}
+
+/* @dev answered Dynamic Capacity List Tags with Unsupported: it has no list */
+static void dc_tags_none(struct fmd_component *dev)
+{
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+
+	free(dcd->tags.v);
+	dcd->tags.v = NULL;
+	dcd->tags.n = 0;
+	dcd->tags.known = false;
+	dcd->tags.unsupported = true;
+	dcd->tags.read_at = 0;
+	if (unlikely(!dev_is_hw(dev)))
+		dcd->mock_tags_unread = true;
+}
+
 /* The mock's tag list entry of @tag, added if it has none */
 static struct fmd_dc_tag *mock_tag_row(struct fmd_dcd_info *dcd, const uint8_t *tag)
 {
@@ -634,10 +665,12 @@ static void dc_mock_retag(struct fmd_component *dev)
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	struct fmd_component *child;
 	struct fmd_dc_mock_hold *hold;
+	struct fmd_dc_tags was;
 
 	if (!dcd)
 		return;
 
+	was = dcd->tags;
 	free(dcd->tags.v);
 	dcd->tags.v = NULL;
 	dcd->tags.n = 0;
@@ -696,6 +729,18 @@ static void dc_mock_retag(struct fmd_component *dev)
 	dcd->tags.gen++;
 	/* the mock's list is current whenever it is made: its time is now */
 	dcd->tags.read_at = time(NULL);
+	/*
+	 * Unless a fault of the file had the last read of it fail: what the
+	 * mock holds has changed, and what cxl-fmd has read has not
+	 */
+	if (unlikely(dcd->mock_tags_unread)) {
+		dcd->tags.gen = was.gen;
+		dcd->tags.read_at = was.read_at;
+		if (was.unsupported)
+			dc_tags_none(dev);
+		else
+			dc_tags_unread(dev);
+	}
 }
 
 /*
@@ -1907,6 +1952,19 @@ enum fmd_dc_sync fmd_dc_host_sync(struct fmd_component *dev, int host_id)
 						 FMD_DC_SYNC_NEVER;
 }
 
+/*
+ * Whether host @host_id of @dev is not known to be as it was last read. A
+ * mock's host is as the mock holds it, read or not, unless a read of it
+ * failed or is owed: a fault of the file.
+ */
+static bool dc_host_unread(struct fmd_component *dev, int host_id)
+{
+	enum fmd_dc_sync sync = fmd_dc_host_sync(dev, host_id);
+
+	return likely(dev_is_hw(dev)) ? sync != FMD_DC_SYNC_OK :
+					fmd_dc_sync_behind(sync);
+}
+
 /* Record how a host's 5603h read went; @rc 0 is a read that completed */
 static void dc_host_synced(struct fmd_component *dev, int host_id, int rc,
 			   uint32_t generation)
@@ -2164,8 +2222,7 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 	/* not read, for want of memory: the last list is not known to be current */
 	rsp = calloc(1, sizeof(*rsp) + DC_TAG_LIST_PAGE * sizeof(rsp->tags_list[0]));
 	if (!rsp) {
-		dcd->tags.known = false;
-		dcd->tags.unsupported = false;
+		dc_tags_unread(dev);
 		return -ENOMEM;
 	}
 
@@ -2179,12 +2236,7 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 		rc = cxlmi_cmd_fmapi_dc_list_tags(ep, ti, &req, rsp);
 		if (rc == CXLMI_RET_UNSUPPORTED) {
 			fmd_dbg(ctx, "%s: DC list tags unsupported", dev->id);
-			free(dcd->tags.v);
-			dcd->tags.v = NULL;
-			dcd->tags.n = 0;
-			dcd->tags.known = false;
-			dcd->tags.unsupported = true;
-			dcd->tags.read_at = 0;
+			dc_tags_none(dev);
 			goto done;
 		}
 		if (rc) {
@@ -2232,8 +2284,7 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 			struct fmd_dc_tag *tmp = realloc(v, ncap * sizeof(*v));
 
 			if (!tmp) {
-				dcd->tags.known = false;
-				dcd->tags.unsupported = false;
+				dc_tags_unread(dev);
 				rc = -ENOMEM;
 				goto out;
 			}
@@ -2269,14 +2320,75 @@ static int hw_refresh_tags(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 failed:
 	/* the last list is kept, not known to be current; nor is this Unsupported */
-	dcd->tags.known = false;
-	dcd->tags.unsupported = false;
+	dc_tags_unread(dev);
 done:
 	rc = 0;
 	dc_tags_check(ctx, dev);
 out:
 	free(v);
 	free(rsp);
+	return rc;
+}
+
+/*
+ * Mock: Dynamic Capacity List Tags (5608h) of @dev, where a device's is
+ * read (hw_refresh_tags()). The list is what the mock holds
+ * (dc_mock_retag()), so the read completes and changes nothing, unless a
+ * fault of the file has the device answer otherwise: the list is then
+ * what a device's is after the same, and stays so until a read of it
+ * completes.
+ */
+static void dc_mock_read_tags(struct fmd_ctx *ctx, struct fmd_component *dev)
+{
+	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
+	bool acted;
+	int rc;
+
+	rc = fmd_mock_fault(ctx, dev->id, 0x5608, &acted);
+	if (rc == CXLMI_RET_UNSUPPORTED) {
+		fmd_dbg(ctx, "%s: DC list tags unsupported", dev->id);
+		dc_tags_none(dev);
+	} else if (rc) {
+		fmd_warn(ctx, "%s: DC list tags failed: %d", dev->id, rc);
+		dc_tags_unread(dev);
+	} else if (unlikely(dcd->mock_tags_unread)) {
+		dcd->mock_tags_unread = false;
+		dc_mock_retag(dev);
+	}
+}
+
+/*
+ * Mock: the read of @hosts of @dev, as dcd_refresh_hosts_locked() makes it
+ * of a device: one Get DC Region Extent Lists (5603h) for each host, then
+ * the tag list. What a mock host has is what the mock holds, so a read
+ * completes and changes nothing: a host that was to be read again is read.
+ * A fault of the file has the device answer a read otherwise, and the host
+ * is then stale, as a device's is (hw_refresh_extents()). Returns the
+ * first failure. The tasks are judged on a turn of the loop
+ * (fmd_dc_tasks_poll()), not here.
+ */
+static int dc_mock_read_hosts(struct fmd_ctx *ctx, struct fmd_component *dev,
+			      const int *hosts, int n)
+{
+	int rc = 0;
+
+	for (int i = 0; i < n; i++) {
+		struct dc_host_state st;
+		bool acted;
+		int frc = fmd_mock_fault(ctx, dev->id, 0x5603, &acted);
+
+		if (frc) {
+			fmd_warn(ctx, "%s: get host %d DC extent list failed: %d",
+				 dev->id, hosts[i], frc);
+			dc_host_synced(dev, hosts[i], -EIO, 0);
+			if (!rc)
+				rc = -EIO;
+		} else if (dc_host_state(dev, hosts[i], &st) &&
+			   fmd_dc_sync_behind((enum fmd_dc_sync)*st.sync)) {
+			dc_host_synced(dev, hosts[i], 0, *st.ext_gen);
+		}
+	}
+	dc_mock_read_tags(ctx, dev);
 	return rc;
 }
 
@@ -2288,8 +2400,10 @@ static int dcd_refresh_hosts_locked(struct fmd_ctx *ctx, struct fmd_component *d
 	struct cxlmi_endpoint *ep;
 	int rc = 0, r;
 
-	if (unlikely(!dev_is_hw(dev)) || !fmd_memdev_dcd(dev))
+	if (!fmd_memdev_dcd(dev))
 		return 0;
+	if (unlikely(!dev_is_hw(dev)))
+		return dc_mock_read_hosts(ctx, dev, hosts, n);
 
 	ep = dcd_ep(dev, &ti, &tbuf);
 	if (!ep) {
@@ -2389,7 +2503,9 @@ static int dc_refresh_after(struct fmd_ctx *ctx, struct fmd_component *dev, int 
 {
 	int rc;
 
-	dc_hosts_dirty(dev, host_id);
+	/* a mock's read records itself, or there is none to */
+	if (likely(dev_is_hw(dev)))
+		dc_hosts_dirty(dev, host_id);
 	rc = dcd_refresh_locked(ctx, dev, host_id);
 	/*
 	 * A tag list that could not be read is stale too: an add a host has
@@ -2976,9 +3092,12 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 			     struct fmd_dc_region *region, uint64_t block_size,
 			     bool sanitize_on_release)
 {
+	const char *what = "Set DC Region Configuration";
 	struct fmd_dcd_info *dcd = fmd_memdev_dcd(dev);
 	struct fmd_component *child;
 	struct fmd_dc_mock_hold *hold;
+	bool acted;
+	int frc;
 
 	if (!dcd || !region)
 		return -ENOENT;
@@ -3028,8 +3147,16 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 		req.sanitize_on_release = sanitize_on_release ? 1 : 0;
 
 		rc = cxlmi_cmd_fmapi_set_dc_region_config(ep, ti, &req, NULL);
-		return dc_cmd_done(ctx, dev, -1, "Set DC Region Configuration", rc, true);
+		return dc_cmd_done(ctx, dev, -1, what, rc, true);
 	}
+
+	/*
+	 * a fault of the file, taken as the same from a device, for a
+	 * command that would be sent; and the read after one it carried out
+	 */
+	frc = fmd_mock_fault(ctx, dev->id, 0x5602, &acted);
+	if (frc && !acted)
+		return dc_cmd_done(ctx, dev, -1, what, frc, true);
 
 	fmd_info(ctx, "%s: mock set DC region %u block size %" PRIu64 " MB sanitize=%d",
 		 dev->id, region->region_id, (uint64_t)(block_size / FMD_MIB),
@@ -3037,7 +3164,7 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 	apply_region_config(dev, region->region_id, block_size, sanitize_on_release);
 	for (int h = 0; h < dcd->num_hosts; h++)
 		mock_host_read_now(dev, h);
-	return 0;
+	return dc_cmd_done(ctx, dev, -1, what, frc, true);
 }
 
 /* Initiate Dynamic Capacity Add (5604h) on the device */
@@ -3197,8 +3324,11 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 				 tag, extents, ext_count);
 
 		fmd_dc_mock_changed(dev);
-		/* carried out, or refused, and the response lost */
-		return frc ? dc_cmd_done(ctx, dev, host_id, what, frc, false) : rc;
+		/*
+		 * carried out, or refused, and the response lost; or carried
+		 * out and answered, and the host read after it
+		 */
+		return frc || !rc ? dc_cmd_done(ctx, dev, host_id, what, frc, false) : rc;
 	}
 
 	return hw_dc_add(ctx, dev, host_id, policy, region_id, length, tag,
@@ -3334,20 +3464,55 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 				     tag, extents, ext_count);
 
 		fmd_dc_mock_changed(dev);
-		/* carried out, or refused, and the response lost */
-		return frc ? dc_cmd_done(ctx, dev, host_id, what, frc, false) : rc;
+		/* as for an add */
+		return frc || !rc ? dc_cmd_done(ctx, dev, host_id, what, frc, false) : rc;
 	}
 
 	return hw_dc_release(ctx, dev, host_id, policy, forced, sanitize, length,
 			     tag, extents, ext_count);
 }
 
+/*
+ * The end of Dynamic Capacity Add or Remove Reference (5606h, 5607h),
+ * @what, that @dev answered @rc: failed, with the tag list to be read
+ * again if no answer came, or carried out, with the list read now. @ep and
+ * @ti are where a device's is read.
+ */
+static int dc_reference_done(struct fmd_ctx *ctx, struct fmd_component *dev,
+			     const char *what, int rc, struct cxlmi_endpoint *ep,
+			     struct cxlmi_tunnel_info *ti)
+{
+	if (rc) {
+		dc_cmd_failed(ctx, dev, what, rc);
+		/* the tag list is to be read again */
+		if (rc < 0 && !fmd_memdev_dcd(dev)->tags.unsupported)
+			dc_tags_unread(dev);
+		return dc_cmd_errno(rc, false);
+	}
+
+	/* carried out: a tag list that cannot be read is stale, as above */
+	if (likely(dev_is_hw(dev)))
+		rc = hw_refresh_tags(ctx, dev, ep, ti);
+	else
+		dc_mock_read_tags(ctx, dev);
+	if (rc || fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
+		fmd_warn(ctx, "%s: %s was carried out, but the tag list could not "
+			 "be read after it", dev->id, what);
+		return FMD_DC_ACCEPTED_STALE;
+	}
+	return 0;
+}
+
+static const char *dc_reference_name(bool add)
+{
+	return add ? "Dynamic Capacity Add Reference" :
+		     "Dynamic Capacity Remove Reference";
+}
+
 /* Dynamic Capacity Add or Remove Reference (5606h, 5607h) on the device */
 static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 			   const uint8_t tag[FMD_DC_TAG_LEN], bool add)
 {
-	const char *what = add ? "Dynamic Capacity Add Reference" :
-			   "Dynamic Capacity Remove Reference";
 	struct cxlmi_tunnel_info tbuf, *ti;
 	struct cxlmi_endpoint *ep = dcd_ep(dev, &ti, &tbuf);
 	int rc;
@@ -3364,22 +3529,7 @@ static int hw_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 		rc = cxlmi_cmd_fmapi_dc_remove_reference(ep, ti, &req);
 	}
 
-	if (rc) {
-		dc_cmd_failed(ctx, dev, what, rc);
-		/* the tag list is to be read again */
-		if (rc < 0 && !fmd_memdev_dcd(dev)->tags.unsupported)
-			fmd_memdev_dcd(dev)->tags.known = false;
-		return dc_cmd_errno(rc, false);
-	}
-
-	/* carried out: a tag list that cannot be read is stale, as above */
-	rc = hw_refresh_tags(ctx, dev, ep, ti);
-	if (rc || fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
-		fmd_warn(ctx, "%s: %s was carried out, but the tag list could not "
-			 "be read after it", dev->id, what);
-		return FMD_DC_ACCEPTED_STALE;
-	}
-	return 0;
+	return dc_reference_done(ctx, dev, dc_reference_name(add), rc, ep, ti);
 }
 
 int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
@@ -3392,10 +3542,23 @@ int fmd_dc_reference(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return -EINVAL;
 
 	if (unlikely(!dev_is_hw(dev))) {
-		int rc = mock_dc_reference(dev, tag, add);
+		const char *what = dc_reference_name(add);
+		bool acted;
+		int frc, rc;
+
+		/* a fault of the file, as for an add */
+		frc = fmd_mock_fault(ctx, dev->id, add ? 0x5606 : 0x5607, &acted);
+		if (frc && !acted)
+			return dc_reference_done(ctx, dev, what, frc, NULL, NULL);
+		rc = mock_dc_reference(dev, tag, add);
 
 		fmd_dc_mock_changed(dev);
-		return rc;
+		/*
+		 * carried out, or refused, and the response lost; or carried
+		 * out and answered, and the tag list read after it
+		 */
+		return frc || !rc ? dc_reference_done(ctx, dev, what, frc, NULL, NULL) :
+				    rc;
 	}
 
 	return hw_dc_reference(ctx, dev, tag, add);
@@ -4144,7 +4307,7 @@ static void dc_judge_add(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 * is not known, and a delta may be another add's of the tag
 	 */
 	pend = dc_pend(dev, dc->host_id, dc->tag);
-	if (pend == DC_PEND_UNKNOWN && dev_is_hw(dev)) {
+	if (pend == DC_PEND_UNKNOWN) {
 		/*
 		 * A task dc_quiet_read() counts keeps its "Outcome unknown"
 		 * message, as a release does: a read that does not count
@@ -4328,8 +4491,7 @@ static void dc_judge_release(struct fmd_ctx *ctx, struct fmd_component *dev,
 		return;
 	}
 	/* a tag list that could not be read: the read does not count */
-	if (dc->unknown_send && dev_is_hw(dev) &&
-	    fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags))
+	if (dc->unknown_send && fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags))
 		return;
 	if (dc_quiet_read(ctx, task))
 		return;
@@ -4449,7 +4611,7 @@ static void dc_tasks_judge(struct fmd_ctx *ctx, struct fmd_component *dev, int h
 {
 	struct fmd_task *task;
 
-	if (dev_is_hw(dev) && fmd_dc_host_sync(dev, host_id) != FMD_DC_SYNC_OK)
+	if (dc_host_unread(dev, host_id))
 		return;
 	for (task = ctx->tasks; task; task = task->next) {
 		if (dc_task_of(task, dev, host_id))
@@ -4688,15 +4850,14 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
 	}
 
 	/* the baseline is the host as the device has it now */
-	if (dev_is_hw(dev) &&
-	    (fmd_dc_host_sync(dev, dc->host_id) != FMD_DC_SYNC_OK ||
-	     fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags))) {
+	if (dc_host_unread(dev, dc->host_id) ||
+	    fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
 		if (dcd_refresh_locked(ctx, dev, dc->host_id) == -EOPNOTSUPP) {
 			*msg = "No route to the LD Pool CCI of the Multi-Headed device "
 			       "is known: nothing was sent";
 			return -EOPNOTSUPP;
 		}
-		if (fmd_dc_host_sync(dev, dc->host_id) != FMD_DC_SYNC_OK) {
+		if (dc_host_unread(dev, dc->host_id)) {
 			*msg = "The host's extents could not be read before the request: "
 			       "nothing was sent. Resubmit the request later";
 			return -EAGAIN;
@@ -4707,7 +4868,7 @@ int fmd_dc_task_prepare(struct fmd_ctx *ctx, struct fmd_component *dev,
 	 * An add of a tag whose bitmap is still not read: whether the host
 	 * has an add of it it has not answered is not known
 	 */
-	if (task->kind == FMD_TASK_DC_ADD && dev_is_hw(dev) &&
+	if (task->kind == FMD_TASK_DC_ADD &&
 	    dc_pend(dev, dc->host_id, dc->tag) == DC_PEND_UNKNOWN) {
 		*msg = "The tag list could not be read before the request, so whether "
 		       "the host has an add of this Tag it has not answered is not "
@@ -4784,22 +4945,29 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 }
 
 /*
- * Mock: the hosts of @dev that are to be read again
- * (fmd_dcd_retry_stale() reads those of a device) are read: what a mock
- * host has is what the mock holds, so the read completes and changes
- * nothing.
+ * Mock: the hosts of @dev that are to be read again, or whose last read
+ * failed, are read, and the tag list with them, or alone if it is what
+ * could not be read: what fmd_dcd_retry_stale() reads of a device, here on
+ * a turn of the loop. What a mock host has is what the mock holds, so the
+ * read completes and changes nothing, unless a fault of the file has it
+ * fail (dc_mock_read_hosts()).
  */
-static void dc_mock_reread(struct fmd_component *dev)
+static void dc_mock_reread(struct fmd_ctx *ctx, struct fmd_component *dev)
 {
-	int hosts[FMD_DC_MAX_HOST_ID + 1];
-	int n = dc_host_list(dev, -1, hosts);
+	int hosts[FMD_DC_MAX_HOST_ID + 1], list[FMD_DC_MAX_HOST_ID + 1];
+	int n = dc_host_list(dev, -1, hosts), m = 0;
 
 	for (int i = 0; i < n; i++) {
-		struct dc_host_state st;
-
-		if (dc_host_state(dev, hosts[i], &st) &&
-		    *st.sync == FMD_DC_SYNC_DIRTY)
-			dc_host_synced(dev, hosts[i], 0, *st.ext_gen);
+		if (fmd_dc_sync_behind(fmd_dc_host_sync(dev, hosts[i])))
+			list[m++] = hosts[i];
+	}
+	if (m) {
+		fmd_dbg(ctx, "%s: reading %d DC host(s) again", dev->id, m);
+		dc_mock_read_hosts(ctx, dev, list, m);
+	} else if (unlikely(fmd_memdev_dcd(dev)->mock_tags_unread) &&
+		   fmd_dc_tags_failed(&fmd_memdev_dcd(dev)->tags)) {
+		fmd_dbg(ctx, "%s: reading the DC tag list again", dev->id);
+		dc_mock_read_tags(ctx, dev);
 	}
 }
 
@@ -4811,7 +4979,7 @@ void fmd_dc_mock_reread(struct fmd_ctx *ctx)
 	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
 			if (!dev_is_hw(comp) && fmd_memdev_dcd(comp))
-				dc_mock_reread(comp);
+				dc_mock_reread(ctx, comp);
 		}
 	}
 	pthread_mutex_unlock(&ctx->dcd_lock);
@@ -4829,7 +4997,7 @@ void fmd_dc_tasks_poll(struct fmd_ctx *ctx)
 			if (dev_is_hw(comp))
 				continue;
 			if (fmd_memdev_dcd(comp))
-				dc_mock_reread(comp);
+				dc_mock_reread(ctx, comp);
 			fmd_dc_mock_tick(ctx, comp);
 		}
 	}
@@ -4855,6 +5023,12 @@ void fmd_dc_tasks_poll(struct fmd_ctx *ctx)
 		}
 		/* on hardware the host is read on the --event-poll tick */
 		if (dev_is_hw(dev))
+			continue;
+		/*
+		 * a read that failed, by a fault of the file, leaves the host
+		 * stale, and its tasks as they were (dc_tasks_judge())
+		 */
+		if (dc_host_unread(dev, task->dc->host_id))
 			continue;
 		dc_task_judge(ctx, dev, task);
 	}

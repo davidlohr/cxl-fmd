@@ -109,7 +109,7 @@ meson test -C build --list
 | Suite | Timeout |
 |-------|---------|
 | redfish | 120s |
-| api | 180s |
+| api | 180s; 360s (mock-faults) |
 | security | 180s (fuzzing), 300s (adversarial) |
 | unit | 60s (manpage), 120s (mock-topologies, lock-file, journal, pbr-options, config-file), 300s (kill-points, unit-topologies) |
 | validator | 600s; 1800s (redfish-validator-all, redfish-protocol-validator) |
@@ -922,7 +922,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_pbr_options.py` | `--pbr-manage`, `--fm-pid`, `--pbr-pids` and `--no-pbr`: the values refused, `--check` managing nothing, and the FM UUID drawn once, kept across restarts, and a malformed one refusing the start | 83 |
 | `test_unit_topologies.py` | 7 combinations of attachment and device type | 83 |
 | `test_mock_bindings.py` | The mock switch's bind and unbind outcomes, and binds made outside cxl-fmd | 29 |
-| `test_mock_faults.py` | `faults` of a mock topology: each command a mock stands in for answered with a return code, not answered, or carried out with its response lost, and what cxl-fmd makes of each; the entries the loader refuses | 88 |
+| `test_mock_faults.py` | `faults` of a mock topology: each command a mock stands in for answered with a return code, not answered, carried out with its response lost, answered with a short response or answered late, the reads among them that fail, and what cxl-fmd makes of each, what it marks as not read until it is and the reads it counts; the entries the loader refuses, and the table of commands in `docs/mock-topology.md` against the loader, for every opcode and a component of each kind | 219 |
 | `test_conditions.py` | `Status.Conditions` from Get Health Info, and the `CxlHealth` registry | 20 |
 | `test_pbr_fabric.py` | A PBR fabric as it is served from the mock topologies that have one: a switch with no primary FM or another's only observed, with no ports and no VCSs, its own read, and the FM of the topology as the identity; the PID targets of a switch from the `pids` of its ports, unassigned where a port has none, and what each end of a link of `links` received, with the two ends of every link naming each other; a Downstream ES VCS with no host, its Fabric Port and its targets; the role of a VCS and the PID binding of a Downstream ES VCS, the VCS a vPPB bound to a PID leads to, the Zone of a Host ES VCS with the switch and the targets of the Downstream ES VCS bound to it, and a vPPB bound in that VCS a Connection of the Host ES's host, none of which is so when the binding is missing or unbound; their shapes against `Port.v1_20_0` and `Switch.v1_11_0`; `#Cxl.BindPID` and `#Cxl.UnbindPID` of a vDSP with `--pbr-manage`: their ActionInfo, a task whose monitor is 204 and the binding then resolved, in the background too, 400 for a parameter missing or out of range and for a binding the bind rule refuses, `ActionNotSupported` without `--pbr-manage`, a second step that fails (`pbr_faults`) undone, a first refused Busy at once, half a binding finished with the Host ES step alone, 409 for a second bind while one runs and 503 for one the switch is Busy for, and the latency and bandwidth computed when they are left out, the latency only with `--pbr-isl-latency-ns`; a Connection of the host and the SLD on the Downstream ES with `--pbr-manage`, bound in the Downstream ES VCS (201, then 200), named after that VCS when its ID is not the host's VCS's, and 200 for one bound there already, 400 without `--pbr-manage` and when that VCS is bound to no PID, nothing bound; its `DELETE` 204 with `--pbr-manage`, and 400 without, the vPPB still bound | 57 |
 | `test_oem_schema.py` | Every `Oem.Cxl` object and Oem action against cxl-fmd's Oem schema `Cxl_v1.xml`, and `Oem.Cxl.PBR` of a PBR switch, of a port and of a VCS of one, and `Links.Oem.Cxl` of a vPPB, from the mock topologies and as the discovery harness has it served | 13 |
@@ -937,7 +937,7 @@ The pytest test suite provides comprehensive API testing against mock topologies
 | `test_mctp_restricted.py` | Commands not sent as MCTP messages unless `--allow-mctp-restricted` | 5 |
 | `test_partition_bound.py` | `PATCH` of a `Memory` refused while a binding exposes the device or LD | 9 |
 | `test_qemu.py` | cxl-fmd on QEMU's CXL devices, from scripts/qemu, and on a PBR switch only observed, then claimed with `--pbr-manage` (skipped without a guest) | 11 |
-| **Total** | | **1580** |
+| **Total** | | **1711** |
 
 The counts are those of `pytest --collect-only -q tests`: a module added
 without a row, a count that drifts or a Total that does not add up fails

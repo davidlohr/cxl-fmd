@@ -1337,6 +1337,13 @@ struct fmd_sld {
 	 * out (fmd_sld_chunk_deleted()).
 	 */
 	bool partition_unknown;
+	/*
+	 * Mock: the partition the device has while @partition is not known,
+	 * when a fault of the file had it carry a Set Partition Info out
+	 * with no answer cxl-fmd could read (src/discovery.c)
+	 */
+	bool mock_partition_held;
+	struct cxlmi_cmd_memdev_get_partition_info_rsp mock_partition;
 	char unknown_delete[FMD_MAX_ID_LEN];
 	uint64_t unknown_next;
 	/*
@@ -2036,6 +2043,11 @@ struct fmd_dcd_info {
 	 */
 	struct fmd_dc_tag *mock_tags;
 	uint32_t n_mock_tags;
+	/*
+	 * Mock only: a fault of the file had the last read of the tag list
+	 * fail, and no read of it has completed since (src/dcd.c)
+	 */
+	bool mock_tags_unread;
 	/*
 	 * Mock only: how the mock's hosts answer an add or a release, the
 	 * file's "host_response" (docs/mock-topology.md). Without one a host
@@ -3309,10 +3321,14 @@ int fmd_pid_isl_unbind(struct fmd_ctx *ctx);
  * Mock: what @device does with the @opcode cxl-fmd would now send it, by
  * the "faults" of the topology file (docs/mock-topology.md, Faults).
  * Called once for each command a mock stands in for, where it would be
- * sent. Returns 0 if the device carries it out and says so, as a mock
- * does; otherwise what libcxlmi would return, a CXL return code or a
- * negative errno for a response that did not come. *@acted says whether
- * the device carried the command out all the same ("response_lost").
+ * sent, a read among them. Returns 0 if the device carries it out and says
+ * so, as a mock does; otherwise what libcxlmi would return, a CXL return
+ * code or a negative errno: -ETIMEDOUT for a response that did not come,
+ * -EPROTO for one shorter than the command's output payload. *@acted says
+ * whether the device carried the command out all the same ("response_lost",
+ * and "short_response" to a command that changes what it holds). Sleeps for
+ * the "delay_ms" of the fault first, under the caller's locks, as a command
+ * to a device is waited for.
  */
 int fmd_mock_fault(struct fmd_ctx *ctx, const char *device, uint16_t opcode,
 		   bool *acted);
@@ -5643,9 +5659,11 @@ int fmd_partition_volatile(const struct cxlmi_cmd_memdev_identify_rsp *id,
 /*
  * Set Partition Info (4101h). Capacities are in units of 256 MB, and
  * @next_volatile is the total volatile capacity wanted, Volatile Only
- * capacity included. See src/discovery.c.
+ * capacity included. @dev is the device, or the MLD of the LD, and @name
+ * what the log calls it. See src/discovery.c.
  */
-int fmd_memdev_set_partition(struct fmd_ctx *ctx, const char *name,
+int fmd_memdev_set_partition(struct fmd_ctx *ctx, struct fmd_component *dev,
+			     const char *name,
 			     struct cxlmi_endpoint *ep,
 			     struct cxlmi_tunnel_info *ti,
 			     const struct cxlmi_cmd_memdev_identify_rsp *id,

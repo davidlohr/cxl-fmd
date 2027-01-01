@@ -541,8 +541,11 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
-    # "faults" of a mock topology: a command answered with a return
-    # code, not answered, or carried out and its response lost
+    # "faults" of a mock topology: a command, a read among them, answered
+    # with a return code, not answered, carried out and its response
+    # lost, answered short or late. Two hundred starts of the daemon, and
+    # the waits for what is read again a second later: two and a half
+    # minutes.
     test(
         'mock-faults',
         python,
@@ -555,7 +558,7 @@ if pytest_available and requests_available
         env: {
             'MESON_BUILD_ROOT': meson.project_build_root(),
         },
-        timeout: 180,
+        timeout: 360,
         suite: 'api',
     )
 

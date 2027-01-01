@@ -7382,7 +7382,7 @@ int fmd_redfish_patch_memory(struct fmd_ctx *ctx,
 	if (journal_partition(ctx, jid, comp, target_ld, "PATCH", NULL,
 			      next_volatile, partition))
 		return FMD_JOURNAL_UNAVAILABLE;
-	rc = fmd_memdev_set_partition(ctx, mem_id, ep, ti, memdev, partition,
+	rc = fmd_memdev_set_partition(ctx, comp, mem_id, ep, ti, memdev, partition,
 				      next_volatile, false);
 	if (rc == -EREMOTEIO && comp->type == FMD_COMPONENT_SLD) {
 		/* read again on the next --rescan (fmd_sld_partition_refresh()) */
