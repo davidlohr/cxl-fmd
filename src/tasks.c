@@ -454,6 +454,21 @@ struct fmd_task *fmd_task_recover_dc(struct fmd_ctx *ctx, const char *id,
 	return task;
 }
 
+bool fmd_tasks_follow(struct fmd_ctx *ctx, const struct fmd_switch *sw)
+{
+	struct fmd_task *task;
+
+	for (task = ctx->tasks; task; task = task->next) {
+		if (task->state != FMD_TASK_RUNNING || fmd_task_is_dc(task))
+			continue;
+		/* a PID binding asks the switch of the step it waits for */
+		if (fmd_task_is_pid(task) ? fmd_pid_task_asks(ctx, task, sw) :
+		    strcmp(task->switch_id, sw->base.id) == 0)
+			return true;
+	}
+	return false;
+}
+
 bool fmd_tasks_running(struct fmd_ctx *ctx)
 {
 	struct fmd_task *task;
@@ -893,8 +908,15 @@ void fmd_tasks_poll(struct fmd_ctx *ctx)
 		open = task->state == FMD_TASK_RUNNING ||
 		       task->state == FMD_TASK_INTERRUPTED;
 	pthread_rwlock_unlock(&ctx->fabric_lock);
-	if (!open)
+	if (!open) {
+		/* a mock host is read again with no task to wait for it, too */
+		if (unlikely(fmd_is_mock(ctx))) {
+			pthread_rwlock_wrlock(&ctx->fabric_lock);
+			fmd_dc_mock_reread(ctx);
+			pthread_rwlock_unlock(&ctx->fabric_lock);
+		}
 		return;
+	}
 
 	pthread_rwlock_wrlock(&ctx->fabric_lock);
 	/* the Dynamic Capacity tasks: what their hosts have done */

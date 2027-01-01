@@ -99,6 +99,29 @@ struct fmd_mock_fabric {
 	struct fmd_mock_external *external;
 	int external_count;
 	int external_next;
+
+	/* "faults" of the file: see fmd_mock_fault() */
+	struct fmd_mock_fault *faults;
+	int fault_count;
+};
+
+/*
+ * One of the file's "faults": what @device does with the @nth @opcode it
+ * would be sent, and with the @count - 1 after it (0: with every one from
+ * then on).
+ */
+struct fmd_mock_fault {
+	char device[FMD_MAX_ID_LEN];
+	uint16_t opcode;
+	unsigned int nth;
+	unsigned int count;
+	unsigned int seen;           /* how many it has been sent so far */
+	/*
+	 * What libcxlmi would return: a CXL return code, or -ETIMEDOUT
+	 * for a command with no response
+	 */
+	int rc;
+	bool acted;                  /* no response, and the device did it */
 };
 
 struct fmd_mock_external {
@@ -144,5 +167,6 @@ int fmd_mock_external_next(struct fmd_ctx *ctx);
  * "on_read" and of @sw, it is made now. fabric_lock held for writing.
  */
 void fmd_mock_external_on_read(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
 
 #endif /* FMD_MOCK_H */

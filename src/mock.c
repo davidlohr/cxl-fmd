@@ -16,6 +16,7 @@
 #include <string.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
 
 #include "cxl-fmd.h"
 #include "mock.h"
@@ -3385,6 +3386,221 @@ static void parse_pbr_faults(struct fmd_ctx *ctx, json_t *root)
 	}
 }
 
+/*
+ * "faults" of the file: what a device does with a command cxl-fmd would
+ * send it, in place of carrying it out and saying so:
+ *
+ *   "faults": [ { "device": "sw1", "command": "5201h", "nth": 2,
+ *                 "count": 1, "result": "busy" } ]
+ *
+ * "result" is a return code of CXL r4.0 Table 8-208 by name, "no_response"
+ * (the device does nothing, and no response comes) or "response_lost" (the
+ * device carries the command out, and no response comes). The commands are
+ * those a mock stands in for, each for the components that take it.
+ */
+static const struct {
+	const char *name;
+	int rc;
+} fault_results[] = {
+	{ "background_command_started", CXLMI_RET_BACKGROUND },
+	{ "invalid_input", CXLMI_RET_INPUT },
+	{ "unsupported", CXLMI_RET_UNSUPPORTED },
+	{ "internal_error", CXLMI_RET_INTERNAL },
+	{ "retry_required", CXLMI_RET_RETRY },
+	{ "busy", CXLMI_RET_BUSY },
+	{ "media_disabled", CXLMI_RET_MEDIADISABLED },
+	{ "invalid_physical_address", CXLMI_RET_PADDR },
+	{ "permanent_media_failure", CXLMI_RET_MEDIAFAILURE },
+	{ "aborted", CXLMI_RET_ABORT },
+	{ "invalid_security_state", CXLMI_RET_SECURITY },
+	{ "incorrect_passphrase", CXLMI_RET_PASSPHRASE },
+	{ "unsupported_mailbox_or_cci", CXLMI_RET_MBUNSUPPORTED },
+	{ "invalid_payload_length", CXLMI_RET_PAYLOADLEN },
+	{ "interrupted", CXLMI_RET_INTERRUPTED },
+	{ "resources_exhausted", CXLMI_RET_RESOURCEEXHAUSTED },
+	{ "invalid_extent_list", CXLMI_RET_EXTENT_LIST },
+	{ "no_response", -ETIMEDOUT },
+	{ "response_lost", -ETIMEDOUT },
+};
+
+/*
+ * Whether a mock @c stands in for @opcode, and so can be given a fault
+ * for it; *@state says whether the command changes what the mock holds,
+ * so that "response_lost" differs from "no_response".
+ */
+static bool fault_command(struct fmd_component *c, uint16_t opcode,
+			  bool *state)
+{
+	/* the Memory of an SLD or of an LD of an MLD has the actions */
+	bool memory = c->type == FMD_COMPONENT_SLD || c->type == FMD_COMPONENT_MLD;
+
+	*state = false;
+	switch (opcode) {
+	case 0x0002:	/* Background Operation Status */
+	case 0x5102:	/* Physical Port Control */
+		return c->type == FMD_COMPONENT_SWITCH;
+	case 0x5201:	/* Bind vPPB */
+	case 0x5202:	/* Unbind vPPB */
+		*state = true;
+		return c->type == FMD_COMPONENT_SWITCH;
+	case 0x5706:	/* Configure PID Binding */
+		*state = true;
+		return c->type == FMD_COMPONENT_SWITCH &&
+		       fmd_to_switch(c)->pbr.owner == FMD_PBR_SELF;
+	case 0x5402:	/* Set LD Allocations */
+		*state = true;
+		return c->type == FMD_COMPONENT_MLD || c->type == FMD_COMPONENT_MHD;
+	case 0x5604:	/* Initiate Dynamic Capacity Add */
+	case 0x5605:	/* Initiate Dynamic Capacity Release */
+		*state = true;
+		return fmd_is_memdev(c) && fmd_memdev_dcd(c);
+	case 0x4304:	/* Scan Media */
+	case 0x4501:	/* Set Passphrase */
+	case 0x4502:	/* Disable Passphrase */
+	case 0x4503:	/* Unlock */
+	case 0x4504:	/* Freeze Security State */
+	case 0x4505:	/* Passphrase Secure Erase */
+		return memory;
+	default:
+		return false;
+	}
+}
+
+static void parse_faults(struct fmd_ctx *ctx, struct fmd_mock_fabric *fabric,
+			 json_t *root)
+{
+	json_t *faults = json_object_get(root, "faults"), *jf;
+	size_t n;
+
+	if (!faults)
+		return;
+	if (!json_is_array(faults)) {
+		load_error("faults is not an array");
+		return;
+	}
+	if (!json_array_size(faults))
+		return;
+	fabric->faults = calloc(json_array_size(faults), sizeof(*fabric->faults));
+	if (!fabric->faults) {
+		load_error("faults: out of memory");
+		return;
+	}
+	json_array_foreach(faults, n, jf) {
+		struct fmd_mock_fault *f = &fabric->faults[fabric->fault_count];
+		const char *id, *cmd, *result;
+		struct fmd_component *c;
+		unsigned int opcode = 0;
+		json_int_t nth, count;
+		json_t *jn;
+		bool state, found = false;
+		int len = 0;
+
+		if (!json_is_object(jf)) {
+			load_error("faults %zu is not an object", n);
+			continue;
+		}
+		id = json_str_or(jf, "device", NULL);
+		cmd = json_str_or(jf, "command", NULL);
+		result = json_str_or(jf, "result", NULL);
+		c = id ? fmd_topology_find(&ctx->topology, id) : NULL;
+		if (!c) {
+			load_error("faults %zu: no component %s in the topology", n,
+				   id ? id : "(none)");
+			continue;
+		}
+		/* an opcode as the specification writes it: 5201h */
+		if (cmd && strlen(cmd) == 5 && cmd[4] == 'h') {
+			while (len < 4 && isxdigit((unsigned char)cmd[len]))
+				len++;
+		}
+		if (len != 4 || sscanf(cmd, "%4x", &opcode) != 1) {
+			load_error("faults %zu: command \"%s\" is not an opcode, "
+				   "four hexadecimal digits and h", n, cmd ? cmd : "");
+			continue;
+		}
+		if (!fault_command(c, (uint16_t)opcode, &state)) {
+			load_error("faults %zu: %04xh is not a command a mock %s "
+				   "can be given a fault for", n, opcode, id);
+			continue;
+		}
+		for (size_t i = 0; result && i < ARRAY_SIZE(fault_results); i++) {
+			if (strcmp(result, fault_results[i].name))
+				continue;
+			f->rc = fault_results[i].rc;
+			found = true;
+		}
+		if (!found) {
+			load_error("faults %zu: result \"%s\" is not a return code "
+				   "by name, no_response or response_lost", n,
+				   result ? result : "");
+			continue;
+		}
+		f->acted = !strcmp(result, "response_lost");
+		if (f->acted && !state) {
+			load_error("faults %zu: response_lost: %04xh changes "
+				   "nothing a mock holds; use no_response", n,
+				   opcode);
+			continue;
+		}
+		jn = json_object_get(jf, "nth");
+		nth = jn ? json_integer_value(jn) : 1;
+		if ((jn && !json_is_integer(jn)) || nth < 1 || nth > INT_MAX) {
+			load_error("faults %zu: nth is not an integer from 1 to %d",
+				   n, INT_MAX);
+			continue;
+		}
+		jn = json_object_get(jf, "count");
+		count = jn ? json_integer_value(jn) : 1;
+		if ((jn && !json_is_integer(jn)) || count < 0 || count > INT_MAX) {
+			load_error("faults %zu: count is not an integer from 0 to %d",
+				   n, INT_MAX);
+			continue;
+		}
+		snprintf(f->device, sizeof(f->device), "%s", id);
+		f->opcode = (uint16_t)opcode;
+		f->nth = (unsigned int)nth;
+		f->count = (unsigned int)count;
+		fabric->fault_count++;
+	}
+}
+
+/* the counts of "faults": commands are also sent with fabric_lock shared */
+static pthread_mutex_t fault_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int fmd_mock_fault(struct fmd_ctx *ctx, const char *device, uint16_t opcode,
+		   bool *acted)
+{
+	struct fmd_mock_fabric *fabric = ctx->mock_fabric;
+	const struct fmd_mock_fault *due = NULL;
+
+	*acted = false;
+	if (!fabric || !fabric->fault_count)
+		return 0;
+
+	pthread_mutex_lock(&fault_lock);
+	for (int i = 0; i < fabric->fault_count; i++) {
+		struct fmd_mock_fault *f = &fabric->faults[i];
+
+		if (f->opcode != opcode || strcmp(f->device, device))
+			continue;
+		f->seen++;
+		/* the first of the file that is due */
+		if (!due && f->seen >= f->nth &&
+		    (!f->count || f->seen - f->nth < f->count))
+			due = f;
+	}
+	pthread_mutex_unlock(&fault_lock);
+	if (!due)
+		return 0;
+
+	*acted = due->acted;
+	fmd_info(ctx, "%s: mock fault: %04xh %s", device, opcode,
+		 due->rc > 0 ? cxlmi_cmd_retcode_tostr(due->rc) :
+		 due->acted ? "is carried out, and its response lost" :
+			      "is not answered");
+	return due->rc;
+}
+
 int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 {
 	json_t *root = NULL;
@@ -3513,6 +3729,7 @@ int fmd_mock_load(struct fmd_ctx *ctx, const char *path)
 
 	parse_unplug(ctx, fabric, json_object_get(root, "unplug"));
 	parse_external(ctx, fabric, json_object_get(root, "external"));
+	parse_faults(ctx, fabric, root);
 
 	/* a device on a switch or port that is not there was never added */
 	if (devices && json_is_array(devices)) {
@@ -3587,6 +3804,7 @@ void fmd_mock_free(struct fmd_mock_fabric *fabric)
 	/* The topology tree owns all components now */
 	free(fabric->unplug);
 	free(fabric->external);
+	free(fabric->faults);
 	free(fabric);
 }
 

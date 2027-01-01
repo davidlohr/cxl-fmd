@@ -81,6 +81,7 @@ A topology file is a JSON object with the following top-level structure:
 | `devices` | array | Yes | Array of CXL device objects (SLD, MLD, or MHD) |
 | `switches` | array | No | Array of CXL switch objects |
 | `pbr_faults` | array | No | Return codes PBR switches answer Configure PID Binding with: see *Configure PID Binding* |
+| `faults` | array | No | What a component does with a command in place of carrying it out: see *Faults* |
 
 ## Device Configuration
 
@@ -1263,6 +1264,84 @@ it does when a switch reports it: see *When a Device Is Removed* in
 Each entry is an SLD or an MLD on a switch port, named once: only a switch
 reports a device that is pulled out. A signal with nothing left to pull out
 is logged and changes nothing. Outside mock mode, `SIGUSR1` is not handled.
+
+## Faults
+
+`faults` names commands and what goes wrong with each. A mock carries out
+what cxl-fmd asks of it and says so; a fault has one component answer one
+command otherwise, and cxl-fmd makes of it what it makes of the same from
+hardware.
+
+```json
+"faults": [
+    { "device": "switch_0", "command": "5201h", "result": "busy" },
+    { "device": "cxl_dcd0", "command": "5604h", "nth": 2, "count": 3,
+      "result": "response_lost" }
+]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `device` | string | - | The `id` of a switch or a device of the file |
+| `command` | string | - | An opcode as CXL writes it, four hexadecimal digits and a lower-case `h`, of the table below |
+| `nth` | integer | 1 | Which of that command to that component, from 1, the first it would be sent |
+| `count` | integer | 1 | How many in a row, from the `nth` on; 0 is every one from then on |
+| `result` | string | - | A return code by name, `no_response` or `response_lost` |
+
+`result` is one of:
+
+- A return code of CXL r4.0 Table 8-208: `background_command_started`,
+  `invalid_input`, `unsupported`, `internal_error`, `retry_required`,
+  `busy`, `media_disabled`, `invalid_physical_address`,
+  `permanent_media_failure`, `aborted`, `invalid_security_state`,
+  `incorrect_passphrase`, `unsupported_mailbox_or_cci`,
+  `invalid_payload_length`, `interrupted`, `resources_exhausted`,
+  `invalid_extent_list`. The component answers with it, and does nothing.
+  Nothing holds a return code to those the specification gives the
+  command.
+- `no_response`: the component does nothing, and no response comes, as
+  libcxlmi reports a command that timed out.
+- `response_lost`: the component carries the command out, and no response
+  comes. cxl-fmd sees what it sees for `no_response`; what it reads
+  afterwards differs.
+
+The commands are these:
+
+| Command | | Component | `response_lost` |
+|---------|-|-----------|-----------------|
+| `0002h` | Background Operation Status | A switch | No |
+| `5102h` | Physical Port Control | A switch | No |
+| `5201h`, `5202h` | Bind vPPB, Unbind vPPB | A switch | Yes |
+| `5706h` | Configure PID Binding | A PBR switch of this FM's | Yes |
+| `5402h` | Set LD Allocations | An MLD or a Multi-Headed device | Yes |
+| `5604h`, `5605h` | Initiate Dynamic Capacity Add, Release | A device with `dcd` | Yes |
+| `4304h` | Scan Media | An SLD or an MLD | No |
+| `4501h` to `4505h` | Set Passphrase, Disable Passphrase, Unlock, Freeze Security State, Passphrase Secure Erase | An SLD or an MLD | No |
+
+`response_lost` is refused for a command that changes nothing the mock
+holds, as it would be `no_response`. Any other command, a component the
+file does not have, or a command for a component that does not take it, is
+an error.
+
+A command is counted when cxl-fmd would send it: one refused before that
+(a request that is not valid, a device that is bound) is not. A switch
+that has started a command in the background (`bind_time_ms`) and is not
+asked how it went, because the response was lost or Background Operation
+Status is not answered, ends it when its time is up all the same: cxl-fmd
+sees that the next time it reads the switch, which a bind or an unbind on
+it does, and a PID binding step sent to it, and a GET does not. Bind vPPB,
+Unbind vPPB and Configure PID Binding are sent again once when the answer
+is Retry Required ("An optional single retry may resolve the issue", Table
+8-208), and the second is counted too: `retry_required` with `count` 1 is
+a command that succeeds on the retry. With several entries for a command
+of a component, the first of the file that is due is the one.
+
+What a mock reads is what it holds, so a fault is for a command, not for a
+read: no Get command of the table above fails, and no response is short.
+`bind_result`, `unbind_result` and `bind_time_ms` of a switch,
+`pbr_faults`, and `host_response` of a `dcd` stay as they are: they say
+how the mock carries a command out, and `faults` what it does in place of
+that. A fault that is due comes first.
 
 ## Bind and Unbind Outcomes
 

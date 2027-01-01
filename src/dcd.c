@@ -3041,6 +3041,50 @@ int fmd_dc_set_region_config(struct fmd_ctx *ctx, struct fmd_component *dev,
 }
 
 /* Initiate Dynamic Capacity Add (5604h) on the device */
+/*
+ * What is asked of Initiate Dynamic Capacity Add that is not sent: 0 if it
+ * is to be sent, a Prescriptive add of no extent or of one that is gone
+ * (-EINVAL, -ENOENT), and a Length the device would refuse with Invalid
+ * Input, "Always a multiple of the configured Region Block Size" (Table
+ * 7-72), when the region is known (-EINVAL).
+ */
+static int dc_add_unsendable(struct fmd_component *dev, int host_id,
+			     uint8_t policy, uint8_t region_id, uint64_t length,
+			     struct fmd_dc_extent **extents, int ext_count)
+{
+	if (policy == FMD_DC_POLICY_PRESCRIPTIVE) {
+		if (ext_count <= 0 || !extents)
+			return -EINVAL;
+		for (int i = 0; i < ext_count; i++) {
+			if (!extents[i])
+				return -ENOENT;
+		}
+	}
+	if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS) {
+		struct fmd_dc_region *region = fmd_dc_find_region(dev, host_id, region_id);
+
+		if (length == 0 || (region && region->block_size &&
+				    length % region->block_size))
+			return -EINVAL;
+	}
+	return 0;
+}
+
+/* As dc_add_unsendable(), of Initiate Dynamic Capacity Release */
+static int dc_release_unsendable(uint8_t policy, struct fmd_dc_extent **extents,
+				 int ext_count)
+{
+	if (policy != FMD_DC_REL_POLICY_PRESCRIPTIVE)
+		return 0;
+	if (ext_count <= 0 || !extents)
+		return -EINVAL;
+	for (int i = 0; i < ext_count; i++) {
+		if (!extents[i])
+			return -ENOENT;
+	}
+	return 0;
+}
+
 static int hw_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		     uint8_t policy, uint8_t region_id, uint64_t length,
 		     const uint8_t tag[FMD_DC_TAG_LEN],
@@ -3055,21 +3099,10 @@ static int hw_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id
 	if (!ep)
 		return -EOPNOTSUPP;
 
-	if (policy == FMD_DC_POLICY_PRESCRIPTIVE && (n <= 0 || !extents))
-		return -EINVAL;
-
-	/*
-	 * Length is "Always a multiple of the configured Region Block
-	 * Size" (Table 7-72), which the device would refuse with
-	 * Invalid Input: not sent when the region is known.
-	 */
-	if (policy == FMD_DC_POLICY_FREE || policy == FMD_DC_POLICY_CONTIGUOUS) {
-		struct fmd_dc_region *region = fmd_dc_find_region(dev, host_id, region_id);
-
-		if (length == 0 || (region && region->block_size &&
-				    length % region->block_size))
-			return -EINVAL;
-	}
+	rc = dc_add_unsendable(dev, host_id, policy, region_id, length, extents,
+			       ext_count);
+	if (rc)
+		return rc;
 
 	req = calloc(1, sizeof(*req) + n * sizeof(req->extents[0]));
 	if (!req)
@@ -3145,11 +3178,27 @@ int fmd_dc_add(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		return -E2BIG;
 
 	if (unlikely(!dev_is_hw(dev))) {
-		int rc = mock_dc_add(ctx, dev, host_id, policy, region_id, length,
-				     tag, extents, ext_count);
+		const char *what = "Initiate Dynamic Capacity Add";
+		bool acted;
+		int frc, rc;
+
+		/*
+		 * a fault of the file, taken as the same from a device: for
+		 * a command that would be sent, as the others are counted
+		 */
+		rc = dc_add_unsendable(dev, host_id, policy, region_id, length,
+				       extents, ext_count);
+		if (rc)
+			return rc;
+		frc = fmd_mock_fault(ctx, dev->id, 0x5604, &acted);
+		if (frc && !acted)
+			return dc_cmd_done(ctx, dev, host_id, what, frc, false);
+		rc = mock_dc_add(ctx, dev, host_id, policy, region_id, length,
+				 tag, extents, ext_count);
 
 		fmd_dc_mock_changed(dev);
-		return rc;
+		/* carried out, or refused, and the response lost */
+		return frc ? dc_cmd_done(ctx, dev, host_id, what, frc, false) : rc;
 	}
 
 	return hw_dc_add(ctx, dev, host_id, policy, region_id, length, tag,
@@ -3187,8 +3236,9 @@ static int hw_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int hos
 	if (!ep)
 		return -EOPNOTSUPP;
 
-	if (policy == FMD_DC_REL_POLICY_PRESCRIPTIVE && (n <= 0 || !extents))
-		return -EINVAL;
+	rc = dc_release_unsendable(policy, extents, ext_count);
+	if (rc)
+		return rc;
 
 	req = calloc(1, sizeof(*req) + n * sizeof(req->extents[0]));
 	if (!req)
@@ -3269,11 +3319,23 @@ int fmd_dc_release(struct fmd_ctx *ctx, struct fmd_component *dev, int host_id,
 		return -E2BIG;
 
 	if (unlikely(!dev_is_hw(dev))) {
-		int rc = mock_dc_release(ctx, dev, host_id, policy, forced, length,
-					 tag, extents, ext_count);
+		const char *what = "Initiate Dynamic Capacity Release";
+		bool acted;
+		int frc, rc;
+
+		/* a fault of the file, as for an add */
+		rc = dc_release_unsendable(policy, extents, ext_count);
+		if (rc)
+			return rc;
+		frc = fmd_mock_fault(ctx, dev->id, 0x5605, &acted);
+		if (frc && !acted)
+			return dc_cmd_done(ctx, dev, host_id, what, frc, false);
+		rc = mock_dc_release(ctx, dev, host_id, policy, forced, length,
+				     tag, extents, ext_count);
 
 		fmd_dc_mock_changed(dev);
-		return rc;
+		/* carried out, or refused, and the response lost */
+		return frc ? dc_cmd_done(ctx, dev, host_id, what, frc, false) : rc;
 	}
 
 	return hw_dc_release(ctx, dev, host_id, policy, forced, sanitize, length,
@@ -4721,6 +4783,40 @@ void fmd_dc_task_start(struct fmd_ctx *ctx, struct fmd_component *dev,
 		 "request: waiting for the host");
 }
 
+/*
+ * Mock: the hosts of @dev that are to be read again
+ * (fmd_dcd_retry_stale() reads those of a device) are read: what a mock
+ * host has is what the mock holds, so the read completes and changes
+ * nothing.
+ */
+static void dc_mock_reread(struct fmd_component *dev)
+{
+	int hosts[FMD_DC_MAX_HOST_ID + 1];
+	int n = dc_host_list(dev, -1, hosts);
+
+	for (int i = 0; i < n; i++) {
+		struct dc_host_state st;
+
+		if (dc_host_state(dev, hosts[i], &st) &&
+		    *st.sync == FMD_DC_SYNC_DIRTY)
+			dc_host_synced(dev, hosts[i], 0, *st.ext_gen);
+	}
+}
+
+void fmd_dc_mock_reread(struct fmd_ctx *ctx)
+{
+	struct fmd_component *comp;
+
+	pthread_mutex_lock(&ctx->dcd_lock);
+	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
+		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
+			if (!dev_is_hw(comp) && fmd_memdev_dcd(comp))
+				dc_mock_reread(comp);
+		}
+	}
+	pthread_mutex_unlock(&ctx->dcd_lock);
+}
+
 void fmd_dc_tasks_poll(struct fmd_ctx *ctx)
 {
 	struct fmd_component *comp;
@@ -4730,8 +4826,11 @@ void fmd_dc_tasks_poll(struct fmd_ctx *ctx)
 	/* a turn of the loop for the mock's hosts, then what they did is judged */
 	for (size_t t = 0; t < ARRAY_SIZE(dcd_types); t++) {
 		fmd_for_each_type(&ctx->topology, comp, dcd_types[t]) {
-			if (!dev_is_hw(comp))
-				fmd_dc_mock_tick(ctx, comp);
+			if (dev_is_hw(comp))
+				continue;
+			if (fmd_memdev_dcd(comp))
+				dc_mock_reread(comp);
+			fmd_dc_mock_tick(ctx, comp);
 		}
 	}
 	for (task = ctx->tasks; task; task = task->next) {

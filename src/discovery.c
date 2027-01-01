@@ -1855,6 +1855,59 @@ static int vcs_not_read(struct fmd_switch *sw, int err)
  * a binding may not be seen, so the switch is incomplete
  * (fmd_switch_complete()) and the return is -E2BIG, unless -EIO.
  */
+/*
+ * Mock: the background operations of @sw whose time is up are over: a vPPB
+ * becomes what its bind or unbind makes it, or stays what it was if the
+ * operation fails, and a Configure PID Binding is carried out. Returns
+ * whether one is still running.
+ */
+static bool mock_bg_advance(struct fmd_switch *sw)
+{
+	int64_t now = fmd_mono_ms();
+	bool running = false;
+
+	for (int v = 0; v < sw->num_vcs; v++) {
+		for (int i = 0; i < sw->vcs[v].num_vppbs; i++) {
+			struct fmd_vppb *vppb = &sw->vcs[v].vppbs[i];
+
+			if (!vppb->mock_done_ms)
+				continue;
+			if (now < vppb->mock_done_ms) {
+				running = true;
+				continue;
+			}
+			vppb->binding_status = vppb->mock_next_status;
+			vppb->bound_port_id = vppb->mock_next_port_id;
+			vppb->bound_ld_id = vppb->mock_next_ld_id;
+			if (vppb->binding_status != FMD_VPPB_BOUND_PBR)
+				vppb->bound_pbr_id = 0;
+			vppb->mock_done_ms = 0;
+			/* "Failed bind and unbind operations generate
+			 * events to the Warning Event Log" */
+			if (sw->mock_bg_rc != CXLMI_RET_SUCCESS)
+				fmd_mock_binding_record(sw, 1, sw->vcs[v].vcs_id,
+							vppb);
+		}
+	}
+	/* an emulated Configure PID Binding (src/pid_bind.c) */
+	if (sw->mock_pid_done_ms && now < sw->mock_pid_done_ms) {
+		running = true;
+	} else if (sw->mock_pid_done_ms) {
+		if (sw->mock_bg_rc == CXLMI_RET_SUCCESS)
+			fmd_mock_pid_apply(sw, &sw->mock_pid_req);
+		sw->mock_pid_done_ms = 0;
+	}
+	return running;
+}
+
+void fmd_mock_bg_settle(struct fmd_ctx *ctx, struct fmd_switch *sw)
+{
+	if (fmd_tasks_follow(ctx, sw))
+		return;
+	if (!mock_bg_advance(sw))
+		fmd_switch_resolve_vppb_bindings(&ctx->topology, sw);
+}
+
 int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 {
 	struct fmd_vcs *table;
@@ -1865,6 +1918,7 @@ int fmd_vcs_refresh(struct fmd_ctx *ctx, struct fmd_switch *sw)
 		return -EINVAL;
 	if (unlikely(fmd_is_mock(ctx))) {
 		/* mock: the table is all there is */
+		fmd_mock_bg_settle(ctx, sw);
 		fmd_mock_external_on_read(ctx, sw);
 		fmd_binding_marks_prune(ctx, sw->base.id);
 		fmd_tasks_reconcile(ctx, sw, 0);
@@ -4288,6 +4342,24 @@ int fmd_vppb_errno(uint16_t rc)
 }
 
 /*
+ * Mock: what @sw does with the Bind vPPB or Unbind vPPB (@opcode) it would
+ * now be sent (fmd_mock_fault()), sent again once if it answers Retry
+ * Required, as it is to a switch.
+ */
+static int mock_vppb_fault(struct fmd_ctx *ctx, struct fmd_switch *sw,
+			   uint16_t opcode, bool *acted)
+{
+	int rc = fmd_mock_fault(ctx, sw->base.id, opcode, acted);
+
+	if (rc == CXLMI_RET_RETRY)
+		rc = fmd_mock_fault(ctx, sw->base.id, opcode, acted);
+	return rc;
+}
+
+static int vppb_cmd_result(struct fmd_ctx *ctx, struct fmd_switch *sw, int rc,
+			   uint8_t vcs_id, uint8_t vppb_id, bool bind);
+
+/*
  * What @sw answered, @rc, to Bind vPPB (@bind) or Unbind vPPB of vPPB
  * @vppb_id in VCS @vcs_id, sent again once if it answered Retry Required.
  * Logged; once the switch has taken the command, its VCSs are read again.
@@ -4376,7 +4448,8 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	struct fmd_vcs *vcs, *user_vcs = NULL;
 	struct fmd_vppb *vppb, *user;
 	struct fmd_port *target_port;
-	int rc;
+	bool acted = false;
+	int rc, frc;
 
 	if (!ctx || !sw)
 		return -EINVAL;
@@ -4483,12 +4556,21 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			 sw->base.id, vppb_id, vcs_id, port_id,
 			 ld_id != 0xFFFF ? " (MLD)" : "");
 
+		/*
+		 * a fault of the file: what the switch answers is taken as
+		 * it is from a switch
+		 */
+		frc = mock_vppb_fault(ctx, sw, 0x5201, &acted);
+		if (frc && !acted)
+			return vppb_cmd_result(ctx, sw, frc, vcs_id, vppb_id, true);
+
 		/* in the background, as a switch does it, or refused */
 		rc = mock_bg_start(ctx, sw, vppb, 0x5201, (ld_id != 0xFFFF) ?
 				   FMD_VPPB_BOUND_LD : FMD_VPPB_BOUND_PHYSICAL_PORT,
 				   port_id, (ld_id != 0xFFFF) ? ld_id : FMD_VPPB_NO_LD);
 		if (rc)
-			return rc;
+			return frc ? vppb_cmd_result(ctx, sw, frc, vcs_id,
+						     vppb_id, true) : rc;
 
 		vppb->bound_port_id = port_id;
 		vppb->bound_ld_id = (ld_id != 0xFFFF) ? ld_id : FMD_VPPB_NO_LD;
@@ -4499,7 +4581,8 @@ int fmd_vppb_bind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 			vppb->binding_status = FMD_VPPB_BOUND_PHYSICAL_PORT;
 
 		fmd_switch_resolve_vppb_bindings(&ctx->topology, sw);
-		return 0;
+		/* done, and the response lost */
+		return frc ? vppb_cmd_result(ctx, sw, frc, vcs_id, vppb_id, true) : 0;
 	}
 
 	/* Real hardware - send FM-API command */
@@ -4571,7 +4654,8 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 	const char *option_str;
 	struct fmd_vcs *vcs;
 	struct fmd_vppb *vppb;
-	int rc;
+	bool acted = false;
+	int rc, frc;
 
 	if (!ctx || !sw)
 		return -EINVAL;
@@ -4655,15 +4739,21 @@ int fmd_vppb_unbind(struct fmd_ctx *ctx, struct fmd_switch *sw,
 		fmd_info(ctx, "%s: mock unbind vPPB %d in VCS %d (%s hot-remove)",
 			 sw->base.id, vppb_id, vcs_id, option_str);
 
+		frc = mock_vppb_fault(ctx, sw, 0x5202, &acted);
+		if (frc && !acted)
+			return vppb_cmd_result(ctx, sw, frc, vcs_id, vppb_id, false);
+
 		rc = mock_bg_start(ctx, sw, vppb, 0x5202, FMD_VPPB_UNBOUND, 0,
 				   FMD_VPPB_NO_LD);
 		if (rc)
-			return rc;
+			return frc ? vppb_cmd_result(ctx, sw, frc, vcs_id,
+						     vppb_id, false) : rc;
 
 		fmd_vppb_set_unbound(vppb);
 		vppb->bound_pbr_id = 0;
 
-		return 0;
+		/* done, and the response lost */
+		return frc ? vppb_cmd_result(ctx, sw, frc, vcs_id, vppb_id, false) : 0;
 	}
 
 	/* Real hardware - send FM-API command */
@@ -4712,40 +4802,16 @@ int fmd_switch_bg_status(struct fmd_ctx *ctx, struct fmd_switch *sw,
 
 	if (unlikely(fmd_is_mock(ctx))) {
 		/* Mock: the operation is over when its time is up */
-		int64_t now = fmd_mono_ms();
-		bool running = false;
+		bool running, acted;
 
-		for (int v = 0; v < sw->num_vcs; v++) {
-			for (int i = 0; i < sw->vcs[v].num_vppbs; i++) {
-				struct fmd_vppb *vppb = &sw->vcs[v].vppbs[i];
+		ret = fmd_mock_fault(ctx, sw->base.id, 0x0002, &acted);
+		if (ret) {
+			fmd_warn(ctx, "%s: background operation status failed: %d",
+				 sw->base.id, ret);
+			return -EIO;
+		}
 
-				if (!vppb->mock_done_ms)
-					continue;
-				if (now < vppb->mock_done_ms) {
-					running = true;
-					continue;
-				}
-				vppb->binding_status = vppb->mock_next_status;
-				vppb->bound_port_id = vppb->mock_next_port_id;
-				vppb->bound_ld_id = vppb->mock_next_ld_id;
-				if (vppb->binding_status != FMD_VPPB_BOUND_PBR)
-					vppb->bound_pbr_id = 0;
-				vppb->mock_done_ms = 0;
-				/* "Failed bind and unbind operations generate
-				 * events to the Warning Event Log" */
-				if (sw->mock_bg_rc != CXLMI_RET_SUCCESS)
-					fmd_mock_binding_record(sw, 1, sw->vcs[v].vcs_id,
-								vppb);
-			}
-		}
-		/* an emulated Configure PID Binding (src/pid_bind.c) */
-		if (sw->mock_pid_done_ms && now < sw->mock_pid_done_ms) {
-			running = true;
-		} else if (sw->mock_pid_done_ms) {
-			if (sw->mock_bg_rc == CXLMI_RET_SUCCESS)
-				fmd_mock_pid_apply(sw, &sw->mock_pid_req);
-			sw->mock_pid_done_ms = 0;
-		}
+		running = mock_bg_advance(sw);
 		/* the return code of the last command run in the background */
 		if (sw->mock_bg_opcode == opcode)
 			*rc = sw->mock_bg_rc;
@@ -5245,6 +5311,25 @@ int fmd_ld_alloc_set(struct fmd_ctx *ctx, struct fmd_component *dev,
 
 	rc = ld_alloc_route(ctx, dev, &ep, &ti, &ti_buf);
 	if (rc == -ENODEV) {
+		bool acted = false;
+
+		/*
+		 * a fault of the file, taken as it is from a device (below):
+		 * refused, or not known and then read back, which a mock
+		 * answers with what the LD has
+		 */
+		rc = unlikely(fmd_is_mock(ctx)) ?
+		     fmd_mock_fault(ctx, dev->id, 0x5402, &acted) : 0;
+		if (set_ld_refused(rc)) {
+			fmd_warn(ctx, "%s: set LD %u allocation refused: %d",
+				 dev->id, ld->ld_id, rc);
+			return -EIO;
+		}
+		if (rc)
+			fmd_warn(ctx, "%s: set LD %u allocation: outcome not "
+				 "known (%d): read back", dev->id, ld->ld_id, rc);
+		if (rc && !acted)
+			return 0;
 		fmd_info(ctx, "%s: mock set LD %u allocation to %" PRIu64 " MB",
 			 dev->id, ld->ld_id, size_bytes >> 20);
 		ld->memory_size = size_bytes;

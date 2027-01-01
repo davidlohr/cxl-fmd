@@ -96,7 +96,8 @@ or reading, not the specification's, says so.
 - **PID bindings.** A mock PBR switch carries out Configure PID Binding
   (5706h) of `#Cxl.BindPID` and `#Cxl.UnbindPID` on what the file gave it,
   and `pbr_faults` has it answer one with a return code instead (see
-  [docs/mock-topology.md](../docs/mock-topology.md)). What it does is
+  [docs/mock-topology.md](../docs/mock-topology.md)); so does `faults`,
+  for this command and the others of the table there. What it does is
   cxl-fmd's reading of Table 7-127: a Downstream ES VCS is bound whole, by
   its PID binding, and another VCS by the vPPB Target vPPB names.
 - **Dynamic capacity.** The Host ID of an LD-FAM device is the LD-ID of the

@@ -7512,8 +7512,13 @@ int fmd_redfish_action_scan_media(struct fmd_ctx *ctx,
 	if (rc)
 		return rc;
 
-	if (unlikely(fmd_is_mock(ctx)))
-		return 0;
+	if (unlikely(fmd_is_mock(ctx))) {
+		bool acted;
+
+		/* a fault of the file, taken as the same from a device */
+		rc = fmd_mock_fault(ctx, dev->id, 0x4304, &acted);
+		return rc != 0 && rc != CXLMI_RET_BACKGROUND ? -1 : 0;
+	}
 
 	/* For real hardware, issue the CXL Scan Media command (4304h) */
 	struct cxlmi_cmd_memdev_scan_media_req req = {
@@ -7797,8 +7802,14 @@ static int sec_send(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx,
 	struct cxlmi_endpoint *ep = dev->ep;
 	int rc;
 
-	if (unlikely(fmd_is_mock(ctx)))
-		return 0;
+	if (unlikely(fmd_is_mock(ctx))) {
+		bool acted;
+
+		/* a fault of the file, taken as the same from a device */
+		rc = fmd_mock_fault(ctx, dev->id, sec_actions[req->op].opcode,
+				    &acted);
+		goto answered;
+	}
 	if (!sec_reachable(ctx, dev, ld_idx, &ti_buf, &ti)) {
 		*msg = "The device cannot be reached";
 		return -EOPNOTSUPP;
@@ -7847,6 +7858,7 @@ static int sec_send(struct fmd_ctx *ctx, struct fmd_component *dev, int ld_idx,
 		return -EINVAL;
 	}
 
+answered:
 	if (rc == CXLMI_RET_SUCCESS)
 		return 0;
 	if (rc < 0) {
@@ -8126,8 +8138,12 @@ int fmd_redfish_action_reset_ppb(struct fmd_ctx *ctx,
 		}
 	}
 
-	if (unlikely(fmd_is_mock(ctx)))
-		return 0;
+	if (unlikely(fmd_is_mock(ctx))) {
+		bool acted;
+
+		/* a fault of the file, taken as the same from a switch */
+		return fmd_mock_fault(ctx, sw->base.id, 0x5102, &acted) ? -1 : 0;
+	}
 
 	/* Need switch endpoint to send FM-API command */
 	if (!sw->base.ep)

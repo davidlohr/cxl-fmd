@@ -598,8 +598,27 @@ static int step_send(struct fmd_ctx *ctx, struct fmd_task *task)
 		 req.operation == PID_OP_BIND ? "Bind" : "Unbind",
 		 req.target_vcs, req.target_vppb, req.pid,
 		 step_name(task, task->pid->step));
-	if (!sw->base.ep)
-		return fmd_mock_pid_binding(sw, &req);
+	if (!sw->base.ep) {
+		bool acted;
+
+		/*
+		 * an operation nothing asked about is over by now, and the
+		 * task that lost it sees that, as at a read of the VCSs
+		 */
+		fmd_mock_bg_settle(ctx, sw);
+		fmd_tasks_reconcile(ctx, sw, 0);
+		/* a fault of the file, taken as the same from a switch */
+		rc = fmd_mock_fault(ctx, sw->base.id, 0x5706, &acted);
+		if (rc == CXLMI_RET_RETRY)
+			rc = fmd_mock_fault(ctx, sw->base.id, 0x5706, &acted);
+		if (rc && !acted)
+			return rc < 0 ? -1 : rc;
+		if (!rc)
+			return fmd_mock_pid_binding(sw, &req);
+		/* carried out, and the response lost */
+		fmd_mock_pid_binding(sw, &req);
+		return -1;
+	}
 	ti = fmd_switch_tunnel(sw, &tbuf);
 	rc = cxlmi_cmd_fmapi_configure_pid_binding(sw->base.ep, ti, &req);
 	/* "An optional single retry may resolve the issue" (Table 8-208) */
@@ -1288,6 +1307,15 @@ static bool mock_pid_valid(const struct fmd_switch *sw,
 		       pid != FMD_PID_NONE;
 	return vppb->binding_status == FMD_VPPB_BOUND_PBR &&
 	       vppb->bound_pbr_id == pid;
+}
+
+bool fmd_pid_task_asks(struct fmd_ctx *ctx, const struct fmd_task *task,
+		       const struct fmd_switch *sw)
+{
+	struct cxlmi_cmd_fmapi_configure_pid_binding_req req;
+
+	return task->pid->waiting &&
+	       step_req(ctx, task, task->pid->step, &req, NULL) == sw;
 }
 
 /*

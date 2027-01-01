@@ -541,6 +541,24 @@ if pytest_available and requests_available
         suite: 'api',
     )
 
+    # "faults" of a mock topology: a command answered with a return
+    # code, not answered, or carried out and its response lost
+    test(
+        'mock-faults',
+        python,
+        args: [
+            '-m', 'pytest',
+            '-v',
+            '--tb=short',
+            files('test_mock_faults.py'),
+        ],
+        env: {
+            'MESON_BUILD_ROOT': meson.project_build_root(),
+        },
+        timeout: 180,
+        suite: 'api',
+    )
+
     # Devices pulled out of a switch port
     test(
         'hot-removal',

@@ -3306,6 +3306,18 @@ bool fmd_pid_managed(const struct fmd_ctx *ctx);
 int fmd_pid_isl_unbind(struct fmd_ctx *ctx);
 
 /*
+ * Mock: what @device does with the @opcode cxl-fmd would now send it, by
+ * the "faults" of the topology file (docs/mock-topology.md, Faults).
+ * Called once for each command a mock stands in for, where it would be
+ * sent. Returns 0 if the device carries it out and says so, as a mock
+ * does; otherwise what libcxlmi would return, a CXL return code or a
+ * negative errno for a response that did not come. *@acted says whether
+ * the device carried the command out all the same ("response_lost").
+ */
+int fmd_mock_fault(struct fmd_ctx *ctx, const char *device, uint16_t opcode,
+		   bool *acted);
+
+/*
  * Mock: Configure PID Binding @req to @sw, emulated: what it answers, as
  * fmd_pid_task_start() would get it of a switch. A fault of the topology's
  * "pbr_faults" that is due is answered. With "bind_time_ms" the switch
@@ -3414,6 +3426,26 @@ struct fmd_task *fmd_task_recover_dc(struct fmd_ctx *ctx, const char *id,
 /* the next Id of this run, "{boot}-{n}", for an operation with no task */
 void fmd_op_id(struct fmd_ctx *ctx, char *buf, size_t len);
 void fmd_tasks_poll(struct fmd_ctx *ctx);
+
+/* Whether the PID binding task @task waits for a step that went to @sw */
+bool fmd_pid_task_asks(struct fmd_ctx *ctx, const struct fmd_task *task,
+		       const struct fmd_switch *sw);
+
+/* Whether a task that is Running asks @sw how its background operation goes */
+bool fmd_tasks_follow(struct fmd_ctx *ctx, const struct fmd_switch *sw);
+
+/*
+ * Mock: the background operations of @sw whose time is up and that no task
+ * follows (one whose response was lost, one whose task gave up asking) are
+ * over, as they are in a switch that is not asked. One a task follows is
+ * over when the task asks (fmd_switch_bg_status()): the switch is busy
+ * until then, and the task has the operation's return code. fabric_lock is
+ * held exclusively.
+ */
+void fmd_mock_bg_settle(struct fmd_ctx *ctx, struct fmd_switch *sw);
+
+/* Mock: the hosts to be read again are, as fmd_dcd_retry_stale() reads them */
+void fmd_dc_mock_reread(struct fmd_ctx *ctx);
 void fmd_tasks_free(struct fmd_ctx *ctx);
 /*
  * The VCSs of @sw have just been read, @refresh_rc as fmd_vcs_refresh()
