@@ -183,7 +183,10 @@ The macro is nothing unless `FMD_KILL_POINTS` is defined, and only
 `cxl-fmd-killpoints` is built with it: a second executable, in
 `tests/meson.build`, of the daemon's own sources and `tests/killpoint.c`,
 never installed. It counts the points it passes and dies by `SIGKILL` at the
-one `CXL_FMD_KILL_AT` numbers, lists them in the file `CXL_FMD_KILL_LOG`
+one `CXL_FMD_KILL_AT` numbers (of those named `CXL_FMD_KILL_NAME`, if it is
+given: a request's thread and the event loop's both pass points, and only
+the order of one thread's is the same from a run to the next), lists them in
+the file `CXL_FMD_KILL_LOG`
 names, and with `CXL_FMD_KILL_LOSE` cuts each journal file back to its last
 sync as it dies: `SIGKILL` leaves in the page cache what a power failure may
 lose. The `cxl-fmd` that is installed has no code, symbol or string of any

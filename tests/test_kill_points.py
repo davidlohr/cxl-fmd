@@ -639,8 +639,12 @@ def modes(point):
     return ("kept",)
 
 
-def kill_env(log, at=0, mode="kept"):
+def kill_env(log, at=0, mode="kept", name=None):
+    """@at: the point to die at, the @at-th of those of @name if one is
+    given"""
     env = {"CXL_FMD_KILL_LOG": str(log), "CXL_FMD_KILL_AT": str(at)}
+    if name:
+        env["CXL_FMD_KILL_NAME"] = name
     if mode == "lost":
         env["CXL_FMD_KILL_LOSE"] = "1"
     return env
@@ -717,14 +721,22 @@ def learn(killpoints, op, topology, tmp_path):
     return prepared, points
 
 
-def die_at(killpoints, op, topology, state, log, at, mode, expected, prepared):
+def die_at(killpoints, op, topology, state, log, points, at, mode, prepared):
     """
-    @op on a new @state, the daemon to die at its point @at: the response
-    the client had, None if the connection broke. The daemon is dead,
-    killed, at the point @expected. @prepared: the points passed before the
-    request, as learn() counted them.
+    @op on a new @state, the daemon to die at the point @at of @points, those
+    learn() saw it pass: the response the client had, None if the connection
+    broke, and whether the response had been sent. The daemon is dead,
+    killed, at that point. @prepared: the points passed before the request.
+
+    The point is named to the daemon, as the n-th of its name, and not by
+    its number among them all: the request's thread and the event loop's
+    both pass points, a task's end record against the response of its
+    request, and which comes first is not the same from a run to the next.
     """
-    daemon = Daemon(killpoints, topology, state, op.args, kill_env(log, at, mode))
+    expected = points[at - 1][0]
+    nth = [name for name, _ in points[:at]].count(expected)
+    daemon = Daemon(killpoints, topology, state, op.args,
+                    kill_env(log, nth, mode, expected))
     try:
         assert daemon.serving(), daemon.output()
         op.prepare(daemon.base)
@@ -738,10 +750,13 @@ def die_at(killpoints, op, topology, state, log, at, mode, expected, prepared):
             f"exit status {status}, not killed:\n{daemon.output()}"
     finally:
         daemon.stop()
-    points = passed(log)
-    assert len(points) == at and points[-1][0] == expected, \
-        f"died at point {len(points)}, {points[-1:]}, not at {at}, {expected}"
-    return answer
+    died = [name for name, _ in passed(log)]
+    assert died[-1:] == [expected] and died.count(expected) == nth, \
+        f"died at {died[-1:]}, the {died.count(expected)}. of it, not at " \
+        f"the {nth}. {expected}"
+    learned = [name for name, _ in points[:prepared]]
+    sent = died.count("request:answered") > learned.count("request:answered")
+    return answer, sent
 
 
 @pytest.mark.parametrize("op", OPERATIONS, ids=[op.name for op in OPERATIONS])
@@ -750,7 +765,6 @@ def test_death_at_each_point_of_an_operation(killpoints_executable,
     topology = write_topology(op, tmp_path)
     prepared, points = learn(killpoints_executable, op, topology, tmp_path)
     names = [name for name, _ in points[prepared:]]
-    answered = prepared + names.index("request:answered") + 1
     # the steps of its record, and those of its answer
     for name in ("journal:op-record:before-write", "journal:op-record:half-written",
                  "journal:op-record:written-before-sync", "journal:op-record:synced",
@@ -768,10 +782,10 @@ def test_death_at_each_point_of_an_operation(killpoints_executable,
             log = tmp_path / f"kill-{at}-{mode}.log"
 
             def check():
-                answer = die_at(killpoints_executable, op, topology, state, log,
-                                at, mode, name, prepared)
+                answer, sent = die_at(killpoints_executable, op, topology, state,
+                                      log, points, at, mode, prepared)
                 # the response is sent by "request:answered", and not before
-                if at >= answered:
+                if sent:
                     assert answer is not None, "no answer, and it was sent"
                 else:
                     assert answer is None, "an answer before it was sent"
@@ -788,8 +802,8 @@ def state_left_at(killpoints, op, topology, tmp_path, point):
     prepared, points = learn(killpoints, op, topology, tmp_path)
     at = prepared + [name for name, _ in points[prepared:]].index(point) + 1
     state = tmp_path / "left"
-    answer = die_at(killpoints, op, topology, state, tmp_path / "prepare.log", at,
-                    "kept", point, prepared)
+    answer, _ = die_at(killpoints, op, topology, state, tmp_path / "prepare.log",
+                       points, at, "kept", prepared)
     return state, answer
 
 
@@ -951,6 +965,7 @@ def test_the_installed_daemon_has_no_kill_point(killpoints_executable,
     all are in the test's, and the variables do nothing to it.
     """
     marks = (b"CXL_FMD_KILL_AT", b"CXL_FMD_KILL_LOG", b"CXL_FMD_KILL_LOSE",
+             b"CXL_FMD_KILL_NAME",
              b"fmd_kill_point", b"journal:intent:durable-before-command",
              b"request:answered", b"half-written")
     installed = Path(cxl_fmd_executable).read_bytes()

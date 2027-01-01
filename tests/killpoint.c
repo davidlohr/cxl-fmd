@@ -10,6 +10,12 @@
  *  CXL_FMD_KILL_AT=N    the process dies at the Nth point, by SIGKILL: no
  *                       handler, no atexit(), no buffer flushed. Unset or
  *                       0: no point kills.
+ *  CXL_FMD_KILL_NAME=S  the points counted for CXL_FMD_KILL_AT are those of
+ *                       the name S only: the death is at the Nth of them.
+ *                       Points are passed by more than one thread, and
+ *                       which of two threads passes its next one first is
+ *                       not the same from a run to the next; the Nth point
+ *                       of a name, all of one thread, is.
  *  CXL_FMD_KILL_LOG=F   each point passed is appended to the file F, "N
  *                       name unsynced=B", in one write(), before a death
  *                       there. B is what the journal's files have that no
@@ -78,7 +84,9 @@ static atomic_int kp_nfiles;
 static atomic_flag kp_files_lock = ATOMIC_FLAG_INIT;
 
 static atomic_long kp_count;
+static atomic_long kp_named;
 static long kp_at;
+static const char *kp_name;
 static int kp_log = -1;
 static bool kp_lose;
 static _Thread_local bool kp_handled;
@@ -176,6 +184,9 @@ __attribute__((constructor)) static void kp_init(void)
 	const char *lose = getenv("CXL_FMD_KILL_LOSE");
 
 	kp_at = at ? strtol(at, NULL, 10) : 0;
+	kp_name = getenv("CXL_FMD_KILL_NAME");
+	if (kp_name && !*kp_name)
+		kp_name = NULL;
 	kp_lose = lose && *lose && strcmp(lose, "0");
 	if (log && *log)
 		kp_log = open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
@@ -220,12 +231,17 @@ static bool kp_pass(const char *fmt, va_list ap)
 	char name[128], line[192];
 	int len;
 
+	vsnprintf(name, sizeof(name), fmt, ap);
 	if (kp_log >= 0) {
-		vsnprintf(name, sizeof(name), fmt, ap);
 		len = snprintf(line, sizeof(line), "%ld %s unsynced=%lld\n", n, name,
 			       (long long)kp_unsynced(false));
 		if (write(kp_log, line, (size_t)len) != len)
 			_exit(98);	/* a test that cannot learn the points */
+	}
+	if (kp_name) {
+		if (strcmp(name, kp_name))
+			return false;
+		n = atomic_fetch_add(&kp_named, 1) + 1;
 	}
 	return kp_at > 0 && n == kp_at;
 }
