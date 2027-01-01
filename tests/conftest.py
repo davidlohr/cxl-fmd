@@ -16,6 +16,7 @@ def pytest_configure(config):
     )
 
 
+import atexit
 import os
 import subprocess
 import tempfile
@@ -185,12 +186,69 @@ def _wait_for_service(url, timeout=STARTUP_TIMEOUT):
     return False
 
 
+_ports_held = []
+
+
+def _port_reserve(port):
+    """
+    Take @port for this process among the pytest processes of this user:
+    a file of its number, made if there is none and holding our pid. One
+    left by a process that is gone is taken over.
+    """
+    directory = Path(tempfile.gettempdir()) / f"cxl-fmd-test-ports-{os.getuid()}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / str(port)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            try:
+                os.kill(int(path.read_text()), 0)
+                return False        # its process lives: the port is its
+            except (ValueError, ProcessLookupError, FileNotFoundError):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            except PermissionError:
+                return False
+        else:
+            with os.fdopen(fd, "w") as f:
+                f.write(str(os.getpid()))
+            if not _ports_held:
+                atexit.register(_ports_release)
+            _ports_held.append(path)
+            return True
+    return False
+
+
+def _ports_release():
+    for path in _ports_held:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _find_free_port():
-    """Find an available port for testing."""
+    """
+    A port no process listens on, that no other pytest process of this
+    user has been given and that this one is not given again. The port is
+    free once the socket here is closed, and the kernel may hand it to the
+    next process that asks: meson runs the test files side by side, and two
+    of them given one port had the daemon of one answer the requests of
+    the other, whose own daemon could not listen and had gone. So a port
+    is reserved, by a file, for as long as the process that took it lives.
+    """
     import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('', 0))
-        return s.getsockname()[1]
+    for _ in range(1000):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('', 0))
+            port = s.getsockname()[1]
+        if _port_reserve(port):
+            return port
+    raise RuntimeError("no port to give a test daemon")
 
 
 @pytest.fixture
